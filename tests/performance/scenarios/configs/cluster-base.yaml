@@ -42,3 +42,6 @@ cluster:
       gcOverreplicatedLedgerWaitTime: "86400000"
       minorCompactionInterval: "-1"
       majorCompactionInterval: "-1"
+      # The default of conf/bookkeeper.conf. The test cluster sets 0, with which a bookie flushes its journal buffer as
+      # soon as no further add is queued. For what that changes, see "The bookies' journal settings" in ../README.md.
+      journalMaxGroupWaitMSec: "1"

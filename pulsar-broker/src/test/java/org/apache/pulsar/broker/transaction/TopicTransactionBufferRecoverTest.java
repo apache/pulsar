@@ -19,20 +19,25 @@
 package org.apache.pulsar.broker.transaction;
 
 import static org.apache.pulsar.common.naming.SystemTopicNames.TRANSACTION_BUFFER_SNAPSHOT;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doCallRealMethod;
 import static org.mockito.Mockito.doReturn;
-import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNotNull;
+import static org.testng.Assert.assertNotSame;
 import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertTrue;
 import io.netty.buffer.ByteBuf;
 import java.lang.reflect.Field;
+import java.util.ArrayList;
 import java.util.LinkedList;
 import java.util.List;
 import java.util.NavigableMap;
@@ -43,7 +48,6 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import lombok.Cleanup;
 import lombok.CustomLog;
-import org.apache.bookkeeper.common.util.OrderedScheduler;
 import org.apache.bookkeeper.mledger.AsyncCallbacks;
 import org.apache.bookkeeper.mledger.Entry;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
@@ -55,7 +59,7 @@ import org.apache.bookkeeper.mledger.proto.ManagedLedgerInfo;
 import org.apache.commons.collections4.map.LinkedMap;
 import org.apache.commons.lang3.RandomUtils;
 import org.apache.pulsar.broker.PulsarService;
-import org.apache.pulsar.broker.service.AbstractTopic;
+import org.apache.pulsar.broker.ServiceConfiguration;
 import org.apache.pulsar.broker.service.BrokerService;
 import org.apache.pulsar.broker.service.SystemTopicTxnBufferSnapshotService;
 import org.apache.pulsar.broker.service.SystemTopicTxnBufferSnapshotService.ReferenceCountedWriter;
@@ -91,7 +95,6 @@ import org.apache.pulsar.client.impl.transaction.TransactionImpl;
 import org.apache.pulsar.common.events.EventType;
 import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.protocol.Commands;
-import org.apache.pulsar.common.util.FutureUtil;
 import org.awaitility.Awaitility;
 import org.testng.Assert;
 import org.testng.annotations.AfterMethod;
@@ -574,26 +577,9 @@ public class TopicTransactionBufferRecoverTest extends TransactionTestBase {
         reader.close();
     }
 
-    static class MockTableView extends TableView<TransactionBufferSnapshot> {
-
-        public MockTableView(PulsarService pulsar) {
-            super(topic -> pulsar.getTransactionBufferSnapshotServiceFactory().getTxnBufferSnapshotService()
-                    .createReader(topic), 30000L, pulsar.getExecutor());
-        }
-
-        @Override
-        public SystemTopicClient.Reader<TransactionBufferSnapshot> getReader(String topic) {
-            return readerCreator.apply(TopicName.get(topic)).join();
-        }
-    }
-
     @Test(timeOut = 30000)
     @SuppressWarnings("unchecked")
     public void testTransactionBufferRecoverThrowException() throws Exception {
-        OrderedScheduler scheduler = OrderedScheduler.newSchedulerBuilder()
-                .numThreads(1)
-                .name("pulsar-transaction-snapshot-recover")
-                .build();
         String topic = NAMESPACE1 + "/testTransactionBufferRecoverThrowPulsarClientException";
         @Cleanup
         Producer<byte[]> producer = pulsarClient
@@ -610,85 +596,60 @@ public class TopicTransactionBufferRecoverTest extends TransactionTestBase {
         producer.newMessage(txn).value("test".getBytes()).sendAsync();
         txn.commit().get();
 
-        PersistentTopic originalTopic = (PersistentTopic) getPulsarServiceList().get(0)
-                .getBrokerService().getTopic(TopicName.get(topic).toString(), false).get().get();
-        SystemTopicTxnBufferSnapshotService<TransactionBufferSnapshot> systemTopicTxnBufferSnapshotService =
-                mock(SystemTopicTxnBufferSnapshotService.class);
-        SystemTopicClient.Reader<TransactionBufferSnapshot> reader = mock(SystemTopicClient.Reader.class);
-        SystemTopicClient.Writer<TransactionBufferSnapshot> writer = mock(SystemTopicClient.Writer.class);
-        ReferenceCountedWriter<TransactionBufferSnapshot> refCounterWriter = mock(ReferenceCountedWriter.class);
-        doReturn(CompletableFuture.completedFuture(writer)).when(refCounterWriter).getFuture();
+        var pulsar = pulsarServiceList.get(0);
+        var factory = spy(pulsar.getTransactionBufferSnapshotServiceFactory());
+        var service = spy(factory.getTxnBufferSnapshotService());
+        doReturn(service).when(factory).getTxnBufferSnapshotService();
+        doReturn(factory).when(pulsar).getTransactionBufferSnapshotServiceFactory();
+        try {
+            // Only the extra buffer should see the fault. The producer can reload the topic before we observe fencing.
+            SystemTopicClient.Reader<TransactionBufferSnapshot> reader = mock(SystemTopicClient.Reader.class);
+            when(reader.closeAsync()).thenReturn(CompletableFuture.completedFuture(null));
+            var view = new TableView<TransactionBufferSnapshot>(service::createReader, 10_000, pulsar.getExecutor());
+            for (var failure : List.of(new RuntimeException("read failed"), new PulsarClientException("read failed"))) {
+                when(reader.hasMoreEventsAsync()).thenReturn(CompletableFuture.failedFuture(failure));
+                doReturn(CompletableFuture.completedFuture(reader)).doCallRealMethod()
+                        .when(service).createReader(TopicName.get(topic));
+                doReturn(view).doCallRealMethod().when(service).getTableView(any());
+                checkCloseTopic(producer, failure);
+            }
+            verify(reader, times(2)).closeAsync();
 
-        doReturn(CompletableFuture.completedFuture(reader))
-                .when(systemTopicTxnBufferSnapshotService).createReader(any());
-        doReturn(refCounterWriter).when(systemTopicTxnBufferSnapshotService).getReferenceWriter(any());
-        doReturn(new MockTableView(pulsarServiceList.get(0))).when(systemTopicTxnBufferSnapshotService)
-                .getTableView(scheduler);
-        TransactionBufferSnapshotServiceFactory transactionBufferSnapshotServiceFactory =
-                mock(TransactionBufferSnapshotServiceFactory.class);
-        doReturn(systemTopicTxnBufferSnapshotService)
-                .when(transactionBufferSnapshotServiceFactory).getTxnBufferSnapshotService();
-        doReturn(CompletableFuture.completedFuture(null)).when(reader).closeAsync();
-        doReturn(CompletableFuture.completedFuture(null)).when(writer).closeAsync();
-        Field field = PulsarService.class.getDeclaredField("transactionBufferSnapshotServiceFactory");
-        field.setAccessible(true);
-        TransactionBufferSnapshotServiceFactory transactionBufferSnapshotServiceFactoryOriginal =
-                ((TransactionBufferSnapshotServiceFactory) field.get(getPulsarServiceList().get(0)));
-        // mock reader can't read snapshot fail throw RuntimeException
-        doThrow(new RuntimeException("test")).when(reader).hasMoreEvents();
-        // check reader close topic
-        checkCloseTopic(pulsarClient, transactionBufferSnapshotServiceFactoryOriginal,
-                transactionBufferSnapshotServiceFactory, originalTopic, field, producer);
-        doReturn(true).when(reader).hasMoreEvents();
+            var readerFailure = new PulsarClientException("create reader failed");
+            doReturn(CompletableFuture.failedFuture(readerFailure)).doCallRealMethod()
+                    .when(service).createReader(TopicName.get(topic));
+            doReturn(view).doCallRealMethod().when(service).getTableView(any());
+            checkCloseTopic(producer, readerFailure);
 
-        // mock reader can't read snapshot fail throw PulsarClientException
-        doThrow(new PulsarClientException("test")).when(reader).hasMoreEvents();
-        // check reader close topic
-        checkCloseTopic(pulsarClient, transactionBufferSnapshotServiceFactoryOriginal,
-                transactionBufferSnapshotServiceFactory, originalTopic, field, producer);
-        doReturn(true).when(reader).hasMoreEvents();
-
-        // mock create reader fail
-        doReturn(FutureUtil.failedFuture(new PulsarClientException("test")))
-                .when(systemTopicTxnBufferSnapshotService).createReader(any());
-        // check create reader fail close topic
-        originalTopic = (PersistentTopic) getPulsarServiceList().get(0)
-                .getBrokerService().getTopic(TopicName.get(topic).toString(), false).get().get();
-        checkCloseTopic(pulsarClient, transactionBufferSnapshotServiceFactoryOriginal,
-                transactionBufferSnapshotServiceFactory, originalTopic, field, producer);
-        doReturn(CompletableFuture.completedFuture(reader))
-                .when(systemTopicTxnBufferSnapshotService).createReader(any());
-
-        // check create writer fail close topic
-        originalTopic = (PersistentTopic) getPulsarServiceList().get(0)
-                .getBrokerService().getTopic(TopicName.get(topic).toString(), false).get().get();
-        // mock create writer fail
-        ReferenceCountedWriter<TransactionBufferSnapshot> failedCountedWriter = mock(ReferenceCountedWriter.class);
-        doReturn(FutureUtil.failedFuture(new PulsarClientException("test"))).when(failedCountedWriter).getFuture();
-        doReturn(failedCountedWriter).when(systemTopicTxnBufferSnapshotService).getReferenceWriter(any());
-        checkCloseTopic(pulsarClient, transactionBufferSnapshotServiceFactoryOriginal,
-                transactionBufferSnapshotServiceFactory, originalTopic, field, producer);
+            ReferenceCountedWriter<TransactionBufferSnapshot> failedWriter = mock(ReferenceCountedWriter.class);
+            when(failedWriter.getFuture()).thenReturn(
+                    CompletableFuture.failedFuture(new PulsarClientException("create writer failed")));
+            doReturn(failedWriter).doCallRealMethod().when(service)
+                    .getReferenceWriter(TopicName.get(topic).getNamespaceObject());
+            checkCloseTopic(producer, null);
+            verify(failedWriter).release();
+        } finally {
+            doCallRealMethod().when(pulsar).getTransactionBufferSnapshotServiceFactory();
+        }
     }
 
-    private void checkCloseTopic(PulsarClient pulsarClient,
-                                TransactionBufferSnapshotServiceFactory transactionBufferSnapshotServiceFactoryOriginal,
-                                TransactionBufferSnapshotServiceFactory transactionBufferSnapshotServiceFactory,
-                                PersistentTopic originalTopic,
-                                Field field,
-                                Producer<byte[]> producer) throws Exception {
-        final var pulsar = getPulsarServiceList().get(0);
-        field.set(pulsar, transactionBufferSnapshotServiceFactory);
-
-        // recover again will throw then close topic
-        new TopicTransactionBuffer(originalTopic);
-        Awaitility.await().untilAsserted(() -> {
-            // isFenced means closed
-            Field close = AbstractTopic.class.getDeclaredField("isFenced");
-            close.setAccessible(true);
-            assertTrue((boolean) close.get(originalTopic));
-        });
-
-        field.set(pulsar, transactionBufferSnapshotServiceFactoryOriginal);
+    private void checkCloseTopic(Producer<byte[]> producer, Exception readerFailure) throws Exception {
+        var broker = pulsarServiceList.get(0).getBrokerService();
+        var topic = (PersistentTopic) broker.getTopicReference(TopicName.get(producer.getTopic()).toString())
+                .orElseThrow();
+        assertFalse(topic.isFenced());
+        var buffer = new TopicTransactionBuffer(topic);
+        try {
+            if (readerFailure != null) {
+                assertThatThrownBy(() -> buffer.checkIfTBRecoverCompletely().get()).hasRootCause(readerFailure);
+                Awaitility.await().until(topic::isFenced);
+            }
+        } finally {
+            // The test owns this buffer. Topic close only stops the broker's original buffer.
+            buffer.closeAsync().get();
+        }
+        Awaitility.await().until(() -> broker.getTopicReference(topic.getName()).orElse(null) != topic);
+        assertTrue(topic.isFenced());
 
         Transaction txn = pulsarClient.newTransaction()
                 .withTransactionTimeout(5, TimeUnit.SECONDS)
@@ -696,6 +657,7 @@ public class TopicTransactionBufferRecoverTest extends TransactionTestBase {
 
         producer.newMessage(txn).value("test".getBytes()).send();
         txn.commit().get();
+        assertNotSame(broker.getTopicReference(topic.getName()).orElseThrow(), topic);
     }
 
     @Test
@@ -947,6 +909,57 @@ public class TopicTransactionBufferRecoverTest extends TransactionTestBase {
             assertFalse(abortedTxns.contains(message.getMessageId()));
         }
         assertNoMoreMessages(consumer);
+    }
+
+    @Test(dataProvider = "enableSnapshotSegment", timeOut = 60_000)
+    public void testRecoverAbortedTxnAfterTerminateWithEmptyCurrentLedger(boolean enableSnapshotSegment)
+            throws Exception {
+        String topic = "persistent://" + NAMESPACE1 + "/terminate-with-empty-ledger";
+        BrokerService brokerService = getPulsarServiceList().get(0).getBrokerService();
+        ServiceConfiguration config = getPulsarServiceList().get(0).getConfig();
+        config.setTransactionBufferSegmentedSnapshotEnabled(enableSnapshotSegment);
+        // No snapshot covers the abort, so the recovery has to replay the abort marker.
+        config.setTransactionBufferSnapshotMaxTransactionCount(1000);
+        config.setTransactionBufferSnapshotMinTimeInMillis(600_000);
+        admin.topics().createNonPartitionedTopic(topic);
+        admin.topics().createSubscription(topic, SUBSCRIPTION_NAME, MessageId.earliest);
+
+        @Cleanup
+        Producer<String> producer = pulsarClient.newProducer(Schema.STRING)
+                .topic(topic)
+                .enableBatching(false)
+                .create();
+        producer.send("normal");
+        Transaction txn = pulsarClient.newTransaction()
+                .withTransactionTimeout(30, TimeUnit.SECONDS)
+                .build().get();
+        producer.newMessage(txn).value("aborted").send();
+        txn.abort().get();
+        producer.close();
+
+        // Loading the topic creates an empty ledger, which is the last one when the topic is terminated.
+        admin.topics().unload(topic);
+        brokerService.getTopic(topic, false).get().orElseThrow();
+        admin.topics().terminateTopic(topic);
+        admin.topics().unload(topic);
+        PersistentTopic persistentTopic = (PersistentTopic) brokerService.getTopic(topic, false).get().orElseThrow();
+        assertEquals(persistentTopic.getManagedLedger().getLastConfirmedEntry().getEntryId(), -1);
+
+        @Cleanup
+        Consumer<String> consumer = pulsarClient.newConsumer(Schema.STRING)
+                .topic(topic)
+                .subscriptionName(SUBSCRIPTION_NAME)
+                .subscribe();
+        // The consumer reaches the end of the topic once every message was delivered and acknowledged.
+        List<String> received = new ArrayList<>();
+        while (!consumer.hasReachedEndOfTopic()) {
+            Message<String> message = consumer.receive(100, TimeUnit.MILLISECONDS);
+            if (message != null) {
+                received.add(message.getValue());
+                consumer.acknowledge(message);
+            }
+        }
+        assertEquals(received, List.of("normal"));
     }
 
 }

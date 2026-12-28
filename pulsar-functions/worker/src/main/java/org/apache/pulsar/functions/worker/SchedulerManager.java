@@ -420,6 +420,8 @@ public class SchedulerManager implements AutoCloseable {
                 if (!Arrays.equals(assignment.getInstance().toByteArray(), instance.toByteArray())) {
                     Assignment updatedAssignment = new Assignment();
                     updatedAssignment.copyFrom(assignment);
+                    // copyFrom merges and skips default values, so the old instance has to be cleared first
+                    updatedAssignment.clearInstance();
                     updatedAssignment.setInstance().copyFrom(instance);
                     functionMap.put(fullyQualifiedInstanceId, updatedAssignment);
                     Assignment newAssignment = new Assignment();
