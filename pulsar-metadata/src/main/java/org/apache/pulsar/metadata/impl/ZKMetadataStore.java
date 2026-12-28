@@ -19,6 +19,7 @@
 package org.apache.pulsar.metadata.impl;
 
 import com.google.common.annotations.VisibleForTesting;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.EnumSet;
 import java.util.List;
@@ -88,6 +89,8 @@ public class ZKMetadataStore extends AbstractBatchedMetadataStore
             throws MetadataStoreException {
         super(metadataStoreConfig);
 
+        ZooKeeper newZooKeeper = null;
+        ZKSessionWatcher newSessionWatcher = null;
         try {
             if (metadataURL.startsWith(ZK_SCHEME_IDENTIFIER)) {
                 this.zkConnectString = metadataURL.substring(ZK_SCHEME_IDENTIFIER.length());
@@ -98,25 +101,30 @@ public class ZKMetadataStore extends AbstractBatchedMetadataStore
             this.rootPath = new ConnectStringParser(zkConnectString).getChrootPath();
 
             isZkManaged = true;
-            zkc = PulsarZooKeeperClient.newBuilder().connectString(zkConnectString)
+            newZooKeeper = PulsarZooKeeperClient.newBuilder().connectString(zkConnectString)
                     .connectRetryPolicy(new BoundExponentialBackoffRetryPolicy(100, 60_000, Integer.MAX_VALUE))
                     .allowReadOnlyMode(metadataStoreConfig.isAllowReadOnlyOperations())
                     .sessionTimeoutMs(metadataStoreConfig.getSessionTimeoutMillis())
                     .watchers(Collections.singleton(this::processSessionWatcher))
                     .configPath(metadataStoreConfig.getConfigFilePath())
                     .build();
+            zkc = newZooKeeper;
             if (enableSessionWatcher) {
-                sessionWatcher = new ZKSessionWatcher(zkc, this::receivedSessionEvent);
-            } else {
-                sessionWatcher = null;
+                newSessionWatcher = new ZKSessionWatcher(zkc, this::receivedSessionEvent);
             }
+            sessionWatcher = newSessionWatcher;
             zkc.addWatch("/", eventWatcher, AddWatchMode.PERSISTENT_RECURSIVE);
             initBatchStrategy();
         } catch (Throwable t) {
-            try {
-                super.close();
-            } catch (Exception e) {
-                t.addSuppressed(e);
+            // The caller doesn't get a store that it could close
+            for (AutoCloseable resource : Arrays.asList(newZooKeeper, newSessionWatcher, super::close)) {
+                try {
+                    if (resource != null) {
+                        resource.close();
+                    }
+                } catch (Exception e) {
+                    t.addSuppressed(e);
+                }
             }
             throw new MetadataStoreException(t);
         }
@@ -755,7 +763,9 @@ class ZkMetadataStoreProvider implements MetadataStoreProvider {
         }
 
         // Create the ZK metadata store
-        ZKMetadataStore zkStore = new ZKMetadataStore(metadataURL, metadataStoreConfig, enableSessionWatcher);
+        // Always enable the session watcher, also when the caller doesn't need the session events: the store uses them
+        // itself, to install its watch again after an expired session and to clear its caches after a reconnection.
+        ZKMetadataStore zkStore = new ZKMetadataStore(metadataURL, metadataStoreConfig, true);
 
         // Wrap with DualMetadataStore to enable migration capability
         return new DualMetadataStore(zkStore, metadataStoreConfig);
