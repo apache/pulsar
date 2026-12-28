@@ -1325,7 +1325,9 @@ public class PersistentTopics extends PersistentTopicsBase {
             @ApiResponse(responseCode = "403", description = "Don't have admin permission"),
             @ApiResponse(responseCode = "404", description = "Namespace or topic does not exist"),
             @ApiResponse(responseCode = "412", description = "Topic has active producers/subscriptions"),
-            @ApiResponse(responseCode = "500", description = "Internal server error")})
+            @ApiResponse(responseCode = "500", description = "Internal server error"),
+            @ApiResponse(responseCode = "503",
+                    description = "Topic is being closed, or the broker can't confirm that it owns the topic")})
     public void deleteTopic(
             @Suspended AsyncResponse asyncResponse,
             @Parameter(description = "Specify the tenant", required = true)
@@ -1357,6 +1359,11 @@ public class PersistentTopics extends PersistentTopicsBase {
                     if (!force && (t instanceof BrokerServiceException.TopicBusyException)) {
                         ex = new RestException(Response.Status.PRECONDITION_FAILED,
                                 t.getMessage());
+                    }
+                    if (t instanceof BrokerServiceException.ServiceUnitNotReadyException
+                            || t instanceof BrokerServiceException.TopicFencedException) {
+                        // The topic is being closed, or its ownership changed since the request was accepted
+                        ex = new RestException(Response.Status.SERVICE_UNAVAILABLE, t.getMessage());
                     }
                     if (t instanceof IllegalStateException){
                         ex = new RestException(422/* Unprocessable entity*/, t.getMessage());
