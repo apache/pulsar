@@ -72,7 +72,6 @@ import org.apache.zookeeper.WatchedEvent;
 import org.apache.zookeeper.Watcher;
 import org.apache.zookeeper.ZooDefs;
 import org.apache.zookeeper.ZooKeeper;
-import org.apache.zookeeper.client.ConnectStringParser;
 
 @CustomLog
 public class ZKMetadataStore extends AbstractBatchedMetadataStore
@@ -84,7 +83,6 @@ public class ZKMetadataStore extends AbstractBatchedMetadataStore
 
     private final Set<CompletableFuture<Optional<GetResult>>> publicationReads = ConcurrentHashMap.newKeySet();
     private final String zkConnectString;
-    private final String rootPath;
     private final MetadataStoreConfig metadataStoreConfig;
     private final boolean isZkManaged;
     private final ZooKeeper zkc;
@@ -104,7 +102,6 @@ public class ZKMetadataStore extends AbstractBatchedMetadataStore
                 this.zkConnectString = metadataURL;
             }
             this.metadataStoreConfig = metadataStoreConfig;
-            this.rootPath = new ConnectStringParser(zkConnectString).getChrootPath();
 
             isZkManaged = true;
             newZooKeeper = PulsarZooKeeperClient.newBuilder().connectString(zkConnectString)
@@ -180,7 +177,6 @@ public class ZKMetadataStore extends AbstractBatchedMetadataStore
                             boolean startSessionWatcherScheduler) {
         super(config);
         this.zkConnectString = null;
-        this.rootPath = null;
         this.metadataStoreConfig = null;
         this.isZkManaged = isZkManaged;
         this.zkc = zkc;
@@ -385,7 +381,10 @@ public class ZKMetadataStore extends AbstractBatchedMetadataStore
             }
         } else if (opr instanceof OpResult.CreateResult) {
             OpResult.CreateResult cr = (OpResult.CreateResult) opr;
-            op.getFuture().complete(new Stat(cr.getPath(), 0, 0, 0, op.isEphemeral(), true));
+            // Unlike that of create(), the path of a node that multi() has created still starts with the path of the
+            // connect string. It ends with the requested path, followed by the number of a sequential node.
+            String path = cr.getPath().substring(cr.getPath().lastIndexOf(op.getPath()));
+            op.getFuture().complete(new Stat(path, 0, 0, 0, op.isEphemeral(), true));
         } else {
             OpResult.SetDataResult sdr = (OpResult.SetDataResult) opr;
             op.getFuture().complete(getStat(op.getPath(), sdr.getStat()));
@@ -846,10 +845,6 @@ public class ZKMetadataStore extends AbstractBatchedMetadataStore
         if (rc.get() != Code.OK.intValue()) {
             throw KeeperException.create(Code.get(rc.get()));
         }
-    }
-
-    public String getRootPath() {
-        return rootPath;
     }
 }
 

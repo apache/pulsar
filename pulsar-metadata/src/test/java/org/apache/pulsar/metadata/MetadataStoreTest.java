@@ -40,6 +40,7 @@ import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.EnumSet;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
@@ -74,6 +75,8 @@ import org.apache.pulsar.metadata.api.MetadataStoreFactory;
 import org.apache.pulsar.metadata.api.Notification;
 import org.apache.pulsar.metadata.api.NotificationType;
 import org.apache.pulsar.metadata.api.Stat;
+import org.apache.pulsar.metadata.api.extended.CreateOption;
+import org.apache.pulsar.metadata.api.extended.MetadataStoreExtended;
 import org.apache.pulsar.metadata.impl.AbstractMetadataStore;
 import org.apache.pulsar.metadata.impl.DualMetadataStore;
 import org.apache.pulsar.metadata.impl.PulsarZooKeeperClient;
@@ -942,5 +945,26 @@ public class MetadataStoreTest extends BaseMetadataStoreTest {
 
         // There is a chance watcher event is not triggered before the store1.exists() call.
         assertFalse(store1.exists(parent + "/b").get());
+    }
+
+    @Test(timeOut = 30_000)
+    public void testCreatedPathsDontStartWithThePathOfTheZkConnectString() throws Exception {
+        @Cleanup
+        MetadataStoreExtended store = MetadataStoreExtended.create(zks.getConnectionString() + "/" + UUID.randomUUID(),
+                MetadataStoreConfig.builder().build());
+        String parent = newKey();
+
+        // the first create makes the parent node too, the ones after it don't
+        for (int i = 0; i < 2; i++) {
+            String key = parent + "/key-" + i;
+            assertEquals(store.put(key, new byte[0], Optional.of(-1L)).get().getPath(), key);
+
+            String path = store.put(parent + "/id-", new byte[0], Optional.of(-1L),
+                    EnumSet.of(CreateOption.Sequential, CreateOption.Ephemeral)).get().getPath();
+            assertThat(path).matches(parent + "/id-\\d{10}");
+            assertTrue(store.exists(path).get());
+            store.delete(path, Optional.empty()).get();
+            assertFalse(store.exists(path).get());
+        }
     }
 }
