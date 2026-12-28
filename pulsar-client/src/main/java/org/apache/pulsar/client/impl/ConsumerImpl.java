@@ -3725,13 +3725,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             lastDequeuedMessageId = MessageId.earliest;
 
             seekCount.incrementAndGet();
-            // Messages already delivered to the application can still be acknowledged after the seek and keep their
-            // chunk mappings. The queued ones are discarded here and can never be acknowledged, so drop theirs.
-            Message<T> queued;
-            while ((queued = incomingMessages.poll()) != null) {
-                unAckedChunkedMessageIdSequenceMap.remove(queued.getMessageId());
-                discardIncomingMessage(queued);
-            }
+            clearIncomingMessagesOnSeek();
             CompletableFuture<Void> future = null;
             synchronized (this) {
                 if (!hasParentConsumer && cnx() == null && !isTerminalState()) {
@@ -3757,6 +3751,16 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                                     subscription, topicName.toString(), seekBy)));
             return null;
         });
+    }
+
+    void clearIncomingMessagesOnSeek() {
+        // Messages already delivered to the application can still be acknowledged after the seek and keep their
+        // chunk mappings. The queued ones are discarded here and can never be acknowledged, so drop theirs.
+        Message<T> queued;
+        while ((queued = incomingMessages.poll()) != null) {
+            unAckedChunkedMessageIdSequenceMap.remove(queued.getMessageId());
+            discardIncomingMessage(queued);
+        }
     }
 
     private void failSeek(Throwable throwable) {
