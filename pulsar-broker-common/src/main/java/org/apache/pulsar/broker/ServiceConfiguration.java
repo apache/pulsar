@@ -74,6 +74,7 @@ public class ServiceConfiguration implements PulsarConfiguration {
     public static final String DEFAULT_INTERNAL_LISTENER_NAME = "internal";
     public static final int DEFAULT_NUMBER_OF_NAMESPACE_BUNDLES = 32;
     public static final int DEFAULT_NUMBER_OF_SYSTEM_NAMESPACE_BUNDLES = 64;
+    public static final int DEFAULT_RESOURCE_USAGE_PUBLISH_INTERVAL_SECS = 60;
 
     public static final int DEFAULT_DRAIN_POLL_INITIAL_SECONDS = 2;
     public static final int DEFAULT_DRAIN_POLL_MAX_SECONDS = 900;
@@ -447,9 +448,10 @@ public class ServiceConfiguration implements PulsarConfiguration {
     private boolean delayedDeliveryEnabled = true;
 
     @FieldContext(category = CATEGORY_SERVER, doc = """
-            Class name of the factory that implements the delayed deliver tracker.
-            If value is "org.apache.pulsar.broker.delayed.BucketDelayedDeliveryTrackerFactory", \
-            will create bucket based delayed message index tracker.
+            Class name of the delayed delivery tracker factory.
+            The org.apache.pulsar.broker.delayed.BucketDelayedDeliveryTrackerFactory uses buckets
+            only for durable subscriptions. Non-durable subscriptions keep the entire delayed message
+            index in memory, so a large backlog can increase broker heap usage.
             """)
     private String delayedDeliveryTrackerFactoryClassName = "org.apache.pulsar.broker.delayed"
             + ".InMemoryDelayedDeliveryTrackerFactory";
@@ -1425,6 +1427,7 @@ public class ServiceConfiguration implements PulsarConfiguration {
 
     @FieldContext(
             dynamic = true,
+            minValue = 1,
             category = CATEGORY_POLICIES,
             doc = "Interval (in seconds) for ResourceGroupService periodic tasks while resource groups are actively "
                     + "attached to tenants or namespaces. Periodic tasks start automatically when the first attachment "
@@ -1433,7 +1436,7 @@ public class ServiceConfiguration implements PulsarConfiguration {
                     + "this interval also controls how frequently, usage reports are published for cross-broker "
                     + "coordination. Dynamic changes take effect at runtime and reschedule any running tasks."
     )
-    private int resourceUsageTransportPublishIntervalInSecs = 60;
+    private int resourceUsageTransportPublishIntervalInSecs = DEFAULT_RESOURCE_USAGE_PUBLISH_INTERVAL_SECS;
 
     @FieldContext(
             dynamic = true,
@@ -3156,10 +3159,16 @@ public class ServiceConfiguration implements PulsarConfiguration {
     private boolean managedLedgerTraceTaskExecution = true;
 
     @FieldContext(category = CATEGORY_STORAGE_ML,
-            doc = "New entries check delay for the cursor under the managed ledger. \n"
-                    + "If no new messages in the topic, the cursor will try to check again after the delay time. \n"
-                    + "For consumption latency sensitive scenario, can set to a smaller value or set to 0.\n"
-                    + "Of course, this may degrade consumption throughput. Default is 10ms.")
+            doc = "How long, in milliseconds, a cursor, such as that of a subscription, waits before it checks "
+                    + "again when it finds no new messages to read. If there are still none then, it is notified "
+                    + "when the next message is stored.\n"
+                    + "The delay lets messages that arrive close together be read and dispatched together. It can "
+                    + "add about its own length to the end-to-end latency of consumers that keep up with the "
+                    + "topic.\n"
+                    + "A smaller value can lower that latency, but can lead to more frequent reads and dispatches. "
+                    + "This can cost more CPU in the broker and in the consuming applications, and may degrade "
+                    + "consumption throughput. How much depends on the workload.\n"
+                    + "With 0, the cursor is notified of new messages without this delay. Default is 10.")
     private int managedLedgerNewEntriesCheckDelayInMillis = 10;
 
     @FieldContext(category = CATEGORY_STORAGE_ML,

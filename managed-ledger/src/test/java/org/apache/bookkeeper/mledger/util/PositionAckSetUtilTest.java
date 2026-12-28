@@ -24,29 +24,78 @@ import static org.apache.bookkeeper.mledger.util.PositionAckSetUtil.isAckSetOver
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertTrue;
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.BitSet;
+import java.util.List;
 import org.apache.bookkeeper.mledger.Position;
 import org.apache.bookkeeper.mledger.PositionFactory;
 import org.apache.bookkeeper.mledger.impl.AckSetState;
 import org.apache.bookkeeper.mledger.impl.AckSetStateUtil;
 import org.apache.pulsar.common.util.collections.BitSetRecyclable;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 public class PositionAckSetUtilTest {
 
+    @DataProvider
+    public static Object[][] batchSizes() {
+        return new Object[][] {{1}, {2}, {63}, {64}, {65}, {128}, {130}, {192}};
+    }
+
+    @Test(dataProvider = "batchSizes")
+    public void isAckSetOverlapTest(int batchSize) {
+        List<BitSet> acknowledgments = new ArrayList<>();
+        // Nothing, all messages, and each word without a set bit
+        acknowledgments.add(new BitSet());
+        for (int from = 0; from < batchSize; from += 64) {
+            acknowledgments.add(range(from, Math.min(from + 64, batchSize)));
+            acknowledgments.add(range(from, batchSize));
+            acknowledgments.add(range(0, Math.min(from + 64, batchSize)));
+        }
+        // Single messages at the ends of the words
+        for (int index : new int[] {0, 1, 62, 63, 64, 65, 127, 128, 129, 191}) {
+            if (index < batchSize) {
+                acknowledgments.add(range(index, index + 1));
+            }
+        }
+        for (BitSet first : acknowledgments) {
+            for (BitSet second : acknowledgments) {
+                for (long[] firstAckSet : ackSets(first, batchSize)) {
+                    for (long[] secondAckSet : ackSets(second, batchSize)) {
+                        assertEquals(isAckSetOverlap(firstAckSet, secondAckSet, batchSize), first.intersects(second),
+                                "acknowledged " + first + " and " + second + ", ack sets "
+                                        + Arrays.toString(firstAckSet) + " and " + Arrays.toString(secondAckSet));
+                    }
+                }
+            }
+        }
+    }
+
+    private static BitSet range(int from, int to) {
+        BitSet range = new BitSet();
+        range.set(from, to);
+        return range;
+    }
+
+    /** The ack set without and with its trailing empty words, and with the bits behind the batch set. */
+    private static List<long[]> ackSets(BitSet acknowledged, int batchSize) {
+        int words = (batchSize + 63) / 64;
+        BitSet ackSet = range(0, batchSize);
+        ackSet.andNot(acknowledged);
+        BitSet filled = range(0, words * 64);
+        filled.andNot(acknowledged);
+        return List.of(ackSet.toLongArray(), Arrays.copyOf(ackSet.toLongArray(), words), filled.toLongArray());
+    }
+
     @Test
-    public void isAckSetRepeatedTest() {
-        BitSet thisBitSet = new BitSet();
-        BitSet otherBitSet = new BitSet();
-
-        thisBitSet.set(0, 64);
-        otherBitSet.set(0, 64);
-
-        thisBitSet.clear(1, 5);
-        otherBitSet.clear(1, 6);
-        assertTrue(isAckSetOverlap(thisBitSet.toLongArray(), otherBitSet.toLongArray()));
-        otherBitSet.set(1, 5);
-        assertFalse(isAckSetOverlap(thisBitSet.toLongArray(), otherBitSet.toLongArray()));
+    public void isAckSetOverlapWithoutAckSetOrBatchSizeTest() {
+        long[] all = new long[0];
+        assertFalse(isAckSetOverlap(null, all, 2));
+        assertFalse(isAckSetOverlap(all, null, 2));
+        assertFalse(isAckSetOverlap(all, all, 0));
+        assertFalse(isAckSetOverlap(new long[] {0b01}, new long[] {0b01, 0b10}, 0));
+        assertTrue(isAckSetOverlap(all, all, 1));
     }
 
     @Test

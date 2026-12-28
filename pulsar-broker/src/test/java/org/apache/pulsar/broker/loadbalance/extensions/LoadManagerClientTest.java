@@ -22,6 +22,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.spy;
@@ -32,6 +33,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Supplier;
 import org.apache.pulsar.broker.PulsarServerException;
 import org.apache.pulsar.broker.PulsarService;
 import org.apache.pulsar.broker.loadbalance.LoadManager;
@@ -40,6 +42,7 @@ import org.apache.pulsar.broker.loadbalance.extensions.channel.ServiceUnitStateM
 import org.apache.pulsar.broker.loadbalance.extensions.channel.ServiceUnitStateTableViewImpl;
 import org.apache.pulsar.broker.loadbalance.extensions.data.BrokerLoadData;
 import org.apache.pulsar.broker.loadbalance.extensions.store.LoadDataStore;
+import org.apache.pulsar.broker.namespace.NamespaceService;
 import org.apache.pulsar.broker.service.MetadataStoreTopicPoliciesService;
 import org.apache.pulsar.broker.service.SharedPulsarBaseTest;
 import org.apache.pulsar.broker.testcontext.PulsarTestContext;
@@ -208,10 +211,31 @@ public class LoadManagerClientTest extends SharedPulsarBaseTest {
     @Test(dataProvider = "shutdownFailureCases", timeOut = 60_000)
     public void testClientClosedWhenShutdownFailsBeforeLoadManagerStop(String stateTableViewClass,
                                                                      boolean failLoadManagerStop) throws Exception {
+        IllegalStateException shutdownFailure =
+                new IllegalStateException("Injected namespace service close failure");
+        AtomicBoolean failNamespaceClose = new AtomicBoolean(false);
         try (PulsarTestContext peerContext = newContext(stateTableViewClass);
              PulsarTestContext context = newContextBuilder(stateTableViewClass)
                 .reuseMockBookkeeperAndMetadataStores(peerContext)
-                .spyConfigCustomizer(config -> config.namespaceService(SpyConfig.SpyType.SPY))
+                .spyConfigCustomizer(config -> config.pulsarService(SpyConfig.SpyType.SPY))
+                .pulsarServiceCustomizer(broker -> {
+                    // Inject the failure before the broker starts instead of stubbing a live NamespaceService spy
+                    // while broker threads are actively calling it.
+                    Supplier<NamespaceService> namespaceServiceSupplier = () -> new NamespaceService(broker) {
+                        @Override
+                        public void close() {
+                            if (failNamespaceClose.getAndSet(false)) {
+                                throw shutdownFailure;
+                            }
+                            super.close();
+                        }
+                    };
+                    try {
+                        doReturn(namespaceServiceSupplier).when(broker).getNamespaceServiceProvider();
+                    } catch (PulsarServerException e) {
+                        throw new RuntimeException(e);
+                    }
+                })
                 .build()) {
             PulsarService broker = context.getPulsarService();
             ExtensibleLoadManagerImpl loadManager = ExtensibleLoadManagerImpl.get(broker);
@@ -220,15 +244,7 @@ public class LoadManagerClientTest extends SharedPulsarBaseTest {
             Awaitility.await().atMost(10, TimeUnit.SECONDS).untilAsserted(() ->
                     assertThat(loadManager.getBrokerRegistry().getAvailableBrokersAsync().get(5, TimeUnit.SECONDS))
                             .contains(peerContext.getPulsarService().getBrokerId()));
-            IllegalStateException shutdownFailure =
-                    new IllegalStateException("Injected namespace service close failure");
-            AtomicBoolean failOnce = new AtomicBoolean(true);
-            doAnswer(invocation -> {
-                if (failOnce.getAndSet(false)) {
-                    throw shutdownFailure;
-                }
-                return invocation.callRealMethod();
-            }).when(broker.getNamespaceService()).close();
+            failNamespaceClose.set(true);
 
             LoadManager original = broker.getLoadManager().get();
             LoadManager loadManagerWrapper = spy(original);
@@ -257,6 +273,7 @@ public class LoadManagerClientTest extends SharedPulsarBaseTest {
                 assertThat(loadManager.getClient()).isNull();
                 assertThat(peerContext.getPulsarService().isRunning()).isTrue();
             } finally {
+                failNamespaceClose.set(false);
                 broker.getLoadManager().set(original);
             }
         }

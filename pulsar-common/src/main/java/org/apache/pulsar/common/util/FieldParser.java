@@ -173,8 +173,16 @@ public final class FieldParser {
         requireNonNull(field);
         // if field is not primitive type
         Type fieldType = field.getGenericType();
-        if (fieldType instanceof ParameterizedType) {
-            Class<?> clazz = (Class<?>) ((ParameterizedType) field.getGenericType()).getActualTypeArguments()[0];
+        if (fieldType instanceof ParameterizedType parameterizedType) {
+            Type[] typeArguments = parameterizedType.getActualTypeArguments();
+            if (field.getType().equals(Optional.class)) {
+                if (!(typeArguments[0] instanceof Class<?> elementType)) {
+                    throw new IllegalArgumentException(format("unsupported Optional<%s> for %s",
+                            typeArguments[0].getTypeName(), field.getName()));
+                }
+                return Optional.ofNullable(convert(strValue, elementType));
+            }
+            Class<?> clazz = (Class<?>) typeArguments[0];
             if (field.getType().equals(List.class)) {
                 // convert to list
                 return stringToList(strValue, clazz);
@@ -182,18 +190,8 @@ public final class FieldParser {
                 // covert to set
                 return stringToSet(strValue, clazz);
             } else if (field.getType().equals(Map.class)) {
-                Class<?> valueClass =
-                    (Class<?>) ((ParameterizedType) field.getGenericType()).getActualTypeArguments()[1];
+                Class<?> valueClass = (Class<?>) typeArguments[1];
                 return stringToMap(strValue, clazz, valueClass);
-            } else if (field.getType().equals(Optional.class)) {
-                Type typeClazz = ((ParameterizedType) fieldType).getActualTypeArguments()[0];
-                if (typeClazz instanceof ParameterizedType) {
-                    throw new IllegalArgumentException(format("unsupported non-primitive Optional<%s> for %s",
-                            typeClazz.getClass(), field.getName()));
-                }
-                @SuppressWarnings("unchecked") // typeClazz is verified to be a non-parameterized Class
-                Optional<?> result = Optional.ofNullable(convert(strValue, (Class<?>) typeClazz));
-                return result;
             } else {
                 throw new IllegalArgumentException(
                         format("unsupported field-type %s for %s", field.getType(), field.getName()));

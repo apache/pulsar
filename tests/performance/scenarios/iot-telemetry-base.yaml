@@ -54,6 +54,7 @@ workloads:
         batchingEnabled: true
         precreate: false
         precreateConcurrency: 32
+        sendThreads: 1
     topics:
       count: 30
       prefix: persistent://public/default/iot-telemetry-
