@@ -2320,6 +2320,49 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
     }
 
     @Test(dataProvider = "advancingAckThrottled", timeOut = 20000)
+    public void testFlushPreservesAcknowledgedBoundaryMarkerWhenAckAdvancesDuringFlush(boolean pastBoundary)
+            throws Exception {
+        ManagedLedgerImpl ledger = openLedgerForFlushDuringRollover("flush-marker-race", 0.001);
+        Thread flushing = Thread.currentThread();
+        AtomicReference<Callable<Void>> racingAck = new AtomicReference<>();
+        doAnswer(invocation -> {
+            Object result = invocation.callRealMethod();
+            if (Thread.currentThread() == flushing) {
+                var action = racingAck.getAndSet(null);
+                if (action != null) {
+                    action.call();
+                }
+            }
+            return result;
+        }).when(ledger).getNextValidLedger(anyLong());
+        ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("sub");
+        Position first = ledger.addEntry(new byte[] {1});
+        cursor.markDelete(first, Map.of("version", 1L));
+        cursor.markDelete(first, Map.of("version", 2L));
+        assertThat(cursor.isDirty()).isTrue();
+        Position next = rollDataLedgerBeforeFlush(ledger, cursor);
+        Position ack = pastBoundary ? ledger.addEntry(new byte[] {2}) : first;
+
+        racingAck.set(() -> {
+            // Only the flush may write the cursor ledger. The racing ACK updates the live mark.
+            cursor.markDelete(ack, Map.of("version", 3L));
+            cursor.setThrottleMarkDelete(0);
+            return null;
+        });
+
+        cursor.flush();
+        assertThat(racingAck.get()).isNull();
+        assertThat(cursor.getMarkDeletedPosition()).isEqualTo(pastBoundary ? ack : next);
+        Awaitility.await().atMost(5, TimeUnit.SECONDS).untilAsserted(() -> {
+            PositionInfo persisted = readCursorLedgerPositionInfo(cursor);
+            assertThat(persisted.getLedgerId()).isEqualTo(next.getLedgerId());
+            assertThat(persisted.getEntryId()).isEqualTo(-1L);
+            assertThat(persisted.isAcknowledgedLedgerBoundary()).isTrue();
+        });
+        ledger.close();
+    }
+
+    @Test(dataProvider = "advancingAckThrottled", timeOut = 20000)
     public void testAckValidatedBeforeRolloverSurvivesThrottledFlush(boolean throttleAck) throws Exception {
         ManagedLedgerImpl ledger = openLedgerForFlushDuringRollover("ack-before-rollover", 0.001);
         ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("sub");
@@ -11259,6 +11302,100 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
         ManagedCursorImpl reopenedCursor = (ManagedCursorImpl) reopenedLedger.openCursor("c1");
         assertEquals(reopenedCursor.getProperties(), Map.of("a", 1L));
         reopenedLedger.close();
+    }
+
+    private PositionInfo readCursorLedgerPositionInfo(ManagedCursorImpl cursor) throws Exception {
+        long lastCursorEntry = cursor.cursorLedger.getLastAddConfirmed();
+        PositionInfo persisted = new PositionInfo();
+        persisted.parseFrom(cursor.cursorLedger.readEntries(lastCursorEntry, lastCursorEntry).nextElement().getEntry());
+        return persisted;
+    }
+
+    private void markEntriesAndAssertAcknowledgedLedgerBoundary(ManagedLedgerImpl ledger, ManagedCursorImpl cursor,
+                                                                 int entriesToAck) throws Exception {
+        List<Position> positions = new ArrayList<>();
+        for (int i = 0; i < 4; i++) {
+            positions.add(ledger.addEntry(("entry-" + i).getBytes(Encoding)));
+        }
+        for (Position position : positions.subList(0, entriesToAck)) {
+            cursor.markDelete(position);
+        }
+        Awaitility.await().untilAsserted(() -> {
+            Position markDelete = cursor.getMarkDeletedPosition();
+            assertEquals(markDelete.getEntryId(), -1L);
+            assertTrue(markDelete.isAcknowledgedLedgerBoundary());
+            PositionInfo persisted = readCursorLedgerPositionInfo(cursor);
+            assertEquals(persisted.getEntryId(), -1L);
+            assertTrue(persisted.isAcknowledgedLedgerBoundary());
+        });
+    }
+
+    @Test(timeOut = 30000)
+    public void testAcknowledgedLedgerBoundaryRecoveredFromCursorLedger() throws Exception {
+        ManagedLedgerConfig config = defaultConfig().setMaxEntriesPerLedger(1);
+        config.setMinimumRolloverTime(0, TimeUnit.MILLISECONDS);
+        config.setMaxUnackedRangesToPersistInMetadataStore(0);
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open(
+                "testAcknowledgedLedgerBoundaryRecoveredFromCursorLedger", config);
+        ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("sub");
+
+        markEntriesAndAssertAcknowledgedLedgerBoundary(ledger, cursor, 3);
+
+        PositionInfo persisted = readCursorLedgerPositionInfo(cursor);
+        ManagedCursorInfo info = new ManagedCursorInfo()
+                .setCursorsLedgerId(cursor.getCursorLedger())
+                .setMarkDeleteLedgerId(persisted.getLedgerId())
+                .setMarkDeleteEntryId(persisted.getEntryId())
+                .setLastActive(0L);
+
+        CountDownLatch latch = new CountDownLatch(1);
+        AtomicBoolean failed = new AtomicBoolean(false);
+        cursor.recoverFromLedger(info, new VoidCallback() {
+            @Override
+            public void operationComplete() {
+                latch.countDown();
+            }
+
+            @Override
+            public void operationFailed(ManagedLedgerException exception) {
+                failed.set(true);
+                latch.countDown();
+            }
+        });
+        assertTrue(latch.await(10, TimeUnit.SECONDS));
+        assertFalse(failed.get());
+        assertEquals(cursor.getMarkDeletedPosition().getEntryId(), -1L);
+        assertTrue(cursor.getMarkDeletedPosition().isAcknowledgedLedgerBoundary());
+        ledger.close();
+    }
+
+    @Test(timeOut = 30000)
+    public void testResetCursorAcknowledgedLedgerBoundaryMarker() throws Exception {
+        ManagedLedgerConfig config = defaultConfig().setMaxEntriesPerLedger(1);
+        config.setMinimumRolloverTime(0, TimeUnit.MILLISECONDS);
+        config.setMaxUnackedRangesToPersistInMetadataStore(0);
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open(
+                "testResetCursorAcknowledgedLedgerBoundaryMarker", config);
+        ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("sub");
+
+        markEntriesAndAssertAcknowledgedLedgerBoundary(ledger, cursor, 4);
+
+        CompletableFuture<Void> trimmed = new CompletableFuture<>();
+        ledger.trimConsumedLedgersInBackground(trimmed);
+        trimmed.get(10, TimeUnit.SECONDS);
+
+        cursor.resetCursor(PositionFactory.LATEST);
+        Position latest = cursor.getMarkDeletedPosition();
+        assertEquals(latest.getEntryId(), -1L);
+        assertTrue(latest.isAcknowledgedLedgerBoundary());
+        assertTrue(readCursorLedgerPositionInfo(cursor).isAcknowledgedLedgerBoundary());
+
+        cursor.resetCursor(PositionFactory.EARLIEST);
+        Position earliest = cursor.getMarkDeletedPosition();
+        assertEquals(earliest.getEntryId(), -1L);
+        assertFalse(earliest.isAcknowledgedLedgerBoundary());
+        assertFalse(readCursorLedgerPositionInfo(cursor).isAcknowledgedLedgerBoundary());
+        ledger.close();
     }
 
     @SuppressWarnings("try")
