@@ -212,6 +212,6 @@ public class PulsarTopicCompactionService implements TopicCompactionService {
 
     @Override
     public void close() throws IOException {
-        // noop
+        compactedTopic.close();
     }
 }
