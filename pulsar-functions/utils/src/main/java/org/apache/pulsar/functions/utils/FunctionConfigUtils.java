@@ -474,6 +474,9 @@ public class FunctionConfigUtils {
         functionConfig.setSubscriptionPosition(
                 convertFromFunctionDetailsSubscriptionPosition(functionDetails.getSource().getSubscriptionPosition()));
 
+        if (functionDetails.getSource().isSkipToLatest()) {
+            functionConfig.setSkipToLatest(true);
+        }
         if (!isEmpty(functionDetails.getSource().getTypeClassName())) {
             functionConfig.setInputTypeClassName(functionDetails.getSource().getTypeClassName());
         }
@@ -508,6 +511,9 @@ public class FunctionConfigUtils {
             functionConfig.setForwardSourceMessageProperty(functionDetails.getSink().isForwardSourceMessageProperty());
         }
         functionConfig.setRuntime(FunctionCommon.convertRuntime(functionDetails.getRuntime()));
+        if (isNotEmpty(functionDetails.getBuiltin())) {
+            functionConfig.setJar("builtin://" + functionDetails.getBuiltin());
+        }
         if (functionDetails.hasRetryDetails()) {
             functionConfig.setMaxMessageRetries(functionDetails.getRetryDetails().getMaxMessageRetries());
             if (!isEmpty(functionDetails.getRetryDetails().getDeadLetterTopic())) {
@@ -1191,6 +1197,11 @@ public class FunctionConfigUtils {
         if (newConfig.getCleanupSubscription() != null) {
             mergedConfig.setCleanupSubscription(newConfig.getCleanupSubscription());
         }
+        // convertFromDetails leaves skipToLatest unset when the stored value is false.
+        if (newConfig.getSkipToLatest() != null
+                && newConfig.getSkipToLatest() != Boolean.TRUE.equals(existingConfig.getSkipToLatest())) {
+            mergedConfig.setSkipToLatest(newConfig.getSkipToLatest());
+        }
         if (!StringUtils.isEmpty(newConfig.getRuntimeFlags())) {
             mergedConfig.setRuntimeFlags(newConfig.getRuntimeFlags());
         }
@@ -1200,10 +1211,25 @@ public class FunctionConfigUtils {
         if (newConfig.getProducerConfig() != null) {
             mergedConfig.setProducerConfig(newConfig.getProducerConfig());
         }
+        if (!StringUtils.isEmpty(newConfig.getBatchBuilder()) && !newConfig.getBatchBuilder()
+                .equals(getBatchBuilder(mergedConfig.getBatchBuilder(), mergedConfig.getProducerConfig()))) {
+            mergedConfig.setBatchBuilder(newConfig.getBatchBuilder());
+        }
         if (newConfig.getPulsarClientMemoryLimit() != null) {
             mergedConfig.setPulsarClientMemoryLimit(newConfig.getPulsarClientMemoryLimit());
         }
         return mergedConfig;
+    }
+
+    /**
+     * Get the batch builder that a function or source config resolves to. The top-level value takes precedence, but
+     * convertFromDetails only restores the one in the producer config.
+     */
+    static String getBatchBuilder(String batchBuilder, ProducerConfig producerConfig) {
+        if (batchBuilder != null) {
+            return batchBuilder;
+        }
+        return producerConfig != null ? producerConfig.getBatchBuilder() : null;
     }
 
     /**

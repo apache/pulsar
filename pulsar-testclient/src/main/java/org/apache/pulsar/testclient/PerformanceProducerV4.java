@@ -75,11 +75,6 @@ public class PerformanceProducerV4
     }
 
     @Override
-    protected int producerIdForWorker(int workerIndex, int producerIndex) {
-        return isolatedClients > 0 ? workerIndex + producerIndex * isolatedClients : workerIndex;
-    }
-
-    @Override
     protected PulsarClient createClient() throws PulsarClientException {
         ClientBuilder clientBuilder = PerfClientUtils.createClientBuilderFromArguments(arguments)
                 .enableTransaction(arguments.isEnableTransaction);

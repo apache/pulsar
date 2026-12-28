@@ -50,6 +50,7 @@ import org.apache.pulsar.common.functions.MemoryLimit;
 import org.apache.pulsar.common.functions.ProducerConfig;
 import org.apache.pulsar.common.functions.Resources;
 import org.apache.pulsar.common.functions.WindowConfig;
+import org.apache.pulsar.common.util.ObjectMapperFactory;
 import org.apache.pulsar.common.util.Reflections;
 import org.apache.pulsar.functions.api.Record;
 import org.apache.pulsar.functions.api.WindowContext;
@@ -258,6 +259,16 @@ public class FunctionConfigUtilsTest {
 
         FunctionConfig convertedConfig = FunctionConfigUtils.convertFromDetails(functionDetails);
         assertEquals(convertedConfig.getProducerConfig().getBatchBuilder(), "KEY_BASED");
+    }
+
+    @Test
+    public void testConvertSkipToLatest() {
+        FunctionConfig functionConfig = createFunctionConfig();
+        functionConfig.setSkipToLatest(true);
+
+        FunctionDetails functionDetails = FunctionConfigUtils.convert(functionConfig);
+        assertThat(functionDetails.getSource().isSkipToLatest()).isTrue();
+        assertThat(FunctionConfigUtils.convertFromDetails(functionDetails).getSkipToLatest()).isTrue();
     }
 
     @Test
@@ -636,6 +647,17 @@ public class FunctionConfigUtilsTest {
                 new Gson().toJson(functionConfig),
                 new Gson().toJson(mergedConfig)
         );
+    }
+
+    @Test
+    public void testMergePartialResourcesKeepsOmittedValues() throws Exception {
+        FunctionConfig functionConfig = createFunctionConfig();
+        functionConfig.setResources(new Resources(1.0, 2048L, 4096L));
+        FunctionConfig newFunctionConfig = ObjectMapperFactory.getMapper().reader().readValue(
+                "{\"tenant\":\"test-tenant\",\"namespace\":\"test-namespace\",\"name\":\"test-function\","
+                        + "\"resources\":{\"cpu\":2}}", FunctionConfig.class);
+        FunctionConfig mergedConfig = FunctionConfigUtils.validateUpdate(functionConfig, newFunctionConfig);
+        assertEquals(mergedConfig.getResources(), new Resources(2.0, 2048L, 4096L));
     }
 
     @Test
@@ -1158,6 +1180,38 @@ public class FunctionConfigUtilsTest {
         functionConfig.setClientApi(FunctionConfig.ClientApi.V5);
         mergedConfig = FunctionConfigUtils.validateUpdate(functionConfig, createFunctionConfig());
         assertThat(mergedConfig.getClientApi()).isEqualTo(FunctionConfig.ClientApi.V5);
+    }
+
+    @Test
+    public void testMergeBatchBuilder() {
+        FunctionConfig functionConfig = createFunctionConfig();
+        functionConfig.setProducerConfig(ProducerConfig.builder().maxPendingMessages(100).build());
+        // An update starts from the config read back from the metadata.
+        FunctionConfig existingConfig =
+                FunctionConfigUtils.convertFromDetails(FunctionConfigUtils.convert(functionConfig));
+
+        FunctionConfig mergedConfig = FunctionConfigUtils.validateUpdate(existingConfig,
+                createUpdatedFunctionConfig("batchBuilder", "KEY_BASED"));
+        assertThat(mergedConfig).isNotEqualTo(existingConfig);
+        ProducerSpec producerSpec = FunctionConfigUtils.convert(mergedConfig).getSink().getProducerSpec();
+        assertThat(producerSpec.getBatchBuilder()).isEqualTo("KEY_BASED");
+        assertThat(producerSpec.getMaxPendingMessages()).isEqualTo(100);
+
+        mergedConfig = FunctionConfigUtils.validateUpdate(existingConfig,
+                createUpdatedFunctionConfig("batchBuilder", "DEFAULT"));
+        assertThat(mergedConfig).isEqualTo(existingConfig);
+    }
+
+    @Test
+    public void testMergeBatchBuilderTakesPrecedenceOverProducerConfig() {
+        FunctionConfig existingConfig =
+                FunctionConfigUtils.convertFromDetails(FunctionConfigUtils.convert(createFunctionConfig()));
+        FunctionConfig newConfig = createUpdatedFunctionConfig("batchBuilder", "KEY_BASED");
+        newConfig.setProducerConfig(ProducerConfig.builder().batchBuilder("DEFAULT").build());
+
+        FunctionConfig mergedConfig = FunctionConfigUtils.validateUpdate(existingConfig, newConfig);
+        assertThat(FunctionConfigUtils.convert(mergedConfig).getSink().getProducerSpec().getBatchBuilder())
+                .isEqualTo("KEY_BASED");
     }
 
     @DataProvider
