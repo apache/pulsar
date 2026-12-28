@@ -18,6 +18,7 @@
  */
 package org.apache.pulsar.client.impl;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatIllegalArgumentException;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.testng.Assert.assertEquals;
@@ -95,6 +96,17 @@ public class ReaderImplTest {
 
         // then
         assertFalse(reader.getConsumer().hasNextPendingReceive());
+    }
+
+    @Test
+    public void testReaderKeyHashRangesAreIndependentOfInputArray() {
+        ReaderBuilderImpl<byte[]> builder = new ReaderBuilderImpl<>(client, Schema.BYTES);
+        Range[] ranges = {Range.of(0, 9), Range.of(20, 29)};
+        builder.keyHashRange(ranges);
+
+        ranges[0] = Range.of(10, 19);
+
+        assertThat(builder.getConf().getKeyHashRanges()).containsExactly(Range.of(0, 9), Range.of(20, 29));
     }
 
     @Test

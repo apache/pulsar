@@ -22,6 +22,8 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
@@ -47,6 +49,7 @@ import org.apache.pulsar.client.api.Consumer;
 import org.apache.pulsar.client.api.PulsarClientException;
 import org.apache.pulsar.client.api.PulsarClientException.AlreadyClosedException;
 import org.apache.pulsar.client.api.v5.schema.Schema;
+import org.apache.pulsar.client.impl.MessageIdImpl;
 import org.apache.pulsar.client.impl.PulsarClientImpl;
 import org.apache.pulsar.client.impl.conf.ConsumerConfigurationData;
 import org.apache.pulsar.client.util.ExecutorProvider;
@@ -276,6 +279,29 @@ public class ScalableQueueConsumerReconcileTest {
             closer.shutdownNow();
             consumer.close();
         }
+    }
+
+    /** A failed attach of a namespace consumer closes the topic's consumer while the application still has messages. */
+    @Test
+    @SuppressWarnings("unchecked")
+    public void ignoresNegativeAcksOnceClosing() throws Exception {
+        Consumer<byte[]> segmentConsumer = mock(Consumer.class);
+        CompletableFuture<Void> closing = new CompletableFuture<>();
+        when(segmentConsumer.receiveAsync()).thenReturn(new CompletableFuture<>());
+        when(segmentConsumer.closeAsync()).thenReturn(closing);
+        subscribeSegments((segmentId, attempt) -> CompletableFuture.completedFuture(segmentConsumer));
+        ScalableQueueConsumer<byte[]> consumer = create(layout(0), new DagWatchClient.LayoutChangeListener[1]);
+        MessageIdImpl received = new MessageIdImpl(1, 0, -1);
+        MessageIdImpl processed = new MessageIdImpl(1, 1, -1);
+
+        consumer.negativeAcknowledge(new MessageIdV5(received, 0));
+        verify(segmentConsumer).negativeAcknowledge(received);
+
+        CompletableFuture<Void> closed = consumer.closeAsync();
+        consumer.negativeAcknowledge(new MessageIdV5(processed, 0));
+        verify(segmentConsumer, never()).negativeAcknowledge(processed);
+        closing.complete(null);
+        closed.get(30, TimeUnit.SECONDS);
     }
 
     /** Answer each segment subscribe with {@code subscribe}, given the segment and its attempt number. */

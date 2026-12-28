@@ -247,7 +247,7 @@ public class ReaderBuilderImpl<T> implements ReaderBuilder<T> {
                 }
             }
         }
-        conf.setKeyHashRanges(Arrays.asList(ranges));
+        conf.setKeyHashRanges(Arrays.asList(ranges.clone()));
         return this;
     }
 

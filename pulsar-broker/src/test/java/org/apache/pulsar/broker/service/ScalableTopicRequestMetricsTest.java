@@ -317,7 +317,7 @@ public class ScalableTopicRequestMetricsTest {
         }
         assertRequestCount("subscribe", "failure", 1);
         assertRequestCount("subscribe", "success", 1);
-        when(service.unregisterConsumer(any(), anyString(), anyString(), anyLong()))
+        when(service.unregisterConsumer(any(), anyString(), anyString(), anyLong(), any()))
                 .thenReturn(CompletableFuture.failedFuture(new IllegalStateException("failed")))
                 .thenReturn(CompletableFuture.completedFuture(null));
         for (int i = 0; i < 3; i++) {
