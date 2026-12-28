@@ -2648,9 +2648,11 @@ public class ServiceConfiguration implements PulsarConfiguration {
 
     @FieldContext(
             category = CATEGORY_STORAGE_BK,
-            doc = "Number of BookKeeper client IO threads. Default is Runtime.getRuntime().availableProcessors() * 2"
+            doc = "Number of BookKeeper client IO threads. Default is 4. Unless enableBusyWait is true, "
+                    + "increase it when the busiest bookkeeper-io thread stays busy. Only used when "
+                    + "bookkeeperClientSeparatedIoThreadsEnabled is true"
     )
-    private int bookkeeperClientNumIoThreads = Runtime.getRuntime().availableProcessors() * 2;
+    private int bookkeeperClientNumIoThreads = 4;
 
     @FieldContext(
             category = CATEGORY_STORAGE_BK,
