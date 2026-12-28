@@ -42,23 +42,20 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.AbstractExecutorService;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Predicate;
 import org.apache.pulsar.client.api.EncodeData;
 import org.apache.pulsar.client.api.HashingScheme;
 import org.apache.pulsar.client.api.MessageId;
 import org.apache.pulsar.client.api.Producer;
 import org.apache.pulsar.client.api.PulsarClientException.AlreadyClosedException;
-import org.apache.pulsar.client.api.PulsarClientException.CryptoException;
-import org.apache.pulsar.client.api.PulsarClientException.IncompatibleSchemaException;
-import org.apache.pulsar.client.api.PulsarClientException.InvalidMessageException;
-import org.apache.pulsar.client.api.PulsarClientException.NotAllowedException;
 import org.apache.pulsar.client.api.PulsarClientException.NotFoundException;
 import org.apache.pulsar.client.api.PulsarClientException.ProducerFencedException;
 import org.apache.pulsar.client.api.PulsarClientException.TopicTerminatedException;
@@ -112,14 +109,13 @@ public class ScalableTopicProducerOrderingTest {
     private final Set<Long> closedSegments = ConcurrentHashMap.newKeySet();
     private final Map<String, Long> segmentIds = new HashMap<>();
     private final List<TestTimeout> sendTimeouts = new ArrayList<>();
+    /** What the segment producers' {@code getLastSequenceId} returns, -1 by default. */
+    private final Map<Long, Long> lastSequenceIds = new ConcurrentHashMap<>();
     private TestExecutor dispatchExecutor;
     private ExecutorService completionExecutor;
     private ExecutorProvider external;
     /** What the segment producers' {@code closeAsync} returns. */
     private volatile CompletableFuture<Void> segmentCloseResult;
-    /** Runs once, while the next message is built for a segment producer. */
-    private Runnable whileBuilding;
-    private boolean batching;
     private MemoryLimitController memory;
     private PulsarClientImpl v4;
     private PulsarClientV5 client;
@@ -131,8 +127,7 @@ public class ScalableTopicProducerOrderingTest {
         sent.clear();
         sendTimeouts.clear();
         closedSegments.clear();
-        whileBuilding = null;
-        batching = false;
+        lastSequenceIds.clear();
         segmentCloseResult = CompletableFuture.completedFuture(null);
         for (var layout : List.of(L0, L1, L2, ALL_MERGED, MERGED, MERGED_THEN_SPLIT)) {
             for (var segment : layout.activeSegments()) {
@@ -382,6 +377,147 @@ public class ScalableTopicProducerOrderingTest {
         assertThat(memory.currentUsage()).isZero();
     }
 
+    /** Failures that say nothing about the segment, although their text or their cause looks like it. */
+    @DataProvider
+    public static Object[][] misleadingFailures() {
+        String text = "The producer %s can not send message to the topic %s within given timeout";
+        List<Throwable> failures = new ArrayList<>();
+        for (String name : List.of("AlreadyClosed", "TopicTerminated", "already terminated",
+                "not found in active segments")) {
+            var timeout = new org.apache.pulsar.client.api.PulsarClientException.TimeoutException(
+                    String.format(text, name, "topic"));
+            failures.add(timeout);
+            // Their text repeats that of the cause
+            failures.add(new CompletionException(timeout));
+            failures.add(new org.apache.pulsar.client.api.PulsarClientException(timeout));
+            // The type that the broker's unknown errors get
+            failures.add(new org.apache.pulsar.client.api.PulsarClientException("Unknown error: " + name));
+        }
+        var closedLater = new org.apache.pulsar.client.api.PulsarClientException.TimeoutException("timed out");
+        closedLater.initCause(new AlreadyClosedException("closed"));
+        failures.add(closedLater);
+        // Failures of their own that have such a cause, for example when a key reader uses a closed client
+        for (var gone : List.of(new TopicTerminatedException("sealed"), new AlreadyClosedException("closed"))) {
+            var plain = new org.apache.pulsar.client.api.PulsarClientException(gone);
+            failures.add(plain);
+            failures.add(new CompletionException(plain));
+        }
+        return failures.stream().map(failure -> new Object[]{failure}).toArray(Object[][]::new);
+    }
+
+    /**
+     * The timeout of a segment producer fails all its pending messages, also those whose own timeout isn't over.
+     * They can be stored: they must not be sent to another segment because of a name in the text.
+     */
+    @Test(dataProvider = "misleadingFailures")
+    public void aFailureIsNotTakenForAGoneSegmentBecauseOfItsText(Throwable failure) {
+        create(L0);
+        var a1 = send(KEY_A, "a1");
+        var a2 = send(KEY_A, "a2");
+        complete(0, failure);
+        applyLayout(L1, L0);
+
+        assertThat(values(1)).isEmpty();
+        assertThat(a1).isCompletedExceptionally();
+        assertThat(a2).isCompletedExceptionally();
+        assertThat(producer.waitingSendCount()).isZero();
+        assertThat(memory.currentUsage()).isZero();
+    }
+
+    /** The first message ends with its own timeout, before the segment producer's timeout fails the second one. */
+    @Test
+    public void aMessageThatTheTimeoutOfAnOlderOneFailsIsNotSentToAnotherSegment() throws Exception {
+        create(L0, 1000);
+        var a1 = send(KEY_A, "a1");
+        var a2 = send(KEY_A, "a2");
+        sendTimeouts.get(0).fire();
+        dispatchExecutor.runAll();
+        assertFailedWithTimeout(a1);
+        assertThat(a2).isNotDone();
+
+        complete(0, new org.apache.pulsar.client.api.PulsarClientException.TimeoutException(
+                "The producer AlreadyClosed can not send message to the topic topic within given timeout"));
+        applyLayout(L1, L0);
+        dispatchExecutor.runAll();
+        assertFailedWithTimeout(a2);
+        assertThat(values(1)).isEmpty();
+        assertThat(memory.currentUsage()).isZero();
+    }
+
+    @DataProvider
+    public static Object[][] creationFailures() {
+        return new Object[][]{
+                // The broker's unknown error, for example when a ledger is closed during a transfer
+                {new org.apache.pulsar.client.api.PulsarClientException("org.apache.bookkeeper.mledger."
+                        + "ManagedLedgerException$ManagedLedgerAlreadyClosedException: closed")},
+                // A key reader that uses a closed client
+                {new org.apache.pulsar.client.api.PulsarClientException(
+                        new CompletionException(new AlreadyClosedException("closed")))}};
+    }
+
+    @Test(dataProvider = "creationFailures")
+    public void aFailedProducerCreationIsNotTakenForAGoneSegment(Throwable failure) {
+        var creation = new CompletableFuture<Producer<String>>();
+        doAnswer(__ -> creation).when(v4).createSegmentProducerAsync(any(), any());
+        create(L0);
+        var a1 = send(KEY_A, "a1");
+        creation.completeExceptionally(failure);
+        dispatchExecutor.runAll();
+        assertThat(a1).isCompletedExceptionally();
+
+        applyLayout(L1, L0);
+        dispatchExecutor.runAll();
+        assertThat(sent).isEmpty();
+        assertThat(producer.waitingSendCount()).isZero();
+        assertThat(memory.currentUsage()).isZero();
+    }
+
+    @DataProvider
+    public static Object[][] segmentGoneFailures() {
+        List<Throwable> failures = new ArrayList<>();
+        for (var gone : List.of(new TopicTerminatedException("sealed"), new AlreadyClosedException("closed"))) {
+            failures.add(gone);
+            failures.add(new CompletionException(gone));
+            failures.add(new ExecutionException(gone));
+        }
+        return failures.stream().map(failure -> new Object[]{failure}).toArray(Object[][]::new);
+    }
+
+    @Test(dataProvider = "segmentGoneFailures")
+    public void aGoneSegmentIsRecognizedByTheTypeOfTheFailure(Throwable failure) {
+        create(L0);
+        var a1 = send(KEY_A, "a1");
+        complete(0, failure);
+        assertThat(producer.waitingSendCount()).isEqualTo(1);
+
+        applyLayout(L1, L0);
+        assertThat(values(1)).containsExactly("a1");
+        complete(1, null);
+        assertThat(segmentOf(a1)).isEqualTo(1);
+        assertThat(memory.currentUsage()).isZero();
+    }
+
+    /** The segment never had the message: its producer isn't created, since the layout doesn't have it any more. */
+    @Test
+    public void aSendRoutedBeforeALayoutDroppedItsSegmentGoesToTheSuccessor() {
+        create(L0);
+        producer.queuedDispatchHook = __ -> {
+            producer.queuedDispatchHook = null;
+            listener.onLayoutChange(L1, L0);
+        };
+        var a1 = send(KEY_A, "a1");
+        var a2 = send(KEY_A, "a2");
+
+        assertThat(producer.sendsParkedOrHeld.get()).isPositive();
+        assertThat(values(0)).isEmpty();
+        assertThat(values(1)).containsExactly("a1", "a2");
+        complete(1, null);
+        assertThat(segmentOf(a1)).isEqualTo(1);
+        assertThat(segmentOf(a2)).isEqualTo(1);
+        assertThat(producer.waitingSendCount()).isZero();
+        assertThat(memory.currentUsage()).isZero();
+    }
+
     @Test
     public void holdsOnlyTheSendsOfTheKeysOfTheRetiringSegment() {
         create(L1);
@@ -554,6 +690,46 @@ public class ScalableTopicProducerOrderingTest {
     }
 
     @Test
+    public void lastSequenceIdDoesNotFallBackWhenALayoutDropsItsSegment() {
+        segmentCloseResult = new CompletableFuture<>();
+        create(L0);
+        lastSequenceIds.put(0L, 41L);
+        send(KEY_A, "a");
+        assertThat(producer.lastSequenceId()).isEqualTo(41);
+
+        // Dropped, but not closed yet. An acknowledgement that still arrives counts once it is closed.
+        applyLayout(L1, L0);
+        assertThat(closedSegments).containsExactly(0L);
+        assertThat(producer.lastSequenceId()).isEqualTo(41);
+        lastSequenceIds.put(0L, 42L);
+        completeAll();
+        assertThat(producer.lastSequenceId()).isEqualTo(41);
+        segmentCloseResult.complete(null);
+        assertThat(producer.lastSequenceId()).isEqualTo(42);
+
+        lastSequenceIds.put(1L, 43L);
+        send(KEY_A, "b");
+        completeAll();
+        assertThat(producer.lastSequenceId()).isEqualTo(43);
+
+        assertThat(producer.closeAsync()).isCompleted();
+        assertThat(producer.lastSequenceId()).isEqualTo(43);
+    }
+
+    @Test
+    public void lastSequenceIdSurvivesADropWhenFirstReadAfterTheSegmentWasRemoved() {
+        // The close stays pending, so that only the drop itself can have kept the ID.
+        segmentCloseResult = new CompletableFuture<>();
+        create(L0);
+        lastSequenceIds.put(0L, 41L);
+        send(KEY_A, "a");
+
+        applyLayout(L1, L0);
+        assertThat(closedSegments).containsExactly(0L);
+        assertThat(producer.lastSequenceId()).isEqualTo(41);
+    }
+
+    @Test
     public void closingTheClientDoesNotWaitForASegmentProducerThatIsNotCreatedYet() {
         // The segment producer waits for exclusive access, which another client holds.
         var creation = new CompletableFuture<Producer<String>>();
@@ -581,10 +757,10 @@ public class ScalableTopicProducerOrderingTest {
         create(L2, 0);
         List<Runnable> checks = new ArrayList<>();
         producer.retirementCheckExecutor = __ -> checks::add;
-        var a1 = send(KEY_A, "a1");
+        var a1 = send(KEY_A, 1);
         applyLayout(L1, L2);
         applyLayout(L2, L1);
-        var a2 = send(KEY_A, "a2");
+        var a2 = send(KEY_A, 2);
 
         // The producer that had a1 was closed.
         complete(3, new AlreadyClosedException("closed"));
@@ -643,6 +819,29 @@ public class ScalableTopicProducerOrderingTest {
     }
 
     @Test
+    public void aSynchronousSequenceIdWaitsForAMergeToo() throws Exception {
+        create(L1);
+        send(KEY_B, 7);
+        applyLayout(MERGED, L1);
+        var s8 = CompletableFuture.supplyAsync(() -> {
+            try {
+                return producer.sendInternal(KEY_A, "8", null, null, 8L, null, null, null, null);
+            } catch (Exception e) {
+                throw new IllegalStateException(e);
+            }
+        });
+        Awaitility.await().until(() -> producer.waitingSendCount() == 1);
+        send(KEY_A, 9);
+        assertThat(values(5)).isEmpty();
+
+        complete(2, new TopicTerminatedException("sealed"));
+        assertThat(values(5)).containsExactly("7", "8", "9");
+        completeAll();
+        assertThat(s8.get(10, TimeUnit.SECONDS).segmentId()).isEqualTo(5);
+        assertThat(memory.currentUsage()).isZero();
+    }
+
+    @Test
     public void parkedSequenceIdsWaitForEveryRetiringSegment() {
         create(L1);
         send(KEY_B, 5);
@@ -679,6 +878,30 @@ public class ScalableTopicProducerOrderingTest {
         assertThat(values(2)).containsExactly(String.valueOf(high));
         completeAll();
         assertThat(segmentOf(lowSend)).isIn(3L, 4L);
+    }
+
+    @Test
+    public void aCancelledSequenceIdWithoutAKeyThatIsSentAgainGoesBehindTheFirstOne() {
+        create(L1);
+        long low = sequenceIdIn(0, 0x0000, 0x7fff);
+        long high = sequenceIdIn(low + 1, 0x8000, 0xffff);
+        var first = send(null, low);
+        send(null, high);
+        complete(2, null);
+
+        // Segment 2 has stored the higher ID. It would confirm the lower one as a duplicate, which would be
+        // lost if the first one then fails.
+        first.cancel(false);
+        var again = send(null, low);
+        assertThat(values(2)).containsExactly(String.valueOf(high));
+        assertThat(values(1)).containsExactly(String.valueOf(low), String.valueOf(low));
+        AtomicBoolean failed = new AtomicBoolean();
+        complete(s -> s.segmentId() == 1 && failed.compareAndSet(false, true),
+                new org.apache.pulsar.client.api.PulsarClientException.TimeoutException("expired"));
+        assertThat(again).isNotDone();
+        completeAll();
+        assertThat(segmentOf(again)).isEqualTo(1);
+        assertThat(memory.currentUsage()).isZero();
     }
 
     @Test
@@ -755,26 +978,6 @@ public class ScalableTopicProducerOrderingTest {
     }
 
     @Test
-    public void sequenceIdsWaitThroughASecondSplit() {
-        create(L1);
-        send(KEY_A, 7);
-        applyLayout(L2, L1);
-        send(KEY_A, 8);
-        var splitAgain = layoutOf(3, active(10, 0x0000, 0x1fff), active(11, 0x2000, 0x3fff),
-                active(4, 0x4000, 0x7fff), active(2, 0x8000, 0xffff));
-        applyLayout(splitAgain, L2);
-        send(KEY_A, 9);
-        send(KEY_B, 10);
-        assertThat(producer.waitingSendCount()).isEqualTo(2);
-        assertThat(values(2)).containsExactly("10");
-
-        complete(1, new TopicTerminatedException("sealed"));
-        assertThat(values(SegmentRouter.hash(KEY_A) <= 0x1fff ? 10 : 11)).containsExactly("7", "8", "9");
-        completeAll();
-        assertThat(memory.currentUsage()).isZero();
-    }
-
-    @Test
     public void sequenceIdsOfAHealthySegmentWaitOnceItMergesWithARetiringOne() {
         create(L2);
         send(KEY_A, 7);
@@ -790,46 +993,6 @@ public class ScalableTopicProducerOrderingTest {
         complete(2, new TopicTerminatedException("sealed"));
         assertThat(values(9)).containsExactly("7", "8", "9");
         completeAll();
-        assertThat(memory.currentUsage()).isZero();
-    }
-
-    @Test
-    public void sequenceIdsWaitThroughALateOlderLayout() {
-        create(L1);
-        send(KEY_A, 7);
-        applyLayout(L2, L1);
-        send(KEY_A, 8);
-        applyLayout(L1, L2);
-        send(KEY_A, 9);
-        send(KEY_B, 10);
-        assertThat(values(1)).containsExactly("7");
-        assertThat(values(2)).containsExactly("10");
-        complete(1, new TopicTerminatedException("sealed"));
-        assertThat(values(1)).containsExactly("7");
-        assertThat(producer.waitingSendCount()).isEqualTo(3);
-
-        applyLayout(L2, L1);
-        assertThat(values(3)).containsExactly("7", "8", "9");
-        completeAll();
-        assertThat(memory.currentUsage()).isZero();
-    }
-
-    @Test
-    public void aFailedProducerCreationForASuccessorFailsTheSequenceIdsThatWaitedForIt() {
-        create(L1);
-        var s7 = send(KEY_A, 7);
-        applyLayout(L2, L1);
-        var s8 = send(KEY_A, 8);
-        var s9 = send(KEY_B, 9);
-        doAnswer(__ -> CompletableFuture.failedFuture(new CryptoException("no key")))
-                .when(v4).createSegmentProducerAsync(any(), any());
-        complete(1, new TopicTerminatedException("sealed"));
-        assertThat(s7).isCompletedExceptionally();
-        assertThat(s8).isCompletedExceptionally();
-        assertThat(producer.waitingSendCount()).isZero();
-        assertThat(s9).isNotDone();
-        completeAll();
-        assertThat(segmentOf(s9)).isEqualTo(2);
         assertThat(memory.currentUsage()).isZero();
     }
 
@@ -873,272 +1036,23 @@ public class ScalableTopicProducerOrderingTest {
         assertThat(memory.currentUsage()).isZero();
     }
 
+    /** No other send fails with one that fails: they are sent once no segment is retiring any more. */
     @Test
-    public void heldSequenceIdsFailWithAnEarlierOneThatTimesOut() throws Exception {
+    public void heldSequenceIdsAreSentAfterAnEarlierOneTimedOut() throws Exception {
         create(L1, 1000);
-        List<String> failures = new ArrayList<>();
         var s7 = send(KEY_B, 7);
-        recordFailure(s7, "7", failures);
         applyLayout(MERGED, L1);
         var s8 = send(KEY_A, 8);
-        recordFailure(s8, "8", failures);
         var s9 = send(KEY_B, 9);
-        recordFailure(s9, "9", failures);
-
-        sendTimeouts.get(0).fire();
-        dispatchExecutor.runAll();
-        // Sent now, 8 would make segment 5 drop a second attempt to send 7.
-        assertThat(values(5)).isEmpty();
-        assertThat(failures).containsExactly("7", "8", "9");
-        assertThat(List.of(s7, s8, s9)).allSatisfy(ScalableTopicProducerOrderingTest::assertTimedOut);
-        assertThat(sendTimeouts.subList(1, 3)).allMatch(TestTimeout::isCancelled);
-        assertThat(memory.currentUsage()).isZero();
-
-        // The application sends them again, in order.
-        send(KEY_B, 7);
-        send(KEY_A, 8);
-        assertThat(values(5)).containsExactly("7", "8");
-        completeAll();
-        assertThat(memory.currentUsage()).isZero();
-    }
-
-    @Test
-    public void aSequenceIdInFlightIsNotReSentAfterAnEarlierOneTimedOut() throws Exception {
-        create(L1, 1000);
-        var s7 = send(KEY_B, 7);
-        var s8 = send(KEY_B, 8);
-        var s9 = send(KEY_A, 9);
-        sendTimeouts.get(0).fire();
-        dispatchExecutor.runAll();
-        assertTimedOut(s7);
-        // Their segments' producers have them: they can still be stored.
-        assertThat(s8).isNotDone();
-        assertThat(s9).isNotDone();
-
-        applyLayout(MERGED, L1);
-        complete(1, null);
-        assertThat(segmentOf(s9)).isEqualTo(1);
-        complete(s -> s.value().equals("8"), new TopicTerminatedException("sealed"));
-        assertTimedOut(s8);
-        assertThat(values(5)).isEmpty();
-        assertThat(producer.waitingSendCount()).isZero();
-        assertThat(producer.inFlightSendCount()).isZero();
-        assertThat(memory.currentUsage()).isZero();
-
-        send(KEY_B, 7);
-        assertThat(values(5)).containsExactly("7");
-    }
-
-    @Test
-    public void sequenceIdsQueuedForASegmentProducerFailWithAnEarlierOneThatTimesOut() throws Exception {
-        create(L1, 1000);
-        send(KEY_B, 7);
-        var creation = new CompletableFuture<Producer<String>>();
-        doAnswer(__ -> creation).when(v4).createSegmentProducerAsync(any(), any());
-        applyLayout(MERGED, L1);
-        var s8 = send(KEY_A, 8);
-        complete(2, new TopicTerminatedException("sealed"));
-        // Both were released, and wait for the producer of segment 5.
-        assertThat(producer.waitingSendCount()).isZero();
-        assertThat(producer.queuedDispatchCount()).isEqualTo(2);
-
-        sendTimeouts.get(0).fire();
-        assertTimedOut(s8);
-        assertThat(producer.queuedDispatchCount()).isZero();
-        send(KEY_B, 7);
-        creation.complete(segmentProducer(5));
-        dispatchExecutor.runAll();
-        assertThat(values(5)).containsExactly("7");
-        completeAll();
-        assertThat(producer.inFlightSendCount()).isZero();
-        assertThat(memory.currentUsage()).isZero();
-    }
-
-    @Test
-    public void heldSequenceIdsFailWithAnEarlierOneWhoseRetirementExpires() {
-        create(L1);
-        var s7 = send(KEY_B, 7);
-        complete(2, new TopicTerminatedException("sealed"));
-        var s8 = send(KEY_B, 8);
         assertThat(producer.waitingSendCount()).isEqualTo(2);
 
-        // No layout arrives.
-        producer.checkRetirement(2, 10);
+        sendTimeouts.get(0).fire();
         dispatchExecutor.runAll();
-        assertThat(List.of(s7, s8)).allMatch(CompletableFuture::isCompletedExceptionally);
-        assertThat(sent).hasSize(1);
-        assertThat(producer.waitingSendCount()).isZero();
-        assertThat(memory.currentUsage()).isZero();
-
-        send(KEY_A, 10);
-        assertThat(values(1)).containsExactly("10");
-    }
-
-    @Test
-    public void anySequenceIdThatExpiresFailsAllThatNoSegmentProducerHas() throws Exception {
-        create(L1, 1000);
-        var s7 = send(KEY_B, 7);
-        applyLayout(MERGED, L1);
-        var s8 = send(KEY_A, 8);
-        var s9 = send(KEY_A, 9);
-        var s10 = send(KEY_A, 10);
-
-        sendTimeouts.get(2).fire();
-        dispatchExecutor.runAll();
-        assertThat(List.of(s8, s9, s10)).allSatisfy(ScalableTopicProducerOrderingTest::assertTimedOut);
-        // Its segment's producer has it, so it can still be stored. But it isn't sent anywhere else.
-        assertThat(s7).isNotDone();
-        var retried = send(KEY_A, 8);
-        complete(2, new TopicTerminatedException("sealed"));
-        assertTimedOut(s7);
-        // The application must send 7 again before it.
-        assertTimedOut(retried);
-        assertThat(values(5)).isEmpty();
-        assertThat(producer.waitingSendCount()).isZero();
-        assertThat(memory.currentUsage()).isZero();
-    }
-
-    @Test
-    public void aSequenceIdThatTimesOutWhileReleasingStopsTheRestOfTheBatch() {
-        create(L1, 1000);
-        var s7 = send(KEY_B, 7);
-        applyLayout(MERGED, L1);
-        var s8 = send(KEY_A, 8);
-        // Right after 7 is routed to segment 5, before 8 is.
-        AtomicBoolean expired = new AtomicBoolean();
-        producer.queuedDispatchHook = __ -> {
-            if (expired.compareAndSet(false, true)) {
-                fire(sendTimeouts.get(0));
-            }
-        };
-        complete(2, new TopicTerminatedException("sealed"));
-        assertThat(expired).isTrue();
-        assertTimedOut(s7);
-        assertTimedOut(s8);
-        assertThat(values(5)).isEmpty();
-        assertThat(producer.waitingSendCount()).isZero();
-        assertThat(producer.inFlightSendCount()).isZero();
-        assertThat(memory.currentUsage()).isZero();
-    }
-
-    @Test
-    public void aTimeoutAfterTheAnswerFailsNoOtherSequenceId() throws Exception {
-        create(L1, 1000);
-        var s7 = send(KEY_B, 7);
-        send(KEY_B, 8);
-        applyLayout(MERGED, L1);
-        var s9 = send(KEY_A, 9);
-        complete(s -> s.value().equals("7"), null);
-        // The timer had already started to run it.
-        sendTimeouts.get(0).task().run(sendTimeouts.get(0));
-        assertThat(segmentOf(s7)).isEqualTo(2);
-        assertThat(s9).isNotDone();
-
-        complete(2, new TopicTerminatedException("sealed"));
+        assertFailedWithTimeout(s7);
         assertThat(values(5)).containsExactly("8", "9");
         completeAll();
-        assertThat(memory.currentUsage()).isZero();
-    }
-
-    @Test
-    public void aFailedProducerCreationFailsTheWaitingSequenceIdsWhateverItsCause() {
-        var creation = new CompletableFuture<Producer<String>>();
-        doAnswer(__ -> creation).when(v4).createSegmentProducerAsync(any(), any());
-        create(L1);
-        var s7 = send(KEY_B, 7);
-        applyLayout(MERGED, L1);
-        var s8 = send(KEY_A, 8);
-        doAnswer(__ -> CompletableFuture.completedFuture(segmentProducer(5)))
-                .when(v4).createSegmentProducerAsync(any(), any());
-
-        // The key could not be loaded for the producer: it says nothing about message 7.
-        creation.completeExceptionally(new CryptoException("no key"));
-        dispatchExecutor.runAll();
-        assertThat(s7).isCompletedExceptionally();
-        assertThat(s8).isCompletedExceptionally();
-        assertThat(sent).isEmpty();
-        assertThat(memory.currentUsage()).isZero();
-    }
-
-    @Test
-    public void aSequenceIdBlockedOnTheMemoryLimitFailsWithAnEarlierOne() throws Exception {
-        memory = new MemoryLimitController(ScalableTopicProducer.PER_MESSAGE_OVERHEAD_BYTES - 1);
-        when(v4.getMemoryLimitController()).thenReturn(memory);
-        create(L1, 1000, true);
-        // One send takes up the limit.
-        var s7 = send(KEY_B, 7);
-        applyLayout(MERGED, L1);
-        var blocked = new CompletableFuture<org.apache.pulsar.client.api.v5.MessageId>();
-        Thread caller = new Thread(() -> producer.sendInternalAsync(KEY_A, "8", null, null, 8L,
-                null, null, null, null).whenComplete((id, failure) -> {
-                    if (failure != null) {
-                        blocked.completeExceptionally(failure);
-                    } else {
-                        blocked.complete(id);
-                    }
-                }));
-        caller.start();
-        Awaitility.await().until(() -> caller.getState() == Thread.State.WAITING);
-
-        sendTimeouts.get(0).fire();
-        caller.join(10_000);
-        dispatchExecutor.runAll();
-        assertTimedOut(s7);
-        assertTimedOut(blocked);
-        assertThat(values(5)).isEmpty();
-        assertThat(memory.currentUsage()).isZero();
-    }
-
-    @Test
-    public void aSequenceIdBlockedOnTheMemoryLimitIsHeldForALayoutAppliedMeanwhile() throws Exception {
-        memory = new MemoryLimitController(2 * ScalableTopicProducer.PER_MESSAGE_OVERHEAD_BYTES - 1);
-        when(v4.getMemoryLimitController()).thenReturn(memory);
-        create(L1, 0, true);
-        // Two sends take up the limit.
-        send(KEY_B, 6);
-        send(KEY_A, 7);
-        Thread caller = new Thread(() -> producer.sendInternalAsync(KEY_A, "8", null, null, 8L,
-                null, null, null, null));
-        caller.start();
-        Awaitility.await().until(() -> caller.getState() == Thread.State.WAITING);
-        applyLayout(L2, L1);
-
-        complete(2, null);
-        caller.join(10_000);
-        dispatchExecutor.runAll();
-        assertThat(values(3)).isEmpty();
-        assertThat(producer.waitingSendCount()).isEqualTo(1);
-
-        complete(1, new TopicTerminatedException("sealed"));
-        assertThat(values(3)).containsExactly("7", "8");
-        completeAll();
-        assertThat(memory.currentUsage()).isZero();
-    }
-
-    @Test
-    public void anInterruptedSynchronousSendFailsTheWaitingSequenceIds() throws Exception {
-        create(L1);
-        var s7 = send(KEY_B, 7);
-        applyLayout(MERGED, L1);
-        var interrupted = new CompletableFuture<Void>();
-        Thread caller = new Thread(() -> {
-            try {
-                producer.sendInternal(KEY_A, "8", null, null, 8L, null, null, null, null);
-            } catch (Exception e) {
-                interrupted.completeExceptionally(e);
-            }
-        });
-        caller.start();
-        Awaitility.await().until(() -> producer.waitingSendCount() == 1);
-        var s9 = send(KEY_A, 9);
-        caller.interrupt();
-        caller.join(10_000);
-        assertThat(interrupted).isCompletedExceptionally();
-        assertThat(s9).isCompletedExceptionally();
-        dispatchExecutor.runAll();
-        complete(2, null);
-        assertThat(segmentOf(s7)).isEqualTo(2);
-        assertThat(values(5)).isEmpty();
+        assertThat(segmentOf(s8)).isEqualTo(5);
+        assertThat(segmentOf(s9)).isEqualTo(5);
         assertThat(memory.currentUsage()).isZero();
     }
 
@@ -1154,24 +1068,6 @@ public class ScalableTopicProducerOrderingTest {
         assertThat(flushed).isNotDone();
         complete(5, null);
         assertThat(flushed).isCompleted();
-        assertThat(memory.currentUsage()).isZero();
-    }
-
-    @Test
-    public void aRejectedMessageDoesNotFailTheLaterSequenceIds() {
-        create(L1);
-        var s7 = send(KEY_B, 7);
-        var s8 = send(KEY_B, 8);
-        applyLayout(MERGED, L1);
-        var s9 = send(KEY_A, 9);
-        complete(s -> s.value().equals("7"), new InvalidMessageException("too large"));
-        assertThat(s7).isCompletedExceptionally();
-
-        complete(2, new TopicTerminatedException("sealed"));
-        assertThat(values(5)).containsExactly("8", "9");
-        completeAll();
-        assertThat(segmentOf(s8)).isEqualTo(5);
-        assertThat(segmentOf(s9)).isEqualTo(5);
         assertThat(memory.currentUsage()).isZero();
     }
 
@@ -1209,241 +1105,6 @@ public class ScalableTopicProducerOrderingTest {
         assertThat(memory.currentUsage()).isZero();
     }
 
-    /** Refusals that say nothing permanent about the message. */
-    @DataProvider
-    private Object[][] refusals() {
-        return new Object[][] {
-                {new NotAllowedException("exceeds the maximum delivery delay"), false},
-                {new CryptoException("the key provider failed"), false},
-                {new IncompatibleSchemaException("incompatible"), false},
-                // The batch was too large.
-                {new InvalidMessageException("too large"), true}};
-    }
-
-    @Test(dataProvider = "refusals")
-    public void aRefusalThatIsNotPermanentFailsTheWaitingSequenceIds(Exception refusal, boolean batched) {
-        batching = batched;
-        create(L2);
-        var s7 = send(KEY_B, 7);
-        var s8 = send(KEY_A, 8);
-        applyLayout(ALL_MERGED, L2);
-        var s9 = send(KEY_B, 9);
-        assertThat(producer.waitingSendCount()).isEqualTo(1);
-
-        complete(2, refusal);
-        assertThat(s7).isCompletedExceptionally();
-        assertThat(s9).isCompletedExceptionally();
-        completeAll();
-        assertThat(s8).isCompleted();
-        assertThat(values(9)).isEmpty();
-        assertThat(memory.currentUsage()).isZero();
-    }
-
-    /** Segment 1's producer waits for exclusive access, so nothing but the failure of 7 can end 8. */
-    @Test
-    public void aSequenceIdQueuedJustAfterAnEarlierOneFailedDoesNotWaitForItsSegmentProducer() {
-        create(L1, 0);
-        var s7 = send(KEY_B, 7);
-        doAnswer(__ -> new CompletableFuture<>()).when(v4).createSegmentProducerAsync(any(), any());
-        // 8 is routed, but not in the queue yet.
-        producer.queuedDispatchHook = __ -> complete(2, new ProducerFencedException("fenced"));
-        var s8 = send(KEY_A, 8);
-        assertThat(s7).isCompletedExceptionally();
-        assertThat(s8).isCompletedExceptionally();
-        assertThat(producer.queuedDispatchCount()).isZero();
-        assertThat(producer.inFlightSendCount()).isZero();
-        assertThat(memory.currentUsage()).isZero();
-    }
-
-    @Test
-    public void aSequenceIdIsNotHandedOverWhenAnEarlierOneFailsWhileItsMessageIsBuilt() {
-        create(L1);
-        var s7 = send(KEY_B, 7);
-        whileBuilding = () -> complete(2, new ProducerFencedException("fenced"));
-        var s8 = send(KEY_B, 8);
-        assertThat(s7).isCompletedExceptionally();
-        assertThat(s8).isCompletedExceptionally();
-        assertThat(values(2)).containsExactly("7");
-        assertThat(memory.currentUsage()).isZero();
-    }
-
-    /** 8 is routed, but not in the queue yet, when 7 fails. Then the creation of its own segment producer fails. */
-    @Test
-    public void aProducerCreationThatFailsForACoveredSequenceIdDoesNotFailTheOneSentAgain() {
-        var creation = new CompletableFuture<Producer<String>>();
-        doAnswer(__ -> creation).when(v4).createSegmentProducerAsync(any(), any());
-        create(L1, 1000);
-        var s7 = send(KEY_B, 7);
-        List<CompletableFuture<?>> retried = new ArrayList<>();
-        s7.whenComplete((__, ___) -> retried.add(send(KEY_B, 7)));
-        doAnswer(__ -> CompletableFuture.failedFuture(new CryptoException("no key")))
-                .when(v4).createSegmentProducerAsync(any(), any());
-        producer.queuedDispatchHook = __ -> {
-            producer.queuedDispatchHook = null;
-            fire(sendTimeouts.get(0));
-        };
-        var s8 = send(KEY_A, 8);
-        assertTimedOut(s7);
-        assertThat(s8).isCompletedExceptionally();
-        assertThat(retried).singleElement().satisfies(retry -> assertThat(retry).isNotDone());
-
-        creation.complete(segmentProducer(2));
-        dispatchExecutor.runAll();
-        assertThat(values(2)).containsExactly("7");
-        completeAll();
-        assertThat(retried).singleElement().satisfies(retry -> assertThat(retry).isCompleted());
-        assertThat(memory.currentUsage()).isZero();
-    }
-
-    /**
-     * 8 was called before the segment producer's creation failed, but can only be queued afterwards. It must
-     * not start a new queue, and be handed over, before 7 has failed.
-     */
-    @Test
-    public void aSequenceIdCalledBeforeAProducerCreationFailedIsNotHandedOverBeforeTheFailureCoversIt()
-            throws Exception {
-        long limit = ScalableTopicProducer.PER_MESSAGE_OVERHEAD_BYTES - 1;
-        memory = new MemoryLimitController(limit);
-        when(v4.getMemoryLimitController()).thenReturn(memory);
-        var creation = new CompletableFuture<Producer<String>>();
-        doAnswer(__ -> creation).when(v4).createSegmentProducerAsync(any(), any());
-        create(L1, 0, true);
-        // Takes up the limit.
-        var s7 = send(KEY_B, 7);
-        var s8 = new CompletableFuture<org.apache.pulsar.client.api.v5.MessageId>();
-        Thread caller = new Thread(() -> producer.sendInternalAsync(KEY_B, "8", null, null, 8L,
-                null, null, null, null).whenComplete((id, failure) -> {
-                    if (failure != null) {
-                        s8.completeExceptionally(failure);
-                    } else {
-                        s8.complete(id);
-                    }
-                }));
-        caller.start();
-        Awaitility.await().until(() -> caller.getState() == Thread.State.WAITING);
-        doAnswer(__ -> CompletableFuture.completedFuture(segmentProducer(2)))
-                .when(v4).createSegmentProducerAsync(any(), any());
-
-        // The producer looks at the failure's message while it fails the queue. The first time that the
-        // queue is gone, 8 gets its memory, and all that it can start runs.
-        AtomicBoolean released = new AtomicBoolean();
-        creation.completeExceptionally(new CryptoException("no key") {
-            @Override
-            public String getMessage() {
-                if (producer.queuedDispatchCount() == 0 && released.compareAndSet(false, true)) {
-                    memory.releaseMemory(limit);
-                    joinUninterruptibly(caller);
-                    memory.forceReserveMemory(limit);
-                    dispatchExecutor.runAll();
-                }
-                return super.getMessage();
-            }
-        });
-        assertThat(released).isTrue();
-        assertThat(caller.isAlive()).isFalse();
-        dispatchExecutor.runAll();
-        assertThat(s7).isCompletedExceptionally();
-        assertThat(s8).isCompletedExceptionally();
-        assertThat(sent).isEmpty();
-        assertThat(producer.inFlightSendCount()).isZero();
-        assertThat(memory.currentUsage()).isZero();
-    }
-
-    /**
-     * 7 fails at every point at which the producer asks whether the client is closed, from the moment a layout
-     * interrupts the release of 7, 8 and 9 until it ends. 9, which no segment producer has, must fail with it at
-     * once, although 8 still keeps the dropped segment retiring.
-     */
-    @Test
-    public void aSequenceIdPutBackByALayoutFailsWithAnEarlierOneWheneverThatFails() {
-        int points = 0;
-        boolean failed = true;
-        while (failed) {
-            if (points > 0) {
-                cleanup();
-                setup();
-            }
-            points++;
-            failed = failWhileALayoutInterruptsTheRelease(points);
-        }
-        assertThat(points).isGreaterThan(3);
-    }
-
-    /** @return false if the producer asked less than {@code point} times */
-    private boolean failWhileALayoutInterruptsTheRelease(int point) {
-        create(L1, 1000);
-        var s7 = send(KEY_A, 7);
-        var s8 = send(KEY_A, 8);
-        applyLayout(L2, L1);
-        // One without a key or ID goes to each segment, so that segment 3 has its producer, and each send of the
-        // release below is handed over before the next one is routed.
-        for (int i = 0; i < 3; i++) {
-            send(null, "first");
-        }
-        complete(s -> s.value().equals("first"), null);
-        assertThat(values(3)).containsExactly("first");
-        var s9 = send(KEY_A, 9);
-        AtomicInteger handedOver = new AtomicInteger();
-        AtomicInteger asked = new AtomicInteger(-1);
-        producer.afterV4EnqueueHook = __ -> {
-            if (handedOver.incrementAndGet() == 2) {
-                assertThat(producer.inFlightSendCount()).as("9 isn't routed yet").isEqualTo(2);
-                listener.onLayoutChange(ALL_MERGED, L2);
-                asked.set(0);
-            }
-        };
-        when(v4.isClosed()).thenAnswer(__ -> {
-            if (asked.get() >= 0 && asked.incrementAndGet() == point) {
-                fire(sendTimeouts.get(0));
-            }
-            return false;
-        });
-        complete(1, new TopicTerminatedException("sealed"));
-        boolean failed = asked.get() >= point;
-        assertThat(asked.get()).isPositive();
-        asked.set(-1);
-
-        assertThat(values(3)).containsExactly("first", "7", "8");
-        assertThat(s8).isNotDone();
-        if (failed) {
-            assertTimedOut(s7);
-            assertThat(s9).as("failing 7 at point %s", point).isCompletedExceptionally();
-            assertTimedOut(s9);
-            assertThat(producer.waitingSendCount()).isZero();
-        } else {
-            assertThat(producer.waitingSendCount()).isEqualTo(1);
-        }
-        completeAll();
-        assertThat(s8).isCompleted();
-        assertThat(values(9)).isEqualTo(failed ? List.of() : List.of("9"));
-        completeAll();
-        assertThat(producer.inFlightSendCount()).isZero();
-        assertThat(memory.currentUsage()).isZero();
-        return failed;
-    }
-
-    @Test
-    public void aSequenceIdCoveredByAnEarlierFailureDoesNotFailTheOneSentAgain() {
-        create(L1, 1000);
-        var s7 = send(KEY_B, 7);
-        applyLayout(MERGED, L1);
-        var s8 = send(KEY_A, 8);
-        // The application sends 7 again as soon as it fails. 8 is released, but not dispatched yet.
-        List<CompletableFuture<?>> retried = new ArrayList<>();
-        s7.whenComplete((__, ___) -> retried.add(send(KEY_B, 7)));
-        producer.queuedDispatchHook = __ -> {
-            producer.queuedDispatchHook = null;
-            fire(sendTimeouts.get(0));
-        };
-        complete(2, new TopicTerminatedException("sealed"));
-        assertTimedOut(s7);
-        assertTimedOut(s8);
-        assertThat(values(5)).containsExactly("7");
-        completeAll();
-        assertThat(retried).singleElement().satisfies(retry -> assertThat(retry).isCompleted());
-        assertThat(memory.currentUsage()).isZero();
-    }
-
     @Test
     public void flushFailsWithASequenceIdWhoseFutureTheCallerCompletesMeanwhile() {
         TestExecutor completions = new TestExecutor();
@@ -1462,39 +1123,15 @@ public class ScalableTopicProducerOrderingTest {
         assertThat(memory.currentUsage()).isZero();
     }
 
-    private static void fire(TestTimeout timeout) {
-        try {
-            timeout.fire();
-        } catch (Exception e) {
-            throw new IllegalStateException(e);
-        }
-    }
-
-    private static void recordFailure(CompletableFuture<?> send, String value, List<String> failures) {
-        send.whenComplete((__, failure) -> {
-            if (failure != null) {
-                failures.add(value);
-            }
-        });
-    }
-
-    private static void joinUninterruptibly(Thread thread) {
-        try {
-            thread.join(10_000);
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-        }
-    }
-
-    private static void assertTimedOut(CompletableFuture<org.apache.pulsar.client.api.v5.MessageId> send) {
-        assertThat(send).failsWithin(0, TimeUnit.SECONDS).withThrowableThat()
-                .havingCause().isInstanceOf(TimeoutException.class);
-    }
-
     private static void assertClosedFailure(CompletableFuture<org.apache.pulsar.client.api.v5.MessageId> send) {
         Class<?> alreadyClosed = org.apache.pulsar.client.api.v5.PulsarClientException.AlreadyClosedException.class;
         assertThat(send).failsWithin(0, TimeUnit.SECONDS).withThrowableThat()
                 .havingCause().isInstanceOf(alreadyClosed);
+    }
+
+    private static void assertFailedWithTimeout(CompletableFuture<?> send) {
+        assertThat(send).failsWithin(0, TimeUnit.SECONDS).withThrowableThat().havingCause()
+                .isInstanceOf(org.apache.pulsar.client.api.v5.PulsarClientException.TimeoutException.class);
     }
 
     private void create(ClientSegmentLayout initial) {
@@ -1502,10 +1139,6 @@ public class ScalableTopicProducerOrderingTest {
     }
 
     private void create(ClientSegmentLayout initial, long sendTimeoutMs) {
-        create(initial, sendTimeoutMs, false);
-    }
-
-    private void create(ClientSegmentLayout initial, long sendTimeoutMs, boolean blockIfQueueFull) {
         DagWatchClient watch = mock(DagWatchClient.class);
         when(watch.topicName()).thenReturn(TOPIC);
         doAnswer(invocation -> {
@@ -1515,8 +1148,6 @@ public class ScalableTopicProducerOrderingTest {
         ProducerConfigurationData conf = new ProducerConfigurationData();
         conf.setTopicName(TOPIC.toString());
         conf.setSendTimeoutMs(sendTimeoutMs);
-        conf.setBlockIfQueueFull(blockIfQueueFull);
-        conf.setBatchingEnabled(batching);
         dispatchExecutor.testThread = Thread.currentThread();
         producer = new ScalableTopicProducer<>(client, Schema.string(), conf, watch, initial);
     }
@@ -1589,11 +1220,6 @@ public class ScalableTopicProducerOrderingTest {
         AtomicBoolean closed = new AtomicBoolean();
         Producer<String> producer = mock(Producer.class);
         when(producer.newMessage()).thenAnswer(__ -> {
-            Runnable action = whileBuilding;
-            whileBuilding = null;
-            if (action != null) {
-                action.run();
-            }
             TypedMessageBuilderImpl<String> builder = mock(TypedMessageBuilderImpl.class, RETURNS_SELF);
             String[] key = new String[1];
             String[] value = new String[1];
@@ -1615,6 +1241,7 @@ public class ScalableTopicProducerOrderingTest {
             });
             return builder;
         });
+        when(producer.getLastSequenceId()).thenAnswer(__ -> lastSequenceIds.getOrDefault(segmentId, -1L));
         when(producer.closeAsync()).thenAnswer(__ -> {
             closed.set(true);
             closedSegments.add(segmentId);

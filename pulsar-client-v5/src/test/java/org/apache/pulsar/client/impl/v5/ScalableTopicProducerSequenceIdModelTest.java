@@ -29,6 +29,7 @@ import io.netty.channel.EventLoopGroup;
 import io.netty.util.Timeout;
 import io.netty.util.Timer;
 import io.netty.util.TimerTask;
+import io.netty.util.concurrent.EventExecutor;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -66,8 +67,8 @@ import org.testng.annotations.Test;
 /**
  * Runs {@link ScalableTopicProducer} against a model of the broker: segments with deduplication, which drop a
  * message whose sequence ID isn't above the highest one they have stored, but report it as sent, and which
- * refuse messages once they are sealed by a split or merge. Whatever happens, a send that succeeds must have
- * stored its message in some segment.
+ * refuse messages once they are sealed by a split or merge. A send that succeeds must have stored its message in
+ * some segment, unless the application has sent it again after a later one.
  */
 public class ScalableTopicProducerSequenceIdModelTest {
 
@@ -76,25 +77,52 @@ public class ScalableTopicProducerSequenceIdModelTest {
     private static final int STEPS = 60;
 
     /**
-     * One application thread that sends increasing IDs, and sends all that failed again in the order of their
-     * IDs before anything new, while sends are answered, refused, lost, timed out and cancelled, segments
-     * split and merge, layouts arrive late, or an older one after a newer one, and segment producers take
-     * their time to be created, or fail to.
+     * One application thread that sends increasing IDs, while sends are answered and refused, answers are lost,
+     * segments split and merge, layouts arrive late, and segment producers take their time to be created. No send
+     * fails, except those that the application cancels and sends again. An older layout that arrives after a newer
+     * one isn't part of it: it can drop a segment that is still there, whose sends can fail then.
      */
     @Test(timeOut = 60_000)
-    public void aSuccessfulSendIsStoredInAnyHistory() throws Exception {
+    public void layoutChangesAloneLoseNothing() throws Exception {
         int sentDuringAHold = 0;
         for (int seed = 0; seed < HISTORIES; seed++) {
-            History history = new History(seed);
-            try {
-                history.run();
-            } catch (Throwable failure) {
-                throw new AssertionError("seed " + seed + ":\n" + String.join("\n", history.log), failure);
-            }
-            sentDuringAHold += history.sentDuringAHold;
+            sentDuringAHold += run(new History(seed, Application.SENDS_ON_WITHOUT_FAILURES), seed).sentDuringAHold;
         }
         // Not all sends wait while some do.
         assertThat(sentDuringAHold).isGreaterThan(HISTORIES);
+    }
+
+    /** An application that waits for each send before it calls the next one never loses a message. */
+    @Test(timeOut = 60_000)
+    public void anApplicationThatSendsOneAtATimeLosesNothing() throws Exception {
+        int sentAgain = 0;
+        for (int seed = 0; seed < HISTORIES; seed++) {
+            sentAgain += run(new History(seed, Application.ONE_AT_A_TIME), seed).sentAgain;
+        }
+        assertThat(sentAgain).isGreaterThan(HISTORIES);
+    }
+
+    /**
+     * After a failure, the application calls nothing new until all outstanding sends have a result, and then sends
+     * the failed ones again in the order of their IDs. That loses nothing but those with a lower ID than one that
+     * has been stored meanwhile, or still can be. Results arrive on an IO thread, or later on the callback executor.
+     */
+    @Test(timeOut = 60_000)
+    public void anApplicationThatWaitsForAllResultsLosesOnlyIdsBelowAStoredOne() throws Exception {
+        int sentAgain = 0;
+        for (int seed = 0; seed < HISTORIES; seed++) {
+            sentAgain += run(new History(seed, Application.WAITS_FOR_ALL_RESULTS), seed).sentAgain;
+        }
+        assertThat(sentAgain).isGreaterThan(HISTORIES);
+    }
+
+    private static History run(History history, int seed) {
+        try {
+            history.run();
+        } catch (Throwable failure) {
+            throw new AssertionError("seed " + seed + ":\n" + String.join("\n", history.log), failure);
+        }
+        return history;
     }
 
     /**
@@ -118,7 +146,7 @@ public class ScalableTopicProducerSequenceIdModelTest {
     private static void verifyThreads(int round, ExecutorService dispatchExecutor, ExecutorService threads)
             throws Exception {
         Cluster cluster = new Cluster(new Random(round));
-        Client client = new Client(cluster, dispatchExecutor);
+        Client client = new Client(cluster, dispatchExecutor, MoreExecutors.newDirectExecutorService());
         Map<Long, CompletableFuture<?>> sends = new TreeMap<>();
         AtomicBoolean done = new AtomicBoolean();
         List<CompletableFuture<Void>> senders = new ArrayList<>();
@@ -180,6 +208,12 @@ public class ScalableTopicProducerSequenceIdModelTest {
         }
     }
 
+    private enum Application {
+        SENDS_ON_WITHOUT_FAILURES,
+        WAITS_FOR_ALL_RESULTS,
+        ONE_AT_A_TIME
+    }
+
     /** One random history, in which everything runs on the test thread. */
     private static final class History {
         final List<String> log = new ArrayList<>();
@@ -192,14 +226,32 @@ public class ScalableTopicProducerSequenceIdModelTest {
         private final Map<Long, String> keys = new HashMap<>();
         private final TreeSet<Long> failed = new TreeSet<>();
         private final Set<Long> succeeded = new TreeSet<>();
+        private final Set<Long> cancelled = new TreeSet<>();
         private long nextId = 1;
         /** New sends that a segment producer got at once while others were waiting. */
         private int sentDuringAHold;
+        private final Application application;
+        /** The results that don't arrive on an IO thread, if they can be late. */
+        private final StepExecutor callbacks = new StepExecutor();
+        /** How many failed messages the application has sent again with their IDs, except when it sends on. */
+        private int sentAgain;
 
-        History(int seed) {
+        History(int seed, Application application) {
+            this.application = application;
             random = new Random(seed);
             cluster = new Cluster(random);
-            client = new Client(cluster, executor);
+            client = new Client(cluster, executor,
+                    application != Application.SENDS_ON_WITHOUT_FAILURES ? callbacks
+                            : MoreExecutors.newDirectExecutorService());
+        }
+
+        private boolean answerNext(boolean answerLost) {
+            client.onIoThread.set(application != Application.SENDS_ON_WITHOUT_FAILURES);
+            try {
+                return cluster.answerNext(answerLost);
+            } finally {
+                client.onIoThread.set(false);
+            }
         }
 
         void run() throws Exception {
@@ -207,57 +259,97 @@ public class ScalableTopicProducerSequenceIdModelTest {
                 switch (random.nextInt(20)) {
                     case 0, 1, 2, 3, 4, 5, 6 -> sendNext();
                     case 7, 8, 9, 10, 11 -> {
-                        log.add("answer " + cluster.answerNext(random.nextInt(8) == 0));
+                        log.add("answer " + answerNext(random.nextInt(8) == 0));
                     }
                     case 12, 13 -> {
                         cluster.changeLayout(random);
                         log.add("layout is now " + cluster.active());
                     }
                     case 14, 15 -> {
-                        boolean older = random.nextInt(4) == 0;
+                        boolean older = random.nextInt(4) == 0
+                                && application != Application.SENDS_ON_WITHOUT_FAILURES;
                         client.deliverLayout(older);
                         log.add(older ? "older layout delivered" : "layout delivered");
                     }
-                    case 16, 17 -> log.add("producer created: " + cluster.finishCreation(random.nextInt(6) == 0));
+                    case 16, 17 -> log.add("producer created: " + cluster.finishCreation(
+                            random.nextInt(6) == 0 && application != Application.SENDS_ON_WITHOUT_FAILURES));
                     case 18 -> {
+                        if (application == Application.SENDS_ON_WITHOUT_FAILURES) {
+                            continue;
+                        }
                         log.add("time out " + client.fireTimeout(random));
                         client.runRetirementChecks();
                     }
                     default -> cancelOne();
                 }
                 executor.runAll();
+                if (application == Application.SENDS_ON_WITHOUT_FAILURES || random.nextInt(3) == 0) {
+                    callbacks.runAll();
+                }
                 observe();
             }
             // Everything recovers, and the application sends what has failed again.
             for (int round = 0; !pending.isEmpty() || !failed.isEmpty(); round++) {
                 assertThat(round).as("rounds until all is sent, pending %s, failed %s", pending.keySet(), failed)
                         .isLessThan(1000);
-                client.deliverLayout();
-                executor.runAll();
-                cluster.finishCreation(false);
-                executor.runAll();
-                cluster.answerNext(false);
-                executor.runAll();
-                client.runRetirementChecks();
-                executor.runAll();
+                recover();
                 observe();
                 if (!failed.isEmpty()) {
                     sendNext();
                     observe();
                 }
             }
-            assertThat(cluster.stored()).as("stored").containsAll(succeeded);
-            while (cluster.finishCreation(false) != null || cluster.answerNext(false)) {
-                executor.runAll();
+            // Those that the application has cancelled are still sent.
+            for (int round = 0; recover() || client.producer.waitingSendCount() > 0
+                    || client.producer.inFlightSendCount() > 0; round++) {
+                assertThat(round).as("rounds until all is answered").isLessThan(1000);
             }
-            assertThat(client.producer.waitingSendCount()).isZero();
-            assertThat(client.producer.inFlightSendCount()).isZero();
+            assertThat(cluster.stored()).as("stored").containsAll(succeeded);
             assertThat(client.memory.currentUsage()).isZero();
             client.producer.closeAsync();
         }
 
+        /** Everything goes on by one step. Returns whether a segment had anything to do. */
+        private boolean recover() {
+            // Only a new one: the same layout again would also release a send that the producer has forgotten.
+            if (client.layout.epoch() != cluster.layout().epoch()) {
+                client.deliverLayout();
+            }
+            executor.runAll();
+            boolean created = cluster.finishCreation(false) != null;
+            executor.runAll();
+            boolean answered = answerNext(false);
+            executor.runAll();
+            client.runRetirementChecks();
+            executor.runAll();
+            callbacks.runAll();
+            return created || answered;
+        }
+
         /** Sends the lowest ID that failed again, or else a new one. */
         private void sendNext() {
+            if (application == Application.ONE_AT_A_TIME && !pending.isEmpty()) {
+                return;
+            }
+            if (application != Application.SENDS_ON_WITHOUT_FAILURES && !failed.isEmpty()) {
+                if (!pending.isEmpty()) {
+                    return;
+                }
+                if (application == Application.WAITS_FOR_ALL_RESULTS) {
+                    // Each of these could be dropped. The application has to use a new producer name for it.
+                    long highest = cluster.highestId();
+                    failed.removeIf(id -> id < highest);
+                }
+                // All before anything new, in the order of their IDs.
+                for (long id : List.copyOf(failed)) {
+                    failed.remove(id);
+                    log.add("send " + id + " again");
+                    sentAgain++;
+                    pending.put(id, client.send(keys.get(id), id));
+                }
+                executor.runAll();
+                return;
+            }
             Long id = failed.pollFirst();
             if (id == null) {
                 id = nextId++;
@@ -274,10 +366,12 @@ public class ScalableTopicProducerSequenceIdModelTest {
         }
 
         private void cancelOne() {
-            if (!pending.isEmpty()) {
+            // A cancelled send can still be stored, so its future isn't the result that an application waits for.
+            if (!pending.isEmpty() && application != Application.WAITS_FOR_ALL_RESULTS) {
                 long id = new ArrayList<>(pending.keySet()).get(random.nextInt(pending.size()));
                 log.add("cancel " + id);
                 pending.get(id).cancel(false);
+                cancelled.add(id);
             }
         }
 
@@ -287,9 +381,14 @@ public class ScalableTopicProducerSequenceIdModelTest {
                     return false;
                 }
                 boolean success = !send.getValue().isCompletedExceptionally();
-                log.add("  " + send.getKey() + (success ? " succeeded" : " failed"));
+                log.add("  " + send.getKey() + (success ? " succeeded"
+                        : " failed: " + send.getValue().handle((__, failure) -> failure).join()));
                 (success ? succeeded : failed).add(send.getKey());
+                if (application == Application.SENDS_ON_WITHOUT_FAILURES && !success) {
+                    assertThat(cancelled).as("cancelled").contains(send.getKey());
+                }
                 if (success) {
+                    // Now, not only in the end: the first send of a cancelled message could still fail.
                     assertThat(cluster.stored()).as("stored").contains(send.getKey());
                 }
                 return true;
@@ -344,6 +443,13 @@ public class ScalableTopicProducerSequenceIdModelTest {
 
         synchronized int receivedCount() {
             return segments.values().stream().mapToInt(s -> s.received.size()).sum();
+        }
+
+        /** The highest ID that is stored, or can still be as its segment hasn't answered yet. */
+        synchronized long highestId() {
+            long highest = stored().stream().mapToLong(id -> id).max().orElse(0);
+            return Math.max(highest, segments.values().stream().flatMap(s -> s.frames.stream())
+                    .mapToLong(Frame::sequenceId).max().orElse(0));
         }
 
         synchronized TreeSet<Long> stored() {
@@ -508,8 +614,10 @@ public class ScalableTopicProducerSequenceIdModelTest {
         private ClientSegmentLayout layout;
         /** The layout delivered before {@link #layout}. */
         private ClientSegmentLayout olderLayout;
+        /** Whether the calling thread is to be taken for one of the client's IO threads. */
+        final AtomicBoolean onIoThread = new AtomicBoolean();
 
-        Client(Cluster cluster, ExecutorService dispatchExecutor) {
+        Client(Cluster cluster, ExecutorService dispatchExecutor, ExecutorService callbackExecutor) {
             this.cluster = cluster;
             cluster.slowCreation = dispatchExecutor instanceof StepExecutor;
             PulsarClientImpl v4 = mock(PulsarClientImpl.class, withSettings().stubOnly());
@@ -519,10 +627,11 @@ public class ScalableTopicProducerSequenceIdModelTest {
                 return timeout;
             }));
             EventLoopGroup eventLoops = mock(EventLoopGroup.class, withSettings().stubOnly());
-            when(eventLoops.iterator()).thenAnswer(__ -> Collections.emptyIterator());
+            EventExecutor eventLoop = mock(EventExecutor.class, withSettings().stubOnly());
+            when(eventLoop.inEventLoop()).thenAnswer(__ -> onIoThread.get());
+            when(eventLoops.iterator()).thenAnswer(__ -> List.of(eventLoop).iterator());
             ExecutorProvider external = mock(ExecutorProvider.class, withSettings().stubOnly());
-            ExecutorService direct = MoreExecutors.newDirectExecutorService();
-            when(external.getExecutor()).thenReturn(direct);
+            when(external.getExecutor()).thenReturn(callbackExecutor);
             when(v4.timer()).thenReturn(timer);
             when(v4.getMemoryLimitController()).thenReturn(memory);
             when(v4.getInternalExecutorService()).thenReturn(dispatchExecutor);

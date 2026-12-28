@@ -35,23 +35,26 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Predicate;
+import org.apache.bookkeeper.mledger.Entry;
+import org.apache.bookkeeper.mledger.PositionFactory;
 import org.apache.pulsar.broker.service.persistent.PersistentTopic;
 import org.apache.pulsar.client.api.v5.Message;
 import org.apache.pulsar.client.api.v5.MessageId;
 import org.apache.pulsar.client.api.v5.Producer;
 import org.apache.pulsar.client.api.v5.PulsarClient;
-import org.apache.pulsar.client.api.v5.PulsarClientException;
 import org.apache.pulsar.client.api.v5.StreamConsumer;
 import org.apache.pulsar.client.api.v5.config.BatchingPolicy;
 import org.apache.pulsar.client.api.v5.config.SubscriptionInitialPosition;
 import org.apache.pulsar.client.api.v5.schema.Schema;
 import org.apache.pulsar.common.api.proto.BaseCommand;
 import org.apache.pulsar.common.protocol.ByteBufPair;
+import org.apache.pulsar.common.protocol.Commands;
 import org.awaitility.Awaitility;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 /**
- * Sends that are pending on a segment while it is merged, with message deduplication enabled.
+ * Sends that are pending on a segment while it is merged or split, with message deduplication enabled.
  *
  * <p>One producer of the test's client is made slow or lossy by holding its protocol frames in the client's
  * channel, as a stalled or broken connection to the broker of that one segment would.
@@ -69,30 +72,67 @@ public class V5ProducerDeduplicationAcrossMergeTest extends V5ProducerDeduplicat
     }
 
     /**
-     * The first send, to segment B, is in flight when the segments are merged and times out while a later
-     * one, whose key segment A owned, waits for it. The application then sends both again.
+     * Many sends are in flight when the segment of some of them is merged or split, and more follow, while the
+     * connection to that segment's broker stalls. No send fails, and each message must be stored once.
      */
-    @Test
-    public void testExplicitSequenceIdsSentAgainAfterTimeoutAcrossMerge() throws Exception {
-        try (Fixture f = new Fixture(Duration.ofSeconds(10))) {
-            Pending pending = f.sendAcrossMerge(true);
-            f.awaitDone(pending.sends());
-            assertTimedOut(pending.sends().get(pending.idB()));
-            var firstSendOfA = pending.sends().get(pending.idA());
-
-            for (long id : List.of(pending.idB(), pending.idA())) {
-                pending.sends().put(id, f.send(pending.keys().get(id), id));
+    @Test(timeOut = 120_000, dataProvider = "layoutChanges")
+    public void testManyExplicitSequenceIdsAcrossLayoutChange(boolean merge, boolean keyed) throws Exception {
+        int count = 600;
+        try (Fixture f = new Fixture(Duration.ofSeconds(60))) {
+            Map<Long, CompletableFuture<MessageId>> sends = new TreeMap<>();
+            // Both segments get some, and have a producer.
+            for (long id = 1; id <= 40; id++) {
+                sends.put(id, f.send(keyed ? "key-" + id : null, id));
             }
-            f.awaitDone(pending.sends());
+            f.awaitDone(sends);
+            List<Long> parents = activeSegmentIds(f.topic);
+            long stalled = segmentTopic(f.topic, parents.get(0)).getProducers().values().iterator().next()
+                    .getProducerId();
+            f.holdOutbound(cmd -> isSendOf(cmd, stalled) || isCloseOf(cmd, stalled));
+            f.holdInbound(cmd -> isCloseOf(cmd, stalled));
+            for (long id = 41; id <= count; id++) {
+                if (id == count / 2) {
+                    if (merge) {
+                        admin.scalableTopics().mergeSegments(f.topic, parents.get(0), parents.get(1));
+                    } else {
+                        admin.scalableTopics().splitSegment(f.topic, parents.get(0));
+                    }
+                    // The producer closes a sealed segment's producer only after it applied the new layout.
+                    Awaitility.await().until(() -> f.heldFrames("out CLOSE_PRODUCER") == 1);
+                }
+                sends.put(id, f.send(keyed ? "key-" + id % 40 : null, id));
+            }
+            // Those that don't wait for the stalled segment are stored first.
+            Awaitility.await().during(Duration.ofMillis(500)).until(() -> true);
             f.release();
-            f.assertStoredOnce(pending.sends());
-            assertTimedOut(firstSendOfA);
+            f.awaitDone(sends);
+            assertThat(sends.values()).as("sends").noneMatch(CompletableFuture::isCompletedExceptionally);
+            Map<Long, Integer> once = new TreeMap<>();
+            sends.keySet().forEach(id -> once.put(id, 1));
+            assertThat(storedIn(f.topic)).as("times stored, by sequence ID").isEqualTo(once);
         }
     }
 
-    private static void assertTimedOut(CompletableFuture<MessageId> send) {
-        assertThat(send).failsWithin(Duration.ZERO).withThrowableThat()
-                .havingCause().isInstanceOf(PulsarClientException.TimeoutException.class);
+    @DataProvider
+    public static Object[][] layoutChanges() {
+        return new Object[][] {{true, true}, {false, false}};
+    }
+
+    /** How often each sequence ID is stored in the segments of a topic, active and sealed. */
+    private Map<Long, Integer> storedIn(String topic) throws Exception {
+        Map<Long, Integer> stored = new TreeMap<>();
+        for (long segmentId : admin.scalableTopics().getMetadata(topic).getSegments().keySet()) {
+            var cursor = segmentTopic(topic, segmentId).getManagedLedger()
+                    .newNonDurableCursor(PositionFactory.EARLIEST);
+            while (cursor.hasMoreEntries()) {
+                for (Entry entry : cursor.readEntries(100)) {
+                    stored.merge(Commands.parseMessageMetadata(entry.getDataBuffer()).getSequenceId(), 1,
+                            Integer::sum);
+                    entry.release();
+                }
+            }
+        }
+        return stored;
     }
 
     /** Segment B's connection recovers after the merge: it answers the pending send, which it didn't store. */

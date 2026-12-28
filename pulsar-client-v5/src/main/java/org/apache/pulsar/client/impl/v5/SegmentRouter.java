@@ -100,8 +100,10 @@ final class SegmentRouter {
 
     /**
      * Route a message without a key whose sequence ID the application set, by the hash of the ID through the
-     * hash ranges: what a segment refuses can then only be re-sent to its successors, never to a segment
-     * that has already stored a higher ID. Round robin on a synthetic layout, whose segments never split.
+     * hash ranges: what a segment refuses can then only be re-sent to its successors, never to a segment that
+     * has already stored a higher ID. While the segments stay the same, a message that is sent again follows
+     * the first one, so that no other segment takes it for a duplicate and confirms it while the first one can
+     * still fail. Round robin on a synthetic layout, whose segments never split.
      */
     long routeSequenceId(long sequenceId, List<ActiveSegment> activeSegments) {
         return allLegacy(activeSegments) ? routeRoundRobin(activeSegments)

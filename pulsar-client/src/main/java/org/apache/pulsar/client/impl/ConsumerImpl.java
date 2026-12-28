@@ -172,6 +172,8 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
     @SuppressWarnings("unused")
     private volatile int availablePermits = 0;
 
+    private final AtomicBoolean parentReceiveLoopStarted = new AtomicBoolean();
+
     // Never acquire this or incomingQueueLock while holding receiverQueuePermitLock: memory-triggered resizes
     // can run while incomingQueueLock is held, whereas redelivery acquires this before incomingQueueLock.
     private final Object receiverQueuePermitLock = new Object();
@@ -1376,6 +1378,22 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         log.info("Subscribed to topic");
 
         AVAILABLE_PERMITS_UPDATER.set(this, 0);
+    }
+
+    /**
+     * Whether the caller is the first to start the receive loop of a multi-topics consumer for this consumer. A second
+     * loop could overtake the first one and change the order of the messages.
+     */
+    boolean markParentReceiveLoopStarted() {
+        return parentReceiveLoopStarted.compareAndSet(false, true);
+    }
+
+    /**
+     * Allows a later start of the receive loop, after it has ended because this consumer was closing. The consumer is
+     * ready again when the broker has rejected its unsubscribe.
+     */
+    void markParentReceiveLoopEnded() {
+        parentReceiveLoopStarted.set(false);
     }
 
     void initializeReceiverQueuePermits() {
@@ -3744,13 +3762,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             lastDequeuedMessageId = MessageId.earliest;
 
             seekCount.incrementAndGet();
-            // Messages already delivered to the application can still be acknowledged after the seek and keep their
-            // chunk mappings. The queued ones are discarded here and can never be acknowledged, so drop theirs.
-            Message<T> queued;
-            while ((queued = incomingMessages.poll()) != null) {
-                unAckedChunkedMessageIdSequenceMap.remove(queued.getMessageId());
-                discardIncomingMessage(queued);
-            }
+            clearIncomingMessagesOnSeek();
             CompletableFuture<Void> future = null;
             synchronized (this) {
                 if (!hasParentConsumer && cnx() == null && !isTerminalState()) {
@@ -3776,6 +3788,16 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                                     subscription, topicName.toString(), seekBy)));
             return null;
         });
+    }
+
+    void clearIncomingMessagesOnSeek() {
+        // Messages already delivered to the application can still be acknowledged after the seek and keep their
+        // chunk mappings. The queued ones are discarded here and can never be acknowledged, so drop theirs.
+        Message<T> queued;
+        while ((queued = incomingMessages.poll()) != null) {
+            unAckedChunkedMessageIdSequenceMap.remove(queued.getMessageId());
+            discardIncomingMessage(queued);
+        }
     }
 
     private void failSeek(Throwable throwable) {

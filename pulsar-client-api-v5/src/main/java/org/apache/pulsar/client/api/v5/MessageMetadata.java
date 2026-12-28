@@ -101,7 +101,15 @@ public interface MessageMetadata<T, BuilderT extends MessageMetadata<T, BuilderT
      * succeeds, even if all failed messages are sent again in the order of their IDs. An application that
      * must not lose a message has to wait for the result of each send before the next one, or send the failed
      * messages again with a producer that has a new name, and accept that messages can be stored twice.
-     * Cancelling the future of a send doesn't stop the message from being sent.
+     * Cancelling the future of a send doesn't stop the message from being sent. Its result is then unknown, so
+     * sending the message again has the same risk as after a failure.
+     *
+     * <p>On a scalable topic, a message without a key goes to the segment that the hash of its ID selects. So
+     * messages with the same ID all go to one segment while the segments stay the same.
+     *
+     * <p>While segments are split or merged, a message can wait until earlier ones to other segments are done.
+     * So code that runs when a send has succeeded or failed must not wait for another send: that can last until
+     * a send times out, or forever without a send timeout.
      *
      * <p>Either set the ID of every message of a producer or of none. The IDs that are assigned
      * automatically do not take the ones set here into account.
