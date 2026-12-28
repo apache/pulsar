@@ -26,6 +26,7 @@ import io.swagger.annotations.ApiResponses;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
@@ -284,6 +285,12 @@ public class NonPersistentTopics extends PersistentTopics {
                 }
 
                 FutureUtil.waitForAll(topicStatsFutureList).handle((result, exception) -> {
+                    Optional<Throwable> failure = getFailureOfAllPartitionStats(topicStatsFutureList);
+                    if (failure.isPresent()) {
+                        log.error("Failed to get partitioned stats for {}", topicName, failure.get());
+                        resumeAsyncResponseExceptionally(asyncResponse, failure.get());
+                        return null;
+                    }
                     CompletableFuture<TopicStats> statFuture = null;
                     for (int i = 0; i < topicStatsFutureList.size(); i++) {
                         statFuture = topicStatsFutureList.get(i);
