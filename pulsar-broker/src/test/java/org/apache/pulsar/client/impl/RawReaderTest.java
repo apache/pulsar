@@ -281,6 +281,47 @@ public class RawReaderTest extends MockedPulsarServiceBaseTest {
     }
 
     @Test
+    public void testSeekDiscardsRawMessageInFlight() throws Exception {
+        String topic = BrokerTestUtil.newUniqueName("persistent://my-property/my-ns/reader");
+        try (Producer<byte[]> producer = pulsarClient.newProducer().topic(topic).enableBatching(false).create()) {
+            MessageId first = producer.send("first".getBytes());
+            CompletableFuture<Consumer<byte[]>> subscribed = new CompletableFuture<>();
+            RawReader reader = new RawReaderImpl((PulsarClientImpl) pulsarClient, topic, subscription,
+                    subscribed, false, false);
+            try {
+                var consumer = (ConsumerImpl<?>) subscribed.get(10, TimeUnit.SECONDS);
+                try (RawMessage message = reader.readNextAsync().get(10, TimeUnit.SECONDS)) {
+                    assertEquals(message.getMessageId(), first);
+                }
+
+                // Let the broker dispatch the next entry, but deliver it to the reader only after the
+                // seek has started. It will arrive on the wire before the seek response.
+                var channel = consumer.getClientCnx().channel();
+                CompletableFuture<MessageId> second;
+                CompletableFuture<Void> seek;
+                channel.eventLoop().submit(() -> channel.config().setAutoRead(false)).get(10, TimeUnit.SECONDS);
+                try {
+                    second = producer.sendAsync("second".getBytes());
+                    Awaitility.await().untilAsserted(() -> assertEquals(admin.topics().getStats(topic)
+                            .getSubscriptions().get(subscription).getMsgOutCounter(), 2L));
+                    seek = reader.seekAsync(first);
+                } finally {
+                    channel.config().setAutoRead(true);
+                }
+                seek.get(10, TimeUnit.SECONDS);
+                try (RawMessage message = reader.readNextAsync().get(10, TimeUnit.SECONDS)) {
+                    assertEquals(message.getMessageId(), first);
+                }
+                try (RawMessage message = reader.readNextAsync().get(10, TimeUnit.SECONDS)) {
+                    assertEquals(message.getMessageId(), second.get(10, TimeUnit.SECONDS));
+                }
+            } finally {
+                reader.closeAsync().get(10, TimeUnit.SECONDS);
+            }
+        }
+    }
+
+    @Test
     public void testSeekToMiddle() throws Exception {
         int numKeys = 10;
         String topic = "persistent://my-property/my-ns/" + BrokerTestUtil.newUniqueName("reader");

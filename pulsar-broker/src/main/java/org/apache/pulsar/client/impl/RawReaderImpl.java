@@ -285,6 +285,12 @@ public class RawReaderImpl implements RawReader {
         }
 
         @Override
+        void clearIncomingMessagesOnSeek() {
+            // Entries from the old position can arrive between reset() and the broker's seek response.
+            clearIncomingRawMessages();
+        }
+
+        @Override
         public CompletableFuture<Void> seekAsync(long timestamp) {
             reset();
             return super.seekAsync(timestamp);
