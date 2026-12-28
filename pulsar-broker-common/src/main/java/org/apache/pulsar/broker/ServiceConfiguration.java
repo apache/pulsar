@@ -3118,8 +3118,11 @@ public class ServiceConfiguration implements PulsarConfiguration {
             + " so its messages are lost; it is left in BookKeeper. A managed ledger also opens when the last"
             + " entry of its last ledger cannot be read; that ledger is kept. In both cases, transaction IDs and"
             + " broker entry indexes recorded only in that ledger can be issued again, and messages of a committed"
-            + " transaction may never be delivered if its ID was used before by an aborted transaction. Enable it"
-            + " only for disaster recovery."
+            + " transaction may never be delivered if its ID was used before by an aborted transaction. Pending ack"
+            + " replay records a skip through the recovery boundary for missing data or a ledger that stays"
+            + " unavailable after three retries. Later loads honor the skip. Messages covered by a skipped ack or"
+            + " a discarded pending cumulative ack may be redelivered."
+            + " Enable it only for disaster recovery."
     )
     private boolean managedLedgerForceRecovery = false;
     @FieldContext(
