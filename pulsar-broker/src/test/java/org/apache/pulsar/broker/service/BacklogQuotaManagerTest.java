@@ -219,6 +219,7 @@ public class BacklogQuotaManagerTest {
         config.setPreciseTimeBasedBacklogQuotaCheck(false);
         config.setExposeSubscriptionBacklogAgeInPrometheus(false);
         config.setAutoSkipNonRecoverableData(false);
+        config.setManagedLedgerCursorResetLedgerCloseTimestampMaxClockSkewMillis(60_000);
         createNamespaceForTest("prop/ns-quota");
         createNamespaceForTest("prop/quotahold");
         createNamespaceForTest("prop/quotaholdasync");
@@ -1428,6 +1429,9 @@ public class BacklogQuotaManagerTest {
         config.setPreciseTimeBasedBacklogQuotaCheck(true);
         config.setExposeSubscriptionBacklogAgeInPrometheus(true);
         config.setAutoSkipNonRecoverableData(true);
+        // The ledgers of this test close now, while their messages claim to be hours old. The search for expired
+        // messages must not use the close time of a ledger to limit which ledgers it reads.
+        config.setManagedLedgerCursorResetLedgerCloseTimestampMaxClockSkewMillis(-1);
         final String topic = BrokerTestUtil.newUniqueName("persistent://prop/ns-quota/lost-ledger");
         final String subName = "c1";
         admin.topics().createNonPartitionedTopic(topic);
