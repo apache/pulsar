@@ -1235,7 +1235,8 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                     startMessageRollbackDuration, si, createTopicIfDoesNotExist, conf.getKeySharedPolicy(),
                     conf.getSubscriptionProperties(), subscribeEpoch, conf.isEntryBucketDispatch(), consumerInstanceId);
 
-            cnx.sendRequestWithId(request, requestId).thenRun(() -> {
+            // After a seek, acks from before it must not arrive after the subscribe
+            sendAfterQueuedWrites(cnx, request, requestId).thenRun(() -> {
                 synchronized (ConsumerImpl.this) {
                     if (connectionHandler.isSupersededAttempt(cnx, cnxEpoch)) {
                         log.debug().attr("connection", cnx.channel())
@@ -1567,7 +1568,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             cleanupAtClose(closeFuture, null);
         } else {
             ByteBuf cmd = Commands.newCloseConsumer(consumerId, requestId, null, null);
-            cnx.sendRequestWithId(cmd, requestId).handle((v, exception) -> {
+            sendAfterQueuedWrites(cnx, cmd, requestId).handle((v, exception) -> {
                 final ChannelHandlerContext ctx = cnx.ctx();
                 boolean ignoreException = ctx == null || !ctx.channel().isActive();
                 if (ignoreException && exception != null) {
@@ -1579,6 +1580,24 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         }
 
         return compositeCloseFuture;
+    }
+
+    // Sends the request after the acks that other threads have written already. On the connection's event loop, a
+    // request is written at once, but what other threads have written may still be in the event loop's queue.
+    private CompletableFuture<ProducerResponse> sendAfterQueuedWrites(ClientCnx cnx, ByteBuf cmd, long requestId) {
+        final ChannelHandlerContext ctx = cnx.ctx();
+        if (ctx != null && ctx.executor() != null && ctx.executor().inEventLoop()) {
+            CompletableFuture<ProducerResponse> response = new CompletableFuture<>();
+            try {
+                ctx.executor().execute(() ->
+                        FutureUtil.completeAfter(response,
+                                FutureUtil.supplySafely(() -> cnx.sendRequestWithId(cmd, requestId))));
+                return response;
+            } catch (RejectedExecutionException e) {
+                log.debug().exception(e).log("The event loop has shut down, sending the request without its queue");
+            }
+        }
+        return cnx.sendRequestWithId(cmd, requestId);
     }
 
     private void cleanupAtClose(CompletableFuture<Void> closeFuture, Throwable exception) {
@@ -1860,7 +1879,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         final AtomicInteger deliveredMessages = new AtomicInteger(0);
         final BitSet deliveredIndexes = new BitSet();
         int chargedPermits = 0;
-        boolean failed = false;
+        int permitsToReturn = 0;
         try {
             entryContext = MessagePayloadContextImpl.get(
                     brokerEntryMetadata, messageMetadata, messageId, this, redeliveryCount, ackSet, consumerEpoch);
@@ -1883,8 +1902,11 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                     skippedMessages.incrementAndGet();
                 }
             });
+            // The broker did not charge permits for batch indexes it already acknowledged.
+            permitsToReturn = entryContext.isBatch()
+                    ? Math.min(skippedMessages.get(), chargedPermits - deliveredMessages.get())
+                    : skippedMessages.get();
         } catch (Throwable throwable) {
-            failed = true;
             log.warn().attr("messageId", messageId).exception(throwable)
                     .log("unable to obtain message in batch");
             int remainingPermits = Math.max(0, chargedPermits - deliveredMessages.get());
@@ -1908,8 +1930,8 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             payload.release(); // byteBuf.release() is called in this method
         }
 
-        if (!failed && skippedMessages.get() > 0) {
-            increaseAvailablePermits(cnx(), skippedMessages.get());
+        if (permitsToReturn > 0) {
+            increaseAvailablePermits(cnx(), permitsToReturn);
         }
 
         tryTriggerListener();
@@ -3824,13 +3846,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             lastDequeuedMessageId = MessageId.earliest;
 
             seekCount.incrementAndGet();
-            // Messages already delivered to the application can still be acknowledged after the seek and keep their
-            // chunk mappings. The queued ones are discarded here and can never be acknowledged, so drop theirs.
-            Message<T> queued;
-            while ((queued = incomingMessages.poll()) != null) {
-                unAckedChunkedMessageIdSequenceMap.remove(queued.getMessageId());
-                discardIncomingMessage(queued);
-            }
+            clearIncomingMessagesOnSeek();
             CompletableFuture<Void> future = null;
             synchronized (this) {
                 if (!hasParentConsumer && cnx() == null && !isTerminalState()) {
@@ -3856,6 +3872,16 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                                     subscription, topicName.toString(), seekBy)));
             return null;
         });
+    }
+
+    void clearIncomingMessagesOnSeek() {
+        // Messages already delivered to the application can still be acknowledged after the seek and keep their
+        // chunk mappings. The queued ones are discarded here and can never be acknowledged, so drop theirs.
+        Message<T> queued;
+        while ((queued = incomingMessages.poll()) != null) {
+            unAckedChunkedMessageIdSequenceMap.remove(queued.getMessageId());
+            discardIncomingMessage(queued);
+        }
     }
 
     private void failSeek(Throwable throwable) {

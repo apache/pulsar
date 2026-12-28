@@ -22,11 +22,13 @@ import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.apache.bookkeeper.mledger.ManagedLedgerConfig.PROPERTY_SOURCE_TOPIC_KEY;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.awaitility.Awaitility.await;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CopyOnWriteArrayList;
 import org.apache.bookkeeper.mledger.impl.ShadowManagedLedgerImpl;
 import org.apache.pulsar.broker.namespace.LookupOptions;
 import org.apache.pulsar.broker.service.persistent.PersistentTopic;
@@ -116,7 +118,7 @@ public class BrokerServicePartitionMetadataRefreshTest extends SharedPulsarBaseT
     }
 
     @Test(dataProvider = "topicDomains", timeOut = 30_000)
-    public void testValidCachedPartitionDoesNotRefresh(String domain) throws Exception {
+    public void testValidCachedPartitionRefreshesOnlyForNonPersistentTopics(String domain) throws Exception {
         TopicName topic = newTopicName(domain);
         try (DelayedNotificationsStore writer = metadataWriter(topic)) {
             prepareMetadata(topic, writer, 1, 2);
@@ -124,8 +126,47 @@ public class BrokerServicePartitionMetadataRefreshTest extends SharedPulsarBaseT
             assertThat(getTopicReference(partition.toString())).isEmpty();
 
             assertThat(getTopic(partition.toString(), true).get(10, SECONDS)).isPresent();
-            // The stored count is two. Keeping one in the cache proves that the valid load did not refresh it.
-            assertCachedPartitions(topic, 1);
+            // Non-persistent partitions must refresh even a valid count to check the deletion marker.
+            assertCachedPartitions(topic, topic.isPersistent() ? 1 : 2);
+        }
+    }
+
+    @Test(timeOut = 30_000)
+    public void testNonPersistentPartitionWithStaleDeletionMarker() throws Exception {
+        TopicName topic = newTopicName("non-persistent");
+        try (DelayedNotificationsStore writer = metadataWriter(topic)) {
+            prepareMetadata(topic, writer, 1, 0);
+            PartitionedTopicMetadata deleted = new PartitionedTopicMetadata(1);
+            deleted.deleted = true;
+            writer.writeMetadata(deleted);
+            assertThat(getPulsar().getBrokerService().fetchPartitionedTopicMetadataAsync(topic)
+                    .get(5, SECONDS).deleted).isFalse();
+
+            TopicName partition = topic.getPartition(0);
+            List<TopicEventsListener.EventStage> createEvents = new CopyOnWriteArrayList<>();
+            List<TopicEventsListener.EventStage> loadEvents = new CopyOnWriteArrayList<>();
+            TopicEventsListener listener = (name, event, stage, t) -> {
+                if (partition.toString().equals(name)) {
+                    if (event == TopicEventsListener.TopicEvent.CREATE) {
+                        createEvents.add(stage);
+                    } else if (event == TopicEventsListener.TopicEvent.LOAD) {
+                        loadEvents.add(stage);
+                    }
+                }
+            };
+            BrokerService brokerService = getPulsar().getBrokerService();
+            brokerService.addTopicEventListener(listener);
+            try {
+                assertThat(getTopic(partition.toString(), true).get(10, SECONDS)).isEmpty();
+                await().untilAsserted(() -> {
+                    assertThat(createEvents).containsExactly(TopicEventsListener.EventStage.BEFORE,
+                            TopicEventsListener.EventStage.FAILURE);
+                    assertThat(loadEvents).containsExactly(TopicEventsListener.EventStage.BEFORE,
+                            TopicEventsListener.EventStage.FAILURE);
+                });
+            } finally {
+                brokerService.removeTopicEventListener(listener);
+            }
         }
     }
 
@@ -219,8 +260,11 @@ public class BrokerServicePartitionMetadataRefreshTest extends SharedPulsarBaseT
         }
 
         private void writePartitions(int partitions, Map<String, String> properties) throws Exception {
-            put(delayedPath, ObjectMapperFactory.getMapper().writer()
-                    .writeValueAsBytes(new PartitionedTopicMetadata(partitions, properties)), Optional.empty())
+            writeMetadata(new PartitionedTopicMetadata(partitions, properties));
+        }
+
+        private void writeMetadata(PartitionedTopicMetadata metadata) throws Exception {
+            put(delayedPath, ObjectMapperFactory.getMapper().writer().writeValueAsBytes(metadata), Optional.empty())
                     .get(5, SECONDS);
         }
 
