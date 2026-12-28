@@ -18,6 +18,11 @@
  */
 package org.apache.pulsar.metadata;
 
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.spy;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNull;
@@ -32,6 +37,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.LinkedBlockingDeque;
@@ -162,6 +168,24 @@ public class MetadataStoreTableViewTest extends BaseMetadataStoreTest {
         FutureUtil.waitForAll(futureList).join();
 
         assertGet(tv, path, data);
+    }
+
+    @Test
+    public void putOnlyTranslatesVersionConflicts() throws Exception {
+        String prefix = newKey();
+        try (var store = spy(MetadataStoreFactoryImpl.create("memory:local", MetadataStoreConfig.builder().build()))) {
+            @Cleanup var tv = createTestTableView(store, prefix, () -> "memory:local");
+            // The cache propagates the store's execution failure through a completion stage.
+            var conflict = new ExecutionException(new MetadataStoreException.BadVersionException("stale version"));
+            // A non-conflict must keep the original wrapper, including its stack trace.
+            var failure = new CompletionException(new MetadataStoreException("write failed"));
+            doReturn(CompletableFuture.failedFuture(conflict), CompletableFuture.failedFuture(failure))
+                    .when(store).put(eq(prefix + "/my"), any(), eq(Optional.of(-1L)));
+
+            Throwable error = tv.put("my", 1).handle((ignored, ex) -> ex).get(5, TimeUnit.SECONDS);
+            assertThat(error).hasCauseInstanceOf(MetadataStoreTableViewImpl.ConflictException.class);
+            assertThat(tv.put("my", 1).handle((ignored, ex) -> ex).get(5, TimeUnit.SECONDS)).isSameAs(failure);
+        }
     }
 
     @Test(dataProvider = "impl")

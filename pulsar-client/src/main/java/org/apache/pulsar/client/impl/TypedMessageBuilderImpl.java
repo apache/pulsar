@@ -58,6 +58,7 @@ public class TypedMessageBuilderImpl<T> implements TypedMessageBuilder<T> {
     private final transient TransactionImpl txn;
     private transient T value;
     private transient EncodeData encodedValue;
+    private transient boolean hasSeparatedKeyMetadata;
 
     public TypedMessageBuilderImpl(ProducerBase<?> producer, Schema<T> schema) {
         this(producer, schema, null);
@@ -73,6 +74,18 @@ public class TypedMessageBuilderImpl<T> implements TypedMessageBuilder<T> {
     }
 
     private long beforeSend() {
+        content = EMPTY_CONTENT;
+        if (msgMetadata != null) {
+            msgMetadata.clearNullValue();
+            msgMetadata.clearSchemaId();
+            if (hasSeparatedKeyMetadata) {
+                msgMetadata.clearPartitionKey();
+                msgMetadata.clearPartitionKeyB64Encoded();
+                msgMetadata.clearNullPartitionKey();
+                hasSeparatedKeyMetadata = false;
+            }
+        }
+
         if (encodedValue != null) {
             content = ByteBuffer.wrap(encodedValue.data());
             if (encodedValue.hasSchemaId()) {
@@ -142,29 +155,33 @@ public class TypedMessageBuilderImpl<T> implements TypedMessageBuilder<T> {
 
     @Override
     public TypedMessageBuilder<T> key(String key) {
-        getKeyValueSchema().ifPresent(keyValueSchema -> checkArgument(
-                keyValueSchema.getKeyValueEncodingType() != KeyValueEncodingType.SEPARATED,
-                "This method is not allowed to set keys when in encoding type is SEPARATED"));
-        if (key == null) {
-            getOrCreateMetadata().setNullPartitionKey(true);
-            return this;
-        }
-        getOrCreateMetadata().setPartitionKey(key);
-        getOrCreateMetadata().setPartitionKeyB64Encoded(false);
-        return this;
+        checkKeyAllowed();
+        return setPartitionKey(key, false);
     }
 
     @Override
     public TypedMessageBuilder<T> keyBytes(byte[] key) {
+        checkKeyAllowed();
+        return setPartitionKey(key == null ? null : Base64.getEncoder().encodeToString(key), true);
+    }
+
+    private void checkKeyAllowed() {
         getKeyValueSchema().ifPresent(keyValueSchema -> checkArgument(
                 keyValueSchema.getKeyValueEncodingType() != KeyValueEncodingType.SEPARATED,
                 "This method is not allowed to set keys when in encoding type is SEPARATED"));
+    }
+
+    private TypedMessageBuilder<T> setPartitionKey(String key, boolean base64Encoded) {
+        MessageMetadata metadata = getOrCreateMetadata();
         if (key == null) {
-            getOrCreateMetadata().setNullPartitionKey(true);
-            return this;
+            metadata.clearPartitionKey();
+            metadata.clearPartitionKeyB64Encoded();
+            metadata.setNullPartitionKey(true);
+        } else {
+            metadata.clearNullPartitionKey();
+            metadata.setPartitionKey(key);
+            metadata.setPartitionKeyB64Encoded(base64Encoded);
         }
-        getOrCreateMetadata().setPartitionKey(Base64.getEncoder().encodeToString(key));
-        getOrCreateMetadata().setPartitionKeyB64Encoded(true);
         return this;
     }
 
@@ -352,6 +369,7 @@ public class TypedMessageBuilderImpl<T> implements TypedMessageBuilder<T> {
         } else {
             getOrCreateMetadata().setNullPartitionKey(true);
         }
+        hasSeparatedKeyMetadata = true;
 
         EncodeData valueEncoded = null;
         // set value as the payload

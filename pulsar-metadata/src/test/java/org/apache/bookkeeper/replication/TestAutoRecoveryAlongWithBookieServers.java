@@ -20,6 +20,7 @@ package org.apache.bookkeeper.replication;
 
 import static org.testng.AssertJUnit.assertEquals;
 import static org.testng.AssertJUnit.assertTrue;
+import java.time.Duration;
 import java.util.Enumeration;
 import java.util.List;
 import java.util.Map.Entry;
@@ -27,7 +28,7 @@ import org.apache.bookkeeper.client.BookKeeper;
 import org.apache.bookkeeper.client.LedgerEntry;
 import org.apache.bookkeeper.client.LedgerHandle;
 import org.apache.bookkeeper.net.BookieId;
-import org.apache.bookkeeper.util.BookKeeperConstants;
+import org.awaitility.Awaitility;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.Test;
@@ -37,8 +38,6 @@ import org.testng.annotations.Test;
  */
 public class TestAutoRecoveryAlongWithBookieServers extends
         BookKeeperClusterTestCase {
-
-    private String basePath = "";
 
     public TestAutoRecoveryAlongWithBookieServers() throws Exception {
         super(3);
@@ -51,9 +50,6 @@ public class TestAutoRecoveryAlongWithBookieServers extends
     @Override
     public void setUp() throws Exception {
         super.setUp();
-        basePath = BookKeeperConstants.DEFAULT_ZK_LEDGERS_ROOT_PATH + '/'
-                + BookKeeperConstants.UNDER_REPLICATION_NODE
-                + BookKeeperConstants.DEFAULT_ZK_LEDGERS_ROOT_PATH;
     }
 
     @AfterMethod
@@ -86,10 +82,14 @@ public class TestAutoRecoveryAlongWithBookieServers extends
 
         BookieId newBkAddr = startNewBookieAndReturnBookieId();
 
-        while (ReplicationTestUtil.isLedgerInUnderReplication(zkc, lh.getId(),
-                basePath)) {
-            Thread.sleep(100);
-        }
+        // Wait for the ledger's new ensemble. That it isn't marked as under-replicated doesn't show that it was
+        // replicated: the auditor may not have marked it yet.
+        Awaitility.await().atMost(Duration.ofSeconds(60)).until(() -> {
+            try (LedgerHandle current = bkc.openLedgerNoRecovery(lh.getId(), BookKeeper.DigestType.CRC32,
+                    "testpasswd".getBytes())) {
+                return !current.getLedgerMetadata().getAllEnsembles().get(0L).contains(replicaToKill);
+            }
+        });
 
         // Killing all bookies except newly replicated bookie
         for (Entry<Long, ? extends List<BookieId>> entry :

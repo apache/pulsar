@@ -18,6 +18,8 @@
  */
 package org.apache.pulsar.metadata;
 
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.SoftAssertions.assertSoftly;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNotNull;
@@ -25,26 +27,35 @@ import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.expectThrows;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.EnumSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
+import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import lombok.Cleanup;
 import lombok.CustomLog;
 import org.apache.pulsar.common.migration.MigrationPhase;
 import org.apache.pulsar.common.migration.MigrationState;
 import org.apache.pulsar.common.util.ObjectMapperFactory;
 import org.apache.pulsar.metadata.api.GetResult;
+import org.apache.pulsar.metadata.api.MetadataCache;
 import org.apache.pulsar.metadata.api.MetadataStore;
 import org.apache.pulsar.metadata.api.MetadataStoreConfig;
 import org.apache.pulsar.metadata.api.MetadataStoreException;
 import org.apache.pulsar.metadata.api.MetadataStoreFactory;
+import org.apache.pulsar.metadata.api.ScanConsumer;
 import org.apache.pulsar.metadata.api.extended.CreateOption;
 import org.apache.pulsar.metadata.api.extended.MetadataStoreExtended;
+import org.apache.pulsar.metadata.api.extended.SessionEvent;
 import org.apache.pulsar.metadata.coordination.impl.MigrationCoordinator;
 import org.apache.pulsar.metadata.impl.DualMetadataStore;
 import org.apache.pulsar.metadata.impl.ZKMetadataStore;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 @CustomLog
@@ -122,6 +133,39 @@ public class MigrationCoordinatorTest extends BaseMetadataStoreTest {
         Optional<GetResult> targetEphemeral = targetStore.get(ephemeralKey).join();
         assertTrue(targetEphemeral.isPresent());
         assertEquals(new String(targetEphemeral.get().getValue(), StandardCharsets.UTF_8), "ephemeral-value");
+    }
+
+    @Test
+    public void testCacheWritesSecondaryIndexesAfterMigration() throws Exception {
+        @Cleanup
+        MetadataStoreExtended store = MetadataStoreExtended.create("zk:" + zks.getConnectionString(),
+                MetadataStoreConfig.builder().build());
+        MetadataCache<String> cache = store.getMetadataCache(String.class);
+        CountDownLatch switched = new CountDownLatch(1);
+        store.registerCancellableSessionListener(event -> {
+            if (event == SessionEvent.SessionReestablished) {
+                switched.countDown();
+            }
+        });
+        @Cleanup
+        MigrationCoordinator coordinator = new MigrationCoordinator(store, getOxiaServerConnectString());
+        coordinator.startMigration();
+        assertTrue(switched.await(10, TimeUnit.SECONDS));
+
+        String prefix = newKey();
+        String path = prefix + "/record";
+        cache.create(path, "red", value -> Map.of("color", value)).join();
+        List<GetResult> created = new ArrayList<>();
+        store.scanByIndex(prefix, "color", "red", "red", r -> false, ScanConsumer.collectInto(created)).join();
+
+        cache.readModifyUpdate(path, old -> "blue", value -> Map.of("color", value)).join();
+        List<GetResult> updated = new ArrayList<>();
+        store.scanByIndex(prefix, "color", "blue", "blue", r -> false, ScanConsumer.collectInto(updated)).join();
+        assertSoftly(softly -> {
+            softly.assertThat(created).as("create").extracting(r -> r.getStat().getPath()).containsExactly(path);
+            softly.assertThat(updated).as("readModifyUpdate").extracting(r -> r.getStat().getPath())
+                    .containsExactly(path);
+        });
     }
 
     @Test
@@ -448,5 +492,31 @@ public class MigrationCoordinatorTest extends BaseMetadataStoreTest {
         MigrationState state = ObjectMapperFactory.getMapper().reader()
                 .readValue(result.get().getValue(), MigrationState.class);
         assertEquals(state.getPhase(), MigrationPhase.FAILED);
+    }
+
+    @DataProvider
+    public Object[][] sourceStores() {
+        return new Object[][]{{"ZooKeeper"}, {"Memory"}};
+    }
+
+    @Test(dataProvider = "sourceStores")
+    public void testCopyOfNodeCreatedAfterChildrenOfRootWereCached(String source) throws Exception {
+        String sourceUrl = source.equals("ZooKeeper") ? zks.getConnectionString() : "memory:" + UUID.randomUUID();
+        @Cleanup
+        MetadataStore sourceStore = MetadataStoreFactory.create(sourceUrl, MetadataStoreConfig.builder().build());
+        String targetUrl = getOxiaServerConnectString();
+        @Cleanup
+        MetadataStore targetStore = MetadataStoreFactory.create(targetUrl, MetadataStoreConfig.builder().build());
+        String key = newKey() + "/key";
+
+        // An earlier migration that failed during the copy leaves the children of the root in the cache
+        sourceStore.getChildren("/").join();
+        sourceStore.put(key, "value".getBytes(StandardCharsets.UTF_8), Optional.empty()).join();
+        @Cleanup
+        MigrationCoordinator coordinator = new MigrationCoordinator(sourceStore, targetUrl);
+        coordinator.startMigration();
+
+        assertThat(targetStore.get(key).join()).hasValueSatisfying(result ->
+                assertThat(result.getValue()).asString(StandardCharsets.UTF_8).isEqualTo("value"));
     }
 }
