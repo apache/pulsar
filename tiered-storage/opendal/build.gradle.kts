@@ -17,27 +17,39 @@
  * under the License.
  */
 
+import java.io.File
+import org.gradle.api.provider.ValueSource
+import org.gradle.api.provider.ValueSourceParameters
+
 plugins {
     id("pulsar.java-conventions")
     id("pulsar.nar-conventions")
 }
 
-fun detectHostOpendalClassifier(): String {
-    val osName = System.getProperty("os.name").lowercase()
-    val archName = System.getProperty("os.arch").lowercase()
-    val arch = when (archName) {
+abstract class IsMuslLinuxValueSource : ValueSource<Boolean, ValueSourceParameters.None> {
+    override fun obtain(): Boolean {
+        if (File("/etc/alpine-release").exists()) {
+            return true
+        }
+        return File("/lib").listFiles()?.any { it.name.startsWith("ld-musl-") } == true
+    }
+}
+
+val osNameProvider = providers.systemProperty("os.name").orElse("").map { it.lowercase() }
+val osArchProvider = providers.systemProperty("os.arch").orElse("").map { it.lowercase() }
+val isMuslProvider = providers.of(IsMuslLinuxValueSource::class.java) {}
+
+val hostTestClassifierProvider = osNameProvider.zip(osArchProvider) { osName, archName ->
+    osName to when (archName) {
         "amd64", "x86_64" -> "x86_64"
         "aarch64", "arm64" -> "aarch_64"
         else -> archName
     }
-    return when {
+}.zip(isMuslProvider) { (osName, arch), isMusl ->
+    when {
         osName.contains("mac") || osName.contains("darwin") -> "osx-$arch"
         osName.contains("win") -> "windows-$arch"
-        osName.contains("linux") -> {
-            val isMusl = file("/etc/alpine-release").exists()
-                || file("/lib").listFiles()?.any { it.name.startsWith("ld-musl-") } == true
-            if (isMusl) "linux-$arch-musl" else "linux-$arch"
-        }
+        osName.contains("linux") -> if (isMusl) "linux-$arch-musl" else "linux-$arch"
         else -> "all"
     }
 }
@@ -48,7 +60,6 @@ val opendalVersion = libs.versions.opendal.get()
 // -PopendalNativeClassifier=linux-x86_64-musl (or linux-aarch_64-musl, linux-x86_64, etc.)
 // for platform-targeted NAR or Docker image builds.
 val opendalNativeClassifier = providers.gradleProperty("opendalNativeClassifier").orElse("none")
-val hostTestClassifier = detectHostOpendalClassifier()
 
 dependencies {
     implementation(libs.slog)
@@ -67,5 +78,13 @@ dependencies {
     testImplementation(libs.guava)
     testImplementation(libs.netty.buffer)
     testImplementation(libs.prometheus.metrics.core)
-    testRuntimeOnly("org.apache.opendal:opendal:$opendalVersion:$hostTestClassifier")
+    testRuntimeOnly("org.apache.opendal:opendal:$opendalVersion:${hostTestClassifierProvider.get()}")
+}
+
+tasks.named("nar") {
+    inputs.property("opendalNativeClassifier", opendalNativeClassifier)
+}
+
+tasks.named<Test>("test") {
+    inputs.property("opendalHostTestClassifier", hostTestClassifierProvider)
 }
