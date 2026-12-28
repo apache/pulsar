@@ -21,6 +21,7 @@ package org.apache.pulsar.client.impl;
 import static com.google.common.base.Preconditions.checkArgument;
 import static org.apache.pulsar.client.api.EncodeData.isValidSchemaId;
 import static org.apache.pulsar.client.util.TypeCheckUtil.checkType;
+import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import java.nio.ByteBuffer;
 import java.util.Base64;
 import java.util.List;
@@ -53,6 +54,8 @@ public class TypedMessageBuilderImpl<T> implements TypedMessageBuilder<T> {
     private final transient ProducerBase<?> producer;
     private final transient MessageMetadata msgMetadata = new MessageMetadata();
     private final transient Schema<T> schema;
+    @SuppressFBWarnings(value = "SE_TRANSIENT_FIELD_NOT_RESTORED",
+            justification = "A builder is never deserialized: it cannot work without its transient producer")
     private transient ByteBuffer content;
     private final transient TransactionImpl txn;
     private transient T value;
