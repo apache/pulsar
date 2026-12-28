@@ -617,6 +617,13 @@ public class MigrationCoordinatorTest extends BaseMetadataStoreTest {
         assertEquals(cache.get(parent).join(), Optional.empty());
         cache.create(parent, "value").join();
         store.put(parent + "/child", new byte[0], Optional.of(-1L)).join();
+        // the ephemeral node is created again in the target during the preparation, which creates its parent there
+        // before the copy does
+        String ephemeralParent = grandParent + "/ephemeral-parent";
+        store.put(ephemeralParent, "value".getBytes(StandardCharsets.UTF_8), Optional.of(-1L)).join();
+        store.put(ephemeralParent + "/ephemeral", new byte[0], Optional.of(-1L),
+                EnumSet.of(CreateOption.Ephemeral)).join();
+        assertTrue(store.exists(ephemeralParent).join());
 
         @Cleanup
         MigrationCoordinator coordinator = new MigrationCoordinator(store, getOxiaServerConnectString());
@@ -624,10 +631,14 @@ public class MigrationCoordinatorTest extends BaseMetadataStoreTest {
         assertTrue(switched.await(10, TimeUnit.SECONDS));
 
         assertTrue(store.exists(parent).join());
-        assertEquals(store.getChildren(grandParent).join(), List.of("parent"));
+        assertEquals(store.getChildren(grandParent).join(), List.of("ephemeral-parent", "parent"));
         assertEquals(cache.get(parent).join(), Optional.of("value"));
+        assertTrue(store.exists(ephemeralParent).join());
+        assertEquals(store.get(ephemeralParent).join().orElseThrow().getValue(),
+                "value".getBytes(StandardCharsets.UTF_8));
+        assertTrue(store.exists(ephemeralParent + "/ephemeral").join());
         Awaitility.await().untilAsserted(() -> {
-            assertEquals(targetStore.getChildren(grandParent).join(), List.of("parent"));
+            assertEquals(targetStore.getChildren(grandParent).join(), List.of("ephemeral-parent", "parent"));
             assertEquals(targetCache.get(parent).join(), Optional.of("value"));
         });
     }
