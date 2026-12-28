@@ -2209,12 +2209,19 @@ public class ServerCnxTest {
         channel.finish();
     }
 
-    @Test(timeOut = 30000)
-    public void testScalableTopicSubscribeAtBrokerThatDoesNotLeadAnswersNotReady() throws Exception {
+    @DataProvider
+    public Object[][] notLeaderFailures() {
+        Throwable failure = new NotControllerLeaderException("not the leader");
+        return new Object[][]{{failure}, {new CompletionException(new CompletionException(failure))}};
+    }
+
+    @Test(timeOut = 30000, dataProvider = "notLeaderFailures")
+    public void testScalableTopicSubscribeAtBrokerThatDoesNotLeadAnswersNotReady(Throwable failure)
+            throws Exception {
         ScalableTopicService scalableTopicService = mock(ScalableTopicService.class);
         when(brokerService.getScalableTopicService()).thenReturn(scalableTopicService);
         when(scalableTopicService.registerConsumer(any(), anyString(), anyString(), anyLong(), any(), any()))
-                .thenReturn(CompletableFuture.failedFuture(new NotControllerLeaderException("not the leader")));
+                .thenReturn(CompletableFuture.failedFuture(failure));
 
         resetChannel();
         channel.writeInbound(Commands.newConnect("none", "", null));

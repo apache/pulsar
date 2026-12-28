@@ -1522,7 +1522,7 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
                         // the coordinator makes while registering it.
                         boolean unanswered = ref.answered().compareAndSet(false, true);
                         if (ex != null) {
-                            Throwable cause = ex.getCause() != null ? ex.getCause() : ex;
+                            Throwable cause = FutureUtil.unwrapCompletionException(ex);
                             log.warn().attr("topic", topicName).attr("subscription", subscription)
                                     .attr("consumerName", consumerName).attr("answered", !unanswered)
                                     .exception(cause).log("ScalableTopicSubscribe failed");
