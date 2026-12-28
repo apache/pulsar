@@ -33,6 +33,7 @@ import java.util.TreeMap;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicIntegerFieldUpdater;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
@@ -69,6 +70,7 @@ import org.apache.pulsar.broker.service.BrokerServiceException.ServerMetadataExc
 import org.apache.pulsar.broker.service.BrokerServiceException.SubscriptionBusyException;
 import org.apache.pulsar.broker.service.BrokerServiceException.SubscriptionFencedException;
 import org.apache.pulsar.broker.service.BrokerServiceException.SubscriptionInvalidCursorPosition;
+import org.apache.pulsar.broker.service.BrokerServiceException.TopicFencedException;
 import org.apache.pulsar.broker.service.Consumer;
 import org.apache.pulsar.broker.service.Dispatcher;
 import org.apache.pulsar.broker.service.EntryFilterSupport;
@@ -486,7 +488,9 @@ public class PersistentSubscription extends AbstractSubscription {
 
         // invalid consumer remove will throw an exception
         // decrement usage is triggered only for valid consumer close
-        topic.decrementUsageCount();
+        if (consumer.releaseUsageCount()) {
+            topic.decrementUsageCount();
+        }
         log.debug()
                 .attr("consumerName", consumer.consumerName())
                 .attr("currentUsageCount", topic.currentUsageCount())
@@ -1077,7 +1081,8 @@ public class PersistentSubscription extends AbstractSubscription {
         return future;
     }
 
-    CompletableFuture<Void> getLastCursorResetFuture() {
+    /** The latest admitted reset, including after completion, or null if none was admitted. */
+    public CompletableFuture<Void> getLastCursorResetFuture() {
         return lastCursorResetFuture;
     }
 
@@ -1216,6 +1221,8 @@ public class PersistentSubscription extends AbstractSubscription {
                             .log("Successfully disconnected consumers from subscription, proceeding with cursor reset");
                     return null;
                 })
+                // Order cursor mutation after replay so historical COMMITs cannot undo a successful seek.
+                .thenCompose(__ -> pendingAckHandle.pendingAckHandleFuture())
                 .thenCompose(__ -> clearDelayedStateForReset())
                 .thenCompose(__ -> {
                     CompletableFuture<Boolean> forceReset = new CompletableFuture<>();
@@ -1255,7 +1262,7 @@ public class PersistentSubscription extends AbstractSubscription {
                                 }
                                 pendingAckHandle.rebuildIndividualAckPositionsAfterReset();
                                 if (dispatcher != null) {
-                                    dispatcher.cursorIsReset();
+                                    dispatcher.cursorIsReset(finalPosition);
                                     dispatcher.afterAckMessages(null, finalPosition);
                                 }
                             } catch (RuntimeException e) {
@@ -1414,17 +1421,19 @@ public class PersistentSubscription extends AbstractSubscription {
      * Close the cursor ledger for this subscription. Optionally verifies that there are no active consumers on the
      * dispatcher.
      *
-     * @return CompletableFuture indicating the completion of close operation
+     * @return CompletableFuture indicating the completion of close operation, with whether it closed the fence, which
+     * another operation can hold already
      */
-    private synchronized CompletableFuture<Void> closeCursor(boolean checkActiveConsumers) {
+    private synchronized CompletableFuture<Boolean> closeCursor(boolean checkActiveConsumers) {
         if (checkActiveConsumers && dispatcher != null && dispatcher.isConsumerConnected()) {
             return FutureUtil.failedFuture(new SubscriptionBusyException("Subscription has active consumers"));
         }
-        return this.pendingAckHandle.closeAsync().thenAccept(v -> {
-            IS_FENCED_UPDATER.set(this, TRUE);
+        return this.pendingAckHandle.closeAsync().thenApply(v -> {
             log.info()
                     .attr("cursor", cursor)
-                    .log("Successfully closed subscription");
+                    .log("Closed the pending acks, fencing the subscription");
+            // Nothing may fail after this, or the caller wouldn't know that it has to open the fence
+            return IS_FENCED_UPDATER.compareAndSet(this, FALSE, TRUE);
         });
     }
 
@@ -1468,29 +1477,31 @@ public class PersistentSubscription extends AbstractSubscription {
             return fenceFuture;
         }
 
-        fenceFuture = new CompletableFuture<>();
+        // If the close fails immediately, resumeAfterFence() clears the field before this method returns.
+        CompletableFuture<Void> closeFuture = new CompletableFuture<>();
+        fenceFuture = closeFuture;
 
         // block any further consumers on this subscription
         IS_FENCED_UPDATER.set(this, TRUE);
 
         (dispatcher != null
-                ? dispatcher.close(disconnectConsumers, assignedBrokerLookupData)
+                ? FutureUtil.supplySafely(() -> dispatcher.close(disconnectConsumers, assignedBrokerLookupData))
                 : CompletableFuture.completedFuture(null))
                 // checkActiveConsumers is false since we just closed all of them if we wanted.
                 .thenCompose(__ -> closeCursor(false)).thenRun(() -> {
                     log.info()
                             .log("Successfully closed the subscription");
-                    fenceFuture.complete(null);
+                    closeFuture.complete(null);
                 }).exceptionally(exception -> {
                     log.error()
                             .exception(exception)
                             .log("Error closing the subscription");
-                    fenceFuture.completeExceptionally(exception);
+                    closeFuture.completeExceptionally(exception);
                     resumeAfterFence();
                     return null;
                 });
 
-        return fenceFuture;
+        return closeFuture;
     }
 
     /**
@@ -1554,6 +1565,8 @@ public class PersistentSubscription extends AbstractSubscription {
         log.info().log("Unsubscribing");
 
         CompletableFuture<Void> closeSubscriptionFuture = new CompletableFuture<>();
+        // Without force, a failure must not open a fence that a cursor reset or a close holds
+        AtomicBoolean unfenceOnFailure = new AtomicBoolean(closeIfConsumersConnected);
 
         if (closeIfConsumersConnected) {
             this.close(true, Optional.empty()).thenRun(() -> {
@@ -1564,7 +1577,8 @@ public class PersistentSubscription extends AbstractSubscription {
                 return null;
             });
         } else {
-            this.closeCursor(true).thenRun(() -> {
+            this.closeCursor(true).thenAccept(fenced -> {
+                unfenceOnFailure.set(fenced);
                 closeSubscriptionFuture.complete(null);
             }).exceptionally(exception -> {
                 logDeleteFailure("Error closing subscription", exception, true);
@@ -1581,7 +1595,9 @@ public class PersistentSubscription extends AbstractSubscription {
                             .log("Successfully deleted subscription");
                     deleteFuture.complete(null);
                 }).exceptionally(ex -> {
-                    IS_FENCED_UPDATER.set(this, FALSE);
+                    if (unfenceOnFailure.get()) {
+                        IS_FENCED_UPDATER.set(this, FALSE);
+                    }
                     if (dispatcher != null) {
                         dispatcher.reset();
                     }
@@ -1593,7 +1609,13 @@ public class PersistentSubscription extends AbstractSubscription {
                 });
             }
         }).exceptionally(exception -> {
-            IS_FENCED_UPDATER.set(this, FALSE);
+            if (closeIfConsumersConnected) {
+                // The dispatcher was closed too, and it disconnects every new consumer until it is reset
+                resumeAfterFence();
+            }
+            if (unfenceOnFailure.get()) {
+                IS_FENCED_UPDATER.set(this, FALSE);
+            }
             logDeleteFailure("Error deleting subscription", exception, false);
             deleteFuture.completeExceptionally(exception);
             return null;
@@ -1637,7 +1659,7 @@ public class PersistentSubscription extends AbstractSubscription {
      */
     private CompletableFuture<Void> unsubscribe() {
         if (!config.isTransactionCoordinatorEnabled() || !TopicName.get(topicName).isSegment()) {
-            return topic.unsubscribe(subName);
+            return topic.unsubscribe(subName, this);
         }
         TxnMetadataStore txnStore = new TxnMetadataStore(topic.getBrokerService().getPulsar().getLocalMetadataStore());
         return txnStore.collectAckOpsForSegmentSubscription(topicName, subName)
@@ -1646,7 +1668,7 @@ public class PersistentSubscription extends AbstractSubscription {
                             .log("Failed to collect the transaction ack records of the subscription to delete");
                     return List.of();
                 })
-                .thenCompose(ackOps -> topic.unsubscribe(subName)
+                .thenCompose(ackOps -> topic.unsubscribe(subName, this)
                         .thenCompose(__ -> txnAckRecordsDeleteGate)
                         .thenCompose(__ -> txnStore.deleteOps(ackOps)
                                 .exceptionally(ex -> {
@@ -1683,6 +1705,11 @@ public class PersistentSubscription extends AbstractSubscription {
      */
     @Override
     public CompletableFuture<Void> doUnsubscribe(Consumer consumer, boolean force) {
+        if (topic.isManagedLedgerClosed()) {
+            // The topic would refuse the delete. Keep the consumer until the topic disconnects it, in the second step
+            // of a transfer, so that its client connects to the topic again.
+            return FutureUtil.failedFuture(new TopicFencedException("Topic is closed"));
+        }
         CompletableFuture<Void> future = new CompletableFuture<>();
         try {
             if (force || dispatcher.canUnsubscribe(consumer)) {

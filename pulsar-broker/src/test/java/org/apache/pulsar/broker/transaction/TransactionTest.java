@@ -2182,4 +2182,74 @@ public class TransactionTest extends TransactionTestBase {
         assertEquals(messages1.size(), 1);
         assertEquals(messages1.get(0).getValue(), body);
     }
+
+    @Test(timeOut = 60000)
+    public void testTransactionAckOfCompactedMessageOfTrimmedLedger() throws Exception {
+        String topic = BrokerTestUtil.newUniqueName("persistent://" + NAMESPACE1 + "/txn-ack-after-trim");
+        Boolean deduplication = admin.namespaces().getDeduplicationStatus(NAMESPACE1);
+        try {
+            // the deduplication cursor would keep the first ledger from being trimmed
+            admin.namespaces().setDeduplicationStatus(NAMESPACE1, false);
+            admin.topics().createNonPartitionedTopic(topic);
+            // keeps the ledger until it is compacted
+            admin.topics().createSubscription(topic, "hold", MessageId.earliest);
+            try (Producer<String> producer = pulsarClient.newProducer(Schema.STRING).topic(topic)
+                    .enableBatching(false).create()) {
+                producer.newMessage().key("key-0").value("value-0").send();
+            }
+            admin.topics().triggerCompaction(topic);
+            Awaitility.await().untilAsserted(() -> assertEquals(
+                    admin.topics().compactionStatus(topic).status, LongRunningProcessStatus.Status.SUCCESS));
+            // the reloaded topic writes to a new ledger
+            admin.topics().unload(topic);
+            admin.topics().deleteSubscription(topic, "hold");
+            Awaitility.await().untilAsserted(() -> {
+                admin.topics().trimTopic(topic);
+                assertEquals(admin.topics().getInternalStats(topic).ledgers.size(), 1);
+            });
+        } finally {
+            if (deduplication == null) {
+                admin.namespaces().removeDeduplicationStatus(NAMESPACE1);
+            } else {
+                admin.namespaces().setDeduplicationStatus(NAMESPACE1, deduplication);
+            }
+        }
+
+        // published before the subscription is created, so that its cursor starts at the retained ledger
+        try (Producer<String> producer = pulsarClient.newProducer(Schema.STRING).topic(topic)
+                .enableBatching(false).create()) {
+            producer.newMessage().key("key-1").value("value-1").send();
+        }
+        @Cleanup
+        Consumer<String> consumer = pulsarClient.newConsumer(Schema.STRING).topic(topic).subscriptionName("sub")
+                .readCompacted(true).subscriptionInitialPosition(SubscriptionInitialPosition.Earliest)
+                .subscribe();
+        Message<String> trimmed = consumer.receive(10, TimeUnit.SECONDS);
+        assertEquals(trimmed.getKey(), "key-0");
+        Message<String> retained = consumer.receive(10, TimeUnit.SECONDS);
+        assertEquals(retained.getKey(), "key-1");
+
+        Transaction pending = pulsarClient.newTransaction().build().get();
+        consumer.acknowledgeAsync(List.of(trimmed.getMessageId(), retained.getMessageId()), pending)
+                .get(10, TimeUnit.SECONDS);
+        // Replay must preserve the retained position even when the trimmed ID came first.
+        admin.topics().unload(topic);
+        Awaitility.await().until(consumer::isConnected);
+        Transaction competing = pulsarClient.newTransaction().build().get();
+        try {
+            consumer.acknowledgeAsync(retained.getMessageId(), competing).get(10, TimeUnit.SECONDS);
+            fail("The retained message is pending in another transaction");
+        } catch (ExecutionException e) {
+            assertTrue(e.getCause() instanceof PulsarClientException.TransactionConflictException, e.toString());
+        }
+        competing.abort().get(10, TimeUnit.SECONDS);
+        pending.abort().get(10, TimeUnit.SECONDS);
+
+        Transaction txn = pulsarClient.newTransaction().build().get();
+        consumer.acknowledgeAsync(retained.getMessageId(), txn).get(10, TimeUnit.SECONDS);
+        consumer.acknowledgeAsync(trimmed.getMessageId(), txn).get(10, TimeUnit.SECONDS);
+        txn.commit().get(10, TimeUnit.SECONDS);
+        Awaitility.await().untilAsserted(() -> assertEquals(
+                admin.topics().getStats(topic).getSubscriptions().get("sub").getMsgBacklog(), 0L));
+    }
 }
