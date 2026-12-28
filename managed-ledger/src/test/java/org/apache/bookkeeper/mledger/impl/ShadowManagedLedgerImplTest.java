@@ -1034,6 +1034,8 @@ public class ShadowManagedLedgerImplTest extends MockedBookKeeperTestCase {
         Awaitility.await().atMost(5, TimeUnit.SECONDS)
                 .until(() -> ledgerIds(shadow).equals(Set.of(newLedgerId)));
         awaitExecutorTasks(shadow);
+        // The new ledger is still empty, and the last confirmed entry must not stay in the removed one
+        assertEquals(shadow.getLastConfirmedEntry(), PositionFactory.create(newLedgerId, -1));
         assertBacklog(cursor, 0);
 
         Position position = source.addEntry(new byte[10]);

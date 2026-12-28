@@ -430,8 +430,8 @@ public class ShadowManagedLedgerImpl extends ManagedLedgerImpl {
                             currentLedger = lh;
                             currentLedgerEntries = 0;
                             currentLedgerSize = 0;
-                            // Must be first: if the source closed and deleted a ledger in one update, its entry count
-                            // here is outdated, and the calls below must not use it to move the cursors.
+                            // Must be before initLastConfirmedEntry(): while the new ledger is empty, that takes the
+                            // last entry of the ledger before it, which must not be a ledger that is removed here.
                             removeLedgersDeletedInSource();
                             initLastConfirmedEntry();
                             updateLedgersIdsComplete(null);
