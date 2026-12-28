@@ -26,6 +26,11 @@ import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 import io.oxia.client.api.AsyncOxiaClient;
+import io.oxia.client.api.PutResult;
+import io.oxia.client.api.Version;
+import io.oxia.client.api.options.PutOption;
+import io.oxia.client.api.options.defs.OptionOverrideModificationsCount;
+import io.oxia.client.api.options.defs.OptionOverrideVersionId;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.List;
@@ -64,8 +69,9 @@ public class MigrationCoordinatorCopyTest {
         copiedPaths.clear();
         oxiaClient = mock(AsyncOxiaClient.class);
         when(oxiaClient.put(anyString(), any(byte[].class), any())).thenAnswer(invocation -> {
-            copiedPaths.add(invocation.getArgument(0));
-            return CompletableFuture.completedFuture(null);
+            String path = invocation.getArgument(0);
+            copiedPaths.add(path);
+            return CompletableFuture.completedFuture(putResult(path, invocation.getArgument(2), 0));
         });
     }
 
@@ -132,6 +138,22 @@ public class MigrationCoordinatorCopyTest {
         assertThat(phase(sourceStore)).isEqualTo(MigrationPhase.FAILED);
     }
 
+    @Test(timeOut = 30_000)
+    public void testMigrationFailsIfOxiaDoesNotKeepTheModificationCount() throws Exception {
+        @Cleanup
+        LocalMemoryMetadataStore sourceStore = new LocalMemoryMetadataStore("memory:" + UUID.randomUUID(),
+                MetadataStoreConfig.builder().build());
+        put(sourceStore, "/a");
+        when(oxiaClient.put(anyString(), any(byte[].class), any())).thenAnswer(invocation -> CompletableFuture
+                .completedFuture(putResult(invocation.getArgument(0), invocation.getArgument(2), 1)));
+        @Cleanup
+        MigrationCoordinator coordinator = createCoordinator(sourceStore, Semaphore::new);
+
+        assertThatThrownBy(coordinator::startMigration).hasStackTraceContaining("modification count 1 instead of 0");
+
+        assertThat(phase(sourceStore)).isEqualTo(MigrationPhase.FAILED);
+    }
+
     /**
      * Finishes the last pending operation when the copy checks for pending operations, before it gets the answer.
      */
@@ -170,6 +192,21 @@ public class MigrationCoordinatorCopyTest {
                 return factory.apply(permits);
             }
         };
+    }
+
+    /** What Oxia returns for a put with the version ID and the modification count to store. */
+    private static PutResult putResult(String key, Set<PutOption> options, long modificationsCountOffset) {
+        long versionId = 0;
+        long modificationsCount = 0;
+        for (PutOption option : options) {
+            if (option instanceof OptionOverrideVersionId override) {
+                versionId = override.overrideVersionId();
+            } else if (option instanceof OptionOverrideModificationsCount override) {
+                modificationsCount = override.overrideModificationsCount();
+            }
+        }
+        return new PutResult(key, new Version(versionId, 0, 0, modificationsCount + modificationsCountOffset,
+                Optional.empty(), Optional.empty()));
     }
 
     private static void put(LocalMemoryMetadataStore store, String path) {
