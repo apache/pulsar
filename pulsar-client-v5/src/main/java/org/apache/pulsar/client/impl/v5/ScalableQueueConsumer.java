@@ -194,8 +194,27 @@ final class ScalableQueueConsumer<T> implements QueueConsumerImpl<T>, DagWatchCl
             ClientSegmentLayout initialLayout,
             MessageSink<T> messageSink,
             DeadLetterPolicy dlqPolicy) {
+        return createAsyncImpl(client, v5Schema, consumerConf, dagWatch, initialLayout, messageSink, dlqPolicy,
+                __ -> { });
+    }
+
+    /**
+     * Like the other {@code createAsyncImpl}. {@code beforeDelivery} gets the consumer before it subscribes: the
+     * first message can be delivered, and acknowledged, while other segments are still being subscribed. The consumer
+     * is closed if one of them fails.
+     */
+    static <T> CompletableFuture<ScalableQueueConsumer<T>> createAsyncImpl(
+            PulsarClientV5 client,
+            Schema<T> v5Schema,
+            ConsumerConfigurationData<T> consumerConf,
+            DagWatchClient dagWatch,
+            ClientSegmentLayout initialLayout,
+            MessageSink<T> messageSink,
+            DeadLetterPolicy dlqPolicy,
+            java.util.function.Consumer<ScalableQueueConsumer<T>> beforeDelivery) {
         ScalableQueueConsumer<T> consumer = new ScalableQueueConsumer<>(
                 client, v5Schema, consumerConf, dagWatch, messageSink, dlqPolicy);
+        beforeDelivery.accept(consumer);
         return consumer.subscribeSegments(initialLayout)
                 .thenApply(__ -> {
                     dagWatch.setListener(consumer);

@@ -33,6 +33,8 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.BiConsumer;
+import org.apache.pulsar.client.api.MessageIdAdv;
 import org.apache.pulsar.client.api.v5.Message;
 import org.apache.pulsar.client.api.v5.MessageId;
 import org.apache.pulsar.client.api.v5.PulsarClientException;
@@ -194,7 +196,8 @@ final class MultiTopicQueueConsumer<T> implements QueueConsumerImpl<T> {
         };
         return dagWatch.start()
                 .thenCompose(layout -> ScalableQueueConsumer.createAsyncImpl(
-                        client, v5Schema, perTopicConf(topicName), dagWatch, layout, sink, dlqPolicy))
+                        client, v5Schema, perTopicConf(topicName), dagWatch, layout, sink, dlqPolicy,
+                        qc -> state.ackConsumer = qc))
                 .thenAccept(qc -> {
                     // closeTopic cancels the state when the topic leaves the matching set
                     // while this attempt is in flight: close what it opened.
@@ -342,11 +345,24 @@ final class MultiTopicQueueConsumer<T> implements QueueConsumerImpl<T> {
 
     @Override
     public void negativeAcknowledge(MessageId messageId) {
-        routeAck(messageId, ptc -> ptc.negativeAcknowledge(messageId));
+        routeAck(messageId, (state, ptc) -> {
+            // Not before the topic is attached. The consumer is closed if the attempt fails, and a negative ack given
+            // to a closed segment consumer closes its connection, which other producers and consumers share. The
+            // messages of a failed attempt are redelivered anyway.
+            state.consumer.thenAccept(attached -> {
+                if (attached == ptc) {
+                    attached.negativeAcknowledge(messageId);
+                }
+            });
+        });
+    }
+
+    private void routeAck(MessageId messageId, java.util.function.Consumer<QueueConsumer<T>> action) {
+        routeAck(messageId, (__, ptc) -> action.accept(ptc));
     }
 
     /** Look up the per-topic consumer via the parent topic tag and delegate. */
-    private void routeAck(MessageId messageId, java.util.function.Consumer<QueueConsumer<T>> action) {
+    private void routeAck(MessageId messageId, BiConsumer<PerTopicState<T>, ScalableQueueConsumer<T>> action) {
         if (!(messageId instanceof MessageIdV5 id)) {
             throw new IllegalArgumentException("Expected MessageIdV5, got: " + messageId.getClass());
         }
@@ -356,15 +372,25 @@ final class MultiTopicQueueConsumer<T> implements QueueConsumerImpl<T> {
                     + " delivered through a multi-topic consumer?");
         }
         PerTopicState<T> state = perTopic.get(parent);
-        ScalableQueueConsumer<T> consumer = state != null ? state.attachedConsumer() : null;
+        ScalableQueueConsumer<T> consumer = null;
+        if (state != null) {
+            // Only the consumer that delivered a chunked message knows all of its chunks. The one of a new attempt
+            // would acknowledge the last chunk alone, and the message could be lost. So the ack of such a message is
+            // dropped until the topic is attached: the message stays unacknowledged.
+            consumer = isChunked(id) ? state.attachedConsumer() : state.ackConsumer;
+        }
         if (consumer == null) {
             // Topic was removed between deliver and ack. Fine — broker has dropped the
-            // session for that topic. Drop the ack silently.
+            // session for that topic. Drop the ack silently, as for a chunked message (see above).
             log.debug().attr("topic", parent)
-                    .log("Ack for removed topic; dropping");
+                    .log("Ack for a topic that was removed or isn't attached yet; dropping");
             return;
         }
-        action.accept(consumer);
+        action.accept(state, consumer);
+    }
+
+    private static boolean isChunked(MessageIdV5 id) {
+        return id.v4MessageId() instanceof MessageIdAdv adv && adv.getFirstChunkMessageId() != null;
     }
 
     @Override
@@ -447,8 +473,8 @@ final class MultiTopicQueueConsumer<T> implements QueueConsumerImpl<T> {
      * Per-topic bookkeeping, from when the topic joins the matching set until it leaves it.
      * Messages flow directly into the shared mux via the sink the wrapper installed on the
      * per-topic consumer at create-time, so there's no pump thread to start/stop here — just
-     * hold the underlying consumer, once attached, for ack routing and clean shutdown, and the
-     * pending retry while attaching it fails.
+     * hold the underlying consumer, for ack routing and, once attached, for clean shutdown, and
+     * the pending retry while attaching it fails.
      */
     private static final class PerTopicState<T> {
         /**
@@ -457,6 +483,11 @@ final class MultiTopicQueueConsumer<T> implements QueueConsumerImpl<T> {
          */
         private final CompletableFuture<ScalableQueueConsumer<T>> consumer = new CompletableFuture<>();
         private volatile Timeout retry;
+        /**
+         * The consumer of the latest attempt, for the acks. Set before it subscribes, since it delivers the
+         * messages of a segment while it is still subscribing to others. It is closed if the attempt fails.
+         */
+        private volatile ScalableQueueConsumer<T> ackConsumer;
 
         /** The per-topic consumer, or null while the topic isn't attached. */
         ScalableQueueConsumer<T> attachedConsumer() {
