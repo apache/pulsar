@@ -313,7 +313,8 @@ public class DirectProxyHandler {
                     proxyConnection.clientVersion, null /* target broker */,
                     originalPrincipal, clientAuthData, clientAuthMethod, PulsarVersion.getVersion(), featureFlags);
             writeAndFlush(command);
-            isTlsOutboundChannel = ProxyConnection.isTlsChannel(inboundChannel);
+            // The TLS handler of this channel is added exactly when the proxy uses TLS with the brokers.
+            isTlsOutboundChannel = tlsEnabledWithBroker;
         }
 
         @Override
