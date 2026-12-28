@@ -565,11 +565,11 @@ public class PatternMultiTopicsConsumerImplTest {
         consumerConfData.setPatternAutoDiscoveryPeriod(5);
         Timer timer = mock(Timer.class);
         when(clientMock.timer()).thenReturn(timer);
-        Deque<TimerTask> tasks = new ConcurrentLinkedDeque<>();
         doAnswer(invocationOnMock -> {
             TimerTask task = invocationOnMock.getArgument(0);
-            tasks.add(task);
-            return mock(Timeout.class);
+            Timeout timeout = mock(Timeout.class);
+            when(timeout.task()).thenReturn(task);
+            return timeout;
         }).when(timer).newTimeout(any(), anyLong(), any());
         CopyOnWriteArrayList<String> topics = new CopyOnWriteArrayList<>();
         topics.add("persistent://tenant/namespace/topic1");
@@ -600,8 +600,10 @@ public class PatternMultiTopicsConsumerImplTest {
         assertThat(consumer.getWatcherFuture()).succeedsWithin(Duration.ofSeconds(5));
         Awaitility.await().untilAsserted(() -> {
             assertThat(consumer.getPartitions()).containsExactlyInAnyOrder("persistent://tenant/namespace/topic1");
+            assertThat(consumer.getRecheckPatternTimeout()).isNotNull();
         });
-        runTimerTasks(tasks);
+        runScheduledRecheck(consumer);
+        assertThat(invocationCount.get()).isEqualTo(2);
         topics.add("persistent://tenant/namespace/topic2");
         CommandWatchTopicUpdate update = new CommandWatchTopicUpdate();
         TopicListWatcher topicListWatcher = consumer.getTopicListWatcher();
@@ -613,8 +615,8 @@ public class PatternMultiTopicsConsumerImplTest {
             assertThat(consumer.getPartitions()).containsExactlyInAnyOrder("persistent://tenant/namespace/topic1",
                     "persistent://tenant/namespace/topic2");
         });
-        runTimerTasks(tasks);
-        runTimerTasks(tasks);
+        runScheduledRecheck(consumer);
+        runScheduledRecheck(consumer);
         assertThat(invocationCount.get()).isEqualTo(4);
         CommandWatchTopicUpdate update2 = new CommandWatchTopicUpdate();
         update2.setWatcherId(topicListWatcher.getWatcherId());
@@ -631,7 +633,7 @@ public class PatternMultiTopicsConsumerImplTest {
                     "persistent://tenant/namespace/topic3", "persistent://tenant/namespace/topic4");
         });
         assertThat(invocationCount.get()).isEqualTo(4);
-        runTimerTasks(tasks);
+        runScheduledRecheck(consumer);
         assertThat(invocationCount.get()).isEqualTo(5);
     }
 
@@ -1344,16 +1346,12 @@ public class PatternMultiTopicsConsumerImplTest {
         }
     }
 
-    private static void runTimerTasks(Deque<TimerTask> tasks) throws Exception {
-        // first drain the queue to a list to avoid an infinite loop
-        List<TimerTask> taskList = new ArrayList<>();
-        while (!tasks.isEmpty()) {
-            taskList.add(tasks.poll());
-        }
-        // now run the tasks
-        for (TimerTask task : taskList) {
-            task.run(mock(Timeout.class));
-        }
+    private static void runScheduledRecheck(PatternMultiTopicsConsumerImpl<?> consumer) throws Exception {
+        Timeout timeout = consumer.getRecheckPatternTimeout();
+        timeout.task().run(timeout);
+        // The recheck may be queued behind a subscription even after its partition is visible.
+        Awaitility.await().pollDelay(Duration.ZERO).untilAsserted(() ->
+                assertThat(consumer.getRecheckPatternTimeout()).isNotNull().isNotSameAs(timeout));
     }
 
     private PatternMultiTopicsConsumerImpl<byte[]> createPatternMultiTopicsConsumer(TopicsPattern topicsPattern) {
