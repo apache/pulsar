@@ -18,7 +18,6 @@
  */
 package org.apache.pulsar.tests.performance.tools;
 
-import java.util.Locale;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import org.HdrHistogram.ConcurrentHistogram;
@@ -41,18 +40,14 @@ final class AcknowledgmentBatches {
     private final AtomicLong lastCommitNanos = new AtomicLong(System.nanoTime());
     // The messages of each batch
     private final Histogram sizes;
-    private final Histogram createMicros = latencies();
-    private final Histogram commitMicros = latencies();
-    private final Histogram publishToCommitMicros = latencies();
+    private final Histogram createMicros = LatencyHistograms.create();
+    private final Histogram commitMicros = LatencyHistograms.create();
+    private final Histogram publishToCommitMicros = LatencyHistograms.create();
 
     AcknowledgmentBatches(IotScenario.AcknowledgmentBatch settings) {
         this.settings = settings;
         // A histogram's highest value is at least 2
         sizes = new ConcurrentHistogram(Math.max(2, settings.messages()), SIGNIFICANT_DIGITS);
-    }
-
-    private static Histogram latencies() {
-        return new ConcurrentHistogram(PerformanceTool.MAX_LATENCY_MICROS, SIGNIFICANT_DIGITS);
     }
 
     /**
@@ -71,21 +66,18 @@ final class AcknowledgmentBatches {
                 partialBatches.incrementAndGet();
             }
             if (settings.transactional()) {
-                record(createMicros, TimeUnit.NANOSECONDS.toMicros(createNanos));
-                record(commitMicros, TimeUnit.NANOSECONDS.toMicros(commitNanos));
+                LatencyHistograms.recordNanos(createMicros, createNanos);
+                LatencyHistograms.recordNanos(commitMicros, commitNanos);
             }
             for (long published : publishEpochMs) {
-                record(publishToCommitMicros, TimeUnit.MILLISECONDS.toMicros(committedEpochMs - published));
+                LatencyHistograms.recordMicros(publishToCommitMicros,
+                        TimeUnit.MILLISECONDS.toMicros(committedEpochMs - published));
             }
             lastCommitEpochMs.accumulateAndGet(committedEpochMs, Math::max);
         }
         lastCommitNanos.accumulateAndGet(System.nanoTime(), (last, now) -> now - last > 0 ? now : last);
         // Last, since the application may finish and write the numbers then
         committedMessages.addAndGet(publishEpochMs.length);
-    }
-
-    private static void record(Histogram histogram, long micros) {
-        histogram.recordValue(Math.max(0, Math.min(micros, PerformanceTool.MAX_LATENCY_MICROS)));
     }
 
     void failed() {
@@ -117,15 +109,8 @@ final class AcknowledgmentBatches {
                 + "    \"batchMessages\": {\"min\": " + (sizes.getTotalCount() > 0 ? sizes.getMinValue() : 0)
                 + ", \"p10\": " + sizes.getValueAtPercentile(10) + ", \"p50\": " + sizes.getValueAtPercentile(50)
                 + ", \"max\": " + sizes.getMaxValue() + "},\n"
-                + "    \"createMillis\": " + percentiles(createMicros) + ",\n"
-                + "    \"commitMillis\": " + percentiles(commitMicros) + ",\n"
-                + "    \"publishToCommitMillis\": " + percentiles(publishToCommitMicros) + "\n  }";
-    }
-
-    // Null without values, as the latencies of transactions are without them
-    private static String percentiles(Histogram micros) {
-        return micros.getTotalCount() == 0 ? "null" : String.format(Locale.ROOT,
-                "{\"p50\": %.3f, \"p99\": %.3f, \"max\": %.3f}", micros.getValueAtPercentile(50) / 1000.0,
-                micros.getValueAtPercentile(99) / 1000.0, micros.getMaxValue() / 1000.0);
+                + "    \"createMillis\": " + LatencyHistograms.toJson(createMicros) + ",\n"
+                + "    \"commitMillis\": " + LatencyHistograms.toJson(commitMicros) + ",\n"
+                + "    \"publishToCommitMillis\": " + LatencyHistograms.toJson(publishToCommitMicros) + "\n  }";
     }
 }

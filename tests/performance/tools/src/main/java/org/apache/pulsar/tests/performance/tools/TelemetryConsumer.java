@@ -363,6 +363,8 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
         private final AtomicLong maxEarlyMillis = new AtomicLong();
         // With applications.acknowledgmentBatch, what the pods committed; null without it
         private final AcknowledgmentBatches batches;
+        // With gateways.producer.transactions; null without it
+        private final TransactionalDelivery transactionalDelivery;
         // Guarded by pods
         private ClientAndConsumer deadLetterPod;
 
@@ -383,6 +385,8 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
             pods = new ArrayList<>(scenario.podsPerApplication());
             batches = scenario.applications().acknowledgmentBatch() != null
                     ? new AcknowledgmentBatches(scenario.applications().acknowledgmentBatch()) : null;
+            transactionalDelivery = scenario.gateways().producer().transactions() != null
+                    ? new TransactionalDelivery(scenario.topics().scalable().initialSegments()) : null;
             receiveLatency = new HdrLatencyRecorder(output.resolve("application-latency.hdr"),
                     PerformanceTool.MAX_LATENCY_MICROS);
         }
@@ -559,6 +563,10 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
                         || applicationState != null && finalSequences != null && now - lastReceiptNanos > QUIET_NANOS;
                 return completed;
             }
+            if (transactionalDelivery != null) {
+                // Nothing comes after the segments' ends, so finish() finds a missing message as well
+                return transactionalDelivery.complete();
+            }
             if (expectedMessages < 0 || tracker.uniqueMessages() < expectedMessages) {
                 return false;
             }
@@ -651,7 +659,8 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
             // with skipped messages, the count tells a lost message from a skipped one
             return summary.valid() && expectedMessages >= 0 && summary.uniqueMessages() == expectedMessages
                     && deadLetters.get() == expectedDeadLetters && unexpectedDeadLetters.get() == 0
-                    && earlyDeliveries.get() == 0 && committedOnce(summary);
+                    && earlyDeliveries.get() == 0 && committedOnce(summary)
+                    && (transactionalDelivery == null || transactionalDelivery.valid(index, summary));
         }
 
         // With acknowledgmentBatch, whether each message was committed, once: a duplicate would be in two batches
@@ -705,6 +714,8 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
                     + "  \"retryPublishFailures\": " + retryPublishFailures.get() + ",\n"
                     + "  \"earlyDeliveries\": " + earlyDeliveries.get() + ",\n"
                     + "  \"maxEarlyMillis\": " + maxEarlyMillis.get()
+                    + (transactionalDelivery != null ? ",\n  \"abortedMessages\": "
+                            + transactionalDelivery.abortedMessages() : "")
                     + (batches != null ? ",\n  \"acknowledgmentBatch\": " + batches.toJson() : "") + "\n}\n");
         }
 
@@ -986,7 +997,10 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
         private boolean receivedScalable(Message<byte[]> message) {
             long receivedEpochMs = System.currentTimeMillis();
             try {
-                recordReceipt(message, decode(message), receivedEpochMs);
+                TelemetryMessage.Decoded decoded = decode(message);
+                if (transactionalDelivery == null || transactionalDelivery.received(decoded)) {
+                    recordReceipt(message, decoded, receivedEpochMs);
+                }
                 return true;
             } catch (RuntimeException error) {
                 tracker.invalidMessage();

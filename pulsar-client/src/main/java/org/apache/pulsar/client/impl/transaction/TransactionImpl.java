@@ -27,7 +27,6 @@ import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicLongFieldUpdater;
 import java.util.concurrent.atomic.AtomicReferenceFieldUpdater;
 import lombok.AccessLevel;
 import lombok.CustomLog;
@@ -67,7 +66,8 @@ public class TransactionImpl implements Transaction , TimerTask {
     private final Map<Pair<String, String>, CompletableFuture<Void>> registerSubscriptionMap;
     private final TransactionCoordinatorClient tcClient;
 
-    private CompletableFuture<Void> opFuture;
+    /** Done when there is no pending operation. Replaced together with a change of {@link #opCount} from 0. */
+    private volatile CompletableFuture<Void> opFuture;
     @Getter(AccessLevel.NONE)
     private final CompletableFuture<State> terminalFuture = new CompletableFuture<>();
     @Getter(AccessLevel.NONE)
@@ -77,10 +77,10 @@ public class TransactionImpl implements Transaction , TimerTask {
     @Getter(AccessLevel.NONE)
     private CompletableFuture<Void> pendingCommit;
 
+    @Getter(AccessLevel.NONE)
+    private final Object opLock = new Object();
+    /** The number of pending operations. Changed under {@link #opLock}. */
     private volatile long opCount = 0L;
-    private static final AtomicLongFieldUpdater<TransactionImpl> OP_COUNT_UPDATE =
-            AtomicLongFieldUpdater.newUpdater(TransactionImpl.class, "opCount");
-
 
     private volatile State state;
     private static final AtomicReferenceFieldUpdater<TransactionImpl, State> STATE_UPDATE =
@@ -133,12 +133,29 @@ public class TransactionImpl implements Transaction , TimerTask {
         return completableFuture;
     }
 
-    public void registerSendOp(CompletableFuture<MessageId> newSendFuture) {
-        if (OP_COUNT_UPDATE.getAndIncrement(this) == 0) {
-            opFuture = new CompletableFuture<>();
+    private void operationStarted() {
+        synchronized (opLock) {
+            if (opCount++ == 0) {
+                opFuture = new CompletableFuture<>();
+            }
         }
-        // the opCount is always bigger than 0 if there is an exception,
-        // and then the opFuture will never be replaced.
+    }
+
+    private void operationEnded() {
+        CompletableFuture<Void> allEnded = null;
+        synchronized (opLock) {
+            if (--opCount == 0) {
+                allEnded = opFuture;
+            }
+        }
+        // Not under the lock: a commit or an abort can go on here.
+        if (allEnded != null) {
+            allEnded.complete(null);
+        }
+    }
+
+    public void registerSendOp(CompletableFuture<MessageId> newSendFuture) {
+        operationStarted();
         newSendFuture.whenComplete((messageId, e) -> {
             if (e != null) {
                 log.error().attr("txnIdMostBits", txnIdMostBits)
@@ -149,10 +166,7 @@ public class TransactionImpl implements Transaction , TimerTask {
                     hasOpsFailed = true;
                 }
             }
-            CompletableFuture<Void> future = opFuture;
-            if (OP_COUNT_UPDATE.decrementAndGet(this) == 0) {
-                future.complete(null);
-            }
+            operationEnded();
         });
     }
 
@@ -175,11 +189,7 @@ public class TransactionImpl implements Transaction , TimerTask {
     }
 
     public void registerAckOp(CompletableFuture<Void> newAckFuture) {
-        if (OP_COUNT_UPDATE.getAndIncrement(this) == 0) {
-            opFuture = new CompletableFuture<>();
-        }
-        // the opCount is always bigger than 0 if there is an exception,
-        // and then the opFuture will never be replaced.
+        operationStarted();
         newAckFuture.whenComplete((ignore, e) -> {
             if (e != null) {
                 log.error().attr("txnIdMostBits", txnIdMostBits)
@@ -190,10 +200,7 @@ public class TransactionImpl implements Transaction , TimerTask {
                     hasOpsFailed = true;
                 }
             }
-            CompletableFuture<Void> future = opFuture;
-            if (OP_COUNT_UPDATE.decrementAndGet(this) == 0) {
-                future.complete(null);
-            }
+            operationEnded();
         });
     }
 

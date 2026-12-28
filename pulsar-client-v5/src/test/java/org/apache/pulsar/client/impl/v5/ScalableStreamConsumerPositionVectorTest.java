@@ -26,7 +26,7 @@ import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertTrue;
-import io.netty.util.Timer;
+import io.netty.util.HashedWheelTimer;
 import java.lang.management.ManagementFactory;
 import java.lang.management.ThreadInfo;
 import java.lang.reflect.Proxy;
@@ -86,6 +86,7 @@ public class ScalableStreamConsumerPositionVectorTest {
     private CountDownLatch stalled;
     private CountDownLatch resume;
     private ExecutorService externalExecutor;
+    private HashedWheelTimer timer;
     private PulsarClientV5 client;
     private StreamConsumer<byte[]> consumer;
 
@@ -98,13 +99,14 @@ public class ScalableStreamConsumerPositionVectorTest {
         resume = new CountDownLatch(1);
         consumer = null;
         externalExecutor = Executors.newSingleThreadExecutor();
+        timer = new HashedWheelTimer();
         PulsarClientImpl v4 = mock(PulsarClientImpl.class);
         client = mock(PulsarClientV5.class);
         ExecutorProvider external = mock(ExecutorProvider.class);
         when(client.v4Client()).thenReturn(v4);
         when(v4.externalExecutorProvider()).thenReturn(external);
         when(external.getExecutor()).thenReturn(externalExecutor);
-        when(v4.timer()).thenReturn(mock(Timer.class));
+        when(v4.timer()).thenReturn(timer);
         when(v4.<byte[]>subscribeSegmentAsync(any(), any())).thenAnswer(invocation -> {
             ConsumerConfigurationData<byte[]> conf = invocation.getArgument(0);
             String topic = conf.getTopicNames().iterator().next();
@@ -121,6 +123,7 @@ public class ScalableStreamConsumerPositionVectorTest {
             consumer.close();
         }
         externalExecutor.shutdownNow();
+        timer.stop();
     }
 
     @Test(timeOut = 60_000)
@@ -157,6 +160,27 @@ public class ScalableStreamConsumerPositionVectorTest {
         ((MultiTopicStreamConsumer<byte[]>) consumer).beforeEnqueueHook = this::stallFirstSegment;
 
         verifyVectorsCoverOnlyMessagesReceivedBefore(otherSegment);
+    }
+
+    /** A cancelled receive must leave its message to the next one, or that one's ack covers a message lost here. */
+    @Test(timeOut = 60_000)
+    public void ackAfterACancelledReceiveMultiCoversOnlyReceivedMessages() throws Exception {
+        consumer = ScalableStreamConsumer.createAsyncImpl(client, Schema.bytes(), conf(),
+                mock(ScalableConsumerClient.class), TOPIC.toString(),
+                List.of(segment(TOPIC, 0), segment(TOPIC, 1)), null).join();
+        var batch = consumer.async().receiveMulti(1, Duration.ofSeconds(30));
+        externalExecutor.submit(() -> { }).get();
+        assertTrue(batch.cancel(false));
+
+        deliver(0).join();
+        externalExecutor.submit(() -> { }).get();
+        deliver(1).join();
+        var msg = consumer.receive(Duration.ofSeconds(10));
+        assertNotNull(msg);
+        MessageIdV5 id = (MessageIdV5) msg.id();
+        consumer.acknowledgeCumulative(id);
+        assertEquals(acked, Map.of(id.segmentId(), id.v4MessageId()),
+                "the ack covers a message that no receive returned");
     }
 
     private void verifyVectorsCoverOnlyMessagesReceivedBefore(long otherSegment) throws Exception {

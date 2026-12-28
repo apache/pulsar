@@ -804,8 +804,8 @@ public class SubscriptionCoordinator {
                 });
     }
 
-    private IllegalStateException notServing() {
-        return new IllegalStateException("The controller no longer serves subscription " + subscriptionName
+    private NotControllerLeaderException notServing() {
+        return new NotControllerLeaderException("The controller no longer serves subscription " + subscriptionName
                 + " of topic " + topicName);
     }
 
