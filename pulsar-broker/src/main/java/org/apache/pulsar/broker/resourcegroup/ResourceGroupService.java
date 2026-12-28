@@ -666,7 +666,28 @@ public class ResourceGroupService implements AutoCloseable{
     // How long a remote broker may stay silent before the usage it last reported is dropped. A running broker can
     // legitimately skip up to MaxUsageReportSuppressRounds reports, when its usage barely changes.
     private long getRemoteBrokerUsageExpiryMillis() {
-        return TimeUnit.SECONDS.toMillis(getPublishPeriodInSeconds(resourceUsagePublishPeriodInSeconds))
+        final long configuredPeriod = getPublishPeriodInSeconds(resourceUsagePublishPeriodInSeconds);
+        final long now = System.currentTimeMillis();
+        if (configuredPeriod != configuredPublishPeriodInSeconds) {
+            configuredPublishPeriodInSeconds = configuredPeriod;
+            if (configuredPeriod > remoteBrokerUsageExpiryPeriodInSeconds) {
+                remoteBrokerUsageExpiryPeriodInSeconds = configuredPeriod;
+                remoteBrokerUsageExpiryPeriodGraceEndMillis = 0;
+            } else if (configuredPeriod < remoteBrokerUsageExpiryPeriodInSeconds) {
+                // Keep the previous, longer period until the periodic tasks of this and the remote brokers have had
+                // time to reschedule, and a remote broker that suppresses reports has reported under the new period.
+                remoteBrokerUsageExpiryPeriodGraceEndMillis = now + TimeUnit.SECONDS.toMillis(
+                        Math.max(remoteBrokerUsageExpiryPeriodInSeconds,
+                                (MaxUsageReportSuppressRounds + 1L) * configuredPeriod));
+            } else {
+                remoteBrokerUsageExpiryPeriodGraceEndMillis = 0;
+            }
+        } else if (remoteBrokerUsageExpiryPeriodGraceEndMillis > 0
+                && now >= remoteBrokerUsageExpiryPeriodGraceEndMillis) {
+            remoteBrokerUsageExpiryPeriodInSeconds = configuredPeriod;
+            remoteBrokerUsageExpiryPeriodGraceEndMillis = 0;
+        }
+        return TimeUnit.SECONDS.toMillis(remoteBrokerUsageExpiryPeriodInSeconds)
                 * (MaxUsageReportSuppressRounds + 1 + RemoteBrokerUsageExpiryExtraRounds);
     }
 
@@ -846,6 +867,8 @@ public class ResourceGroupService implements AutoCloseable{
         // Schedulers are started by maybeStartSchedulers() when the first tenant/namespace is registered.
         final long periodInSecs = getPublishPeriodInSeconds(resourceUsagePublishPeriodInSeconds);
         this.aggregateLocalUsagePeriodInSeconds = this.resourceUsagePublishPeriodInSeconds = periodInSecs;
+        this.remoteBrokerUsageExpiryPeriodInSeconds = periodInSecs;
+        this.configuredPublishPeriodInSeconds = periodInSecs;
         // if any tenant/namespace registrations already exist, maybeStartSchedulers() will start the schedulers now.
         maybeStartSchedulers();
     }
@@ -895,6 +918,14 @@ public class ResourceGroupService implements AutoCloseable{
     private ScheduledFuture<?> calculateQuotaPeriodicTask;
     private long resourceUsagePublishPeriodInSeconds =
             ServiceConfiguration.DEFAULT_RESOURCE_USAGE_PUBLISH_INTERVAL_SECS;
+
+    // The period used to size the remote-broker usage expiry window. When the publish period is lowered, keep using
+    // the previous (longer) period until the old schedule and the suppression window at the new period have elapsed.
+    private long remoteBrokerUsageExpiryPeriodInSeconds =
+            ServiceConfiguration.DEFAULT_RESOURCE_USAGE_PUBLISH_INTERVAL_SECS;
+    private long configuredPublishPeriodInSeconds =
+            ServiceConfiguration.DEFAULT_RESOURCE_USAGE_PUBLISH_INTERVAL_SECS;
+    private long remoteBrokerUsageExpiryPeriodGraceEndMillis;
 
     // Allow a pluggable scale on time units; for testing periodic functionality.
     private TimeUnit timeUnitScale;
