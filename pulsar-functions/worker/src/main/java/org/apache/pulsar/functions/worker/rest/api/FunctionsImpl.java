@@ -388,6 +388,7 @@ public class FunctionsImpl extends ComponentImpl implements Functions<PulsarWork
                     functionMetaDataObj.getFunctionDetails().getSource().getInputSpecs(topic).clear();
                 }
             });
+            functionMetaDataObj.getFunctionDetails().getSource().clearSkipToLatest();
             functionMetaDataObj.setFunctionDetails().copyFrom(functionDetails);
 
             // update auth data if need

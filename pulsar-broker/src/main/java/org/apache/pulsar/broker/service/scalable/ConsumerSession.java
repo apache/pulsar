@@ -63,6 +63,9 @@ public class ConsumerSession {
     @Getter
     private volatile TransportCnx cnx;
 
+    /** The connection that the consumer last attached on, kept while it is disconnected. */
+    private TransportCnx owner;
+
     /** Whether the consumer is currently connected. */
     @Getter
     private volatile boolean connected;
@@ -86,6 +89,7 @@ public class ConsumerSession {
         this.consumerName = consumerName;
         this.consumerId = consumerId;
         this.cnx = cnx;
+        this.owner = cnx;
         this.connected = cnx != null;
         this.gracePeriod = gracePeriod;
         this.scheduler = scheduler;
@@ -122,8 +126,18 @@ public class ConsumerSession {
     public synchronized void attach(long consumerId, TransportCnx cnx) {
         this.consumerId = consumerId;
         this.cnx = cnx;
+        this.owner = cnx;
         this.connected = true;
         cancelGraceTimer();
+    }
+
+    /**
+     * Whether the session is the consumer's of that ID on that connection. Consumer IDs are numbered per client, so
+     * two connections can use the same one. A null {@code cnx} asks whatever connection owns the session. A session
+     * restored by a new leader has neither owner nor consumer ID until its consumer registers.
+     */
+    synchronized boolean isOwnedBy(long consumerId, TransportCnx cnx) {
+        return this.consumerId == consumerId && (cnx == null || owner == cnx);
     }
 
     /**
