@@ -1540,123 +1540,151 @@ public class TopicPoliciesTest extends MockedPulsarServiceBaseTest {
 
     @Test
     public void testAppliedDispatchRateSkipsInactiveGlobalRate() throws Exception {
-        String topic = testTopic + UUID.randomUUID();
-        Topic loaded = pulsar.getBrokerService().getOrCreateTopic(topic).get();
-        DispatchRate namespaceRate = new DispatchRateImpl(100, -1, true, 1);
-        DispatchRate inactive = new DispatchRateImpl(-1, -1, false, 1);
-        admin.namespaces().setDispatchRate(myNamespace, namespaceRate);
-        admin.topicPolicies(true).setDispatchRate(topic, inactive);
+        String topicName = testTopic + UUID.randomUUID();
+        Topic loadedTopic = pulsar.getBrokerService().getOrCreateTopic(topicName).get();
+        DispatchRate namespaceDispatchRate = new DispatchRateImpl(100, -1, true, 1);
+        DispatchRate inactiveGlobalRate = new DispatchRateImpl(-1, -1, false, 1);
+        admin.namespaces().setDispatchRate(myNamespace, namespaceDispatchRate);
+        admin.topicPolicies(true).setDispatchRate(topicName, inactiveGlobalRate);
 
         Awaitility.await().untilAsserted(() -> {
-            assertThat(admin.topicPolicies(true).getDispatchRate(topic))
-                    .as("Raw global dispatch rate").isEqualTo(inactive);
-            assertThat(loaded.getHierarchyTopicPolicies().getDispatchRate().get())
-                    .as("Runtime dispatch rate").isEqualTo(namespaceRate);
+            assertThat(admin.topicPolicies(true).getDispatchRate(topicName))
+                    .as("Raw dispatch rate (applied=false, isGlobal=true)").isEqualTo(inactiveGlobalRate);
+            assertThat(loadedTopic.getHierarchyTopicPolicies().getDispatchRate().get())
+                    .as("Runtime dispatch rate").isEqualTo(namespaceDispatchRate);
         });
-        assertThat(admin.topicPolicies().getDispatchRate(topic, true))
-                .as("Applied dispatch rate").isEqualTo(namespaceRate);
-        assertThat(admin.topicPolicies(true).getDispatchRate(topic, true))
-                .as("Applied dispatch rate with isGlobal=true").isEqualTo(namespaceRate);
+        assertThat(admin.topicPolicies().getDispatchRate(topicName, true))
+                .as("Applied dispatch rate (applied=true, isGlobal=false)").isEqualTo(namespaceDispatchRate);
+        assertThat(admin.topicPolicies(true).getDispatchRate(topicName, true))
+                .as("Applied dispatch rate (applied=true, isGlobal=true)").isEqualTo(namespaceDispatchRate);
+    }
+
+    @Test
+    public void testAppliedDispatchRateSkipsNamespaceForSystemTopic() throws Exception {
+        // The system topic policy service skips policy reads for __change_events itself.
+        String systemTopicName = "persistent://" + myNamespace + "/" + SystemTopicNames.TRANSACTION_BUFFER_SNAPSHOT;
+        DispatchRate namespaceDispatchRate = new DispatchRateImpl(100, -1, true, 1);
+        DispatchRate inactiveLocalRate = new DispatchRateImpl(0, 0, false, 5);
+        admin.namespaces().setDispatchRate(myNamespace, namespaceDispatchRate);
+        Topic systemTopic = pulsar.getBrokerService().getOrCreateTopic(systemTopicName).get(15, TimeUnit.SECONDS);
+        var systemDispatchRatePolicy = systemTopic.getHierarchyTopicPolicies().getDispatchRate();
+        DispatchRate brokerDefaultRate = systemDispatchRatePolicy.getBrokerValue();
+        admin.topicPolicies().setDispatchRate(systemTopicName, inactiveLocalRate);
+
+        Awaitility.await().untilAsserted(() -> {
+            assertThat(admin.namespaces().getDispatchRate(myNamespace))
+                    .as("Namespace dispatch rate").isEqualTo(namespaceDispatchRate);
+            assertThat(admin.topicPolicies().getDispatchRate(systemTopicName))
+                    .as("Raw dispatch rate (applied=false, isGlobal=false)").isEqualTo(inactiveLocalRate);
+            assertThat(systemDispatchRatePolicy.get())
+                    .as("System topic runtime rate").isEqualTo(brokerDefaultRate);
+        });
+        assertThat(admin.topicPolicies().getDispatchRate(systemTopicName, true))
+                .as("Applied dispatch rate (applied=true, isGlobal=false)").isEqualTo(brokerDefaultRate);
+        assertThat(admin.topicPolicies(true).getDispatchRate(systemTopicName, true))
+                .as("Applied dispatch rate (applied=true, isGlobal=true)").isEqualTo(brokerDefaultRate);
     }
 
     @Test
     @SuppressWarnings("deprecation")
     public void testAppliedLegacyDispatchRateSkipsSystemTopic() throws Exception {
-        String namespace = BrokerTestUtil.newUniqueName(myNamespace);
-        DispatchRateImpl legacyRate = new DispatchRateImpl(100, -1, true, 1);
-        Policies policies = new Policies();
+        String namespaceName = BrokerTestUtil.newUniqueName(myNamespace);
+        DispatchRateImpl legacyDispatchRate = new DispatchRateImpl(100, -1, true, 1);
+        Policies namespacePolicies = new Policies();
         // setDispatchRate writes both fields. Create a namespace with only the legacy field instead.
-        policies.clusterDispatchRate.put(conf.getClusterName(), legacyRate);
-        admin.namespaces().createNamespace(namespace, policies);
+        namespacePolicies.clusterDispatchRate.put(conf.getClusterName(), legacyDispatchRate);
+        admin.namespaces().createNamespace(namespaceName, namespacePolicies);
         try {
-            String topic = "persistent://" + namespace + "/regular";
-            String events = "persistent://" + namespace + "/" + NAMESPACE_EVENTS_LOCAL_NAME;
-            admin.lookups().lookupTopic(topic);
-            Topic regular = pulsar.getBrokerService().getOrCreateTopic(topic).get();
-            Topic system = pulsar.getBrokerService().getOrCreateTopic(events).get();
-            var systemRate = system.getHierarchyTopicPolicies().getDispatchRate();
+            String regularTopicName = "persistent://" + namespaceName + "/regular";
+            String systemTopicName = "persistent://" + namespaceName + "/" + NAMESPACE_EVENTS_LOCAL_NAME;
+            admin.lookups().lookupTopic(regularTopicName);
+            Topic regularTopic = pulsar.getBrokerService().getOrCreateTopic(regularTopicName).get();
+            Topic systemTopic = pulsar.getBrokerService().getOrCreateTopic(systemTopicName).get();
+            var systemDispatchRatePolicy = systemTopic.getHierarchyTopicPolicies().getDispatchRate();
 
-            assertThat(regular.getHierarchyTopicPolicies().getDispatchRate().get())
-                    .as("Regular topic runtime rate").isEqualTo(legacyRate);
-            assertThat(admin.topicPolicies().getDispatchRate(topic, true))
-                    .as("Regular topic applied rate").isEqualTo(legacyRate);
-            assertThat(systemRate.get()).as("System topic runtime rate").isEqualTo(systemRate.getBrokerValue());
-            assertThat(admin.topicPolicies().getDispatchRate(events, true))
-                    .as("System topic applied rate").isEqualTo(systemRate.get());
+            assertThat(regularTopic.getHierarchyTopicPolicies().getDispatchRate().get())
+                    .as("Regular topic runtime rate").isEqualTo(legacyDispatchRate);
+            assertThat(admin.topicPolicies().getDispatchRate(regularTopicName, true))
+                    .as("Regular topic applied rate (applied=true, isGlobal=false)").isEqualTo(legacyDispatchRate);
+            assertThat(systemDispatchRatePolicy.get())
+                    .as("System topic runtime rate").isEqualTo(systemDispatchRatePolicy.getBrokerValue());
+            assertThat(admin.topicPolicies().getDispatchRate(systemTopicName, true))
+                    .as("System topic applied rate (applied=true, isGlobal=false)")
+                    .isEqualTo(systemDispatchRatePolicy.get());
         } finally {
-            deleteNamespaceWithRetry(namespace, true);
+            deleteNamespaceWithRetry(namespaceName, true);
         }
     }
 
     @Test
     public void testAppliedSubscriptionDispatchRateSkipsInactiveLocalRate() throws Exception {
-        String topic = testTopic + UUID.randomUUID();
-        Topic loaded = pulsar.getBrokerService().getOrCreateTopic(topic).get();
-        DispatchRate bytesOnly = new DispatchRateImpl(-1, 1024, false, 5);
-        DispatchRate inactive = new DispatchRateImpl(0, 0, false, 1);
-        admin.topicPolicies(true).setSubscriptionDispatchRate(topic, bytesOnly);
-        admin.topicPolicies().setSubscriptionDispatchRate(topic, inactive);
+        String topicName = testTopic + UUID.randomUUID();
+        Topic loadedTopic = pulsar.getBrokerService().getOrCreateTopic(topicName).get();
+        DispatchRate bytesOnlyGlobalRate = new DispatchRateImpl(-1, 1024, false, 5);
+        DispatchRate inactiveLocalRate = new DispatchRateImpl(0, 0, false, 1);
+        admin.topicPolicies(true).setSubscriptionDispatchRate(topicName, bytesOnlyGlobalRate);
+        admin.topicPolicies().setSubscriptionDispatchRate(topicName, inactiveLocalRate);
 
         Awaitility.await().untilAsserted(() -> {
-            assertThat(admin.topicPolicies().getSubscriptionDispatchRate(topic))
-                    .as("Raw local subscription dispatch rate").isEqualTo(inactive);
-            assertThat(loaded.getHierarchyTopicPolicies().getSubscriptionDispatchRate().get())
-                    .as("Runtime subscription dispatch rate").isEqualTo(bytesOnly);
+            assertThat(admin.topicPolicies().getSubscriptionDispatchRate(topicName))
+                    .as("Raw subscription dispatch rate (applied=false, isGlobal=false)").isEqualTo(inactiveLocalRate);
+            assertThat(loadedTopic.getHierarchyTopicPolicies().getSubscriptionDispatchRate().get())
+                    .as("Runtime subscription dispatch rate").isEqualTo(bytesOnlyGlobalRate);
         });
-        assertThat(admin.topicPolicies().getSubscriptionDispatchRate(topic, true))
-                .as("Applied subscription dispatch rate").isEqualTo(bytesOnly);
-        assertThat(admin.topicPolicies(true).getSubscriptionDispatchRate(topic, true))
-                .as("Applied subscription dispatch rate with isGlobal=true").isEqualTo(bytesOnly);
+        assertThat(admin.topicPolicies().getSubscriptionDispatchRate(topicName, true))
+                .as("Applied subscription dispatch rate (applied=true, isGlobal=false)").isEqualTo(bytesOnlyGlobalRate);
+        assertThat(admin.topicPolicies(true).getSubscriptionDispatchRate(topicName, true))
+                .as("Applied subscription dispatch rate (applied=true, isGlobal=true)").isEqualTo(bytesOnlyGlobalRate);
     }
 
     @Test
     public void testAppliedReplicatorDispatchRateSkipsInactiveRates() throws Exception {
-        String topic = testTopic + UUID.randomUUID();
-        Topic loaded = pulsar.getBrokerService().getOrCreateTopic(topic).get();
-        var rate = loaded.getHierarchyTopicPolicies().getReplicatorDispatchRate();
-        DispatchRate brokerRate = rate.getBrokerValue();
-        DispatchRate inactiveNamespace = new DispatchRateImpl(0, 0, true, 5);
-        DispatchRate inactiveTopic = new DispatchRateImpl(-1, -1, false, 3);
-        admin.namespaces().setReplicatorDispatchRate(myNamespace, inactiveNamespace);
-        admin.topicPolicies().setReplicatorDispatchRate(topic, inactiveTopic);
+        String topicName = testTopic + UUID.randomUUID();
+        Topic loadedTopic = pulsar.getBrokerService().getOrCreateTopic(topicName).get();
+        var replicatorDispatchRatePolicy = loadedTopic.getHierarchyTopicPolicies().getReplicatorDispatchRate();
+        DispatchRate brokerDefaultRate = replicatorDispatchRatePolicy.getBrokerValue();
+        DispatchRate inactiveNamespaceRate = new DispatchRateImpl(0, 0, true, 5);
+        DispatchRate inactiveLocalRate = new DispatchRateImpl(-1, -1, false, 3);
+        admin.namespaces().setReplicatorDispatchRate(myNamespace, inactiveNamespaceRate);
+        admin.topicPolicies().setReplicatorDispatchRate(topicName, inactiveLocalRate);
 
         Awaitility.await().untilAsserted(() -> {
             assertThat(admin.namespaces().getReplicatorDispatchRate(myNamespace))
-                    .as("Raw namespace replicator dispatch rate").isEqualTo(inactiveNamespace);
-            assertThat(admin.topicPolicies().getReplicatorDispatchRate(topic))
-                    .as("Raw local replicator dispatch rate").isEqualTo(inactiveTopic);
-            assertThat(rate.get())
-                    .as("Runtime replicator dispatch rate").isEqualTo(brokerRate);
+                    .as("Raw namespace replicator dispatch rate").isEqualTo(inactiveNamespaceRate);
+            assertThat(admin.topicPolicies().getReplicatorDispatchRate(topicName))
+                    .as("Raw replicator dispatch rate (applied=false, isGlobal=false)").isEqualTo(inactiveLocalRate);
+            assertThat(replicatorDispatchRatePolicy.get())
+                    .as("Runtime replicator dispatch rate").isEqualTo(brokerDefaultRate);
         });
-        assertThat(admin.topicPolicies().getReplicatorDispatchRate(topic, true))
-                .as("Applied replicator dispatch rate").isEqualTo(brokerRate);
-        assertThat(admin.topicPolicies(true).getReplicatorDispatchRate(topic, true))
-                .as("Applied replicator dispatch rate with isGlobal=true").isEqualTo(brokerRate);
+        assertThat(admin.topicPolicies().getReplicatorDispatchRate(topicName, true))
+                .as("Applied replicator dispatch rate (applied=true, isGlobal=false)").isEqualTo(brokerDefaultRate);
+        assertThat(admin.topicPolicies(true).getReplicatorDispatchRate(topicName, true))
+                .as("Applied replicator dispatch rate (applied=true, isGlobal=true)").isEqualTo(brokerDefaultRate);
     }
 
     @Test
     public void testAppliedSubscribeRateRequiresPositiveCountAndPeriod() throws Exception {
-        String topic = testTopic + UUID.randomUUID();
-        Topic loaded = pulsar.getBrokerService().getOrCreateTopic(topic).get();
-        SubscribeRate namespaceRate = new SubscribeRate(5, 10);
-        SubscribeRate zeroPeriod = new SubscribeRate(10, 0);
-        SubscribeRate zeroCount = new SubscribeRate(0, 10);
-        admin.namespaces().setSubscribeRate(myNamespace, namespaceRate);
-        admin.topicPolicies(true).setSubscribeRate(topic, zeroPeriod);
-        admin.topicPolicies().setSubscribeRate(topic, zeroCount);
+        String topicName = testTopic + UUID.randomUUID();
+        Topic loadedTopic = pulsar.getBrokerService().getOrCreateTopic(topicName).get();
+        SubscribeRate namespaceSubscribeRate = new SubscribeRate(5, 10);
+        SubscribeRate globalRateWithZeroPeriod = new SubscribeRate(10, 0);
+        SubscribeRate localRateWithZeroCount = new SubscribeRate(0, 10);
+        admin.namespaces().setSubscribeRate(myNamespace, namespaceSubscribeRate);
+        admin.topicPolicies(true).setSubscribeRate(topicName, globalRateWithZeroPeriod);
+        admin.topicPolicies().setSubscribeRate(topicName, localRateWithZeroCount);
 
         Awaitility.await().untilAsserted(() -> {
-            assertThat(admin.topicPolicies().getSubscribeRate(topic))
-                    .as("Raw local subscribe rate").isEqualTo(zeroCount);
-            assertThat(admin.topicPolicies(true).getSubscribeRate(topic))
-                    .as("Raw global subscribe rate").isEqualTo(zeroPeriod);
-            assertThat(loaded.getHierarchyTopicPolicies().getSubscribeRate().get())
-                    .as("Runtime subscribe rate").isEqualTo(namespaceRate);
+            assertThat(admin.topicPolicies().getSubscribeRate(topicName))
+                    .as("Raw subscribe rate (applied=false, isGlobal=false)").isEqualTo(localRateWithZeroCount);
+            assertThat(admin.topicPolicies(true).getSubscribeRate(topicName))
+                    .as("Raw subscribe rate (applied=false, isGlobal=true)").isEqualTo(globalRateWithZeroPeriod);
+            assertThat(loadedTopic.getHierarchyTopicPolicies().getSubscribeRate().get())
+                    .as("Runtime subscribe rate").isEqualTo(namespaceSubscribeRate);
         });
-        assertThat(admin.topicPolicies().getSubscribeRate(topic, true))
-                .as("Applied subscribe rate").isEqualTo(namespaceRate);
-        assertThat(admin.topicPolicies(true).getSubscribeRate(topic, true))
-                .as("Applied subscribe rate with isGlobal=true").isEqualTo(namespaceRate);
+        assertThat(admin.topicPolicies().getSubscribeRate(topicName, true))
+                .as("Applied subscribe rate (applied=true, isGlobal=false)").isEqualTo(namespaceSubscribeRate);
+        assertThat(admin.topicPolicies(true).getSubscribeRate(topicName, true))
+                .as("Applied subscribe rate (applied=true, isGlobal=true)").isEqualTo(namespaceSubscribeRate);
     }
 
     @Test

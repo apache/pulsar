@@ -4316,7 +4316,7 @@ public class PersistentTopicsBase extends AdminResource {
 
     protected CompletableFuture<DispatchRateImpl> internalGetReplicatorDispatchRate(boolean applied, boolean isGlobal) {
         return getRatePolicyAsync(applied, isGlobal, TopicPolicies::getReplicatorDispatchRate,
-                (ns, cluster) -> ns.replicatorDispatchRate.get(cluster),
+                (namespacePolicies, clusterName) -> namespacePolicies.replicatorDispatchRate.get(clusterName),
                 DispatchRateImpl::normalize, this::replicatorDispatchRate);
     }
 
@@ -5415,32 +5415,39 @@ public class PersistentTopicsBase extends AdminResource {
         return FutureUtil.waitForAll(futures).thenAccept(asyncResponse::resume);
     }
 
-    private <T, R extends T> CompletableFuture<T> getRatePolicyAsync(
-            boolean applied, boolean isGlobal, Function<TopicPolicies, R> topicGetter,
-            BiFunction<Policies, String, R> namespaceGetter, UnaryOperator<R> normalize, Supplier<T> brokerDefault) {
+    // Subscription dispatch normalizes DispatchRateImpl (T) and returns DispatchRate (R).
+    private <R, T extends R> CompletableFuture<R> getRatePolicyAsync(
+            boolean applied, boolean isGlobal, Function<TopicPolicies, T> topicRateGetter,
+            BiFunction<Policies, String, T> namespaceRateGetter, UnaryOperator<T> rateNormalizer,
+            Supplier<R> brokerDefaultRateSupplier) {
         // Normalize each topic layer before selecting the first non-null rate, as AbstractTopic does.
         return getTopicPolicyValueAsyncWithRetry(topicName, applied, isGlobal,
-                applied ? topicGetter.andThen(normalize) : topicGetter)
-                .thenCompose(rate -> {
-                    if (!applied || rate.isPresent()) {
-                        return CompletableFuture.completedFuture(rate.orElse(null));
+                applied ? topicRateGetter.andThen(rateNormalizer) : topicRateGetter)
+                .thenCompose(topicRate -> {
+                    if (!applied || topicRate.isPresent()) {
+                        return CompletableFuture.completedFuture(topicRate.orElse(null));
                     }
-                    return getNamespacePoliciesAsync(namespaceName).thenApply(ns -> {
-                        R namespaceRate = normalize.apply(namespaceGetter.apply(ns, config().getClusterName()));
-                        return namespaceRate == null ? brokerDefault.get() : namespaceRate;
+                    return getNamespacePoliciesAsync(namespaceName).thenApply(namespacePolicies -> {
+                        T namespaceRate = rateNormalizer.apply(
+                                namespaceRateGetter.apply(namespacePolicies, config().getClusterName()));
+                        return namespaceRate == null ? brokerDefaultRateSupplier.get() : namespaceRate;
                     });
                 });
     }
 
     @SuppressWarnings("deprecation")
     protected CompletableFuture<DispatchRateImpl> internalGetDispatchRate(boolean applied, boolean isGlobal) {
-        return getRatePolicyAsync(applied, isGlobal, TopicPolicies::getDispatchRate, (ns, cluster) -> {
-            DispatchRateImpl rate = ns.topicDispatchRate.get(cluster);
-            if (rate == null && !pulsar().getBrokerService().isSystemTopic(topicName)) {
-                return ns.clusterDispatchRate.get(cluster);
-            }
-            return rate;
-        }, DispatchRateImpl::normalize, this::dispatchRate);
+        return getRatePolicyAsync(applied, isGlobal, TopicPolicies::getDispatchRate,
+                (namespacePolicies, clusterName) -> {
+                    if (pulsar().getBrokerService().isSystemTopic(topicName)) {
+                        return null;
+                    }
+                    DispatchRateImpl dispatchRate = namespacePolicies.topicDispatchRate.get(clusterName);
+                    if (dispatchRate == null) {
+                        return namespacePolicies.clusterDispatchRate.get(clusterName);
+                    }
+                    return dispatchRate;
+                }, DispatchRateImpl::normalize, this::dispatchRate);
     }
 
     protected CompletableFuture<Void> internalSetDispatchRate(DispatchRateImpl dispatchRateToSet, boolean isGlobal) {
@@ -5460,7 +5467,7 @@ public class PersistentTopicsBase extends AdminResource {
 
     protected CompletableFuture<DispatchRate> internalGetSubscriptionDispatchRate(boolean applied, boolean isGlobal) {
         return getRatePolicyAsync(applied, isGlobal, TopicPolicies::getSubscriptionDispatchRate,
-                (ns, cluster) -> ns.subscriptionDispatchRate.get(cluster),
+                (namespacePolicies, clusterName) -> namespacePolicies.subscriptionDispatchRate.get(clusterName),
                 DispatchRateImpl::normalize, this::subscriptionDispatchRate);
     }
 
@@ -5630,7 +5637,8 @@ public class PersistentTopicsBase extends AdminResource {
 
     protected CompletableFuture<SubscribeRate> internalGetSubscribeRate(boolean applied, boolean isGlobal) {
         return getRatePolicyAsync(applied, isGlobal, TopicPolicies::getSubscribeRate,
-                (ns, cluster) -> ns.clusterSubscribeRate.get(cluster), SubscribeRate::normalize, this::subscribeRate);
+                (namespacePolicies, clusterName) -> namespacePolicies.clusterSubscribeRate.get(clusterName),
+                SubscribeRate::normalize, this::subscribeRate);
     }
 
     protected CompletableFuture<Void> internalSetSubscribeRate(SubscribeRate subscribeRateToSet, boolean isGlobal) {
