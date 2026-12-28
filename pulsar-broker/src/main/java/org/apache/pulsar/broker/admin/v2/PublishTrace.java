@@ -152,7 +152,8 @@ public class PublishTrace extends AdminResource {
         var resources = getPulsarResources().getScalableTopicResources();
         var service = pulsar().getBrokerService().getScalableTopicService();
         if (service == null) {
-            throw new RestException(Status.SERVICE_UNAVAILABLE, "Scalable topics are unavailable");
+            return CompletableFuture.failedFuture(new RestException(Status.SERVICE_UNAVAILABLE,
+                    "Scalable topics are unavailable"));
         }
         return available(resources.getScalableTopicMetadataAsync(name)).thenCompose(metadata -> {
             if (metadata.isEmpty() || metadata.get().isDeleted()) {

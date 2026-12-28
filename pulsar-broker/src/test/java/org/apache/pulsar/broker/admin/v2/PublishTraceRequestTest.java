@@ -24,15 +24,19 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.sun.net.httpserver.HttpServer;
 import jakarta.ws.rs.ServerErrorException;
+import jakarta.ws.rs.client.ClientBuilder;
+import jakarta.ws.rs.client.Entity;
 import java.net.ConnectException;
 import java.net.InetSocketAddress;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
+import org.apache.pulsar.broker.testcontext.PulsarTestContext;
 import org.apache.pulsar.broker.web.RestException;
 import org.apache.pulsar.client.admin.PulsarAdmin;
 import org.apache.pulsar.client.admin.PulsarAdminException;
 import org.apache.pulsar.client.admin.internal.TopicsImpl;
+import org.apache.pulsar.common.policies.data.ErrorData;
 import org.apache.pulsar.common.policies.data.PublishTraceRequest;
 import org.apache.pulsar.common.util.ObjectMapperFactory;
 import org.testng.annotations.Test;
@@ -54,6 +58,19 @@ public class PublishTraceRequestTest {
         assertThat(PublishTrace.parse(request, true).periodSeconds()).isOne();
         request.put("min_duration_ms", 0.5);
         assertThatThrownBy(() -> PublishTrace.parse(request, true)).isInstanceOf(RestException.class);
+    }
+
+    @Test(timeOut = 30000)
+    public void scalableTraceReturns503WhenScalableTopicsAreDisabled() throws Exception {
+        var request = new PublishTraceRequest("topic://tenant/ns/topic", 1, 0, 60);
+        try (var context = PulsarTestContext.builder()
+                .configCustomizer(config -> config.setScalableTopicsEnabled(false)).build();
+             var client = ClientBuilder.newClient();
+             var response = client.target(context.getPulsarService().getWebServiceAddress())
+                     .path("admin/v2/publish-trace/topics").request().post(Entity.json(request))) {
+            assertThat(response.getStatus()).isEqualTo(503);
+            assertThat(response.readEntity(ErrorData.class).reason).isEqualTo("Scalable topics are unavailable");
+        }
     }
 
     @Test(timeOut = 30000)
