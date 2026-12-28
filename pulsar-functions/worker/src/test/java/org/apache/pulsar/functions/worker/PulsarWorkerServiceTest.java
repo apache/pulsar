@@ -75,6 +75,53 @@ public class PulsarWorkerServiceTest {
         }
     }
 
+    /** The metadata store URL of the brokers, and the metadata service URI of BookKeeper. */
+    @DataProvider
+    public Object[][] zooKeeperAddresses() {
+        String oxia = "oxia://localhost:6648/broker";
+        return new Object[][]{
+                {oxia, "zk://localhost:2181/ledgers"},
+                {oxia, "ZK://localhost:2181/ledgers"},
+                {oxia, "zk+null://localhost:2181/ledgers"},
+                {oxia, "zk+flat://localhost:2181/ledgers"},
+                {oxia, "zk+longhierarchical://localhost:2181/ledgers"},
+                {oxia, "ZK+hierarchical://localhost:2181/ledgers"},
+                {oxia, "Zk+Hierarchical://localhost:2181;localhost:2182/chroot/ledgers"},
+                // DistributedLog can't use this one, and fails as before
+                {oxia, "metadata-store:zk:localhost:2181/ledgers"},
+                {"localhost:2181", null},
+                {"localhost:2181,localhost:2182/chroot", null},
+                {"zk:localhost:2181", null},
+                {"ZK:localhost:2181", null},
+                {" zk:localhost:2181", null},
+                {"metadata-store:zk:localhost:2181", null},
+        };
+    }
+
+    @Test(dataProvider = "zooKeeperAddresses")
+    public void testStandaloneWorkerSetsUpDistributedLog(String metadataStoreUrl,
+                                                         String bookkeeperMetadataServiceUri) throws Exception {
+        URI uri = URI.create("distributedlog://localhost:2181/pulsar/functions");
+        try (MockedStatic<WorkerUtils> utils = mockStatic(WorkerUtils.class, CALLS_REAL_METHODS)) {
+            // Don't connect to ZooKeeper
+            utils.when(() -> WorkerUtils.initializeDlogNamespace(any())).thenReturn(uri);
+
+            assertThat(initAsStandalone(new WorkerConfig(), metadataStoreUrl, bookkeeperMetadataServiceUri))
+                    .isEqualTo(uri);
+        }
+    }
+
+    @DataProvider
+    public Object[][] otherAddresses() {
+        return new Object[][]{{"oxia://localhost:6648/bookkeeper"}, {"metadata-store:oxia://localhost:6648/bookkeeper"},
+                {"metadata-store:rocksdb:/tmp/bookkeeper"}, {"metadata-store:memory:local"}};
+    }
+
+    @Test(dataProvider = "otherAddresses")
+    public void testStandaloneWorkerWithOtherStoreForBookKeeper(String bookkeeperMetadataServiceUri) throws Exception {
+        assertThat(initAsStandalone(new WorkerConfig(), "zk:localhost:2181", bookkeeperMetadataServiceUri)).isNull();
+    }
+
     @Test
     public void testStandaloneWorkerWithZooKeeper() throws Exception {
         WorkerConfig workerConfig = new WorkerConfig();

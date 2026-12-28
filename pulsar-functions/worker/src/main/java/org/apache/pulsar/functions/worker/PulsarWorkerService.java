@@ -69,7 +69,6 @@ import org.apache.pulsar.functions.worker.service.api.Sinks;
 import org.apache.pulsar.functions.worker.service.api.Sources;
 import org.apache.pulsar.functions.worker.service.api.Workers;
 import org.apache.pulsar.metadata.api.MetadataStoreException.AlreadyExistsException;
-import org.apache.pulsar.metadata.api.MetadataStoreFactory;
 
 /**
  * A service component contains everything to run a worker except rest server.
@@ -284,7 +283,7 @@ public class PulsarWorkerService implements WorkerService {
         String bookkeeperMetadataServiceUri = internalConf.getBookkeeperMetadataServiceUri();
         String dlogMetadataUrl = workerConfig.isInitializedDlogMetadata() || bookkeeperMetadataServiceUri == null
                 ? internalConf.getMetadataStoreUrl() : bookkeeperMetadataServiceUri;
-        if (!MetadataStoreFactory.isBasedOnZookeeper(dlogMetadataUrl)) {
+        if (isCertainlyNotZooKeeper(dlogMetadataUrl)) {
             return null;
         }
 
@@ -307,6 +306,16 @@ public class PulsarWorkerService implements WorkerService {
         }
 
         return dlogURI;
+    }
+
+    /**
+     * Whether the address names a metadata store other than ZooKeeper. Any other address is taken as ZooKeeper's,
+     * whatever its scheme: DistributedLog only uses its servers and path, and BookKeeper accepts a scheme in any case.
+     */
+    private static boolean isCertainlyNotZooKeeper(String metadataUrl) {
+        String url = metadataUrl.startsWith("metadata-store:")
+                ? metadataUrl.substring("metadata-store:".length()) : metadataUrl;
+        return url.startsWith("oxia:") || url.startsWith("rocksdb:") || url.startsWith("memory:");
     }
 
     @Override
