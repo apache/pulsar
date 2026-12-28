@@ -216,6 +216,7 @@ hadoop-thirdparty = "1.6.0"
 # Maintained fork of com.jcraft:jsch (same com.jcraft.jsch package) used by Hadoop's SFTP filesystem
 jsch = "2.28.9"
 jclouds = "2.7.0"
+opendal = "0.51.0"
 thrift = "0.25.0"
 datasketches-memory = "4.1.0"
 datasketches-java = "7.0.1"
@@ -510,6 +511,8 @@ aws-java-sdk-sts = { module = "com.amazonaws:aws-java-sdk-sts", version.ref = "a
 # JClouds
 jclouds-allblobstore = { module = "org.apache.jclouds:jclouds-allblobstore", version.ref = "jclouds" }
 jclouds-blobstore = { module = "org.apache.jclouds:jclouds-blobstore", version.ref = "jclouds" }
+# OpenDAL
+opendal = { module = "org.apache.opendal:opendal", version.ref = "opendal" }
 # Hadoop
 hadoop-common = { module = "org.apache.hadoop:hadoop-common", version.ref = "hadoop3" }
 hadoop-hdfs-client = { module = "org.apache.hadoop:hadoop-hdfs-client", version.ref = "hadoop3" }
