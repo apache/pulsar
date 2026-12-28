@@ -119,6 +119,7 @@ import org.apache.pulsar.broker.stats.prometheus.PrometheusMetricsClient;
 import org.apache.pulsar.broker.stats.prometheus.PrometheusMetricsServlet;
 import org.apache.pulsar.broker.stats.prometheus.PrometheusRawMetricsProvider;
 import org.apache.pulsar.broker.testcontext.MockEntryFilterProvider;
+import org.apache.pulsar.broker.testcontext.PulsarTestContext;
 import org.apache.pulsar.broker.testinterceptor.BrokerTestInterceptor;
 import org.apache.pulsar.client.admin.BrokerStats;
 import org.apache.pulsar.client.admin.PulsarAdminException;
@@ -2449,6 +2450,26 @@ public class BrokerServiceTest extends BrokerTestBase {
                 .subscriptionInitialPosition(SubscriptionInitialPosition.Earliest)
                 .subscriptionType(SubscriptionType.Shared)
                 .subscribe();
+    }
+
+    @Test
+    public void testInvalidDynamicBooleanKeepsCurrentValueWithoutNotifyingListener() throws Exception {
+        try (PulsarTestContext isolatedPulsarTestContext = PulsarTestContext.builderForNonStartableContext().build()) {
+            BrokerService brokerService = isolatedPulsarTestContext.getBrokerService();
+            String configKey = "failureDomainsEnabled";
+            List<Boolean> notifiedValues = new ArrayList<>();
+            brokerService.<Boolean>registerConfigurationListener(configKey, notifiedValues::add);
+
+            brokerService.configValueChanged(configKey, "true");
+            brokerService.configValueChanged(configKey, "invalid");
+
+            assertThat(isolatedPulsarTestContext.getConfig().isFailureDomainsEnabled()).isTrue();
+            assertThat(notifiedValues).containsExactly(true);
+
+            brokerService.configValueChanged(configKey, "false");
+            assertThat(isolatedPulsarTestContext.getConfig().isFailureDomainsEnabled()).isFalse();
+            assertThat(notifiedValues).containsExactly(true, false);
+        }
     }
 
     @Test

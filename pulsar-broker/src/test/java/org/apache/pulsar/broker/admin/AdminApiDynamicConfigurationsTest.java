@@ -154,6 +154,25 @@ public class AdminApiDynamicConfigurationsTest extends MockedPulsarServiceBaseTe
     }
 
     @Test
+    public void testInvalidStoredDynamicConfigurationKeepsStartupValue() throws Exception {
+        pulsar.getPulsarResources().getDynamicConfigResources().setDynamicConfiguration(configurations -> {
+            configurations.put("subscribeRatePeriodPerConsumerInSecond", "0");
+            configurations.put("topicLoadTimeoutSeconds", "90");
+            return configurations;
+        });
+
+        restartBroker(configuration -> {
+            configuration.setSubscribeRatePeriodPerConsumerInSecond(45);
+            configuration.setTopicLoadTimeoutSeconds(60);
+        });
+
+        // Wait for the valid override to show that the broker has loaded the stored configuration.
+        Awaitility.await().untilAsserted(() ->
+                assertThat(pulsar.getConfig().getTopicLoadTimeoutSeconds()).isEqualTo(90));
+        assertThat(pulsar.getConfig().getSubscribeRatePeriodPerConsumerInSecond()).isEqualTo(45);
+    }
+
+    @Test
     public void testDeleteStringDynamicConfig() throws PulsarAdminException {
         String syncEventTopic = BrokerTestUtil.newUniqueName(SYSTEM_NAMESPACE + "/tp");
         // The default value is null;

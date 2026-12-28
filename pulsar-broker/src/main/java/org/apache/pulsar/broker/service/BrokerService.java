@@ -4147,8 +4147,9 @@ public class BrokerService implements Closeable {
         }
     }
 
+    @VisibleForTesting
     @SuppressWarnings("unchecked")
-    private void configValueChanged(String configKey, String newValueStr) {
+    void configValueChanged(String configKey, String newValueStr) {
         ConfigField configFieldWrapper = dynamicConfigurationMap.get(configKey);
         if (configFieldWrapper == null) {
             log.warn().attr("configKey", configKey).log("does not exist in dynamicConfigurationMap, skip this config.");
@@ -4163,6 +4164,15 @@ public class BrokerService implements Closeable {
                 if (StringUtils.isBlank(newValueStr)) {
                     newValue = configFieldWrapper.defaultValue;
                 } else {
+                    Optional<String> validationError =
+                            FieldContextValidator.validateString(configFieldWrapper.field, newValueStr);
+                    if (validationError.isPresent()) {
+                        log.warn()
+                                .attr("configKey", configKey)
+                                .attr("reason", validationError.get())
+                                .log("Ignoring invalid stored dynamic configuration");
+                        return;
+                    }
                     newValue = FieldParser.value(newValueStr, configFieldWrapper.field);
                 }
                 existingValue = configFieldWrapper.field.get(pulsar.getConfiguration());
