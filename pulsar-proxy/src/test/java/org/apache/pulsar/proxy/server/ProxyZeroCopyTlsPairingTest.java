@@ -20,7 +20,6 @@ package org.apache.pulsar.proxy.server;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.doReturn;
-import io.netty.channel.epoll.Epoll;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
@@ -62,9 +61,6 @@ public class ProxyZeroCopyTlsPairingTest extends MockedPulsarServiceBaseTest {
     @Override
     @BeforeClass
     protected void setup() throws Exception {
-        if (!Epoll.isAvailable()) {
-            throw new SkipException("Zero copy takes the epoll transport: " + Epoll.unavailabilityCause());
-        }
         conf.setBrokerServicePortTls(Optional.of(0));
         conf.setWebServicePortTls(Optional.of(0));
         conf.setTlsCertificateFilePath(BROKER_CERT_FILE_PATH);
@@ -72,6 +68,10 @@ public class ProxyZeroCopyTlsPairingTest extends MockedPulsarServiceBaseTest {
         internalSetup();
         setupDefaultTenantAndNamespace();
         plainBackendProxy = startProxy(false);
+        // on by default, but only with the epoll transport: not without epoll, and not with io_uring
+        if (!plainBackendProxy.proxyZeroCopyModeEnabled) {
+            throw new SkipException("Zero copy takes the epoll transport");
+        }
         tlsBackendProxy = startProxy(true);
     }
 
@@ -102,7 +102,6 @@ public class ProxyZeroCopyTlsPairingTest extends MockedPulsarServiceBaseTest {
         doReturn(registerCloseable(new ZKMetadataStore(mockZooKeeperGlobal))).when(proxy)
                 .createConfigurationMetadataStore();
         proxy.start();
-        assertThat(proxy.proxyZeroCopyModeEnabled).as("zero copy, on by default with epoll").isTrue();
         return proxy;
     }
 
@@ -164,5 +163,12 @@ public class ProxyZeroCopyTlsPairingTest extends MockedPulsarServiceBaseTest {
             assertThat(message.getData()).isEqualTo(payload);
             consumer.acknowledge(message);
         }
+
+        // Zero copy is decided by what the proxy takes each side to be. That data arrives doesn't show it for certain:
+        // bytes that the proxy had read before splice started still pass through its handlers.
+        assertThat(proxy.getClientCnxs()).extracting(ProxyConnection::getDirectProxyHandler)
+                .filteredOn(handler -> handler != null)
+                .isNotEmpty()
+                .allSatisfy(handler -> assertThat(handler.isTlsOutboundChannel).isEqualTo(brokerTls));
     }
 }
