@@ -1243,6 +1243,7 @@ public class PersistentSubscription extends AbstractSubscription {
                                 failCursorReset(future, e);
                                 return;
                             }
+                            cursorResetFinished();
                             IS_FENCED_UPDATER.set(PersistentSubscription.this, FALSE);
                             inProgressResetCursorFuture = null;
                             future.complete(null);
@@ -1254,6 +1255,7 @@ public class PersistentSubscription extends AbstractSubscription {
                                     .attr("finalPosition", finalPosition)
                                     .exception(exception)
                                     .log("Failed to reset subscription to position");
+                            cursorResetFinished();
                             IS_FENCED_UPDATER.set(PersistentSubscription.this, FALSE);
                             inProgressResetCursorFuture = null;
                             // todo - retry on InvalidCursorPositionException
@@ -1277,11 +1279,23 @@ public class PersistentSubscription extends AbstractSubscription {
 
     private void failCursorReset(CompletableFuture<Void> future, Throwable error) {
         log.error().exception(error).log("Error while resetting cursor");
+        cursorResetFinished();
         IS_FENCED_UPDATER.set(this, FALSE);
         inProgressResetCursorFuture = null;
         Throwable cause = FutureUtil.unwrapCompletionException(error);
         future.completeExceptionally(cause instanceof BrokerServiceException exception
                 ? exception : new BrokerServiceException(cause));
+    }
+
+    private void cursorResetFinished() {
+        if (dispatcher == null) {
+            return;
+        }
+        try {
+            dispatcher.cursorResetFinished();
+        } catch (RuntimeException e) {
+            log.error().exception(e).log("Failed to resume dispatch after cursor reset");
+        }
     }
 
     /**

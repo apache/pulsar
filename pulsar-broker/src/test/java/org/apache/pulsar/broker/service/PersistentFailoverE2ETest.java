@@ -35,6 +35,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import lombok.AllArgsConstructor;
+import lombok.Cleanup;
 import org.apache.pulsar.broker.BrokerTestUtil;
 import org.apache.pulsar.broker.service.persistent.PersistentDispatcherSingleActiveConsumer;
 import org.apache.pulsar.broker.service.persistent.PersistentSubscription;
@@ -47,6 +48,7 @@ import org.apache.pulsar.client.api.MessageId;
 import org.apache.pulsar.client.api.MessageIdAdv;
 import org.apache.pulsar.client.api.MessageRoutingMode;
 import org.apache.pulsar.client.api.Producer;
+import org.apache.pulsar.client.api.PulsarClient;
 import org.apache.pulsar.client.api.PulsarClientException;
 import org.apache.pulsar.client.api.SubscriptionType;
 import org.apache.pulsar.client.impl.ConsumerBase;
@@ -783,6 +785,56 @@ public class PersistentFailoverE2ETest extends BrokerTestBase {
                 consumer.close();
             }
             admin.topics().deletePartitionedTopic(topicName);
+        }
+    }
+
+    @Test
+    public void testResetCursorPromotesStandbyWhenActiveDoesNotReconnect() throws Exception {
+        final String topicName = BrokerTestUtil.newUniqueName("persistent://prop/ns-abc/failover-reset");
+        final String subName = "sub1";
+        @Cleanup PulsarClient slowReconnectClient = PulsarClient.builder()
+                .serviceUrl(lookupUrl.toString())
+                .startingBackoffInterval(10, TimeUnit.MINUTES)
+                .maxBackoffInterval(10, TimeUnit.MINUTES)
+                .build();
+        @Cleanup Consumer<byte[]> activeConsumer = slowReconnectClient.newConsumer()
+                .topic(topicName)
+                .subscriptionName(subName)
+                .subscriptionType(SubscriptionType.Failover)
+                .consumerName("active")
+                .acknowledgmentGroupTime(0, TimeUnit.SECONDS)
+                .subscribe();
+        @Cleanup Consumer<byte[]> standbyConsumer = pulsarClient.newConsumer()
+                .topic(topicName)
+                .subscriptionName(subName)
+                .subscriptionType(SubscriptionType.Failover)
+                .consumerName("standby")
+                .priorityLevel(1)
+                .acknowledgmentGroupTime(0, TimeUnit.SECONDS)
+                .subscribe();
+        @Cleanup Producer<byte[]> producer = pulsarClient.newProducer()
+                .topic(topicName)
+                .enableBatching(false)
+                .create();
+
+        for (int i = 0; i < 10; i++) {
+            producer.send(("message-" + i).getBytes());
+        }
+        for (int i = 0; i < 10; i++) {
+            Message<byte[]> message = activeConsumer.receive(5, TimeUnit.SECONDS);
+            assertNotNull(message);
+            assertEquals(new String(message.getData()), "message-" + i);
+            activeConsumer.acknowledge(message);
+        }
+
+        admin.topics().resetCursor(topicName, subName, MessageId.earliest);
+        activeConsumer.close();
+
+        for (int i = 0; i < 10; i++) {
+            Message<byte[]> message = standbyConsumer.receive(5, TimeUnit.SECONDS);
+            assertNotNull(message, "Standby consumer did not receive message " + i);
+            assertEquals(new String(message.getData()), "message-" + i);
+            standbyConsumer.acknowledge(message);
         }
     }
 

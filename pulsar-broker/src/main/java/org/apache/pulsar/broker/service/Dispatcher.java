@@ -158,6 +158,13 @@ public interface Dispatcher {
     }
 
     /**
+     * Called when a cursor reset finished, successfully or not, after the cursor can be read again.
+     */
+    default void cursorResetFinished() {
+        // No-op
+    }
+
+    /**
      * This hook is invoked after cursor mark-delete operations triggered by
      * message removal flows such as expiry, skip, clear backlog, or a subscription
      * update received from a remote cluster, but not for regular ack-driven
