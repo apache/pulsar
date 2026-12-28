@@ -435,6 +435,8 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
 
     @Getter
     private final OrderedScheduler scheduledExecutor;
+    // The cursors' checks for new entries after newEntriesCheckDelayInMillis, one scheduled task for those due together
+    private final CoalescingDelayedTasks newEntriesChecks;
 
     @Getter
     protected final ThreadBoundExecutor executor;
@@ -516,6 +518,9 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
         this.ledgerMetadata = LedgerMetadataUtils.buildBaseManagedLedgerMetadata(name);
         this.digestType = BookKeeper.DigestType.fromApiDigestType(config.getDigestType());
         this.scheduledExecutor = scheduledExecutor;
+        // Benchmarks and tests that don't schedule anything create a ledger without a scheduler
+        this.newEntriesChecks = scheduledExecutor != null
+                ? new CoalescingDelayedTasks(scheduledExecutor.chooseThread(name)) : null;
         // The main worker pool is an OrderedExecutor whose threads implement ThreadBoundExecutor (the BookKeeper client
         // relies on the same cast for its ledger handles). The ledger callbacks are pinned to this thread through
         // withOrderingKey, so their processing can run inline with executeOrRun() instead of re-queueing.
@@ -3916,6 +3921,7 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
         final IntSupplier expectedReadCount = opReadEntry.cursor::getNumberOfCursorsAtSamePositionOrBefore;
         final long maxSizeBytes = opReadEntry.maxSizeBytes;
         final Object readCtx = opReadEntry.ctx;
+        final boolean hasReadEntries = opReadEntry.hasReadEntries();
         BatchReadEntriesCallback callback = new BatchReadEntriesCallback(ranges, expectedCount, opReadEntry,
                 lastReadPosition, readCtx, shouldSkipEntry, mergedHoles);
         for (int i = 0; i < ranges.size(); i++) {
@@ -3924,13 +3930,9 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
             }
             LongLongPair range = ranges.get(i);
             callback.onRangeSubmitted();
-            // The first range acquires its inflight-read permits the way a regular read does, queueing
-            // for them under limiter pressure: no entry of this batch exists yet, so it cannot wait on
-            // permits held by its own batch. The later ranges must not queue: the entries already read
-            // by this batch hold their permits until the batched read has been delivered and the
-            // entries deallocated, so a later range queueing for them would wait on its own batch.
-            // Those ranges fail fast instead and the batch delivers the prefix read so far.
-            boolean failFastWhenThrottled = i > 0;
+            // Only the first range of a read with no buffered entries can queue for permits.
+            // Later ranges and continuations could wait on permits held by their own read.
+            boolean failFastWhenThrottled = hasReadEntries || i > 0;
             // The range itself is the ctx of its read: readEntriesFailed uses it to tell the first
             // range from the later ones, whose failures must not skip entries of the ranges that are
             // still being read (see BatchReadEntriesCallback.readEntriesFailed).
@@ -4524,9 +4526,10 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                 ? ReadEntryCallbackWrapper.create(this, ledger.getId(), firstEntry, opReadEntry, ctx,
                         timeoutAtNanos(config.getReadEntryTimeoutSeconds()))
                 : null;
+        // A continuation must return its buffered entries if it would have to wait for permits they may hold.
         readEntryWithTimeout(readCallback, () -> entryCache.asyncReadEntry(ledger, firstEntry, lastEntry,
                 opReadEntry.maxSizeBytes, expectedReadCount,
-                readCallback != null ? readCallback : opReadEntry, ctx));
+                readCallback != null ? readCallback : opReadEntry, ctx, opReadEntry.hasReadEntries()));
         if (readAhead != null) {
             try {
                 readAhead.run();
@@ -4855,6 +4858,14 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
         }
 
         return position;
+    }
+
+    /**
+     * Runs a cursor's check for new entries after about {@code delayMillis}, in one scheduled task with the other
+     * cursors' checks that fall due at about the same time.
+     */
+    void scheduleNewEntriesCheck(Runnable check, long delayMillis) {
+        newEntriesChecks.schedule(check, delayMillis);
     }
 
     void notifyCursors() {
