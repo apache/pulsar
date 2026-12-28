@@ -18,7 +18,7 @@
  */
 package org.apache.bookkeeper.replication;
 
-import java.util.List;
+import org.apache.pulsar.metadata.bookkeeper.PulsarLedgerUnderreplicationManager;
 import org.apache.zookeeper.KeeperException;
 import org.apache.zookeeper.ZooKeeper;
 
@@ -32,23 +32,6 @@ public class ReplicationTestUtil {
      */
     public static boolean isLedgerInUnderReplication(ZooKeeper zkc, long id,
             String basePath) throws KeeperException, InterruptedException {
-        List<String> children;
-        try {
-            children = zkc.getChildren(basePath, false);
-        } catch (KeeperException.NoNodeException nne) {
-            return false;
-        }
-
-        for (String child : children) {
-            if (child.equals(String.format("urL%010d", id))) {
-                return true;
-            }
-            // The replication worker deletes empty directories at any time. One that is gone doesn't hold the ledger,
-            // but the others still can.
-            if (isLedgerInUnderReplication(zkc, id, basePath + '/' + child)) {
-                return true;
-            }
-        }
-        return false;
+        return zkc.exists(PulsarLedgerUnderreplicationManager.getUrLedgerPath(basePath, id), false) != null;
     }
 }
