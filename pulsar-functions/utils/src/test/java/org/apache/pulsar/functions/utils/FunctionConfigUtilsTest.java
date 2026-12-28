@@ -177,6 +177,8 @@ public class FunctionConfigUtilsTest {
                 .isTrue();
         assertThat(stored.getInputSpecs().get(pattern).getSerdeClassName()).isEqualTo(serde);
         config.setInputSpecs(null);
+        var withoutSpecs = FunctionConfigUtils.convertFromDetails(FunctionConfigUtils.convert(config, details));
+        assertThat(withoutSpecs.getInputSpecs().get(pattern).isRegexPattern()).isTrue();
         assertThat(FunctionConfigUtils.validateUpdate(stored, config).getInputSpecs().get(pattern).isRegexPattern())
                 .isTrue();
     }
@@ -197,6 +199,8 @@ public class FunctionConfigUtilsTest {
                 .isTrue();
         assertThat(stored.getInputSpecs().get(pattern).getSchemaType()).isEqualTo("STRING");
         config.setInputSpecs(null);
+        var withoutSpecs = FunctionConfigUtils.convertFromDetails(FunctionConfigUtils.convert(config, details));
+        assertThat(withoutSpecs.getInputSpecs().get(pattern).isRegexPattern()).isTrue();
         assertThat(FunctionConfigUtils.validateUpdate(stored, config).getInputSpecs().get(pattern).isRegexPattern())
                 .isTrue();
     }
