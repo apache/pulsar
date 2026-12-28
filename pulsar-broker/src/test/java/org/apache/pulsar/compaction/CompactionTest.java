@@ -1431,6 +1431,8 @@ public class CompactionTest extends MockedPulsarServiceBaseTest {
         try (Producer<byte[]> producer = pulsarClient.newProducer().topic(topic).enableBatching(false).create()) {
             producer.newMessage().key("A").send();
             producer.newMessage().key("B").send();
+            producer.newMessage().key("H").send();
+            producer.newMessage().key("Z").send();
         }
         try (Producer<byte[]> producer = pulsarClient.newProducer().topic(topic)
                 .maxPendingMessages(3)
@@ -1449,6 +1451,8 @@ public class CompactionTest extends MockedPulsarServiceBaseTest {
         compact(topic, new EncKeyReader());
 
         try (Producer<byte[]> producer = pulsarClient.newProducer().topic(topic).enableBatching(false).create()) {
+            // Replace a previous delete and supersede another one with a value in the next compaction.
+            producer.newMessage().key("A").send();
             producer.newMessage().key("Z").value(("Z0" + valueSuffix).getBytes(StandardCharsets.UTF_8)).send();
         }
         // The tombstones must survive another compaction of the compacted messages.

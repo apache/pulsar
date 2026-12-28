@@ -55,12 +55,13 @@ public class PublishingOrderCompactor extends AbstractTwoPhaseCompactor<MessageI
         Pair<String, Integer> keyAndSize = extractKeyAndSize(m, metadata);
         if (keyAndSize != null) {
             if (keyAndSize.getRight() > 0) {
+                context.recordValue(keyAndSize.getLeft());
                 MessageId old = latestForKey.put(keyAndSize.getLeft(), id);
                 replaceMessage = old != null;
             } else {
                 deletedMessage = true;
                 latestForKey.remove(keyAndSize.getLeft());
-                context.tombstones.add(id);
+                context.recordTombstone(keyAndSize.getLeft(), id);
             }
         } else {
             if (!topicCompactionRetainNullKey) {
@@ -92,6 +93,7 @@ public class PublishingOrderCompactor extends AbstractTwoPhaseCompactor<MessageI
                         continue;
                     }
                     if (e.getRight() > 0) {
+                        context.recordValue(e.getMiddle());
                         MessageId old = latestForKey.put(e.getMiddle(), e.getLeft());
                         if (old != null) {
                             mxBean.addCompactionRemovedEvent(topic);
@@ -99,7 +101,7 @@ public class PublishingOrderCompactor extends AbstractTwoPhaseCompactor<MessageI
                     } else {
                         latestForKey.remove(e.getMiddle());
                         deleteCnt++;
-                        context.tombstones.add(e.getLeft());
+                        context.recordTombstone(e.getMiddle(), e.getLeft());
                         mxBean.addCompactionRemovedEvent(topic);
                     }
                 }

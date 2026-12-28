@@ -22,10 +22,8 @@ import com.google.common.annotations.VisibleForTesting;
 import io.netty.buffer.ByteBuf;
 import java.io.IOException;
 import java.time.Duration;
-import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
-import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
@@ -96,8 +94,26 @@ public abstract class AbstractTwoPhaseCompactor<T> extends Compactor {
       MessageMetadata metadata, MessageId id, CompactionContext context);
 
   protected static final class CompactionContext {
-    final List<MessageId> tombstones = new ArrayList<>();
+    private final Map<String, MessageId> tombstones;
+    private boolean retainedDelete;
     boolean unreadableBatch;
+
+    CompactionContext(Map<String, MessageId> tombstones) {
+      this.tombstones = tombstones;
+    }
+
+    void recordTombstone(String key, MessageId id) {
+      if (tombstones != null) {
+        tombstones.put(key, id);
+        retainedDelete = true;
+      }
+    }
+
+    void recordValue(String key) {
+      if (tombstones != null) {
+        tombstones.remove(key);
+      }
+    }
   }
 
   private static boolean isSingleMessageEncryptedBatch(MessageMetadata metadata) {
@@ -143,7 +159,7 @@ public abstract class AbstractTwoPhaseCompactor<T> extends Compactor {
               lastImpl.getEntryId(),
               lastImpl.getPartitionIndex());
           phaseOneLoop(reader, Optional.empty(), Optional.empty(), lastEntryMessageId, latestForKey,
-              false, new HashSet<>(), loopPromise);
+              false, new HashMap<>(), loopPromise);
         }).exceptionally(ex -> {
           loopPromise.completeExceptionally(ex);
           return null;
@@ -159,7 +175,7 @@ public abstract class AbstractTwoPhaseCompactor<T> extends Compactor {
       MessageId lastMessageId,
       Map<String, T> latestForKey,
       boolean seenOpaqueBatch,
-      Set<MessageId> tombstones,
+      Map<String, MessageId> tombstones,
       CompletableFuture<PhaseOneResult> loopPromise) {
     if (loopPromise.isDone()) {
       return;
@@ -174,7 +190,8 @@ public abstract class AbstractTwoPhaseCompactor<T> extends Compactor {
         MessageId id = m.getMessageId();
         boolean deletedMessage = false;
         boolean opaqueBatch = false;
-        CompactionContext context = new CompactionContext();
+        // Only a previously retained opaque batch can hide a value that still needs a delete.
+        CompactionContext context = new CompactionContext(seenOpaqueBatch ? tombstones : null);
         mxBean.addCompactionReadOp(reader.getTopic(), m.getHeadersAndPayload().readableBytes());
         MessageMetadata metadata = Commands.parseMessageMetadata(m.getHeadersAndPayload());
         if (Markers.isServerOnlyMarker(metadata)) {
@@ -190,16 +207,14 @@ public abstract class AbstractTwoPhaseCompactor<T> extends Compactor {
           deletedMessage = compactMessage(reader.getTopic(), latestForKey, m, metadata, id, context);
         }
         boolean keepOpaqueBatch = seenOpaqueBatch || opaqueBatch;
-        if (keepOpaqueBatch && !context.tombstones.isEmpty()) {
-          // Kept opaque batches may contain keys a later tombstone deletes; keep those tombstones.
-          tombstones.addAll(context.tombstones);
+        if (context.retainedDelete) {
           deletedMessage = false;
         }
         MessageId first = firstMessageId.orElse(deletedMessage ? null : id);
         MessageId to = deletedMessage ? toMessageId.orElse(null) : id;
         if (id.compareTo(lastMessageId) == 0) {
           loopPromise.complete(new PhaseOneResult(first == null ? id : first, to == null ? id : to,
-              lastMessageId, latestForKey, tombstones));
+              lastMessageId, latestForKey, new HashSet<>(tombstones.values())));
         } else {
           phaseOneLoop(reader,
               Optional.ofNullable(first),

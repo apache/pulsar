@@ -68,13 +68,14 @@ public class EventTimeOrderCompactor extends AbstractTwoPhaseCompactor<Pair<Mess
               && mcd.eventTime() >= latestEventTime).orElse(true);
       if (newer) {
         if (mcd.payloadSize() > 0) {
+          context.recordValue(mcd.key());
           Pair<MessageId, Long> old = latestForKey.put(mcd.key(),
               new ImmutablePair<>(mcd.messageId(), mcd.eventTime()));
           replaceMessage = old != null;
         } else {
           deletedMessage = true;
           latestForKey.remove(mcd.key());
-          context.tombstones.add(mcd.messageId());
+          context.recordTombstone(mcd.key(), mcd.messageId());
         }
       }
     } else {
@@ -112,6 +113,7 @@ public class EventTimeOrderCompactor extends AbstractTwoPhaseCompactor<Pair<Mess
                 && mcd.eventTime() > latestEventTime).orElse(true);
         if (newer) {
           if (mcd.payloadSize() > 0) {
+            context.recordValue(mcd.key());
             Pair<MessageId, Long> old = latestForKey.put(mcd.key(),
                 new ImmutablePair<>(mcd.messageId(), mcd.eventTime()));
             if (old != null) {
@@ -120,7 +122,7 @@ public class EventTimeOrderCompactor extends AbstractTwoPhaseCompactor<Pair<Mess
           } else {
             latestForKey.remove(mcd.key());
             deleteCnt++;
-            context.tombstones.add(mcd.messageId());
+            context.recordTombstone(mcd.key(), mcd.messageId());
             mxBean.addCompactionRemovedEvent(topic);
           }
         }
