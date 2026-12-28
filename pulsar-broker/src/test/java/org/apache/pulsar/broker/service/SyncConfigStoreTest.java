@@ -26,14 +26,22 @@ import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertTrue;
 import java.util.Arrays;
 import java.util.HashSet;
+import java.util.Optional;
+import java.util.concurrent.TimeUnit;
+import lombok.Cleanup;
 import lombok.extern.slf4j.Slf4j;
+import org.apache.pulsar.broker.PulsarService;
 import org.apache.pulsar.broker.ServiceConfiguration;
 import org.apache.pulsar.client.api.Consumer;
+import org.apache.pulsar.client.api.Message;
 import org.apache.pulsar.client.api.Producer;
+import org.apache.pulsar.client.api.Schema;
+import org.apache.pulsar.client.api.SubscriptionInitialPosition;
 import org.apache.pulsar.common.naming.TopicDomain;
 import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.policies.data.TenantInfoImpl;
 import org.apache.pulsar.metadata.api.MetadataEvent;
+import org.apache.pulsar.metadata.api.extended.MetadataStoreExtended;
 import org.apache.pulsar.zookeeper.LocalBookkeeperEnsemble;
 import org.apache.pulsar.zookeeper.ZookeeperServerTest;
 import org.awaitility.Awaitility;
@@ -112,5 +120,32 @@ public class SyncConfigStoreTest extends GeoReplicationWithConfigurationSyncTest
                     WhiteboxImpl.getInternalState(pulsar1, "configMetadataSynchronizer");
             assertNull(synchronizer);
         });
+    }
+
+    @Test(timeOut = 120_000)
+    public void testStartBrokerWithConfigurationMetadataSyncEventTopic() throws Exception {
+        String syncTopic = SYNC_EVENT_TOPIC + "_at_start";
+        ServiceConfiguration config = new ServiceConfiguration();
+        setConfigDefaults(config, cluster1, bkEnsemble1, brokerConfigZk1);
+        config.setConfigurationMetadataSyncEventTopic(syncTopic);
+        @Cleanup
+        PulsarService broker = new PulsarService(config);
+        broker.start();
+
+        @Cleanup
+        Consumer<MetadataEvent> consumer = client1.newConsumer(Schema.AVRO(MetadataEvent.class)).topic(syncTopic)
+                .subscriptionName("test").subscriptionInitialPosition(SubscriptionInitialPosition.Earliest)
+                .subscribe();
+        PulsarMetadataEventSynchronizer synchronizer = (PulsarMetadataEventSynchronizer)
+                ((MetadataStoreExtended) broker.getConfigurationMetadataStore()).getMetadataEventSynchronizer()
+                        .orElseThrow();
+        Awaitility.await().untilAsserted(() -> assertTrue(synchronizer.isStarted()));
+        String path = "/test-sync-at-start";
+        broker.getConfigurationMetadataStore().put(path, new byte[0], Optional.empty()).get();
+
+        // The broker's registration as a participant in migrations isn't published
+        Message<MetadataEvent> message = consumer.receive(30, TimeUnit.SECONDS);
+        assertNotNull(message);
+        assertEquals(message.getValue().getPath(), path);
     }
 }
