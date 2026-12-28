@@ -48,6 +48,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Predicate;
+import lombok.Cleanup;
 import org.apache.bookkeeper.client.BookKeeper;
 import org.apache.bookkeeper.common.util.ThreadBoundExecutor;
 import org.apache.bookkeeper.mledger.AsyncCallbacks.ReadEntriesCallback;
@@ -56,6 +57,7 @@ import org.apache.bookkeeper.mledger.Entry;
 import org.apache.bookkeeper.mledger.ManagedLedger;
 import org.apache.bookkeeper.mledger.ManagedLedgerConfig;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
+import org.apache.bookkeeper.mledger.ManagedLedgerException.NonRecoverableLedgerException;
 import org.apache.bookkeeper.mledger.Position;
 import org.apache.bookkeeper.mledger.PositionFactory;
 import org.apache.bookkeeper.test.MockedBookKeeperTestCase;
@@ -410,6 +412,37 @@ public class ManagedLedgerReadPathSyncFailureTest extends MockedBookKeeperTestCa
             assertThat(failure.get()).isSameAs(thrown);
             assertThat(cursor.getPendingReadOpsCount()).isZero();
         });
+    }
+
+    @Test(timeOut = 30000)
+    public void testSkipConditionFailureOnArrivalDoesNotSkipReadableData() throws Exception {
+        ManagedLedgerConfig config = initManagedLedgerConfig(new ManagedLedgerConfig());
+        config.setAutoSkipNonRecoverableData(true);
+        @Cleanup
+        ManagedLedger ledger = factory.open("filter-failure-auto-skip", config);
+        ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("c", InitialPosition.Earliest);
+        Position skipped = ledger.addEntry("skip on scan".getBytes(UTF_8));
+        ledger.addEntry("readable".getBytes(UTF_8));
+        Position start = cursor.getReadPosition();
+        Position markDeleted = cursor.getMarkDeletedPosition();
+        var cause = new NonRecoverableLedgerException("filter failed");
+        AtomicBoolean scanned = new AtomicBoolean();
+        cursor.asyncReadEntriesWithSkipOrWait(2, callback(), null, PositionFactory.LATEST, position -> {
+            if (skipped.equals(position)) {
+                return true;
+            }
+            // The scan selects the second entry. Fail only when the bookie returns it.
+            if (scanned.getAndSet(true)) {
+                throw sneakyThrow(cause);
+            }
+            return false;
+        });
+
+        await().atMost(TIMEOUT).until(() -> failure.get() != null);
+        assertThat(failure.get().getCause()).isSameAs(cause);
+        assertThat(cursor.getReadPosition()).isEqualTo(start);
+        assertThat(cursor.getMarkDeletedPosition()).isEqualTo(markDeleted);
+        assertThat(cursor.getPendingReadOpsCount()).isZero();
     }
 
     /**

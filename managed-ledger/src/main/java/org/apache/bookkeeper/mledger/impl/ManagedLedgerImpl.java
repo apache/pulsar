@@ -4223,7 +4223,7 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                 } catch (Throwable error) {
                     // Earlier entries were either released or collected. Only the unprocessed tail remains.
                     EntryImpl.releaseDiscarded(incoming.subList(i, incoming.size()));
-                    return ManagedLedgerException.getManagedLedgerException(error);
+                    return asFilterFailure(error);
                 }
                 if (skipped) {
                     entry.release();
@@ -4232,6 +4232,12 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                 }
             }
             return null;
+        }
+
+        private static ManagedLedgerException asFilterFailure(Throwable error) {
+            // The bookie returned the data. A filter failure must never make OpReadEntry auto-skip it.
+            return error instanceof NonRecoverableLedgerException
+                    ? new ManagedLedgerException(error) : ManagedLedgerException.getManagedLedgerException(error);
         }
 
         @Override
@@ -4337,7 +4343,7 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                         prefixLength = contiguousPrefixLength();
                     } catch (Throwable error) {
                         EntryImpl.releaseDiscarded(entries);
-                        callback.readEntriesFailed(ManagedLedgerException.getManagedLedgerException(error), readCtx);
+                        callback.readEntriesFailed(asFilterFailure(error), readCtx);
                         return;
                     }
                     // Entries beyond the first gap must still be read on a retry.
