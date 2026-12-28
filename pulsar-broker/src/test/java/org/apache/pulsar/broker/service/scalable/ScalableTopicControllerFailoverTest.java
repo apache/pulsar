@@ -135,6 +135,16 @@ public class ScalableTopicControllerFailoverTest {
         }
     }
 
+    @Test
+    public void testFollowerRefusesARegistrationAsNotTheLeader() throws Exception {
+        broker1.newController().initialize().get();
+        ScalableTopicController follower = broker2.newController();
+        follower.initialize().get();
+
+        assertThatThrownBy(() -> follower.registerConsumer("sub", "consumer-1", 1L, ScalableConsumerType.STREAM,
+                mock(TransportCnx.class))).isInstanceOf(NotControllerLeaderException.class);
+    }
+
     /**
      * The leader goes away, as when its broker shuts down or crashes, and the controller lock is released:
      * the election of the follower takes the lock over by itself. The follower must then serve as the
