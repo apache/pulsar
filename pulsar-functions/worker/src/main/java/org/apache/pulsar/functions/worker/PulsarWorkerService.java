@@ -69,6 +69,7 @@ import org.apache.pulsar.functions.worker.service.api.Sinks;
 import org.apache.pulsar.functions.worker.service.api.Sources;
 import org.apache.pulsar.functions.worker.service.api.Workers;
 import org.apache.pulsar.metadata.api.MetadataStoreException.AlreadyExistsException;
+import org.apache.pulsar.metadata.api.MetadataStoreFactory;
 
 /**
  * A service component contains everything to run a worker except rest server.
@@ -278,6 +279,15 @@ public class PulsarWorkerService implements WorkerService {
             admin.close();
         }
 
+        // DistributedLog needs ZooKeeper. This is where the namespace is initialized below: BookKeeper can still use
+        // ZooKeeper if the brokers don't.
+        String bookkeeperMetadataServiceUri = internalConf.getBookkeeperMetadataServiceUri();
+        String dlogMetadataUrl = workerConfig.isInitializedDlogMetadata() || bookkeeperMetadataServiceUri == null
+                ? internalConf.getMetadataStoreUrl() : bookkeeperMetadataServiceUri;
+        if (!MetadataStoreFactory.isBasedOnZookeeper(dlogMetadataUrl)) {
+            return null;
+        }
+
         // initialize the dlog namespace
         URI dlogURI;
         try {
@@ -476,6 +486,14 @@ public class PulsarWorkerService implements WorkerService {
                             .log("Failed to initialize dlog namespace for storing function packages");
                     throw new RuntimeException(e);
                 }
+            } else if (workerConfig.isFunctionsWorkerEnablePackageManagement()) {
+                log.info("Function packages can't be stored in BookKeeper without ZooKeeper. The package management is"
+                        + " used for them");
+            } else {
+                log.warn("Function packages can't be stored in BookKeeper without ZooKeeper, so uploads will fail."
+                        + " Set functionsWorkerEnablePackageManagement=true, and for the brokers"
+                        + " enablePackagesManagement=true and a packagesManagementStorageProvider that doesn't use"
+                        + " BookKeeper");
             }
 
             // create the state storage provider for accessing function state
