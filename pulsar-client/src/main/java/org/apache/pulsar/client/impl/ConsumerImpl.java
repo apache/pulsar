@@ -1786,8 +1786,9 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             if (interceptMsg instanceof MessageImpl) {
                 ((MessageImpl<T>) interceptMsg).setConsumerSeekCount(seekCountOnArrival);
             }
-            if (hasNextPendingReceive()) {
-                notifyPendingReceivedCallback(interceptMsg, null);
+            final CompletableFuture<Message<T>> receivedFuture = nextPendingReceive();
+            if (receivedFuture != null) {
+                notifyPendingReceivedCallback(interceptMsg, null, receivedFuture);
             } else if (enqueueMessageAndCheckBatchReceive(interceptMsg) && hasPendingBatchReceive()) {
                 notifyPendingBatchReceivedCallBack();
             }
@@ -2317,6 +2318,11 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             return;
         }
 
+        notifyPendingReceivedCallback(message, exception, receivedFuture);
+    }
+
+    private void notifyPendingReceivedCallback(final Message<T> message, Exception exception,
+                                               final CompletableFuture<Message<T>> receivedFuture) {
         if (exception != null) {
             internalPinnedExecutor.execute(() -> receivedFuture.completeExceptionally(exception));
             return;
