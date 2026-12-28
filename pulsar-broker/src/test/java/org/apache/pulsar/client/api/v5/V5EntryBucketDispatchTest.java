@@ -254,6 +254,8 @@ public class V5EntryBucketDispatchTest extends V5ClientBaseTest {
             Thread tb = drainOrdered(b, bGot, received, Duration.ofSeconds(2));
             ta.join();
             tb.join();
+            // A may have gone idle while B still held unacked messages of its buckets.
+            drainOrdered(a, aGot, received, Duration.ofSeconds(2)).join();
 
             assertFalse(aGot.isEmpty(), "consumer A received nothing");
             assertFalse(bGot.isEmpty(), "consumer B received nothing — the handoff did not happen");
