@@ -2248,14 +2248,6 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
 
         closeEntryFilters();
 
-        if (topicCompactionService != null) {
-            try {
-                topicCompactionService.close();
-            } catch (Exception e) {
-                log.warn().exception(e).log("Error close topicCompactionService");
-            }
-        }
-
         CompletableFuture<Void> disconnectClientsInCurrentCall = null;
         // Note: "disconnectClientsToCache" is a non-able value, it is null when close type is transferring.
         AtomicReference<CompletableFuture<Void>> disconnectClientsToCache = new AtomicReference<>();
@@ -2300,7 +2292,9 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
             }
         }, null));
 
+        // If disconnecting the clients fails, the topic resumes and still needs its compaction service.
         disconnectClientsInCurrentCall.thenRun(() -> {
+            closeTopicCompactionService();
             managedLedgerClosed = true;
             closeLedgerAfterCloseClients.run();
         }).exceptionally(exception -> {
@@ -2375,6 +2369,16 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
             return true;
         }
         return false;
+    }
+
+    private void closeTopicCompactionService() {
+        if (topicCompactionService != null) {
+            try {
+                topicCompactionService.close();
+            } catch (Exception e) {
+                log.warn().exception(e).log("Error close topicCompactionService");
+            }
+        }
     }
 
     private void disposeTopic(CompletableFuture<?> closeFuture) {

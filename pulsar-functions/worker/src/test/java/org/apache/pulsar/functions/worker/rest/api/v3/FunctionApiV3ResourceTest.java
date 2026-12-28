@@ -53,6 +53,7 @@ import org.apache.pulsar.functions.proto.ConsumerSpec;
 import org.apache.pulsar.functions.proto.FunctionDetails;
 import org.apache.pulsar.functions.proto.FunctionMetaData;
 import org.apache.pulsar.functions.proto.ProcessingGuarantees;
+import org.apache.pulsar.functions.proto.ProducerSpec;
 import org.apache.pulsar.functions.proto.SourceSpec;
 import org.apache.pulsar.functions.source.TopicSchema;
 import org.apache.pulsar.functions.utils.FunctionConfigUtils;
@@ -553,6 +554,69 @@ public class FunctionApiV3ResourceTest extends AbstractFunctionApiResourceTest {
         update.setParallelism(PARALLELISM + 1);
 
         assertThat(updateAndGetSource(update).getInputSpecs(pattern).isIsRegexPattern()).isTrue();
+    }
+
+    @Test
+    public void testUpdateFunctionWithOnlyBatchBuilderChange() {
+        mockedFunctionMetadata.getFunctionDetails().getSink().setProducerSpec()
+                .setBatchBuilder("DEFAULT").setMaxPendingMessages(100);
+        FunctionConfig update = new FunctionConfig();
+        update.setBatchBuilder("KEY_BASED");
+
+        ProducerSpec producerSpec = updateAndGetDetails(update).getSink().getProducerSpec();
+        assertThat(producerSpec.getBatchBuilder()).isEqualTo("KEY_BASED");
+        assertThat(producerSpec.getMaxPendingMessages()).isEqualTo(100);
+    }
+
+    @DataProvider
+    public Object[][] changedSkipToLatest() {
+        return new Object[][] {
+                // stored value, updated value, whether another field changes too
+                {false, true, false},
+                {false, true, true},
+                {true, false, false},
+                {true, false, true}
+        };
+    }
+
+    @Test(dataProvider = "changedSkipToLatest")
+    public void testUpdateFunctionStoresChangedSkipToLatest(boolean stored, boolean updated,
+                                                            boolean changeParallelism) {
+        mockedFunctionMetadata.getFunctionDetails().getSource().setSkipToLatest(stored);
+        FunctionConfig update = new FunctionConfig();
+        update.setSkipToLatest(updated);
+        if (changeParallelism) {
+            update.setParallelism(PARALLELISM + 1);
+        }
+
+        assertThat(updateAndGetSource(update).isSkipToLatest()).isEqualTo(updated);
+        assertThat(mockedFunctionMetadata.getFunctionDetails().getSource().isSkipToLatest())
+                .as("existing metadata must not be modified").isEqualTo(stored);
+    }
+
+    @Test
+    public void testUpdateFunctionKeepsSkipToLatestWhenOmitted() {
+        mockedFunctionMetadata.getFunctionDetails().getSource().setSkipToLatest(true);
+        FunctionConfig update = new FunctionConfig();
+        update.setParallelism(PARALLELISM + 1);
+
+        assertThat(updateAndGetSource(update).isSkipToLatest()).isTrue();
+    }
+
+    @DataProvider
+    public Object[][] skipToLatestValues() {
+        return new Object[][] {{false}, {true}};
+    }
+
+    @Test(dataProvider = "skipToLatestValues", expectedExceptions = RestException.class,
+            expectedExceptionsMessageRegExp = "Update contains no change")
+    public void testUpdateFunctionWithStoredSkipToLatestIsNoChange(boolean stored) {
+        mockedFunctionMetadata.getFunctionDetails().getSource().setSkipToLatest(stored);
+        when(mockedManager.containsFunction(TENANT, NAMESPACE, FUNCTION)).thenReturn(true);
+        FunctionConfig update = new FunctionConfig();
+        update.setSkipToLatest(stored);
+
+        updateFunction(TENANT, NAMESPACE, FUNCTION, null, null, null, update, null, null);
     }
 
     @DataProvider
