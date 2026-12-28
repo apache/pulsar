@@ -1181,6 +1181,8 @@ public class ManagedLedgerErrorsTest extends MockedBookKeeperTestCase {
                     assertEquals(ledger.getState(), ManagedLedgerImpl.State.CreatingLedger));
 
             CompletableFuture<Position> pendingWrite = asyncAddEntry(ledger, "entry-2".getBytes(UTF_8));
+            Awaitility.await().untilAsserted(() ->
+                    assertEquals(ledger.getPendingAddEntriesCount(), 1));
             assertFalse(pendingWrite.isDone());
 
             throwInInterceptor.set(true);
@@ -1243,6 +1245,8 @@ public class ManagedLedgerErrorsTest extends MockedBookKeeperTestCase {
                     assertEquals(targetLedger.getState(), ManagedLedgerImpl.State.CreatingLedger));
 
             CompletableFuture<Position> pendingWrite = asyncAddEntry(ledger, "entry-2".getBytes(UTF_8));
+            Awaitility.await().untilAsserted(() ->
+                    assertEquals(targetLedger.getPendingAddEntriesCount(), 1));
             assertFalse(pendingWrite.isDone());
 
             throwOnNextPut.set(true);
