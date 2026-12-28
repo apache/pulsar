@@ -1551,7 +1551,8 @@ public class BrokerService implements Closeable {
      *
      * @param topicName The topic name to validate
      * @return CompletableFuture that completes normally if validation passes, or
-     * completes exceptionally with NotAllowedException if validation fails
+     * completes exceptionally with NotAllowedException if validation fails or with
+     * TopicNotFoundException when a non-persistent partition's parent is being deleted
      */
     private CompletableFuture<Void> validateTopicConsistency(TopicName topicName) {
         if (NamespaceService.isHeartbeatNamespace(topicName.getNamespaceObject())) {
@@ -1560,9 +1561,11 @@ public class BrokerService implements Closeable {
         }
         TopicName baseTopicName =
                 topicName.isPartitioned() ? TopicName.get(topicName.getPartitionedTopicName()) : topicName;
-        return fetchPartitionedTopicMetadataAsync(baseTopicName)
+        // A cached partition count can still be valid after the parent was marked for deletion.
+        boolean refresh = topicName.isPartitioned() && !topicName.isPersistent();
+        return fetchPartitionedTopicMetadataAsync(baseTopicName, refresh)
                 .thenCompose(metadata -> {
-                    if (topicName.isPartitioned() && topicName.getPartitionIndex() >= metadata.partitions) {
+                    if (!refresh && topicName.isPartitioned() && topicName.getPartitionIndex() >= metadata.partitions) {
                         // Cached metadata may lag behind a new partition. Refresh once before rejecting it.
                         return fetchPartitionedTopicMetadataAsync(baseTopicName, true);
                     }
@@ -1570,6 +1573,10 @@ public class BrokerService implements Closeable {
                 })
                 .thenCompose(metadata -> {
                     if (topicName.isPartitioned()) {
+                        if (!topicName.isPersistent() && metadata.deleted) {
+                            return FutureUtil.failedFuture(new BrokerServiceException.TopicNotFoundException(
+                                    "Partitioned topic is being deleted: " + baseTopicName));
+                        }
                         if (metadata.partitions == 0) {
                             // Edge case: When a complete partitioned topic name is provided but metadata shows 0
                             // partitions.
@@ -1770,9 +1777,16 @@ public class BrokerService implements Closeable {
                                 .notify(topicName.toString(), TopicEvent.CREATE, EventStage.BEFORE);
 
                         CompletableFuture<Optional<Topic>> res = createNonPersistentTopic(name);
+                        CompletableFuture<Optional<Topic>> eventFuture = res.thenApply(optTopic -> {
+                            if (optTopic.isEmpty()) {
+                                throw new CompletionException(new BrokerServiceException.TopicNotFoundException(
+                                        "Non-persistent topic does not exist: " + name));
+                            }
+                            return optTopic;
+                        });
 
-                        CompletableFuture<Optional<Topic>> eventFuture = topicEventsDispatcher
-                                .notifyOnCompletion(res, topicName.toString(), TopicEvent.CREATE);
+                        eventFuture = topicEventsDispatcher
+                                .notifyOnCompletion(eventFuture, topicName.toString(), TopicEvent.CREATE);
                         topicEventsDispatcher
                                 .notifyOnCompletion(eventFuture, topicName.toString(), TopicEvent.LOAD);
                         return res;
@@ -1982,9 +1996,21 @@ public class BrokerService implements Closeable {
         } else if (ExtensibleLoadManagerImpl.isLoadManagerExtensionEnabled(pulsar)) {
             // For an ordinary bundle, the owner lookup that checkTopicOwnership does on the extensible load manager
             // shares a lookup that is in flight and waits for an ownership change in progress, so it can answer with
-            // the owner from before a transfer. Read the bundle's state as this broker has received it instead.
+            // the owner from before a transfer. Read the bundle's latest state instead.
             ownsBundle = namespaceService.getBundleAsync(topicName).thenCompose(bundle ->
-                    ExtensibleLoadManagerImpl.get(pulsar).checkOwnershipForDeletionAsync(topicName, bundle));
+                    ExtensibleLoadManagerImpl.get(pulsar).checkOwnershipForDeletionAsync(topicName, bundle)
+                            .exceptionally(error -> {
+                                if (!(FutureUtil.unwrapCompletionException(error)
+                                        instanceof ServiceUnitNotReadyException)) {
+                                    throw FutureUtil.wrapToCompletionException(error);
+                                }
+                                log.warn().attr("topic", topic).exception(error)
+                                        .log("Could not confirm the ownership of the topic, so it is not deleted");
+                                throw new CompletionException(errorUnlessOwner != null ? errorUnlessOwner
+                                        : new ServiceUnitNotReadyException("Could not confirm that this broker owns"
+                                                + " the topic " + topic + ". The topic was not deleted. Please repeat"
+                                                + " the delete.", error));
+                            }));
         } else {
             // On the modular load manager, the first check of a topic whose managed ledger was fenced validates the
             // bundle's lock, drops the topic's readmission marker and answers false, so that a pending load starts
@@ -2165,7 +2191,14 @@ public class BrokerService implements Closeable {
                 return null;
             });
         }).exceptionally(e -> {
-            topicFuture.completeExceptionally(FutureUtil.unwrapCompletionException(e));
+            Throwable cause = FutureUtil.unwrapCompletionException(e);
+            if (cause instanceof BrokerServiceException.TopicNotFoundException) {
+                // A concurrent delete waiting for this load must see an absent topic, not a failed load.
+                topicFuture.complete(Optional.empty());
+                pulsar.getExecutor().execute(() -> topics.remove(topic, topicFuture));
+            } else {
+                topicFuture.completeExceptionally(cause);
+            }
             return null;
         });
 

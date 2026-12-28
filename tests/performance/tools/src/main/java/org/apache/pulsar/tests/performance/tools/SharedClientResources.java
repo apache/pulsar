@@ -22,10 +22,12 @@ import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.concurrent.TimeUnit;
 import org.apache.pulsar.client.api.AuthenticationFactory;
 import org.apache.pulsar.client.api.ClientBuilder;
 import org.apache.pulsar.client.api.PulsarClient;
 import org.apache.pulsar.client.api.PulsarClientSharedResources;
+import org.apache.pulsar.client.api.SizeUnit;
 
 final class SharedClientResources {
     /**
@@ -55,9 +57,31 @@ final class SharedClientResources {
      * certificate when it has one, and authenticates with its token when it has one.
      */
     static ClientBuilder clientBuilder(IotScenario scenario, PulsarClientSharedResources sharedResources) {
+        return clientBuilder(scenario).sharedResources(sharedResources);
+    }
+
+    /**
+     * A builder of a client with threads and a memory limit of its own, which several gateways or pods share. It is
+     * configured as {@link ScalableClients} configures the V5 client, so that a scenario compares the two clients under
+     * equal conditions: neither logs its stats, which the V5 client doesn't by default.
+     */
+    // The setting for no stats, which is deprecated for the client's metrics
+    @SuppressWarnings("deprecation")
+    static ClientBuilder clientBuilder(IotScenario scenario, int ioThreads, int listenerThreads,
+                                       Integer memoryLimitMb) {
+        ClientBuilder builder = clientBuilder(scenario)
+                .ioThreads(ioThreads)
+                .listenerThreads(listenerThreads)
+                .statsInterval(0, TimeUnit.SECONDS);
+        if (memoryLimitMb != null) {
+            builder.memoryLimit(memoryLimitMb, SizeUnit.MEGA_BYTES);
+        }
+        return builder;
+    }
+
+    private static ClientBuilder clientBuilder(IotScenario scenario) {
         ClientBuilder builder = PulsarClient.builder()
-                .serviceUrl(scenario.serviceUrl())
-                .sharedResources(sharedResources);
+                .serviceUrl(scenario.serviceUrl());
         if (scenario.tlsTrustCertsFilePath() != null) {
             builder.tlsTrustCertsFilePath(scenario.tlsTrustCertsFilePath());
         }
@@ -70,7 +94,7 @@ final class SharedClientResources {
         return builder;
     }
 
-    private static String readToken(Path tokenFile) {
+    static String readToken(Path tokenFile) {
         try {
             return Files.readString(tokenFile).trim();
         } catch (IOException e) {

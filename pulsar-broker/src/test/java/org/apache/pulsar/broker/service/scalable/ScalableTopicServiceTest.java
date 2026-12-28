@@ -19,6 +19,7 @@
 package org.apache.pulsar.broker.service.scalable;
 
 import static org.apache.pulsar.broker.service.scalable.PrometheusSamples.getSampleValue;
+import static org.apache.pulsar.broker.service.scalable.TransportCnxMocks.openCnx;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.mockito.ArgumentMatchers.any;
@@ -611,7 +612,7 @@ public class ScalableTopicServiceTest {
                 lockPaths.add(resources.controllerLockPath(missing));
                 try {
                     observedService.registerConsumer(missing, "sub", "c1", i, ScalableConsumerType.STREAM,
-                            mock(TransportCnx.class)).get();
+                            openCnx()).get();
                     fail("expected the subscribe to a missing topic to fail");
                 } catch (ExecutionException e) {
                     assertTrue(e.getCause().getMessage().contains("Failed to initialize controller"),
@@ -751,7 +752,7 @@ public class ScalableTopicServiceTest {
         service.createScalableTopic(tn, 2).get();
 
         ConsumerAssignment assignment = service.registerConsumer(tn, "sub-z", "c1", 1L, ScalableConsumerType.STREAM,
-                mock(TransportCnx.class)).get();
+                openCnx()).get();
         assertEquals(assignment.assignedSegments().size(), 2);
         assertEquals(resources.listConsumersAsync(tn, "sub-z").get().size(), 1);
     }
@@ -760,7 +761,7 @@ public class ScalableTopicServiceTest {
     public void testOnConsumerDisconnectIsNoopIfNoLocalController() {
         TopicName tn = scalableTopic("t-no-controller");
         // No controller has been created for this topic → call should be a silent no-op.
-        service.onConsumerDisconnect(tn, "sub", "c1", mock(TransportCnx.class));
+        service.onConsumerDisconnect(tn, "sub", "c1", openCnx());
     }
 
     // --- deleteScalableTopic ---
@@ -842,7 +843,7 @@ public class ScalableTopicServiceTest {
             TopicName topic = scalableTopic("metrics-unavailable");
             withoutMetrics.createScalableTopic(topic, 1).get();
             ConsumerAssignment assignment = withoutMetrics.registerConsumer(topic, "checkpoint", "one", 1,
-                    ScalableConsumerType.CHECKPOINT, mock(TransportCnx.class)).get();
+                    ScalableConsumerType.CHECKPOINT, openCnx()).get();
             assertEquals(assignment.assignedSegments().size(), 1);
             assertTrue(withoutMetrics.getOrCreateController(topic).get().isLeader());
             assertEquals(withoutMetrics.consumerStats(), new SubscriptionCoordinator.ConsumerStats(1, 0, 0, 0));
@@ -860,10 +861,10 @@ public class ScalableTopicServiceTest {
         TopicName second = scalableTopic("metrics-second");
         service.createScalableTopic(first, 1).get();
         service.createScalableTopic(second, 1).get();
-        TransportCnx oneCnx = mock(TransportCnx.class);
+        TransportCnx oneCnx = openCnx();
         service.registerConsumer(first, "stream", "one", 1, ScalableConsumerType.STREAM, oneCnx).get();
         service.registerConsumer(second, "checkpoint", "two", 2, ScalableConsumerType.CHECKPOINT,
-                mock(TransportCnx.class)).get();
+                openCnx()).get();
         assertEquals(service.consumerStats(), new SubscriptionCoordinator.ConsumerStats(2, 0, 0, 0));
         service.onConsumerDisconnect(first, "stream", "one", oneCnx);
         assertEquals(service.consumerStats(), new SubscriptionCoordinator.ConsumerStats(1, 0, 1, 0));
@@ -884,7 +885,7 @@ public class ScalableTopicServiceTest {
         service.createScalableTopic(topic, 1).get();
         ScalableTopicController controller = service.getOrCreateController(topic).get();
         service.registerConsumer(topic, "checkpoint", "one", 1, ScalableConsumerType.CHECKPOINT,
-                mock(TransportCnx.class)).get();
+                openCnx()).get();
         service.closeMetrics();
         assertTrue(controller.isLeader());
         assertEquals(resources.listConsumersAsync(topic, "checkpoint").get(), List.of("one"));
@@ -892,7 +893,7 @@ public class ScalableTopicServiceTest {
         assertEquals(getSampleValue(PrometheusRegistry.defaultRegistry, "pulsar_scalable_topic_consumer_count",
                 new String[]{"cluster", "consumer_state"}, new String[]{clusterName, "active"}), null);
         service.registerConsumer(topic, "checkpoint", "two", 2, ScalableConsumerType.CHECKPOINT,
-                mock(TransportCnx.class)).get();
+                openCnx()).get();
         assertEquals(service.consumerStats(), new SubscriptionCoordinator.ConsumerStats(1, 1, 0, 0));
     }
 
@@ -902,7 +903,7 @@ public class ScalableTopicServiceTest {
         service.createScalableTopic(topic, 1).get();
         ScalableTopicController controller = service.getOrCreateController(topic).get();
         service.registerConsumer(topic, "checkpoint", "one", 1, ScalableConsumerType.CHECKPOINT,
-                mock(TransportCnx.class)).get();
+                openCnx()).get();
         synchronized (controller) {
             assertEquals(CompletableFuture.supplyAsync(service::consumerStats, scheduler)
                     .get(5, TimeUnit.SECONDS), new SubscriptionCoordinator.ConsumerStats(1, 0, 0, 0));
