@@ -28,7 +28,9 @@ import java.util.Collections;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
@@ -99,6 +101,8 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
     // ignores it if the ledger was trimmed, and can send the entries again after a redelivery or a change of the active
     // consumer. The client then drops what it had acknowledged, without acknowledging it again.
     private final AtomicReference<Position> lastCumulativeAck = new AtomicReference<>();
+    // The UUIDs of the chunked messages whose first chunk was sent from a trimmed ledger, until the last one is sent
+    private final Set<String> sentFirstChunks = ConcurrentHashMap.newKeySet();
 
     protected volatile int readBatchSize;
     protected final DispatcherReadFailureBackoff readFailureBackoff;
@@ -176,6 +180,7 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
     private void rewindCursor(boolean readCompacted) {
         // The entries that are sent again after the rewind are tracked again
         unackedTrimmedEntry.set(null);
+        sentFirstChunks.clear();
         cursor.rewind(readCompacted);
     }
 
@@ -193,8 +198,9 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
 
     @Override
     public synchronized void cursorIsReset(Position position) {
-        // The acknowledgments from before the reset don't count anymore
+        // The acknowledgments and the chunks from before the reset don't count anymore
         lastCumulativeAck.set(null);
+        sentFirstChunks.clear();
         // Adding the next consumer initializes the read state when the dispatcher is empty.
         cursorResetPosition = consumers.isEmpty() ? null : position;
     }
@@ -789,7 +795,8 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
     private void trackUnackedTrimmedEntry(Consumer consumer, List<Entry> entries,
                                           EntryBatchIndexesAcks batchIndexesAcks) {
         MessageIdAdv startMessageId = (MessageIdAdv) consumer.getStartMessageId();
-        for (int i = entries.size() - 1; i >= 0; i--) {
+        Position lastEntryToWaitFor = null;
+        for (int i = 0; i < entries.size(); i++) {
             Entry entry = entries.get(i);
             if (entry == null || cursor.getManagedLedger().getOptionalLedgerInfo(entry.getLedgerId()).isPresent()) {
                 continue;
@@ -798,30 +805,39 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
             // starts from if it has nothing left to consume there, and it may not acknowledge a batch completely if
             // some of its messages were compacted out. If the client starts in the middle of a batch, it still has to
             // consume the rest, but individual acknowledgments never complete the batch without the skipped messages.
-            if (entry.getPosition().compareTo(startMessageId.getLedgerId(), startMessageId.getEntryId()) <= 0) {
-                return;
+            if (hasAllMessages(entry)
+                    && entry.getPosition().compareTo(startMessageId.getLedgerId(), startMessageId.getEntryId()) > 0) {
+                lastEntryToWaitFor = AckSetStateUtil.createPositionWithAckSet(entry.getLedgerId(), entry.getEntryId(),
+                        batchIndexesAcks.getAckSet(i));
             }
-            if (hasAllMessages(entry)) {
-                unackedTrimmedEntry.set(AckSetStateUtil.createPositionWithAckSet(entry.getLedgerId(),
-                        entry.getEntryId(), batchIndexesAcks.getAckSet(i)));
-                return;
-            }
+        }
+        if (lastEntryToWaitFor != null) {
+            unackedTrimmedEntry.set(lastEntryToWaitFor);
         }
     }
 
     /**
-     * Check that compaction didn't drop any message of the entry, or other chunks of its message. If this isn't known,
-     * for example because the batch was compacted before 4.1.0 and its metadata doesn't list the kept messages, this
-     * returns false.
+     * Check that compaction didn't drop any message of the entry. For a chunk, check that it is the last one and that
+     * the first one was sent too. If this isn't known, for example because the batch was compacted before 4.1.0 and its
+     * metadata doesn't list the kept messages, this returns false.
      */
     private boolean hasAllMessages(Entry entry) {
         MessageMetadata metadata = Commands.peekMessageMetadata(entry.getDataBuffer(), getSubscriptionName(), -1);
         if (metadata == null) {
             return false;
         }
-        if (metadata.hasNumChunksFromMsg() && metadata.getNumChunksFromMsg() > 1 && metadata.hasPartitionKey()) {
-            // All the chunks have the same key, so compaction only keeps one, which the client can't use
-            return false;
+        if (metadata.hasNumChunksFromMsg() && metadata.getNumChunksFromMsg() > 1) {
+            // The client can only use a message if it got all of its chunks. Compaction used to keep only the last one
+            // of a message with a key, and a consumer can start in the middle of a message.
+            if (!metadata.hasUuid() || !metadata.hasChunkId()) {
+                return false;
+            }
+            if (metadata.getChunkId() == 0) {
+                sentFirstChunks.add(metadata.getUuid());
+                return false;
+            }
+            return metadata.getChunkId() == metadata.getNumChunksFromMsg() - 1
+                    && sentFirstChunks.remove(metadata.getUuid());
         }
         int batchSize = metadata.getNumMessagesInBatch();
         // Compaction keeps or drops encrypted batches as a whole

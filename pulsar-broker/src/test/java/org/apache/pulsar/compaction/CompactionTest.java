@@ -3829,26 +3829,54 @@ public class CompactionTest extends MockedPulsarServiceBaseTest {
         }
     }
 
-    // All the chunks of a message have the same key, so compaction only keeps the last one. The client can't assemble
-    // the message and doesn't acknowledge the chunk.
+    @Test(timeOut = 60000, dataProvider = "cumulativeAcknowledgment")
+    public void testNoEndOfTopicBeforeLastCompactedChunkedMessageIsRead(boolean cumulative) throws Exception {
+        String topic = newUniqueName("persistent://my-tenant/my-ns/early-end-of-topic-chunked");
+        ProducerBuilder<String> producerBuilder = pulsarClient.newProducer(Schema.STRING).topic(topic)
+                .enableBatching(false).enableChunking(true).chunkMaxMessageSize(10);
+        String chunkedValue = "x".repeat(20);
+        createTopicWithTrimmedMessages(producerBuilder, compactor, "key-0=value-0", "key-1=value-1",
+                "key-2=" + chunkedValue);
+        @Cleanup
+        Consumer<String> consumer = newNonDurableCompactedConsumerBuilder(topic).subscribe();
+        admin.topics().terminateTopic(topic);
+
+        for (String value : List.of("value-0", "value-1", chunkedValue)) {
+            Awaitility.await("no end of topic before " + value).during(500, TimeUnit.MILLISECONDS)
+                    .atMost(10, TimeUnit.SECONDS).until(() -> !consumer.hasReachedEndOfTopic());
+            Message<String> message = consumer.receive(10, TimeUnit.SECONDS);
+            assertEquals(message.getValue(), value);
+            if (cumulative) {
+                consumer.acknowledgeCumulative(message);
+            } else {
+                consumer.acknowledge(message);
+            }
+        }
+        Awaitility.await().atMost(10, TimeUnit.SECONDS).until(consumer::hasReachedEndOfTopic);
+    }
+
+    // A reader that starts after the first chunk of a message only gets the others. It can't assemble the message and
+    // doesn't acknowledge them.
     @Test(timeOut = 60000)
-    public void testEndOfTopicWhenLastCompactedEntryIsChunk() throws Exception {
+    public void testEndOfTopicWhenLastCompactedMessageCannotBeAssembled() throws Exception {
         String topic = newUniqueName("persistent://my-tenant/my-ns/end-of-topic-after-chunk");
         ProducerBuilder<String> producerBuilder = pulsarClient.newProducer(Schema.STRING).topic(topic)
                 .enableBatching(false).enableChunking(true).chunkMaxMessageSize(10);
-        createTopicWithTrimmedMessages(producerBuilder, compactor, "key-0=value-0", "key-1=value-1",
-                "key-2=" + "x".repeat(20));
+        // The last message has three chunks
+        MessageIdAdv lastMessageId = (MessageIdAdv) createTopicWithTrimmedMessages(producerBuilder, compactor,
+                "key-0=value-0", "key-1=value-1", "key-2=value-2", "key-3=" + "x".repeat(30));
         @Cleanup
         Reader<String> reader = pulsarClient.newReader(Schema.STRING).topic(topic).readCompacted(true)
-                .startMessageId(MessageId.earliest).create();
+                .startMessageId(new MessageIdImpl(lastMessageId.getLedgerId(), lastMessageId.getEntryId() - 1, -1))
+                .create();
         admin.topics().terminateTopic(topic);
 
-        for (int i = 0; i < 2; i++) {
-            Awaitility.await("no end of topic before message " + i).during(500, TimeUnit.MILLISECONDS)
-                    .atMost(10, TimeUnit.SECONDS).until(() -> !reader.hasReachedEndOfTopic());
-            assertEquals(reader.readNext(10, TimeUnit.SECONDS).getValue(), "value-" + i);
-        }
         Awaitility.await().atMost(10, TimeUnit.SECONDS).until(reader::hasReachedEndOfTopic);
+        assertNull(reader.readNext(100, TimeUnit.MILLISECONDS));
+        // The broker has sent the other two chunks
+        assertEquals(admin.topics().getStats(topic).getSubscriptions().entrySet().stream()
+                .filter(subscription -> !subscription.getKey().equals(Compactor.COMPACTION_SUBSCRIPTION))
+                .mapToLong(subscription -> subscription.getValue().getMsgOutCounter()).sum(), 2);
     }
 
     @DataProvider(name = "entriesWithDeletionAtTheEnd")
