@@ -18,6 +18,7 @@
  */
 package org.apache.pulsar.common.functions;
 
+import com.fasterxml.jackson.annotation.JsonInclude;
 import io.swagger.v3.oas.annotations.media.Schema;
 import lombok.Data;
 import lombok.NoArgsConstructor;
@@ -33,4 +34,8 @@ public class UpdateOptionsImpl implements UpdateOptions {
             description = "Whether or not to update the auth data",
             name = "update-auth-data")
     private boolean updateAuthData = false;
+
+    @JsonInclude(JsonInclude.Include.NON_DEFAULT)
+    @Schema(description = "Apply an explicit function subscription position reset to Latest")
+    private boolean resetSubscriptionPosition;
 }

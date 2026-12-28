@@ -39,6 +39,7 @@ import lombok.CustomLog;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.pulsar.broker.authentication.AuthenticationParameters;
 import org.apache.pulsar.client.admin.PulsarAdminException;
+import org.apache.pulsar.client.api.SubscriptionInitialPosition;
 import org.apache.pulsar.common.functions.FunctionConfig;
 import org.apache.pulsar.common.functions.FunctionDefinition;
 import org.apache.pulsar.common.functions.UpdateOptionsImpl;
@@ -310,11 +311,16 @@ public class FunctionsImpl extends ComponentImpl implements Functions<PulsarWork
 
         FunctionConfig existingFunctionConfig = FunctionConfigUtils
                 .convertFromDetails(existingComponent.getFunctionDetails());
+        // Older v3 clients send Latest even when the user omitted the position.
+        if (functionConfig.getSubscriptionPosition() == SubscriptionInitialPosition.Latest
+                && (updateOptions == null || !updateOptions.isResetSubscriptionPosition())) {
+            functionConfig.setSubscriptionPosition(null);
+        }
         if (functionConfig.getForwardSourceMessageProperty() != null) {
-            existingFunctionConfig.setForwardSourceMessageProperty(
-                    existingComponent.getFunctionDetails().getSink().isForwardSourceMessageProperty());
+            boolean stored = existingComponent.getFunctionDetails().getSink().isForwardSourceMessageProperty();
+            existingFunctionConfig.setForwardSourceMessageProperty(stored);
             functionConfig.setForwardSourceMessageProperty(functionConfig.getForwardSourceMessageProperty()
-                    && worker().getWorkerConfig().isForwardSourceMessageProperty());
+                    && (stored || worker().getWorkerConfig().isForwardSourceMessageProperty()));
         }
         // The rest end points take precedence over whatever is there in function config
         functionConfig.setTenant(tenant);
@@ -393,7 +399,7 @@ public class FunctionsImpl extends ComponentImpl implements Functions<PulsarWork
             }
             if (functionConfig.getForwardSourceMessageProperty() != null) {
                 functionMetaDataObj.getFunctionDetails().getSink()
-                        .setForwardSourceMessageProperty(functionDetails.getSink().isForwardSourceMessageProperty());
+                        .setForwardSourceMessageProperty(functionConfig.getForwardSourceMessageProperty());
             }
 
             // update auth data if need

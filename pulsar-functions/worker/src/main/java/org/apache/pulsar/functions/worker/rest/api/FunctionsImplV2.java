@@ -32,6 +32,7 @@ import lombok.CustomLog;
 import org.apache.pulsar.broker.authentication.AuthenticationParameters;
 import org.apache.pulsar.common.functions.FunctionConfig;
 import org.apache.pulsar.common.functions.FunctionState;
+import org.apache.pulsar.common.functions.UpdateOptionsImpl;
 import org.apache.pulsar.common.io.ConnectorDefinition;
 import org.apache.pulsar.common.policies.data.FunctionStatus;
 import org.apache.pulsar.common.util.RestException;
@@ -128,21 +129,31 @@ public class FunctionsImplV2 implements FunctionsV2<PulsarWorkerService> {
 
         FunctionDetails functionDetails = new FunctionDetails();
         FunctionConfig functionConfig;
+        UpdateOptionsImpl options = new UpdateOptionsImpl();
         try {
             functionDetails.parseFromJson(functionDetailsJson);
             functionConfig = FunctionConfigUtils.convertFromDetails(functionDetails);
-            JsonElement source = JsonParser.parseString(functionDetailsJson).getAsJsonObject().get("source");
+            JsonObject json = JsonParser.parseString(functionDetailsJson).getAsJsonObject();
+            JsonElement source = json.get("source");
             JsonElement position = source instanceof JsonObject sourceSpec ? sourceSpec.get("subscriptionPosition")
                     : null;
             if (position == null || position.isJsonNull()) {
                 functionConfig.setSubscriptionPosition(null);
+            } else {
+                options.setResetSubscriptionPosition(true);
+            }
+            JsonElement forwarding = json.get("sink") instanceof JsonObject sink
+                    ? sink.get("forwardSourceMessageProperty") : null;
+            if (forwarding != null && !forwarding.isJsonNull()) {
+                functionConfig.setForwardSourceMessageProperty(
+                        functionDetails.getSink().isForwardSourceMessageProperty());
             }
         } catch (Exception e) {
             throw new RestException(Response.Status.BAD_REQUEST, e.getMessage());
         }
 
         delegate.updateFunction(tenant, namespace, functionName, uploadedInputStream, fileDetail,
-                functionPkgUrl, functionConfig, authParams, null);
+                functionPkgUrl, functionConfig, authParams, options);
         return Response.ok().build();
     }
 

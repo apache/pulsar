@@ -1063,6 +1063,8 @@ public class CmdFunctions extends CmdBase {
 
             UpdateOptionsImpl updateOptions = new UpdateOptionsImpl();
             updateOptions.setUpdateAuthData(updateAuthData);
+            updateOptions.setResetSubscriptionPosition(
+                    functionConfig.getSubscriptionPosition() == SubscriptionInitialPosition.Latest);
             if (Utils.isFunctionPackageUrlSupported(functionConfig.getJar())) {
                 getAdmin().functions().updateFunctionWithUrl(functionConfig, functionConfig.getJar(), updateOptions);
             } else if (Utils.isFunctionPackageUrlSupported(functionConfig.getPy())) {

@@ -511,6 +511,25 @@ public class FunctionApiV3ResourceTest extends AbstractFunctionApiResourceTest {
     }
 
     @Test
+    public void testLegacyLatestDefaultDoesNotResetPosition() {
+        mockedFunctionMetadata.getFunctionDetails().getSource().setSubscriptionPosition(SubscriptionPosition.EARLIEST);
+        FunctionConfig update = new FunctionConfig();
+        update.setSubscriptionPosition(Latest);
+        update.setParallelism(PARALLELISM + 1);
+        assertThat(updateAndGetSource(update).getSubscriptionPosition()).isEqualTo(SubscriptionPosition.EARLIEST);
+    }
+
+    @Test
+    public void testPreserveEnabledForwardingWhenWorkerSettingIsOff() {
+        mockedWorkerService.getWorkerConfig().setForwardSourceMessageProperty(false);
+        mockedFunctionMetadata.getFunctionDetails().getSink().setForwardSourceMessageProperty(true);
+        FunctionConfig update = new FunctionConfig();
+        update.setForwardSourceMessageProperty(true);
+        update.setParallelism(PARALLELISM + 1);
+        assertThat(updateAndGetDetails(update).getSink().isForwardSourceMessageProperty()).isTrue();
+    }
+
+    @Test
     public void testResetFunctionSourceOptions() {
         FunctionDetails existing = mockedFunctionMetadata.getFunctionDetails();
         existing.getSource().setSubscriptionPosition(SubscriptionPosition.EARLIEST);
@@ -520,7 +539,9 @@ public class FunctionApiV3ResourceTest extends AbstractFunctionApiResourceTest {
         update.setForwardSourceMessageProperty(false);
         update.setParallelism(PARALLELISM + 1);
 
-        FunctionDetails updated = updateAndGetDetails(update);
+        UpdateOptionsImpl options = new UpdateOptionsImpl();
+        options.setResetSubscriptionPosition(true);
+        FunctionDetails updated = updateAndGetDetails(update, options);
         assertThat(updated.getSource().getSubscriptionPosition()).isEqualTo(SubscriptionPosition.LATEST);
         assertThat(updated.getSink().isForwardSourceMessageProperty()).isFalse();
         assertThat(updated.getParallelism()).isEqualTo(PARALLELISM + 1);
@@ -528,13 +549,13 @@ public class FunctionApiV3ResourceTest extends AbstractFunctionApiResourceTest {
 
     @DataProvider
     public Object[][] unchangedForwarding() {
-        return new Object[][] {{true, false}, {false, true}};
+        return new Object[][] {{true, false, false}, {false, true, false}, {false, true, true}};
     }
 
     @Test(dataProvider = "unchangedForwarding")
-    public void testUpdateWithUnchangedEffectiveForwarding(boolean workerEnabled, boolean requested) {
+    public void testUpdateWithUnchangedEffectiveForwarding(boolean workerEnabled, boolean requested, boolean stored) {
         mockedWorkerService.getWorkerConfig().setForwardSourceMessageProperty(workerEnabled);
-        mockedFunctionMetadata.getFunctionDetails().getSink().setForwardSourceMessageProperty(false);
+        mockedFunctionMetadata.getFunctionDetails().getSink().setForwardSourceMessageProperty(stored);
         mockedFunctionMetadata.setPackageLocation().setPackagePath(getPulsarApiExamplesNar().toURI().toString());
         when(mockedManager.containsFunction(TENANT, NAMESPACE, FUNCTION)).thenReturn(true);
         FunctionConfig update = new FunctionConfig();
@@ -591,9 +612,13 @@ public class FunctionApiV3ResourceTest extends AbstractFunctionApiResourceTest {
     }
 
     private FunctionDetails updateAndGetDetails(FunctionConfig update) {
+        return updateAndGetDetails(update, null);
+    }
+
+    private FunctionDetails updateAndGetDetails(FunctionConfig update, UpdateOptionsImpl options) {
         when(mockedManager.containsFunction(TENANT, NAMESPACE, FUNCTION)).thenReturn(true);
         mockedFunctionMetadata.setPackageLocation().setPackagePath(getPulsarApiExamplesNar().toURI().toString());
-        updateFunction(TENANT, NAMESPACE, FUNCTION, null, null, null, update, null, null);
+        updateFunction(TENANT, NAMESPACE, FUNCTION, null, null, null, update, null, options);
         ArgumentCaptor<FunctionMetaData> metadata = ArgumentCaptor.forClass(FunctionMetaData.class);
         verify(mockedManager).updateFunctionOnLeader(metadata.capture(), eq(false));
         return metadata.getValue().getFunctionDetails();

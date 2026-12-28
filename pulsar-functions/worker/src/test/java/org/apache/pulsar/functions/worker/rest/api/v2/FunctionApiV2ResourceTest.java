@@ -86,6 +86,25 @@ public class FunctionApiV2ResourceTest extends AbstractFunctionApiResourceTest {
     }
 
     @Test
+    public void testUpdateExplicitSourceDefaults() {
+        FunctionDetails existing = mockedFunctionMetadata.getFunctionDetails();
+        existing.getSource().setSubscriptionPosition(SubscriptionPosition.EARLIEST);
+        existing.getSink().setForwardSourceMessageProperty(true);
+        mockedFunctionMetadata.setPackageLocation().setPackagePath(getPulsarApiExamplesNar().toURI().toString());
+        when(mockedManager.containsFunction(TENANT, NAMESPACE, FUNCTION)).thenReturn(true);
+        JsonObject update = JsonParser.parseString(existing.toJson()).getAsJsonObject();
+        update.getAsJsonObject("source").addProperty("subscriptionPosition", "LATEST");
+        update.getAsJsonObject("sink").addProperty("forwardSourceMessageProperty", false);
+        resource.updateFunction(TENANT, NAMESPACE, FUNCTION, null, null, null, update.toString(), null);
+
+        ArgumentCaptor<FunctionMetaData> metadata = ArgumentCaptor.forClass(FunctionMetaData.class);
+        verify(mockedManager).updateFunctionOnLeader(metadata.capture(), eq(false));
+        FunctionDetails details = metadata.getValue().getFunctionDetails();
+        assertEquals(details.getSource().getSubscriptionPosition(), SubscriptionPosition.LATEST);
+        assertEquals(details.getSink().isForwardSourceMessageProperty(), false);
+    }
+
+    @Test
     public void testUpdateParallelismKeepsOmittedSubscriptionPosition() {
         mockedFunctionMetadata.getFunctionDetails().getSource().setSubscriptionPosition(SubscriptionPosition.EARLIEST);
         mockedFunctionMetadata.setPackageLocation().setPackagePath(getPulsarApiExamplesNar().toURI().toString());
