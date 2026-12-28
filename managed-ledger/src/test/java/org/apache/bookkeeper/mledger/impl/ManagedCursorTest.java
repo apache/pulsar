@@ -2319,28 +2319,40 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
         assertRecoveredCheckpoint(ledger, next, latest);
     }
 
-    @Test(timeOut = 20000)
-    public void testFlushPreservesAcknowledgedBoundaryMarkerWhenAckAdvancesDuringFlush() throws Exception {
+    @Test(dataProvider = "advancingAckThrottled", timeOut = 20000)
+    public void testFlushPreservesAcknowledgedBoundaryMarkerWhenAckAdvancesDuringFlush(boolean pastBoundary)
+            throws Exception {
         ManagedLedgerImpl ledger = openLedgerForFlushDuringRollover("flush-marker-race", 0.001);
+        Thread flushing = Thread.currentThread();
+        AtomicReference<Callable<Void>> racingAck = new AtomicReference<>();
+        doAnswer(invocation -> {
+            Object result = invocation.callRealMethod();
+            if (Thread.currentThread() == flushing) {
+                var action = racingAck.getAndSet(null);
+                if (action != null) {
+                    action.call();
+                }
+            }
+            return result;
+        }).when(ledger).getNextValidLedger(anyLong());
         ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("sub");
         Position first = ledger.addEntry(new byte[] {1});
         cursor.markDelete(first, Map.of("version", 1L));
         cursor.markDelete(first, Map.of("version", 2L));
         assertThat(cursor.isDirty()).isTrue();
         Position next = rollDataLedgerBeforeFlush(ledger, cursor);
-        cursor.setThrottleMarkDelete(0);
+        Position ack = pastBoundary ? ledger.addEntry(new byte[] {2}) : first;
 
-        AtomicBoolean advanced = new AtomicBoolean();
-        doAnswer(invocation -> {
-            long ledgerId = invocation.getArgument(0);
-            Object result = invocation.callRealMethod();
-            if (ledgerId == first.getLedgerId() && advanced.compareAndSet(false, true)) {
-                cursor.markDelete(first, Map.of("version", 3L));
-            }
-            return result;
-        }).when(ledger).getNextValidLedger(anyLong());
+        racingAck.set(() -> {
+            // Only the flush may write the cursor ledger. The racing ACK updates the live mark.
+            cursor.markDelete(ack, Map.of("version", 3L));
+            cursor.setThrottleMarkDelete(0);
+            return null;
+        });
 
         cursor.flush();
+        assertThat(racingAck.get()).isNull();
+        assertThat(cursor.getMarkDeletedPosition()).isEqualTo(pastBoundary ? ack : next);
         Awaitility.await().atMost(5, TimeUnit.SECONDS).untilAsserted(() -> {
             PositionInfo persisted = readCursorLedgerPositionInfo(cursor);
             assertThat(persisted.getLedgerId()).isEqualTo(next.getLedgerId());

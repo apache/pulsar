@@ -3263,6 +3263,11 @@ public class ManagedCursorImpl implements ManagedCursor {
                     // Keep the live checkpoint (including its acknowledged-ledger-boundary marker) when a
                     // concurrent mark-delete already advanced to the same ledger boundary.
                     moveForwardPosition = markDeletePosition;
+                } else if (moveForwardPosition.getEntryId() == -1
+                        && moveForwardPosition.getLedgerId() > newPosition.getLedgerId()
+                        && (newPosition.getEntryId() >= 0 || newPosition.isAcknowledgedLedgerBoundary())) {
+                    // A throttled ACK can move past this flush. Mark only the checkpoint being persisted.
+                    moveForwardPosition = new ImmutablePositionImpl(moveForwardPosition.getLedgerId(), -1, true);
                 }
             } else if (!covered) {
                 if (properties == null && isDurable()) {
