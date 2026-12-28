@@ -21,8 +21,11 @@ package org.apache.pulsar.broker.transaction.pendingack;
 import static org.apache.pulsar.broker.stats.BrokerOpenTelemetryTestUtil.assertMetricLongSumValue;
 import static org.apache.pulsar.broker.stats.prometheus.PrometheusMetricsClient.Metric;
 import static org.apache.pulsar.broker.stats.prometheus.PrometheusMetricsClient.parseMetrics;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.catchThrowable;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.when;
@@ -64,6 +67,7 @@ import org.apache.pulsar.broker.stats.OpenTelemetryTransactionPendingAckStoreSta
 import org.apache.pulsar.broker.transaction.TransactionTestBase;
 import org.apache.pulsar.broker.transaction.pendingack.impl.MLPendingAckStore;
 import org.apache.pulsar.broker.transaction.pendingack.impl.PendingAckHandleImpl;
+import org.apache.pulsar.broker.transaction.pendingack.impl.PendingAckHandleState;
 import org.apache.pulsar.client.api.Consumer;
 import org.apache.pulsar.client.api.Message;
 import org.apache.pulsar.client.api.MessageId;
@@ -1050,5 +1054,200 @@ public class PendingAckPersistentTest extends TransactionTestBase {
 
         // can unload success
         admin.topics().unload(topic);
+    }
+
+    @Test(timeOut = 120_000)
+    public void testConsumerReconnectsWhenTopicUnloadedDuringPendingAckRecovery() throws Exception {
+        String topic = BrokerTestUtil.newUniqueName("persistent://" + NAMESPACE1 + "/unload-during-recovery");
+        admin.topics().createNonPartitionedTopic(topic);
+        // With a short operation timeout, a subscribe request that the broker never answers fails within the test.
+        @Cleanup
+        PulsarClient client = PulsarClient.builder().serviceUrl(getPulsarServiceList().get(0).getBrokerServiceUrl())
+                .operationTimeout(3, TimeUnit.SECONDS).enableTransaction(true).build();
+        @Cleanup
+        Consumer<String> consumer = client.newConsumer(Schema.STRING).topic(topic).subscriptionName("sub")
+                .subscriptionType(SubscriptionType.Shared).subscribe();
+        @Cleanup
+        Producer<String> producer = client.newProducer(Schema.STRING).topic(topic).enableBatching(false).create();
+        producer.send("pending");
+        producer.send("unacked");
+        // The open transaction creates the pending ack store, which is recovered when the topic is loaded.
+        Transaction openTxn = client.newTransaction().withTransactionTimeout(5, TimeUnit.MINUTES).build().get();
+        Message<String> pending = consumer.receive(10, TimeUnit.SECONDS);
+        assertThat(pending.getValue()).isEqualTo("pending");
+        consumer.acknowledgeAsync(pending.getMessageId(), openTxn).get();
+
+        // Load the topic again. The consumer waits for the recovery, which waits for the store to open.
+        CompletableFuture<Void> storeOpened = new CompletableFuture<>();
+        delayPendingAckStore(storeOpened);
+        admin.topics().unload(topic);
+        PendingAckHandleImpl handle = Awaitility.await().until(() -> getPendingAckHandle(topic, "sub"),
+                recovering -> recovering != null && recovering.getState() == PendingAckHandleState.State.Initializing
+                        && recovering.pendingAckHandleFuture().getNumberOfDependents() > 0);
+
+        CompletableFuture<Void> unloaded = admin.topics().unloadAsync(topic);
+        Awaitility.await().untilAsserted(() -> assertThat(handle.checkIfClose()).as("handle closed").isTrue());
+        storeOpened.complete(null);
+        unloaded.get(30, TimeUnit.SECONDS);
+
+        Awaitility.await().atMost(20, TimeUnit.SECONDS).untilAsserted(() ->
+                assertThat(consumer.isConnected()).as("consumer connected after the unload").isTrue());
+        producer.send("new");
+        for (String expected : List.of("unacked", "new")) {
+            Message<String> message = consumer.receive(10, TimeUnit.SECONDS);
+            assertThat(message).as("message '%s'", expected).isNotNull();
+            assertThat(message.getValue()).isEqualTo(expected);
+        }
+    }
+
+    @Test(timeOut = 60_000)
+    public void testUnsubscribeOfUnloadedTopicKeepsPendingAcks() throws Exception {
+        String topic = BrokerTestUtil.newUniqueName("persistent://" + NAMESPACE1 + "/unsubscribe-unloaded");
+        admin.topics().createNonPartitionedTopic(topic);
+        Transaction openTxn = acknowledgeInOpenTransaction(topic, "sub");
+        PersistentTopic unloaded = getLoadedTopic(topic);
+        PersistentSubscription unloadedSubscription = unloaded.getSubscription("sub");
+        admin.topics().unload(topic);
+        PersistentTopic reloaded = getLoadedTopic(topic);
+        assertThat(reloaded).isNotSameAs(unloaded);
+
+        Throwable unsubscribeFailure = catchThrowable(() -> unloaded.unsubscribe("sub").get(30, TimeUnit.SECONDS));
+        Throwable deleteFailure = catchThrowable(() -> unloadedSubscription.delete().get(30, TimeUnit.SECONDS));
+
+        assertThat(listManagedLedgers()).contains(MLPendingAckStore.getTransactionPendingAckStoreSuffix(topic, "sub"));
+        assertThat(unsubscribeFailure).hasCauseInstanceOf(BrokerServiceException.TopicFencedException.class);
+        assertThat(deleteFailure).hasCauseInstanceOf(BrokerServiceException.TopicFencedException.class);
+        // Recover the pending acks from the store: the open transaction still has its ack, and commits it.
+        admin.topics().unload(topic);
+        PersistentSubscription subscription = getLoadedTopic(topic).getSubscription("sub");
+        subscription.getPendingAckHandle().pendingAckHandleFuture().get(30, TimeUnit.SECONDS);
+        assertThat(subscription.getNumberOfEntriesInBacklog(true)).as("backlog before the commit").isOne();
+        openTxn.commit().get(30, TimeUnit.SECONDS);
+        Awaitility.await().untilAsserted(() ->
+                assertThat(subscription.getNumberOfEntriesInBacklog(true)).as("backlog after the commit").isZero());
+    }
+
+    @Test(timeOut = 60_000)
+    public void testDeleteTopicDeletesPendingAckStores() throws Exception {
+        String topic = BrokerTestUtil.newUniqueName("persistent://" + NAMESPACE1 + "/delete-pending-ack-stores");
+        admin.topics().createNonPartitionedTopic(topic);
+        List<String> stores = new ArrayList<>();
+        for (String subscription : List.of("sub-1", "sub-2")) {
+            acknowledgeInOpenTransaction(topic, subscription);
+            stores.add(MLPendingAckStore.getTransactionPendingAckStoreSuffix(topic, subscription));
+        }
+        assertThat(listManagedLedgers()).containsAll(stores);
+
+        admin.topics().delete(topic);
+
+        assertThat(listManagedLedgers()).doesNotContainAnyElementsOf(stores).doesNotContain(topic);
+    }
+
+    /** Publishes a message and acknowledges it in a transaction that is left open, which creates the store. */
+    private Transaction acknowledgeInOpenTransaction(String topic, String subscription) throws Exception {
+        @Cleanup
+        Consumer<String> consumer = pulsarClient.newConsumer(Schema.STRING).topic(topic)
+                .subscriptionName(subscription).subscriptionType(SubscriptionType.Shared).subscribe();
+        @Cleanup
+        Producer<String> producer = pulsarClient.newProducer(Schema.STRING).topic(topic).enableBatching(false)
+                .create();
+        producer.send("pending");
+        Message<String> message = consumer.receive(10, TimeUnit.SECONDS);
+        assertThat(message).isNotNull();
+        Transaction txn = pulsarClient.newTransaction().withTransactionTimeout(5, TimeUnit.MINUTES).build().get();
+        consumer.acknowledgeAsync(message.getMessageId(), txn).get();
+        return txn;
+    }
+
+    private PersistentTopic getLoadedTopic(String topic) {
+        return (PersistentTopic) getPulsarServiceList().get(0).getBrokerService().getTopic(topic, false).join()
+                .orElseThrow();
+    }
+
+    private List<String> listManagedLedgers() {
+        return getPulsarServiceList().get(0).getPulsarResources().getTopicResources()
+                .listPersistentTopicsAsync(NamespaceName.get(NAMESPACE1)).join();
+    }
+
+    /** Makes the pending ack stores that are created from now on available only when the given future completes. */
+    private void delayPendingAckStore(CompletableFuture<Void> storeOpened) {
+        PulsarService pulsar = getPulsarServiceList().get(0);
+        TransactionPendingAckStoreProvider provider = pulsar.getTransactionPendingAckStoreProvider();
+        TransactionPendingAckStoreProvider delayedProvider = mock(TransactionPendingAckStoreProvider.class);
+        when(delayedProvider.checkInitializedBefore(any()))
+                .thenAnswer(invocation -> provider.checkInitializedBefore(invocation.getArgument(0)));
+        when(delayedProvider.newPendingAckStore(any()))
+                .thenAnswer(invocation -> provider.newPendingAckStore(invocation.getArgument(0))
+                        .thenCombine(storeOpened, (store, __) -> store));
+        doReturn(delayedProvider).when(pulsar).getTransactionPendingAckStoreProvider();
+    }
+
+    private PendingAckHandleImpl getPendingAckHandle(String topic, String subscription) {
+        return getPulsarServiceList().get(0).getBrokerService().getTopicReference(topic)
+                .map(loaded -> (PersistentSubscription) loaded.getSubscription(subscription))
+                .map(loaded -> (PendingAckHandleImpl) loaded.getPendingAckHandle())
+                .orElse(null);
+    }
+
+    @DataProvider(name = "unloadBeforeCommit")
+    public Object[][] unloadBeforeCommit() {
+        return new Object[][] {{true}, {false}};
+    }
+
+    @Test(timeOut = 60000, dataProvider = "unloadBeforeCommit")
+    public void testCumulativeAckOfPartialBatchAfterUnload(boolean unloadBeforeCommit) throws Exception {
+        String topic = BrokerTestUtil.newUniqueName(NAMESPACE1 + "/tp");
+        String subName = "sub";
+        int batchSize = 10;
+        int ackedMessages = 4;
+
+        Consumer<Integer> consumer = subscribeWithBatchIndexAck(topic, subName);
+        @Cleanup
+        Producer<Integer> producer = pulsarClient.newProducer(Schema.INT32)
+                .topic(topic)
+                .batchingMaxMessages(batchSize)
+                .batchingMaxPublishDelay(1, TimeUnit.HOURS)
+                .create();
+        for (int i = 0; i < batchSize; i++) {
+            producer.sendAsync(i);
+        }
+        producer.flush();
+
+        Transaction txn = pulsarClient.newTransaction()
+                .withTransactionTimeout(1, TimeUnit.MINUTES).build().get();
+        for (int i = 0; i < ackedMessages; i++) {
+            Message<Integer> message = consumer.receive(10, TimeUnit.SECONDS);
+            assertThat(message).as("message %s", i).isNotNull();
+            assertThat(((BatchMessageIdImpl) message.getMessageId()).getBatchSize())
+                    .as("all messages must be in one batch").isEqualTo(batchSize);
+            consumer.acknowledgeCumulativeAsync(message.getMessageId(), txn).get();
+        }
+        consumer.close();
+
+        // The pending ack log is replayed when the topic is loaded again.
+        if (unloadBeforeCommit) {
+            admin.topics().unload(topic);
+            txn.commit().get();
+        } else {
+            txn.commit().get();
+            admin.topics().unload(topic);
+        }
+
+        @Cleanup
+        Consumer<Integer> newConsumer = subscribeWithBatchIndexAck(topic, subName);
+        for (int i = ackedMessages; i < batchSize; i++) {
+            Message<Integer> message = newConsumer.receive(10, TimeUnit.SECONDS);
+            assertThat(message).as("message %s was not acknowledged and must be delivered again", i).isNotNull();
+            assertThat(message.getValue()).isEqualTo(i);
+        }
+    }
+
+    private Consumer<Integer> subscribeWithBatchIndexAck(String topic, String subName) throws Exception {
+        return pulsarClient.newConsumer(Schema.INT32)
+                .topic(topic)
+                .subscriptionName(subName)
+                .subscriptionType(SubscriptionType.Exclusive)
+                .enableBatchIndexAcknowledgment(true)
+                .subscribe();
     }
 }

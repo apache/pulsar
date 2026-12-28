@@ -65,6 +65,7 @@ import org.apache.bookkeeper.mledger.AsyncCallbacks.ManagedLedgerInfoCallback;
 import org.apache.bookkeeper.mledger.Entry;
 import org.apache.bookkeeper.mledger.ManagedLedger;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
+import org.apache.bookkeeper.mledger.ManagedLedgerException.MetadataNotFoundException;
 import org.apache.bookkeeper.mledger.ManagedLedgerInfo;
 import org.apache.bookkeeper.mledger.Position;
 import org.apache.bookkeeper.mledger.PositionFactory;
@@ -1051,6 +1052,7 @@ public class PersistentTopicsBase extends AdminResource {
                                                   boolean authoritative,
                                                   boolean force) {
         validateNamespaceOperationAsync(topicName.getNamespaceObject(), NamespaceOperation.DELETE_TOPIC)
+                .thenCompose(__ -> validatePoliciesReadOnlyAccessAsync())
                 .thenCompose(__ -> validateTopicOwnershipAsync(topicName, authoritative))
                 .thenCompose(__ -> pulsar().getBrokerService()
                         .fetchPartitionedTopicMetadataAsync(topicName)
@@ -1482,6 +1484,7 @@ public class PersistentTopicsBase extends AdminResource {
 
     protected CompletableFuture<Void> internalDeleteTopicAsync(boolean authoritative, boolean force) {
         return validateNamespaceOperationAsync(topicName.getNamespaceObject(), NamespaceOperation.DELETE_TOPIC)
+                .thenCompose(__ -> validatePoliciesReadOnlyAccessAsync())
                 .thenCompose(__ -> validateTopicOwnershipAsync(topicName, authoritative))
                 .thenCompose(__ -> pulsar().getBrokerService().deleteTopic(topicName.toString(), force));
     }
@@ -1544,7 +1547,18 @@ public class PersistentTopicsBase extends AdminResource {
                                         }
                                     });
                                 }).thenAccept(unused3 -> resumeAsyncResponse(asyncResponse,
-                                                subscriptions, subscriptionFutures));
+                                                subscriptions, subscriptionFutures))
+                                .exceptionally(ex -> {
+                                    // If the exception is not redirect exception we need to log it.
+                                    if (isNot307And4xxException(ex)) {
+                                        log.error()
+                                                .attr("topic", topicName)
+                                                .exception(ex)
+                                                .log("Failed to get list of subscriptions");
+                                    }
+                                    resumeAsyncResponseExceptionally(asyncResponse, ex);
+                                    return null;
+                                });
                             } else {
                                 for (int i = 0; i < partitionMetadata.partitions; i++) {
                                     CompletableFuture<List<String>> subscriptionsAsync = pulsar()
@@ -1698,9 +1712,8 @@ public class PersistentTopicsBase extends AdminResource {
                         FutureUtil.waitForAll(futures).whenComplete((result, exception) -> {
                             if (exception != null) {
                                 Throwable t = exception.getCause();
-                                if (t instanceof NotFoundException) {
-                                    asyncResponse.resume(new RestException(Status.NOT_FOUND,
-                                            getTopicNotFoundErrorMessage(topicName.toString())));
+                                if (t instanceof NotFoundException notFound) {
+                                    asyncResponse.resume(new RestException(notFound));
                                 } else {
                                     log.error()
                                             .attr("topic", topicName)
@@ -1769,7 +1782,23 @@ public class PersistentTopicsBase extends AdminResource {
 
                                             @Override
                                             public void getInfoFailed(ManagedLedgerException exception, Object ctx) {
-                                                asyncResponse.resume(exception);
+                                                if (!(exception instanceof MetadataNotFoundException)) {
+                                                    asyncResponse.resume(exception);
+                                                    return;
+                                                }
+                                                // Metadata-not-found can mean the topic has no managed ledger, or that
+                                                // an existing topic's metadata changed while its info was being read
+                                                // (for example a cursor was deleted). Check the ledger still exists.
+                                                managedLedgerFactory.asyncExists(managedLedger)
+                                                        .whenComplete((exists, error) -> {
+                                                            if (error == null && !exists) {
+                                                                asyncResponse.resume(new RestException(
+                                                                        Status.NOT_FOUND, getTopicNotFoundErrorMessage(
+                                                                                topicName.toString())));
+                                                            } else {
+                                                                asyncResponse.resume(exception);
+                                                            }
+                                                        });
                                             }
                                         }, null);
                             })
@@ -1834,7 +1863,14 @@ public class PersistentTopicsBase extends AdminResource {
                         .isServiceUnitOwnedAsync(partition)
                         .thenCompose(owned -> {
                             if (owned) {
-                                return getTopicReferenceAsync(partition)
+                                // Not getTopicReferenceAsync: to explain why a partition is missing, it lists the
+                                // topics of the namespace, which the caller may not be allowed to do.
+                                return pulsar().getBrokerService().getTopicIfExists(partition.toString())
+                                        .thenCompose(topic -> topic
+                                                .map(CompletableFuture::completedFuture)
+                                                .orElseGet(() -> FutureUtil.failedFuture(
+                                                        new RestException(Status.NOT_FOUND,
+                                                                getTopicNotFoundErrorMessage(partition.toString())))))
                                         .thenCompose(ref -> ref.asyncGetStats(getStatsOptions))
                                         .thenApply(s -> (TopicStats) s);
                             } else {
@@ -1850,6 +1886,10 @@ public class PersistentTopicsBase extends AdminResource {
             }
 
             return FutureUtil.waitForAll(topicStatsFutureList).handle((result, exception) -> {
+                Optional<Throwable> failure = getFailureOfAllPartitionStats(topicStatsFutureList);
+                if (failure.isPresent()) {
+                    throw FutureUtil.wrapToCompletionException(failure.get());
+                }
                 CompletableFuture<TopicStats> statFuture = null;
                 for (int i = 0; i < topicStatsFutureList.size(); i++) {
                     statFuture = topicStatsFutureList.get(i);
@@ -1893,6 +1933,25 @@ public class PersistentTopicsBase extends AdminResource {
         });
     }
 
+    /**
+     * Finds the failure to answer with when no partition returned its stats. A 404 only means that the partition has
+     * not been created yet, so it is not such a failure.
+     *
+     * @param partitionStats the completed requests for the stats of every partition
+     * @return the first failure other than a 404, or empty if a partition returned its stats or all answered 404
+     */
+    protected static Optional<Throwable> getFailureOfAllPartitionStats(
+            List<CompletableFuture<TopicStats>> partitionStats) {
+        if (partitionStats.stream().anyMatch(stats -> !stats.isCompletedExceptionally())) {
+            return Optional.empty();
+        }
+        // A partition owned by this broker fails with a RestException, any other one with a PulsarAdminException.
+        return partitionStats.stream()
+                .flatMap(stats -> FutureUtil.getException(stats).stream())
+                .filter(ex -> !isNotFoundException(ex) && !(ex instanceof NotFoundException))
+                .findFirst();
+    }
+
     protected void internalGetPartitionedStatsInternal(AsyncResponse asyncResponse, boolean authoritative) {
         validateTopicOperationAsync(topicName, TopicOperation.GET_STATS)
         .thenCompose(__ -> validateGlobalNamespaceOwnershipAsync(namespaceName))
@@ -1919,6 +1978,7 @@ public class PersistentTopicsBase extends AdminResource {
 
             FutureUtil.waitForAll(topicStatsFutureList).handle((result, exception) -> {
                 CompletableFuture<PersistentTopicInternalStats> statFuture = null;
+                Throwable failure = null;
                 for (int i = 0; i < topicStatsFutureList.size(); i++) {
                     statFuture = topicStatsFutureList.get(i);
                     if (statFuture.isDone() && !statFuture.isCompletedExceptionally()) {
@@ -1928,10 +1988,25 @@ public class PersistentTopicsBase extends AdminResource {
                             asyncResponse.resume(new RestException(e));
                             return null;
                         }
+                    } else if (failure == null) {
+                        // A 404 only means that the partition has not been created yet.
+                        failure = FutureUtil.getException(statFuture)
+                                .filter(ex -> !(ex instanceof NotFoundException))
+                                .orElse(null);
                     }
                 }
-                asyncResponse.resume(!stats.partitions.isEmpty() ? stats
-                        : new RestException(Status.NOT_FOUND, "Internal topics have not been generated yet"));
+                if (!stats.partitions.isEmpty()) {
+                    asyncResponse.resume(stats);
+                } else if (failure == null) {
+                    asyncResponse.resume(new RestException(Status.NOT_FOUND,
+                            "Internal topics have not been generated yet"));
+                } else {
+                    log.error()
+                            .attr("topic", topicName)
+                            .exception(failure)
+                            .log("Failed to get partitioned internal stats");
+                    resumeAsyncResponseExceptionally(asyncResponse, failure);
+                }
                 return null;
             });
         }).exceptionally(ex -> {
@@ -1974,7 +2049,14 @@ public class PersistentTopicsBase extends AdminResource {
 
                         return FutureUtil.waitForAll(futures).handle((result, exception) -> {
                             if (exception != null) {
-                                Throwable t = FutureUtil.unwrapCompletionException(exception);
+                                // A 404 only tells that one partition doesn't have the subscription. It must not hide
+                                // the failure of another partition, which can still have it.
+                                Throwable t = futures.stream()
+                                        .flatMap(future -> FutureUtil.getException(future).stream())
+                                        .map(FutureUtil::unwrapCompletionException)
+                                        .filter(e -> !(e instanceof NotFoundException))
+                                        .findFirst()
+                                        .orElseGet(() -> FutureUtil.unwrapCompletionException(exception));
                                 if (t instanceof NotFoundException) {
                                     throw new RestException(Status.NOT_FOUND,
                                             "Subscription not found");
@@ -2150,6 +2232,29 @@ public class PersistentTopicsBase extends AdminResource {
                 });
     }
 
+    // A missing subscription or an operation already in progress must not mask another partition's failure.
+    private static CompletableFuture<Void> waitForPartitionOperations(List<CompletableFuture<Void>> futures) {
+        return FutureUtil.waitForAll(futures).exceptionallyCompose(error -> {
+            if (isNotFoundOrConflict(FutureUtil.unwrapCompletionException(error))) {
+                for (CompletableFuture<Void> future : futures) {
+                    Throwable failure = FutureUtil.getException(future).orElse(null);
+                    if (failure != null && !isNotFoundOrConflict(FutureUtil.unwrapCompletionException(failure))) {
+                        return CompletableFuture.failedFuture(failure);
+                    }
+                }
+            }
+            return CompletableFuture.failedFuture(error);
+        });
+    }
+
+    private static boolean isNotFoundOrConflict(Throwable cause) {
+        if (!(cause instanceof PulsarAdminException e)) {
+            return false;
+        }
+        int status = e.getStatusCode();
+        return status == Status.NOT_FOUND.getStatusCode() || status == Status.CONFLICT.getStatusCode();
+    }
+
     protected void internalSkipAllMessages(AsyncResponse asyncResponse, String subName, boolean authoritative) {
         validateTopicOperationAsync(topicName, TopicOperation.SKIP, subName)
         .thenCompose(__ -> validateGlobalNamespaceOwnershipAsync(namespaceName))
@@ -2183,9 +2288,9 @@ public class PersistentTopicsBase extends AdminResource {
                             }
                         }
 
-                        return FutureUtil.waitForAll(futures).handle((result, exception) -> {
+                        return waitForPartitionOperations(futures).handle((result, exception) -> {
                             if (exception != null) {
-                                Throwable t = exception.getCause();
+                                Throwable t = FutureUtil.unwrapCompletionException(exception);
                                 if (t instanceof NotFoundException) {
                                     asyncResponse.resume(
                                         new RestException(Status.NOT_FOUND,
@@ -2391,7 +2496,7 @@ public class PersistentTopicsBase extends AdminResource {
                         }
                     }
 
-                    FutureUtil.waitForAll(futures).handle((result, exception) -> {
+                    waitForPartitionOperations(futures).handle((result, exception) -> {
                         if (exception != null) {
                             Throwable t = FutureUtil.unwrapCompletionException(exception);
                             if (t instanceof PulsarAdminException) {
@@ -2539,7 +2644,7 @@ public class PersistentTopicsBase extends AdminResource {
         for (int i = 0; i < partitions; i++) {
             final String partition = topicName.getPartition(i).toString();
             futures.add(ignoreNotFound(admin.topics().getSubscriptionsAsync(partition), List.<String>of())
-                    .thenCompose(subNames -> FutureUtil.waitForAll(subNames.stream()
+                    .thenCompose(subNames -> waitForPartitionOperations(subNames.stream()
                             .filter(subName -> !subName.equals(Compactor.COMPACTION_SUBSCRIPTION))
                             .map(subName -> allowed.computeIfAbsent(subName, this::canExpireSubscriptionAsync)
                                     .thenCompose(canExpire -> canExpire
@@ -2548,7 +2653,7 @@ public class PersistentTopicsBase extends AdminResource {
                                             : CompletableFuture.<Void>completedFuture(null)))
                             .toList())));
         }
-        return FutureUtil.waitForAll(futures);
+        return waitForPartitionOperations(futures);
     }
 
     protected CompletableFuture<Void> internalResetCursorAsync(String subName, long timestamp,
@@ -2576,6 +2681,7 @@ public class PersistentTopicsBase extends AdminResource {
                     final AtomicInteger count = new AtomicInteger(numPartitions);
                     final AtomicInteger failureCount = new AtomicInteger(0);
                     final AtomicReference<Throwable> partitionException = new AtomicReference<>();
+                    final AtomicReference<Throwable> deferredError = new AtomicReference<>();
 
                     for (int i = 0; i < numPartitions; i++) {
                         TopicName topicNamePartition = topicName.getPartition(i);
@@ -2584,11 +2690,14 @@ public class PersistentTopicsBase extends AdminResource {
                                 .resetCursorAsync(topicNamePartition.toString(),
                                     subName, timestamp).handle((r, ex) -> {
                                     if (ex != null) {
-                                        if (ex instanceof PreconditionFailedException) {
+                                        Throwable cause = FutureUtil.unwrapCompletionException(ex);
+                                        if (cause instanceof PreconditionFailedException) {
                                             // throw the last exception if all partitions get this error
                                             // any other exception on partition is reported back to user
                                             failureCount.incrementAndGet();
-                                            partitionException.set(ex);
+                                            partitionException.set(cause);
+                                        } else if (isNotFoundOrConflict(cause)) {
+                                            deferredError.compareAndSet(null, ex);
                                         } else {
                                             log.warn()
                                                     .attr("topicNamePartition", topicNamePartition)
@@ -2602,7 +2711,11 @@ public class PersistentTopicsBase extends AdminResource {
                                     }
 
                                     if (count.decrementAndGet() == 0) {
-                                        future.complete(null);
+                                        if (deferredError.get() != null) {
+                                            future.completeExceptionally(deferredError.get());
+                                        } else {
+                                            future.complete(null);
+                                        }
                                     }
 
                                     return null;
@@ -2695,7 +2808,7 @@ public class PersistentTopicsBase extends AdminResource {
                             if (numPartitions > 0) {
                                 final CompletableFuture<Void> future = new CompletableFuture<>();
                                 final AtomicInteger count = new AtomicInteger(numPartitions);
-                                final AtomicInteger failureCount = new AtomicInteger(0);
+                                final AtomicInteger conflictCount = new AtomicInteger(0);
                                 final AtomicReference<Throwable> partitionException = new AtomicReference<>();
 
                                 // Create the subscription on each partition
@@ -2710,9 +2823,8 @@ public class PersistentTopicsBase extends AdminResource {
                                                         // fail the operation on unknown exception or
                                                         // if all the partitioned failed due to
                                                         // subscription-already-exist
-                                                        if (failureCount.incrementAndGet() == numPartitions
-                                                                || !(ex instanceof PulsarAdminException
-                                                                        .ConflictException)) {
+                                                        if (!(ex instanceof PulsarAdminException.ConflictException)
+                                                                || conflictCount.incrementAndGet() == numPartitions) {
                                                             partitionException.set(ex);
                                                         }
                                                     }
@@ -2892,9 +3004,9 @@ public class PersistentTopicsBase extends AdminResource {
                             }
                         }
 
-                        FutureUtil.waitForAll(futures).handle((result, exception) -> {
+                        waitForPartitionOperations(futures).handle((result, exception) -> {
                             if (exception != null) {
-                                Throwable t = exception.getCause();
+                                Throwable t = FutureUtil.unwrapCompletionException(exception);
                                 if (t instanceof NotFoundException) {
                                     asyncResponse.resume(new RestException(Status.NOT_FOUND,
                                             getSubNotFoundErrorMessage(topicName.toString(), subName)));
@@ -4477,7 +4589,7 @@ public class PersistentTopicsBase extends AdminResource {
                                         }
                                     }
 
-                                    FutureUtil.waitForAll(futures).handle((result, exception) -> {
+                                    waitForPartitionOperations(futures).handle((result, exception) -> {
                                         if (exception != null) {
                                             Throwable t = FutureUtil.unwrapCompletionException(exception);
                                             if (t instanceof NotFoundException) {
@@ -4690,11 +4802,24 @@ public class PersistentTopicsBase extends AdminResource {
                     return;
                 }
 
+                Position requestedPosition = PositionFactory.create(messageId.getLedgerId(), messageId.getEntryId());
+                if (requestedPosition.compareTo(topic.getManagedLedger().getLastConfirmedEntry()) > 0) {
+                    throw new RestException(Status.CONFLICT, "Expire message by position not issued on topic "
+                            + topicName + " for subscription " + subName
+                            + " due to invalid message position provided.");
+                }
                 CompletableFuture<Integer> batchSizeFuture = new CompletableFuture<>();
                 getEntryBatchSize(batchSizeFuture, topic, messageId, batchIndex);
 
-                batchSizeFuture.thenAccept(bi -> {
-                    Position position = calculatePositionAckSet(isExcluded, bi, batchIndex, messageId);
+                batchSizeFuture.thenAccept(batchSize -> {
+                    // Mark-delete includes its boundary. Only a partial batch needs an ack set.
+                    Position position = PositionFactory.create(messageId.getLedgerId(), messageId.getEntryId());
+                    int firstRetainedIndex = isExcluded ? batchIndex : batchIndex + 1;
+                    if (isExcluded && (batchSize == 0 || batchIndex == 0)) {
+                        position = topic.getManagedLedger().getPreviousPosition(position);
+                    } else if (firstRetainedIndex > 0 && firstRetainedIndex < batchSize) {
+                        position = calculatePositionAckSet(false, batchSize, firstRetainedIndex, messageId);
+                    }
                     try {
                         if (messageExpirer.expireMessages(position)) {
                             log.info()
@@ -4804,9 +4929,9 @@ public class PersistentTopicsBase extends AdminResource {
                             }
                         }
 
-                        FutureUtil.waitForAll(futures).handle((result, exception) -> {
+                        waitForPartitionOperations(futures).handle((result, exception) -> {
                             if (exception != null) {
-                                Throwable th = exception.getCause();
+                                Throwable th = FutureUtil.unwrapCompletionException(exception);
                                 if (th instanceof NotFoundException) {
                                     asyncResponse.resume(new RestException(Status.NOT_FOUND, th.getMessage()));
                                     return null;
@@ -5692,7 +5817,7 @@ public class PersistentTopicsBase extends AdminResource {
                                 }
                             }
 
-                            FutureUtil.waitForAll(futures).handle((result, exception) -> {
+                            waitForPartitionOperations(futures).handle((result, exception) -> {
                                 if (exception != null) {
                                     Throwable t = FutureUtil.unwrapCompletionException(exception);
                                     if (t instanceof NotFoundException) {
@@ -5714,7 +5839,7 @@ public class PersistentTopicsBase extends AdminResource {
                                                 .attr("subscription", subName)
                                                 .exception(t)
                                                 .log("Failed to change replicated subscription status to -");
-                                        asyncResponse.resume(new RestException(t));
+                                        resumeAsyncResponseExceptionally(asyncResponse, t);
                                         return null;
                                     }
                                 }
@@ -5763,13 +5888,18 @@ public class PersistentTopicsBase extends AdminResource {
                                 return;
                             }
 
-                            if (topic instanceof PersistentTopic && sub instanceof PersistentSubscription) {
-                                if (enabled && !((PersistentSubscription) sub).getCursor().isDurable()) {
-                                    asyncResponse.resume(new RestException(Status.METHOD_NOT_ALLOWED,
-                                            "Cannot enable replicated subscriptions on non-durable subscriptions"));
-                                    return;
+                            if (topic instanceof PersistentTopic
+                                    && sub instanceof PersistentSubscription persistentSub) {
+                                if (enabled) {
+                                    Optional<String> rejectionReason =
+                                            persistentSub.getReplicatedStatusRejectionReason();
+                                    if (rejectionReason.isPresent()) {
+                                        asyncResponse.resume(new RestException(Status.METHOD_NOT_ALLOWED,
+                                                rejectionReason.get()));
+                                        return;
+                                    }
                                 }
-                                if (!((PersistentSubscription) sub).setReplicated(enabled)) {
+                                if (!persistentSub.setReplicated(enabled)) {
                                     asyncResponse.resume(
                                             new RestException(Status.INTERNAL_SERVER_ERROR,
                                                     "Failed to update cursor properties"));

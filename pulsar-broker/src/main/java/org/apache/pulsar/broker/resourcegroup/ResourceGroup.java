@@ -592,7 +592,7 @@ public class ResourceGroup {
     private void getUsageFromMonitoredEntity(ResourceGroupMonitoringClass monClass, NetworkUsage p, String broker) {
         final int idx = monClass.ordinal();
         PerMonitoringClassFields monEntity;
-        PerBrokerUsageStats usageStats, oldUsageStats;
+        PerBrokerUsageStats usageStats;
         long oldByteCount, oldMessageCount;
         long newByteCount, newMessageCount;
 
@@ -600,16 +600,18 @@ public class ResourceGroup {
         monEntity.usageFromOtherBrokersLock.lock();
         try {
             usageStats = monEntity.usageFromOtherBrokers.get(broker);
+            oldByteCount = usageStats == null ? -1 : usageStats.usedValues.bytes;
+            oldMessageCount = usageStats == null ? -1 : usageStats.usedValues.messages;
             if (usageStats == null) {
                 usageStats = new PerBrokerUsageStats();
                 usageStats.usedValues = new BytesAndMessagesCount();
+                monEntity.usageFromOtherBrokers.put(broker, usageStats);
             }
             newByteCount = p.getBytesPerPeriod();
             usageStats.usedValues.bytes = newByteCount;
             newMessageCount = p.getMessagesPerPeriod();
             usageStats.usedValues.messages = newMessageCount;
             usageStats.lastResourceUsageReadTimeMSecsSinceEpoch = System.currentTimeMillis();
-            oldUsageStats = monEntity.usageFromOtherBrokers.put(broker, usageStats);
         } finally {
             monEntity.usageFromOtherBrokersLock.unlock();
         }
@@ -617,21 +619,16 @@ public class ResourceGroup {
         rgRemoteUsageReportsMessages.labelValues(this.ruConsumer.getID(), monClass.name(), broker)
                 .inc(newMessageCount);
 
-        oldByteCount = oldMessageCount = -1;
-        if (oldUsageStats != null) {
-            oldByteCount = oldUsageStats.usedValues.bytes;
-            oldMessageCount = oldUsageStats.usedValues.messages;
-        }
-            log.debug()
-                    .attr("resourceGroup", this.resourceGroupName)
-                    .attr("monClass", monClass)
-                    .attr("broker", broker)
-                    .attr("newBytes", newByteCount)
-                    .attr("oldBytes", oldByteCount)
-                    .attr("newMessages", newMessageCount)
-                    .attr("oldMessages", oldMessageCount)
-                    .log("resourceUsageListener: updated stats for broker");
-            }
+        log.debug()
+                .attr("resourceGroup", this.resourceGroupName)
+                .attr("monClass", monClass)
+                .attr("broker", broker)
+                .attr("newBytes", newByteCount)
+                .attr("oldBytes", oldByteCount)
+                .attr("newMessages", newMessageCount)
+                .attr("oldMessages", oldMessageCount)
+                .log("resourceUsageListener: updated stats for broker");
+    }
 
     private void setResourceGroupMonitoringClassFields() {
         PerMonitoringClassFields monClassFields;

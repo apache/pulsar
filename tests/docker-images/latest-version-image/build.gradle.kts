@@ -22,7 +22,7 @@ val dockerOrganization = providers.gradleProperty("docker.organization").getOrEl
 val dockerTag = providers.gradleProperty("docker.tag").getOrElse("latest")
 val dockerPlatforms = providers.gradleProperty("docker.platforms").getOrElse("")
 val dockerInstallAsyncProfiler = providers.gradleProperty("docker.install.asyncprofiler").getOrElse("false")
-val golangImage = providers.gradleProperty("docker.golang.image").getOrElse("golang:1.25-alpine")
+val golangImage = providers.gradleProperty("docker.golang.image").getOrElse("golang:1.26-alpine")
 
 // The archives of other projects that go into the image, see ProjectArtifacts.kt
 val testFunctionsJar = projectJars("testFunctionsJar", ":tests:java-test-functions").files
