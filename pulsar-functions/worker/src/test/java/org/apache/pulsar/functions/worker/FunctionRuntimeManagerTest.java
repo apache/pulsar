@@ -18,6 +18,7 @@
  */
 package org.apache.pulsar.functions.worker;
 
+import static org.assertj.core.api.Assertions.catchThrowable;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.CALLS_REAL_METHODS;
 import static org.mockito.Mockito.any;
@@ -61,10 +62,16 @@ import org.apache.pulsar.client.impl.MessageIdImpl;
 import org.apache.pulsar.client.impl.MessageImpl;
 import org.apache.pulsar.common.api.proto.MessageMetadata;
 import org.apache.pulsar.common.functions.WorkerInfo;
+import org.apache.pulsar.common.policies.data.FunctionInstanceStatsImpl;
+import org.apache.pulsar.common.policies.data.FunctionStatsImpl;
+import org.apache.pulsar.common.policies.data.WorkerFunctionInstanceStats;
 import org.apache.pulsar.common.util.ObjectMapperFactory;
+import org.apache.pulsar.common.util.RestException;
 import org.apache.pulsar.functions.instance.AuthenticationConfig;
 import org.apache.pulsar.functions.proto.Function;
+import org.apache.pulsar.functions.proto.InstanceCommunication.MetricsData;
 import org.apache.pulsar.functions.runtime.RuntimeFactory;
+import org.apache.pulsar.functions.runtime.RuntimeSpawner;
 import org.apache.pulsar.functions.runtime.kubernetes.KubernetesRuntime;
 import org.apache.pulsar.functions.runtime.kubernetes.KubernetesRuntimeFactory;
 import org.apache.pulsar.functions.runtime.kubernetes.KubernetesRuntimeFactoryConfig;
@@ -73,6 +80,8 @@ import org.apache.pulsar.functions.runtime.thread.ThreadRuntimeFactory;
 import org.apache.pulsar.functions.runtime.thread.ThreadRuntimeFactoryConfig;
 import org.apache.pulsar.functions.secretsproviderconfigurator.SecretsProviderConfigurator;
 import org.apache.pulsar.functions.utils.FunctionCommon;
+import org.apache.pulsar.functions.worker.rest.api.WorkerImpl;
+import org.assertj.core.api.SoftAssertions;
 import org.mockito.ArgumentMatchers;
 import org.mockito.MockedConstruction;
 import org.mockito.MockedStatic;
@@ -682,6 +691,78 @@ public class FunctionRuntimeManagerTest {
 
             // verify no errors occurred
             verify(errorNotifier, times(0)).triggerError(any());
+        }
+    }
+
+    @Test
+    public void testUnavailableKubernetesInstanceStats() throws Exception {
+        WorkerConfig config = new WorkerConfig().setWorkerId("worker-1")
+                .setFunctionRuntimeFactoryClassName(KubernetesRuntimeFactory.class.getName());
+        PulsarWorkerService worker = mock(PulsarWorkerService.class);
+        when(worker.isInitialized()).thenReturn(true);
+        when(worker.getWorkerConfig()).thenReturn(config);
+        KubernetesRuntimeFactory factory = mock(KubernetesRuntimeFactory.class);
+        when(factory.externallyManaged()).thenReturn(true);
+        KubernetesRuntime runtime = mock(KubernetesRuntime.class);
+        RuntimeSpawner spawner = mock(RuntimeSpawner.class);
+        when(spawner.getRuntime()).thenReturn(runtime);
+        when(spawner.getRuntimeFactory()).thenReturn(factory);
+        var unavailable = CompletableFuture.<MetricsData>failedFuture(new RuntimeException("unavailable"));
+        when(runtime.getMetrics(0)).thenReturn(unavailable);
+        when(runtime.getMetrics(1)).thenReturn(
+                CompletableFuture.completedFuture(MetricsData.newBuilder().setReceivedTotal(7).build()));
+
+        try (MockedStatic<RuntimeFactory> factories = Mockito.mockStatic(RuntimeFactory.class)) {
+            factories.when(() -> RuntimeFactory.getFuntionRuntimeFactory(anyString())).thenReturn(factory);
+            @Cleanup
+            FunctionRuntimeManager manager = new FunctionRuntimeManager(config, worker, null, null, null, null,
+                    null, null, null);
+            when(worker.getFunctionRuntimeManager()).thenReturn(manager);
+            Function.FunctionMetaData function = Function.FunctionMetaData.newBuilder()
+                    .setFunctionDetails(Function.FunctionDetails.newBuilder()
+                            .setTenant("tenant").setNamespace("ns").setName("fn").setParallelism(2)).build();
+            Function.Assignment assignment = Function.Assignment.newBuilder().setWorkerId(config.getWorkerId())
+                    .setInstance(Function.Instance.newBuilder()
+                            .setFunctionMetaData(function).setInstanceId(-1)).build();
+            manager.setAssignment(assignment);
+            manager.functionRuntimeInfos.put(FunctionCommon.getFullyQualifiedInstanceId(assignment.getInstance()),
+                    new FunctionRuntimeInfo().setFunctionInstance(assignment.getInstance()).setRuntimeSpawner(spawner));
+
+            SoftAssertions softly = new SoftAssertions();
+            softly.assertThat(catchThrowable(() -> manager.getFunctionInstanceStats("tenant", "ns", "fn", 0, null)))
+                    .isInstanceOfSatisfying(RestException.class, e -> assertEquals(e.getResponse().getStatus(), 503));
+            FunctionStatsImpl stats = manager.getFunctionStats("tenant", "ns", "fn", null);
+            softly.assertThat(stats.getInstances()).extracting(FunctionInstanceStatsImpl::getInstanceId)
+                    .containsExactly(1);
+            softly.assertThat(stats.getReceivedTotal()).isEqualTo(7);
+            softly.assertThat(new WorkerImpl(() -> worker).getFunctionsMetrics(null))
+                    .extracting(WorkerFunctionInstanceStats::getName).containsExactly("tenant/ns/fn:1");
+
+            when(runtime.getMetrics(1)).thenReturn(unavailable);
+            softly.assertThat(catchThrowable(() -> manager.getFunctionStats("tenant", "ns", "fn", null)))
+                    .isInstanceOfSatisfying(RestException.class, e -> assertEquals(e.getResponse().getStatus(), 503));
+            softly.assertAll();
+
+            // A rebalance can transfer an intentionally stopped function without changing its metadata.
+            Function.FunctionMetaData stopped = function.toBuilder()
+                    .setFunctionDetails(function.getFunctionDetails().toBuilder().setName("stopped").setParallelism(1))
+                    .putInstanceStates(0, Function.FunctionState.STOPPED)
+                    .setPackageLocation(Function.PackageLocationMetaData.newBuilder().setPackagePath("pkg"))
+                    .setTransformFunctionPackageLocation(Function.PackageLocationMetaData.newBuilder()
+                            .setPackagePath("transform")).build();
+            FunctionActioner actioner = mock(FunctionActioner.class);
+            when(actioner.getRuntimeSpawner(any(), anyString(), anyString())).thenReturn(spawner);
+            manager.setFunctionActioner(actioner);
+            Function.Assignment transfer = Function.Assignment.newBuilder().setWorkerId("worker-2")
+                    .setInstance(Function.Instance.newBuilder()
+                            .setFunctionMetaData(stopped).setInstanceId(-1)).build();
+            manager.processAssignment(transfer);
+            manager.processAssignment(transfer.toBuilder().setWorkerId(config.getWorkerId()).build());
+
+            assertEquals(manager.getFunctionInstanceStats("tenant", "ns", "stopped", 0, null).getReceivedTotal(), 0L);
+            assertEquals(manager.getFunctionStats("tenant", "ns", "stopped", null).getInstances().size(), 1);
+            assertEquals(new WorkerImpl(() -> worker).getFunctionsMetrics(null).get(0).getName(),
+                    "tenant/ns/stopped:0");
         }
     }
 

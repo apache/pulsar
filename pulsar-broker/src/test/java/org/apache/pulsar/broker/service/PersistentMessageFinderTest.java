@@ -18,6 +18,7 @@
  */
 package org.apache.pulsar.broker.service;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.nullable;
 import static org.mockito.Mockito.doAnswer;
@@ -42,6 +43,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -300,6 +302,102 @@ public class PersistentMessageFinderTest extends MockedBookKeeperTestCase {
         cursor.close();
         ledger.close();
         factory.shutdown();
+    }
+
+    @Test
+    void testFindMessagesAfterPositionDoesNotReadEarlierEntries() throws Exception {
+        String name = "testFindMessagesAfterPositionDoesNotReadEarlierEntries";
+        ManagedLedgerConfig config = new ManagedLedgerConfig().setMaxEntriesPerLedger(2);
+        ManagedLedger ledger = factory.open(name, config);
+        // A durable cursor keeps the ledgers from being trimmed in the background
+        ManagedCursor cursor = ledger.openCursor(name);
+        List<Position> positions = new ArrayList<>();
+        List<Long> timestampsAfterEntries = addEntriesSpacedInTime(ledger, 5, positions);
+        // Read the entries from the ledgers rather than from the broker entry cache
+        ledger.close();
+        ledger = factory.open(name, config);
+        cursor = ledger.openCursor(name);
+
+        List<Position> readPositions = new CopyOnWriteArrayList<>();
+        bkc.setReadHandleInterceptor((ledgerId, firstEntry, lastEntry, entries) -> {
+            for (long entryId = firstEntry; entryId <= lastEntry; entryId++) {
+                readPositions.add(PositionFactory.create(ledgerId, entryId));
+            }
+            return CompletableFuture.completedFuture(entries);
+        });
+        // A negative clock skew disables the search range from the ledger close times, so that only the position
+        // limits the entries that the find reads
+        int noSearchRange = -1;
+        try {
+            Position searchAfter = positions.get(2);
+            assertThat(findPositionAfter(cursor, timestampsAfterEntries.get(4), searchAfter, noSearchRange).get())
+                    .as("last entry published before the timestamp").isEqualTo(positions.get(4));
+            assertThat(readPositions).as("entries read when an entry after the position matches")
+                    .isNotEmpty().allSatisfy(read -> assertThat(read).isGreaterThan(searchAfter));
+
+            readPositions.clear();
+            assertThat(findPositionAfter(cursor, timestampsAfterEntries.get(1), searchAfter, noSearchRange).get())
+                    .as("only entries up to the position were published before the timestamp").isNull();
+            assertThat(readPositions).as("entries read when no entry after the position matches")
+                    .allSatisfy(read -> assertThat(read).isGreaterThan(searchAfter));
+
+            readPositions.clear();
+            assertThat(findPositionAfter(cursor, timestampsAfterEntries.get(4), positions.get(4), noSearchRange).get())
+                    .as("no entry after the last entry").isNull();
+            assertThat(readPositions).as("entries read when the position is the last entry").isEmpty();
+
+            // With a clock skew of 0, the search range ends at the second ledger, which closed after the timestamp
+            readPositions.clear();
+            assertThat(findPositionAfter(cursor, timestampsAfterEntries.get(1), positions.get(3), 0).get())
+                    .as("the search range ends at the position").isNull();
+            assertThat(readPositions).as("entries read when the search range ends at the position").isEmpty();
+        } finally {
+            bkc.setReadHandleInterceptor(null);
+        }
+
+        cursor.close();
+        ledger.close();
+    }
+
+    /**
+     * Adds entries published about 10 ms apart and returns, for each entry, a timestamp between its publish time and
+     * the publish time of the next entry.
+     */
+    private static List<Long> addEntriesSpacedInTime(ManagedLedger ledger, int numEntries, List<Position> positions)
+            throws Exception {
+        List<Long> timestampsAfterEntries = new ArrayList<>();
+        for (int i = 0; i < numEntries; i++) {
+            positions.add(ledger.addEntry(createMessageWrittenToLedger("message" + i)));
+            Thread.sleep(10);
+            timestampsAfterEntries.add(System.currentTimeMillis());
+            Thread.sleep(10);
+        }
+        return timestampsAfterEntries;
+    }
+
+    private static CompletableFuture<Position> findPositionAfter(ManagedCursor cursor, long timestamp,
+                                                                 Position searchAfter,
+                                                                 int ledgerCloseTimestampMaxClockSkewMillis) {
+        return findPosition(new PersistentMessageFinder("topicname", cursor, ledgerCloseTimestampMaxClockSkewMillis),
+                timestamp, searchAfter);
+    }
+
+    private static CompletableFuture<Position> findPosition(PersistentMessageFinder messageFinder, long timestamp,
+                                                            Position searchAfter) {
+        CompletableFuture<Position> future = new CompletableFuture<>();
+        messageFinder.findMessages(timestamp, searchAfter, new AsyncCallbacks.FindEntryCallback() {
+            @Override
+            public void findEntryComplete(Position position, Object ctx) {
+                future.complete(position);
+            }
+
+            @Override
+            public void findEntryFailed(ManagedLedgerException exception, Optional<Position> failedReadPosition,
+                                        Object ctx) {
+                future.completeExceptionally(exception);
+            }
+        });
+        return future;
     }
 
     @Test

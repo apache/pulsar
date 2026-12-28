@@ -32,6 +32,7 @@ import org.apache.commons.lang3.tuple.Pair;
 import org.apache.pulsar.client.impl.MessageImpl;
 import org.apache.pulsar.common.protocol.Commands;
 import org.apache.pulsar.common.util.Codec;
+import org.jspecify.annotations.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -61,6 +62,18 @@ public class PersistentMessageFinder implements AsyncCallbacks.FindEntryCallback
     }
 
     public void findMessages(final long timestamp, AsyncCallbacks.FindEntryCallback callback) {
+        findMessages(timestamp, null, callback);
+    }
+
+    /**
+     * Finds the newest entry after {@code searchAfter} that was published before the timestamp, without reading the
+     * entries up to {@code searchAfter}. The find completes with null when the first entry after {@code searchAfter}
+     * was not published before the timestamp.
+     *
+     * @param searchAfter the position after which the search starts, or null to search all available entries
+     */
+    public void findMessages(final long timestamp, @Nullable Position searchAfter,
+                             AsyncCallbacks.FindEntryCallback callback) {
         if (messageFindInProgressUpdater.compareAndSet(this, FALSE, TRUE)) {
             this.timestamp = timestamp;
             if (log.isDebugEnabled()) {
@@ -70,6 +83,14 @@ public class PersistentMessageFinder implements AsyncCallbacks.FindEntryCallback
                     getFindPositionRange(cursor.getManagedLedger().getLedgersInfo().values(),
                             cursor.getManagedLedger().getLastConfirmedEntry(), timestamp,
                             ledgerCloseTimestampMaxClockSkewMillis);
+            Position start = range.getLeft();
+            if (searchAfter != null) {
+                Position firstPositionToSearch = cursor.getManagedLedger().getNextValidPosition(searchAfter);
+                if (start == null || start.compareTo(firstPositionToSearch) < 0) {
+                    // When this start is after the end of the range, the find completes with null without a read.
+                    start = firstPositionToSearch;
+                }
+            }
             cursor.asyncFindNewestMatching(ManagedCursor.FindPositionConstraint.SearchAllAvailableEntries, entry -> {
                 try {
                     // Find the latest entry that is earlier than the target timestamp.
@@ -81,7 +102,7 @@ public class PersistentMessageFinder implements AsyncCallbacks.FindEntryCallback
                     entry.release();
                 }
                 return false;
-            }, range.getLeft(), range.getRight(), this, callback, true);
+            }, start, range.getRight(), this, callback, true);
         } else {
             if (log.isDebugEnabled()) {
                 log.debug("[{}][{}] Ignore message position find scheduled task, last find is still running", topicName,

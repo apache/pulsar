@@ -247,7 +247,7 @@ public class BacklogQuotaManager {
                     if (ledgerInfo == null) {
                         long ledgerId = mLedger.getLedgersInfo().ceilingKey(oldestPosition.getLedgerId() + 1);
                         Position nextPosition = PositionFactory.create(ledgerId, -1);
-                        slowestConsumer.markDelete(nextPosition);
+                        slowestConsumer.markDelete(nextPosition, null);
                         markDeletePositionMoveForward(persistentTopic, slowestConsumer);
                         continue;
                     }
@@ -258,7 +258,7 @@ public class BacklogQuotaManager {
                         long ledgerId = mLedger.getLedgersInfo().ceilingKey(oldestPosition.getLedgerId() + 1);
                         Position nextPosition = PositionFactory.create(ledgerId, -1);
                         if (!nextPosition.equals(oldestPosition)) {
-                            slowestConsumer.markDelete(nextPosition);
+                            slowestConsumer.markDelete(nextPosition, null);
                             markDeletePositionMoveForward(persistentTopic, slowestConsumer);
                             continue;
                         }

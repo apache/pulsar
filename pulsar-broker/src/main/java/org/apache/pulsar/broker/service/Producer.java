@@ -37,11 +37,14 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLongFieldUpdater;
 import java.util.concurrent.atomic.AtomicReferenceFieldUpdater;
 import org.apache.bookkeeper.mledger.Position;
+import org.apache.bookkeeper.mledger.PublishTrace;
+import org.apache.bookkeeper.mledger.PublishTrace.Stage;
 import org.apache.pulsar.broker.ServiceConfiguration;
 import org.apache.pulsar.broker.intercept.BrokerInterceptor;
 import org.apache.pulsar.broker.loadbalance.extensions.data.BrokerLookupData;
@@ -73,6 +76,9 @@ import org.slf4j.LoggerFactory;
  */
 public class Producer {
     private final Topic topic;
+    // Read and updated on this connection's event loop.
+    private PublishTraceRule publishTraceRule;
+
     private final TransportCnx cnx;
     private final String producerName;
     private final long epoch;
@@ -85,7 +91,12 @@ public class Producer {
     private static final AtomicLongFieldUpdater<Producer> pendingPublishAcksUpdater = AtomicLongFieldUpdater
             .newUpdater(Producer.class, "pendingPublishAcks");
 
-    private boolean isClosed = false;
+    private volatile boolean isClosed = false;
+    private volatile boolean fenced = false;
+    // Set when the close command of a fenced producer waits for a publish. Only used on the connection's thread.
+    private boolean closeCommandPending;
+    private boolean removeFromTopicOnClose;
+    private boolean cleanupStarted;
     private final CompletableFuture<Void> closeFuture;
 
     private final PublisherStatsImpl stats;
@@ -267,6 +278,13 @@ public class Producer {
             return false;
         }
         if (isClosed) {
+            if (fenced) {
+                // An error would make the client reconnect the producer while it is still on this connection.
+                // The client fails the message when its reconnect after the close command is rejected.
+                int msgSize = headersAndPayload.readableBytes();
+                cnx.execute(() -> cnx.completedSendOperation(isNonPersistentTopic, msgSize));
+                return false;
+            }
             cnx.execute(() -> {
                 cnx.getCommandSender().sendSendError(producerId, sequenceId, ServerError.PersistenceError,
                         "Producer is closed");
@@ -337,10 +355,7 @@ public class Producer {
         MessagePublishContext messagePublishContext =
                 MessagePublishContext.get(this, sequenceId, headersAndPayload.readableBytes(),
                         batchSize, isChunked, System.nanoTime(), isMarker, position, isSupportsReplDedupByLidAndEid());
-        if (brokerInterceptor != null) {
-            brokerInterceptor
-                    .onMessagePublish(this, headersAndPayload, messagePublishContext);
-        }
+        interceptPublish(headersAndPayload, messagePublishContext);
         topic.publishMessage(headersAndPayload, messagePublishContext);
     }
 
@@ -349,11 +364,36 @@ public class Producer {
         MessagePublishContext messagePublishContext = MessagePublishContext.get(this, lowestSequenceId,
                 highestSequenceId, headersAndPayload.readableBytes(), batchSize,
                 isChunked, System.nanoTime(), isMarker, position, isSupportsReplDedupByLidAndEid());
-        if (brokerInterceptor != null) {
-            brokerInterceptor
-                    .onMessagePublish(this, headersAndPayload, messagePublishContext);
-        }
+        interceptPublish(headersAndPayload, messagePublishContext);
         topic.publishMessage(headersAndPayload, messagePublishContext);
+    }
+
+    private void interceptPublish(ByteBuf data, MessagePublishContext context) {
+        if (brokerInterceptor != null) {
+            long start = PublishTrace.now(context.trace);
+            try {
+                brokerInterceptor.onMessagePublish(this, data, context);
+            } catch (Throwable error) {
+                context.trace = null;
+                throw error;
+            }
+            PublishTrace.finish(context.trace, Stage.PUBLISH_INTERCEPTOR_ON_PUBLISH, start);
+        }
+    }
+
+    public void refreshPublishTraceRule() {
+        publishTraceRule = topic instanceof PersistentTopic pt ? pt.activePublishTraceRule() : null;
+    }
+
+    private PublishTrace samplePublish() {
+        if (publishTraceRule == null) {
+            return null;
+        }
+        if (System.currentTimeMillis() >= publishTraceRule.expiresAt()) {
+            refreshPublishTraceRule();
+        }
+        return publishTraceRule != null && publishTraceRule.samples()
+                ? new PublishTrace(publishTraceRule.thresholdMs()) : null;
     }
 
     private boolean verifyChecksum(ByteBuf headersAndPayload) {
@@ -393,12 +433,19 @@ public class Producer {
         long newPendingPublishAcks = this.pendingPublishAcks - 1;
         pendingPublishAcksUpdater.lazySet(this, newPendingPublishAcks);
 
+        if (newPendingPublishAcks == 0 && closeCommandPending) {
+            closeCommandPending = false;
+            cnx.closeProducer(this);
+        }
+
         // Check the close future to avoid grabbing the mutex every time the pending acks goes down to 0
         if (newPendingPublishAcks == 0 && !closeFuture.isDone()) {
+            boolean shouldCloseNow;
             synchronized (this) {
-                if (isClosed && !closeFuture.isDone()) {
-                    closeNow(true);
-                }
+                shouldCloseNow = isClosed && !closeFuture.isDone();
+            }
+            if (shouldCloseNow) {
+                closeNow(true);
             }
         }
     }
@@ -446,6 +493,13 @@ public class Producer {
         private boolean supportsReplDedupByLidAndEid;
 
         private long startTimeNs;
+        private PublishTrace trace;
+        private long receiptEnqueued;
+
+        @Override
+        public PublishTrace getPublishTrace() {
+            return trace;
+        }
 
         private String originalProducerName;
         private long originalSequenceId;
@@ -550,6 +604,7 @@ public class Producer {
         @Override
         public void completed(Exception exception, long ledgerId, long entryId) {
             if (exception != null) {
+                trace = null;
                 final ServerError serverError = getServerError(exception);
 
                 producer.cnx.execute(() -> {
@@ -587,7 +642,13 @@ public class Producer {
 
                 this.ledgerId = ledgerId;
                 this.entryId = entryId;
-                producer.cnx.execute(this);
+                receiptEnqueued = PublishTrace.now(trace);
+                try {
+                    producer.cnx.execute(this);
+                } catch (RuntimeException rejected) {
+                    trace = null;
+                    throw rejected;
+                }
             }
         }
 
@@ -608,6 +669,7 @@ public class Producer {
          */
         @Override
         public void run() {
+            PublishTrace.finish(trace, Stage.RECEIPT_QUEUE, receiptEnqueued);
             if (log.isDebugEnabled()) {
                 log.debug("[{}] [{}] [{}] Persisted message. cnx {}, sequenceId {}", producer.topic,
                         producer.producerName, producer.producerId, producer.cnx, sequenceId);
@@ -638,8 +700,7 @@ public class Producer {
             // Case-1: is a repl marker.
             boolean isReplMarker = getProperty(MSG_PROP_IS_REPL_MARKER) != null;
             if (isReplMarker) {
-                producer.cnx.getCommandSender().sendSendReceiptResponse(producer.producerId, sequenceId, Long.MIN_VALUE,
-                        ledgerId, entryId);
+                sendReceipt(sequenceId, Long.MIN_VALUE);
 
                 return;
             }
@@ -647,6 +708,7 @@ public class Producer {
             Object positionPairObj = getProperty(MSG_PROP_REPL_SOURCE_POSITION);
             if (positionPairObj == null || !(positionPairObj instanceof long[])
                     || ((long[]) positionPairObj).length < 2) {
+                trace = null;
                 log.error("[{}] Message can not determine whether the message is duplicated due to the acquired"
                                 + " messages props were are invalid. producer={}. supportsReplDedupByLidAndEid: {},"
                                 + " sequence-id {}, prop-{}: not in expected format",
@@ -662,13 +724,25 @@ public class Producer {
             long[] positionPair = (long[]) positionPairObj;
             long replSequenceLId = positionPair[0];
             long replSequenceEId = positionPair[1];
-            producer.cnx.getCommandSender().sendSendReceiptResponse(producer.producerId, replSequenceLId,
-                    replSequenceEId, ledgerId, entryId);
+            sendReceipt(replSequenceLId, replSequenceEId);
         }
 
         private void sendSendReceiptResponseNormal() {
-            producer.cnx.getCommandSender().sendSendReceiptResponse(producer.producerId, sequenceId, highestSequenceId,
-                    ledgerId, entryId);
+            sendReceipt(sequenceId, highestSequenceId);
+        }
+
+        private void sendReceipt(long sequence, long highest) {
+            var sender = producer.cnx.getCommandSender();
+            long start = PublishTrace.now(trace);
+            PublishTrace recording = trace;
+            trace = null;
+            sender.sendSendReceiptResponse(producer.producerId, sequence, highest, ledgerId, entryId);
+            if (recording != null) {
+                String message = recording.receipt(producer.topic.getName(), start, System.nanoTime());
+                if (message != null) {
+                    log.info(message);
+                }
+            }
         }
 
         static MessagePublishContext get(Producer producer, long sequenceId, int msgSize, int batchSize,
@@ -690,6 +764,7 @@ public class Producer {
             if (callback.propertyMap != null) {
                 callback.propertyMap.clear();
             }
+            callback.trace = producer.samplePublish();
             return callback;
         }
 
@@ -713,6 +788,7 @@ public class Producer {
             if (callback.propertyMap != null) {
                 callback.propertyMap.clear();
             }
+            callback.trace = producer.samplePublish();
             return callback;
         }
 
@@ -744,6 +820,7 @@ public class Producer {
         };
 
         public void recycle() {
+            trace = null;
             producer = null;
             sequenceId = -1L;
             highestSequenceId = -1L;
@@ -791,35 +868,86 @@ public class Producer {
      *
      * @return completable future indicate completion of close
      */
-    public synchronized CompletableFuture<Void> close(boolean removeFromTopic) {
-        if (log.isDebugEnabled()) {
-            log.debug("Closing producer {} -- isClosed={}", this, isClosed);
-        }
-
-        if (!isClosed) {
-            isClosed = true;
+    public CompletableFuture<Void> close(boolean removeFromTopic) {
+        boolean shouldCloseNow = false;
+        synchronized (this) {
             if (log.isDebugEnabled()) {
-                log.debug("Trying to close producer {} -- cnxIsActive: {} -- pendingPublishAcks: {}", this,
-                        cnx.isActive(), pendingPublishAcks);
+                log.debug("Closing producer {} -- isClosed={}", this, isClosed);
             }
-            if (!cnx.isActive() || pendingPublishAcks == 0) {
-                closeNow(removeFromTopic);
+
+            if (!isClosed) {
+                isClosed = true;
+                removeFromTopicOnClose = removeFromTopic;
+                if (log.isDebugEnabled()) {
+                    log.debug("Trying to close producer {} -- cnxIsActive: {} -- pendingPublishAcks: {}", this,
+                            cnx.isActive(), pendingPublishAcks);
+                }
+                shouldCloseNow = !cnx.isActive() || pendingPublishAcks == 0;
             }
+        }
+        // closeNow acquires the topic lock, so it must not be called with the monitor held
+        if (shouldCloseNow) {
+            closeNow(removeFromTopic);
         }
         return closeFuture;
     }
 
     public void closeNow(boolean removeFromTopic) {
-        if (removeFromTopic) {
+        boolean removeProducer;
+        synchronized (this) {
+            if (cleanupStarted) {
+                return;
+            }
+            cleanupStarted = true;
+            // The first close request decides: close(false) keeps the producer on the topic for its replacement
+            removeProducer = isClosed ? removeFromTopicOnClose : removeFromTopic;
+        }
+        if (removeProducer) {
             topic.removeProducer(this);
         }
-        cnx.removedProducer(this);
+        if (fenced && cnx.isActive()) {
+            sendCloseCommand();
+        } else {
+            cnx.removedProducer(this);
+        }
 
         if (log.isDebugEnabled()) {
             log.debug("Removed producer: {}", this);
         }
         closeFuture.complete(null);
         isDisconnecting.set(false);
+    }
+
+    /**
+     * Closes a producer that another producer fenced out. Unlike {@link #close(boolean)}, it also sends the close
+     * command to the client, so that the client stops using the producer and the connection ignores the messages
+     * that are already in flight. The close command follows the answers to the publishes that are pending now,
+     * because the client drops the answers for a producer that it has removed from the connection.
+     *
+     * @return completable future indicate completion of close
+     */
+    public CompletableFuture<Void> fence() {
+        fenced = true;
+        return close(true);
+    }
+
+    private void sendCloseCommand() {
+        try {
+            cnx.execute(() -> {
+                // close() can read no pending publish while a message is between the closed check and its count.
+                // This thread starts and completes the publishes, so that message is counted here.
+                if (pendingPublishAcks == 0) {
+                    cnx.closeProducer(this);
+                } else {
+                    closeCommandPending = true;
+                }
+            });
+        } catch (RejectedExecutionException e) {
+            if (log.isDebugEnabled()) {
+                log.debug("Failed to send the close command to the fenced producer: {}", this, e);
+            }
+            cnx.removedProducer(this);
+        }
     }
 
     public CompletableFuture<Void> disconnect() {
@@ -927,10 +1055,7 @@ public class Producer {
                 MessagePublishContext.get(this, sequenceId, highSequenceId,
                         headersAndPayload.readableBytes(), batchSize, isChunked, System.nanoTime(), isMarker, null,
                         cnx.isClientSupportsReplDedupByLidAndEid());
-        if (brokerInterceptor != null) {
-            brokerInterceptor
-                    .onMessagePublish(this, headersAndPayload, messagePublishContext);
-        }
+        interceptPublish(headersAndPayload, messagePublishContext);
         topic.publishTxnMessage(txnID, headersAndPayload, messagePublishContext);
     }
 

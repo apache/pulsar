@@ -126,8 +126,16 @@ public class AckStatePausePolicyTest extends BrokerTestBase {
         PersistentTopic topic = getPersistentTopic(topicName);
         Awaitility.await().atMost(Duration.ofSeconds(5)).untilAsserted(() ->
                 assertThat(topic.isDispatcherPauseOnAckStatePersistentEnabled()).isFalse());
-        assertPolicy(localPolicies, topicName, false);
-        assertPolicy(globalPolicies, topicName, true);
+        // The raw reads stay independent per layer.
+        assertThat(localPolicies.getDispatcherPauseOnAckStatePersistent(topicName, false)
+                .get(5, TimeUnit.SECONDS)).isFalse();
+        assertThat(globalPolicies.getDispatcherPauseOnAckStatePersistent(topicName, false)
+                .get(5, TimeUnit.SECONDS)).isTrue();
+        // The applied read is the enforced value (local topic > global topic) whichever scope is queried.
+        assertThat(localPolicies.getDispatcherPauseOnAckStatePersistent(topicName, true)
+                .get(5, TimeUnit.SECONDS)).isFalse();
+        assertThat(globalPolicies.getDispatcherPauseOnAckStatePersistent(topicName, true)
+                .get(5, TimeUnit.SECONDS)).isFalse();
     }
 
     private void setTopicPolicy(TopicPolicies topicPolicies, String topicName, Boolean value) throws Exception {
@@ -142,13 +150,6 @@ public class AckStatePausePolicyTest extends BrokerTestBase {
     private PersistentTopic getPersistentTopic(String topicName) throws Exception {
         return (PersistentTopic) pulsar.getBrokerService().getTopicIfExists(topicName)
                 .get(5, TimeUnit.SECONDS).orElseThrow();
-    }
-
-    private void assertPolicy(TopicPolicies topicPolicies, String topicName, boolean expected) throws Exception {
-        assertThat(topicPolicies.getDispatcherPauseOnAckStatePersistent(topicName, false)
-                .get(5, TimeUnit.SECONDS)).isEqualTo(expected);
-        assertThat(topicPolicies.getDispatcherPauseOnAckStatePersistent(topicName, true)
-                .get(5, TimeUnit.SECONDS)).isEqualTo(expected);
     }
 
     private String scopeName(boolean isGlobal) {

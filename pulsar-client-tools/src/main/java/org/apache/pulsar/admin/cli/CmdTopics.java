@@ -43,7 +43,6 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ExecutionException;
-import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
@@ -53,6 +52,7 @@ import org.apache.pulsar.cli.converters.picocli.ByteUnitToIntegerConverter;
 import org.apache.pulsar.cli.converters.picocli.ByteUnitToLongConverter;
 import org.apache.pulsar.cli.converters.picocli.TimeUnitToMillisConverter;
 import org.apache.pulsar.cli.converters.picocli.TimeUnitToSecondsConverter;
+import org.apache.pulsar.cli.converters.picocli.TimeUnitToSecondsIntegerConverter;
 import org.apache.pulsar.client.admin.ListTopicsOptions;
 import org.apache.pulsar.client.admin.LongRunningProcessStatus;
 import org.apache.pulsar.client.admin.OffloadProcessStatus;
@@ -99,6 +99,7 @@ public class CmdTopics extends CmdBase {
         super("topics", admin);
         partitionedLookup = new PartitionedLookup();
         deleteCmd = new DeleteCmd();
+        addCommand("start-publish-trace", new StartPublishTrace());
         addCommand("list", new ListCmd());
         addCommand("list-partitioned-topics", new PartitionedTopicListCmd());
         addCommand("permissions", new Permissions());
@@ -1176,8 +1177,7 @@ public class CmdTopics extends CmdBase {
                 System.out.println("Properties:");
                 print(message.getProperties());
             }
-            ByteBuf data = Unpooled.wrappedBuffer(message.getData());
-            System.out.println(ByteBufUtil.prettyHexDump(data));
+            printMessagePayload(message.getData());
         }
     }
 
@@ -1238,8 +1238,7 @@ public class CmdTopics extends CmdBase {
                     System.out.println("Properties:");
                     print(message.getProperties());
                 }
-                ByteBuf date = Unpooled.wrappedBuffer(message.getData());
-                System.out.println(ByteBufUtil.prettyHexDump(date));
+                printMessagePayload(message.getData());
             }
         }
     }
@@ -1351,6 +1350,19 @@ public class CmdTopics extends CmdBase {
         }
     }
 
+    static void printMessagePayload(byte[] data) {
+        if (data == null) {
+            System.out.println("Null value");
+            return;
+        }
+        ByteBuf buffer = Unpooled.wrappedBuffer(data);
+        try {
+            System.out.println(ByteBufUtil.prettyHexDump(buffer));
+        } finally {
+            buffer.release();
+        }
+    }
+
     public static void printMessages(List<Message<byte[]>> messages, boolean showServerMarker, CliCommand cli) {
         if (messages == null) {
             return;
@@ -1396,8 +1408,7 @@ public class CmdTopics extends CmdBase {
                 System.out.println("Properties:");
                 cli.print(msg.getProperties());
             }
-            ByteBuf data = Unpooled.wrappedBuffer(msg.getData());
-            System.out.println(ByteBufUtil.prettyHexDump(data));
+            printMessagePayload(msg.getData());
         }
     }
 
@@ -1515,8 +1526,8 @@ public class CmdTopics extends CmdBase {
         @Option(names = { "-lt", "--limitTime" },
                 description = "Time limit in second (or minutes, hours, days, weeks eg: 100m, 3h, 2d, 5w), "
                         + "non-positive number for disabling time limit.",
-                converter = TimeUnitToSecondsConverter.class)
-        private Long limitTimeInSec = -1L;
+                converter = TimeUnitToSecondsIntegerConverter.class)
+        private Integer limitTimeInSec = -1;
 
         @Option(names = { "-p", "--policy" },
                 description = "Retention policy to enforce when the limit is reached. Valid options are: "
@@ -1552,7 +1563,7 @@ public class CmdTopics extends CmdBase {
             String persistentTopic = validatePersistentTopic(topicName);
             getTopics().setBacklogQuota(persistentTopic,
                     BacklogQuota.builder().limitSize(limit)
-                            .limitTime(limitTimeInSec.intValue())
+                            .limitTime(limitTimeInSec)
                             .retentionPolicy(policy)
                             .build(),
                     backlogQuotaType);
@@ -1779,13 +1790,13 @@ public class CmdTopics extends CmdBase {
         @Option(names = { "-t", "--ttl" }, description = "Message TTL for topic in second "
                 + "(or minutes, hours, days, weeks eg: 100m, 3h, 2d, 5w), "
                 + "allowed range from 1 to Integer.MAX_VALUE", required = true,
-                converter = TimeUnitToSecondsConverter.class)
-        private Long messageTTLInSecond;
+                converter = TimeUnitToSecondsIntegerConverter.class)
+        private Integer messageTTLInSecond;
 
         @Override
         void run() throws PulsarAdminException {
             String persistentTopic = validatePersistentTopic(topicName);
-            getTopics().setMessageTTL(persistentTopic, messageTTLInSecond.intValue());
+            getTopics().setMessageTTL(persistentTopic, messageTTLInSecond);
         }
     }
 
@@ -1887,7 +1898,7 @@ public class CmdTopics extends CmdBase {
         void run() throws PulsarAdminException {
             String persistentTopic = validatePersistentTopic(topicName);
             final int retentionTimeInMin = retentionTimeInSec != -1
-                    ? (int) TimeUnit.SECONDS.toMinutes(retentionTimeInSec)
+                    ? retentionSecondsToMinutes(retentionTimeInSec)
                     : retentionTimeInSec.intValue();
             final long retentionSizeInMB = sizeLimit != -1
                     ? (sizeLimit / (1024 * 1024))
@@ -2057,19 +2068,19 @@ public class CmdTopics extends CmdBase {
 
         @Option(
                 names = {"-m", "--maxBlockSizeInBytes", "--maxBlockSize", "-mbs"},
-                description = "Max block size (eg: 32M, 64M), default is 64MB"
-                + "s3 and google-cloud-storage requires this parameter",
+                description = "Max block size (eg: 32M, 64M), "
+                + "if not set, the broker's default for the driver is used",
                 required = false,
                 converter = ByteUnitToIntegerConverter.class)
-        private Integer maxBlockSizeInBytes = OffloadPoliciesImpl.DEFAULT_MAX_BLOCK_SIZE_IN_BYTES;
+        private Integer maxBlockSizeInBytes;
 
         @Option(
                 names = {"-rb", "--readBufferSizeInBytes", "--readBufferSize", "-rbs"},
-                description = "Read buffer size (eg: 1M, 5M), default is 1MB"
-                + "s3 and google-cloud-storage requires this parameter",
+                description = "Read buffer size (eg: 1M, 5M), "
+                + "if not set, the broker's default for the driver is used",
                 required = false,
                 converter = ByteUnitToIntegerConverter.class)
-        private Integer readBufferSizeInBytes = OffloadPoliciesImpl.DEFAULT_READ_BUFFER_SIZE_IN_BYTES;
+        private Integer readBufferSizeInBytes;
 
         @Option(names = {"-t", "--offloadThresholdInBytes", "--offloadAfterThreshold", "-oat"}
                 , description = "Offload after threshold size (eg: 1M, 5M)", required = false,
@@ -2809,8 +2820,8 @@ public class CmdTopics extends CmdBase {
         @Option(names = {"--max-inactive-duration", "-t"}, description = "Max duration of topic inactivity "
                 + "in seconds, topics that are inactive for longer than this value will be deleted "
                 + "(eg: 1s, 10s, 1m, 5h, 3d)", required = true,
-                converter = TimeUnitToSecondsConverter.class)
-        private Long maxInactiveDurationInSeconds;
+                converter = TimeUnitToSecondsIntegerConverter.class)
+        private Integer maxInactiveDurationInSeconds;
 
         @Option(names = { "--delete-mode", "-m" }, description = "Mode of delete inactive topic, Valid options are: "
                 + "[delete_when_no_subscriptions, delete_when_subscriptions_caught_up]", required = true)
@@ -2831,7 +2842,7 @@ public class CmdTopics extends CmdBase {
                         + "or delete_when_subscriptions_caught_up");
             }
             getTopics().setInactiveTopicPolicies(persistentTopic, new InactiveTopicPolicies(deleteMode,
-                    maxInactiveDurationInSeconds.intValue(), enableDeleteWhileInactive));
+                    maxInactiveDurationInSeconds, enableDeleteWhileInactive));
         }
     }
 
@@ -3088,6 +3099,29 @@ public class CmdTopics extends CmdBase {
         void run() throws Exception {
             String topic = validateTopicName(topicName);
             System.out.println(getAdmin().topics().getMessageIdByIndex(topic, index));
+        }
+    }
+
+    @Command(description = "Temporarily trace successful publish receipts. Tracing a whole partitioned"
+            + " topic requires authentication and a superuser broker client. With authentication disabled, specify"
+            + " a partition.")
+    private class StartPublishTrace extends PublishTraceCommand {
+        @Parameters(index = "0", description = "Full persistent topic or partition name")
+        String target;
+
+        @Override
+        void run() throws Exception {
+            TopicName name;
+            try {
+                name = TopicName.get(target);
+            } catch (IllegalArgumentException e) {
+                throw new ParameterException("Invalid topic name: " + target, e);
+            }
+            if (!name.isPersistent() || !name.toString().equals(target)) {
+                throw new ParameterException("Expected a full persistent:// topic name");
+            }
+            var request = buildRequest(target);
+            display(sync(() -> getAdmin().topics().startPublishTraceAsync(request)), request, "topics");
         }
     }
 }

@@ -27,6 +27,7 @@ import org.apache.bookkeeper.mledger.Entry;
 import org.apache.bookkeeper.mledger.ManagedCursor;
 import org.apache.pulsar.broker.PulsarServerException;
 import org.apache.pulsar.broker.service.BrokerService;
+import org.apache.pulsar.broker.service.Replicator;
 import org.apache.pulsar.client.impl.MessageIdImpl;
 import org.apache.pulsar.client.impl.MessageImpl;
 import org.apache.pulsar.client.impl.ProducerImpl;
@@ -53,6 +54,11 @@ public class ShadowReplicator extends PersistentReplicator {
     @Override
     protected String getProducerName() {
         return replicatorPrefix + "-" + localTopicName + REPL_PRODUCER_NAME_DELIMITER + remoteTopicName;
+    }
+
+    @Override
+    protected Replicator getCurrentReplicator() {
+        return localTopic.getShadowReplicators().containsValue(this) ? this : null;
     }
 
     @Override
@@ -123,8 +129,6 @@ public class ShadowReplicator extends PersistentReplicator {
                 // Add props for sequence checking.
                 msg.getMessageBuilder().addProperty().setKey(MSG_PROP_REPL_SOURCE_POSITION)
                         .setValue(String.format("%s:%s", entry.getLedgerId(), entry.getEntryId()));
-
-                headersAndPayload.retain();
 
                 // Increment pending messages for messages produced locally
                 // From here on, the send callback gives back the permit and releases the entry. It can do so

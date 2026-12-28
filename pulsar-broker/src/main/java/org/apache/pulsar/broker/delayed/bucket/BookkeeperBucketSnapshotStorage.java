@@ -21,6 +21,7 @@ package org.apache.pulsar.broker.delayed.bucket;
 import com.google.protobuf.InvalidProtocolBufferException;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Enumeration;
 import java.util.List;
@@ -33,7 +34,9 @@ import org.apache.bookkeeper.client.BKException;
 import org.apache.bookkeeper.client.BookKeeper;
 import org.apache.bookkeeper.client.LedgerEntry;
 import org.apache.bookkeeper.client.LedgerHandle;
+import org.apache.bookkeeper.client.api.LedgerMetadata;
 import org.apache.bookkeeper.mledger.impl.LedgerMetadataUtils;
+import org.apache.bookkeeper.mledger.util.Errors;
 import org.apache.pulsar.broker.PulsarService;
 import org.apache.pulsar.broker.ServiceConfiguration;
 import org.apache.pulsar.broker.delayed.proto.SnapshotMetadata;
@@ -67,7 +70,13 @@ public class BookkeeperBucketSnapshotStorage implements BucketSnapshotStorage {
                 .thenCompose(ledgerHandle -> addEntry(ledgerHandle, metadataByteBuf)
                         .thenCompose(__ -> addSnapshotSegments(ledgerHandle, bucketSnapshotSegments))
                         .thenCompose(__ -> closeLedger(ledgerHandle))
-                        .thenApply(__ -> ledgerHandle.getId()));
+                        .thenApply(__ -> ledgerHandle.getId())
+                        .whenComplete((__, ex) -> {
+                            if (ex != null) {
+                                // The caller does not get the ledger id, so the ledger can only be deleted here.
+                                deleteLedgerOfFailedSnapshot(ledgerHandle.getId());
+                            }
+                        }));
     }
 
     @Override
@@ -97,6 +106,62 @@ public class BookkeeperBucketSnapshotStorage implements BucketSnapshotStorage {
             ledgerHandleFuture.whenComplete((lh, ex) -> closeLedger(lh));
         }
         return deleteLedger(bucketId);
+    }
+
+    /**
+     * Deletes the snapshots that the properties of a cursor reference, for a broker that has no snapshot storage
+     * because it is configured with another delayed delivery tracker. A property without a valid ledger ID is skipped.
+     * <p>
+     * The deletion can't be undone, so a ledger is kept unless its own metadata says that it is a snapshot of this
+     * subscription.
+     */
+    public static CompletableFuture<Void> deleteBucketSnapshots(PulsarService pulsar, String topicName,
+                                                                String subscriptionName,
+                                                                Map<String, String> cursorProperties) {
+        List<CompletableFuture<Void>> futures = new ArrayList<>();
+        cursorProperties.forEach((bucketKey, bucketId) -> {
+            if (!bucketKey.startsWith(BucketDelayedDeliveryTracker.DELAYED_BUCKET_KEY_PREFIX)) {
+                return;
+            }
+            long ledgerId;
+            try {
+                ledgerId = Long.parseLong(bucketId);
+            } catch (NumberFormatException e) {
+                log.warn("Skipping the bucket snapshot delete, the bucket id is malformed. topic: {},"
+                                + " subscription: {}, bucketKey: {}, bucketId: {}",
+                        topicName, subscriptionName, bucketKey, bucketId);
+                return;
+            }
+            // getBookKeeperClient throws if there is no client: inside of thenCompose, that fails the future
+            futures.add(CompletableFuture.completedFuture(ledgerId).thenCompose(id ->
+                    deleteLedgerOfSubscription(pulsar.getBookKeeperClient(), id, topicName, subscriptionName)));
+        });
+        return FutureUtil.waitForAll(futures);
+    }
+
+    private static CompletableFuture<Void> deleteLedgerOfSubscription(BookKeeper bookKeeper, long ledgerId,
+                                                                      String topicName, String subscriptionName) {
+        return bookKeeper.getLedgerMetadata(ledgerId).thenCompose(metadata -> {
+            if (!hasCustomMetadata(metadata, LedgerMetadataUtils.METADATA_PROPERTY_DELAYED_INDEX_TOPIC, topicName)
+                    || !hasCustomMetadata(metadata, LedgerMetadataUtils.METADATA_PROPERTY_DELAYED_INDEX_CURSOR,
+                            subscriptionName)) {
+                log.warn("Skipping the bucket snapshot delete, the ledger is not a snapshot of the subscription."
+                        + " topic: {}, subscription: {}, ledgerId: {}", topicName, subscriptionName, ledgerId);
+                return CompletableFuture.<Void>completedFuture(null);
+            }
+            return bookKeeper.newDeleteLedgerOp().withLedgerId(ledgerId).execute();
+        }).exceptionally(error -> {
+            if (Errors.isNoSuchLedgerExistsException(
+                    BKException.getExceptionCode(FutureUtil.unwrapCompletionException(error)))) {
+                return null;
+            }
+            throw FutureUtil.wrapToCompletionException(error);
+        });
+    }
+
+    private static boolean hasCustomMetadata(LedgerMetadata metadata, String key, String expectedValue) {
+        byte[] value = metadata.getCustomMetadata().get(key);
+        return value != null && expectedValue.equals(new String(value, StandardCharsets.UTF_8));
     }
 
     @Override
@@ -205,7 +270,7 @@ public class BookkeeperBucketSnapshotStorage implements BucketSnapshotStorage {
                 BookKeeper.DigestType.fromApiDigestType(config.getManagedLedgerDigestType()),
                 LedgerPassword,
                 (rc, handle, ctx) -> {
-                    if (rc == BKException.Code.NoSuchLedgerExistsException) {
+                    if (Errors.isNoSuchLedgerExistsException(rc)) {
                         // If the ledger does not exist, throw BucketNotExistException
                         future.completeExceptionally(noSuchLedgerException("Open ledger", ledgerId));
                     } else if (rc != BKException.Code.OK) {
@@ -242,12 +307,7 @@ public class BookkeeperBucketSnapshotStorage implements BucketSnapshotStorage {
                     }
                 }, null
         );
-
-        return future.whenComplete((__, ex) -> {
-            if (ex != null) {
-                deleteLedger(ledgerHandle.getId());
-            }
-        });
+        return future;
     }
 
     CompletableFuture<Enumeration<LedgerEntry>> getLedgerEntry(LedgerHandle ledger,
@@ -256,7 +316,9 @@ public class BookkeeperBucketSnapshotStorage implements BucketSnapshotStorage {
         ledger.asyncReadEntries(firstEntryId, lastEntryId,
                 (rc, handle, entries, ctx) -> {
                     if (rc != BKException.Code.OK) {
-                        future.completeExceptionally(bkException("Read entry", rc, ledger.getId()));
+                        BucketSnapshotPersistenceException failure = bkException("Read entry", rc, ledger.getId());
+                        failure.initCause(BKException.create(rc));
+                        future.completeExceptionally(failure);
                     } else {
                         future.complete(entries);
                     }
@@ -265,10 +327,17 @@ public class BookkeeperBucketSnapshotStorage implements BucketSnapshotStorage {
         return future;
     }
 
+    private void deleteLedgerOfFailedSnapshot(long ledgerId) {
+        deleteLedger(ledgerId).exceptionally(ex -> {
+            log.warn("Failed to delete the ledger {} of a bucket snapshot that could not be created", ledgerId, ex);
+            return null;
+        });
+    }
+
     private CompletableFuture<Void> deleteLedger(long ledgerId) {
         CompletableFuture<Void> future = new CompletableFuture<>();
         bookKeeper.asyncDeleteLedger(ledgerId, (int rc, Object cnx) -> {
-            if (rc == BKException.Code.NoSuchLedgerExistsException || rc == BKException.Code.OK) {
+            if (Errors.isNoSuchLedgerExistsException(rc) || rc == BKException.Code.OK) {
                 // If the ledger does not exist or has been deleted, we can treat it as success
                 future.complete(null);
             } else  {

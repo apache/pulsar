@@ -129,11 +129,15 @@ public abstract class ResourceGroupsBase extends AdminResource {
                     internalCreateResourceGroup(rgName, rgConfig);
                 }
             } catch (Exception e) {
-                log.error("[{}] Failed to create/update ResourceGroup {}: {}", clientAppId(), rgName, e);
+                if (isNot307And4xxException(e)) {
+                    log.error("[{}] Failed to create/update ResourceGroup {}: {}", clientAppId(), rgName, e);
+                }
                 throw new RestException(e);
             }
         } catch (Exception e) {
-            log.error("[{}] Failed to create/update ResourceGroup {}: {}", clientAppId(), rgName, e);
+            if (isNot307And4xxException(e)) {
+                log.error("[{}] Failed to create/update ResourceGroup {}: {}", clientAppId(), rgName, e);
+            }
             throw new RestException(e);
         }
     }
@@ -165,12 +169,16 @@ public abstract class ResourceGroupsBase extends AdminResource {
              * walk the namespaces and make sure it is not in use.
              */
             if (internalCheckRgInUse(rgName)) {
-                throw new RestException(Response.Status.PRECONDITION_FAILED, "ResourceGroup is in use");
+                throw new RestException(Response.Status.CONFLICT, "ResourceGroup is in use");
             }
             resourceGroupResources().deleteResourceGroup(rgName);
             log.info("[{}] Deleted ResourceGroup {}", clientAppId(), rgName);
+        } catch (MetadataStoreException.NotFoundException e) {
+            throw new RestException(Response.Status.NOT_FOUND, "ResourceGroup does not exist");
         } catch (Exception e) {
-            log.error("[{}] Failed to delete ResourceGroup {}.", clientAppId(), rgName, e);
+            if (isNot307And4xxException(e)) {
+                log.error("[{}] Failed to delete ResourceGroup {}.", clientAppId(), rgName, e);
+            }
             throw new RestException(e);
         }
     }

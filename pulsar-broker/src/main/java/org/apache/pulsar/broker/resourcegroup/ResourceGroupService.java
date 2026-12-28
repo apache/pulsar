@@ -21,6 +21,7 @@ package org.apache.pulsar.broker.resourcegroup;
 import static org.apache.pulsar.common.util.Runnables.catchingAndLoggingThrowables;
 import com.google.common.annotations.VisibleForTesting;
 import io.prometheus.client.Counter;
+import io.prometheus.client.SimpleCollector;
 import io.prometheus.client.Summary;
 import java.util.Map;
 import java.util.Set;
@@ -146,7 +147,10 @@ public class ResourceGroupService implements AutoCloseable{
         if (rg == null) {
             throw new PulsarAdminException("Resource group does not exist: " + rgName);
         }
-        rg.updateResourceGroup(rgConfig);
+        if (!rg.updateResourceGroup(rgConfig)) {
+            // The group is being deleted concurrently.
+            throw new PulsarAdminException("Resource group does not exist: " + rgName);
+        }
         rgUpdates.labels(rgName).inc();
     }
 
@@ -173,8 +177,25 @@ public class ResourceGroupService implements AutoCloseable{
             throw new PulsarAdminException(errMesg);
         }
 
+        rg.markDeleted();
         rg.resourceGroupPublishLimiter = null;
         resourceGroupsMap.remove(name);
+        rg.removeRemoteUsageMetrics();
+        removeMetricSeries(name);
+    }
+
+    /**
+     * Removes the series of the deleted resource group from the static counters. A child created by
+     * {@code labels(...)} stays registered (and exported) until it is removed explicitly, so otherwise the
+     * series of a deleted group would be exported with their last value for the lifetime of the JVM.
+     */
+    private static void removeMetricSeries(String rgName) {
+        for (SimpleCollector<?> counter : new SimpleCollector<?>[] {rgCalculatedQuotaBytes,
+                rgCalculatedQuotaMessages, rgLocalUsageBytes, rgLocalUsageMessages, rgUpdates, rgTenantRegisters,
+                rgTenantUnRegisters, rgNamespaceRegisters, rgNamespaceUnRegisters}) {
+            ResourceGroup.removeSeriesOfResourceGroup(counter, rgName);
+        }
+        ResourceGroup.removeLocalUsageReportMetrics(rgName);
     }
 
     /**
@@ -420,7 +441,8 @@ public class ResourceGroupService implements AutoCloseable{
     /**
      * Get the RG with the given name. For internal operations only.
      */
-    private ResourceGroup getResourceGroupInternal(String resourceGroupName) {
+    @VisibleForTesting
+    ResourceGroup getResourceGroupInternal(String resourceGroupName) {
         if (resourceGroupName == null) {
             throw new IllegalArgumentException("Invalid null resource group name: " + resourceGroupName);
         }
@@ -497,7 +519,12 @@ public class ResourceGroupService implements AutoCloseable{
             throw new PulsarAdminException("Resource group does not exist: " + rgName);
         }
 
-        return rg.getRgPublishRateLimiterValues();
+        final BytesAndMessagesCount values = rg.getRgPublishRateLimiterValues();
+        if (values == null) {
+            // The group is being deleted concurrently.
+            throw new PulsarAdminException("Resource group does not exist: " + rgName);
+        }
+        return values;
     }
 
     // Visibility for testing.
@@ -597,8 +624,7 @@ public class ResourceGroupService implements AutoCloseable{
         // Check any re-scheduling requirements for next time.
         // Use the same period as getResourceUsagePublishIntervalInSecs;
         // cancel and re-schedule this task if the period of execution has changed.
-        ServiceConfiguration config = pulsar.getConfiguration();
-        long newPeriodInSeconds = config.getResourceUsageTransportPublishIntervalInSecs();
+        long newPeriodInSeconds = getPublishPeriodInSeconds(aggregateLocalUsagePeriodInSeconds);
         if (schedulersRunning.get() && newPeriodInSeconds != this.aggregateLocalUsagePeriodInSeconds) {
             if (this.aggregateLocalUsagePeriodicTask == null) {
                 log.error("aggregateResourceGroupLocalUsages: Unable to find running task to cancel when "
@@ -619,6 +645,13 @@ public class ResourceGroupService implements AutoCloseable{
         }
     }
 
+    // How long a remote broker may stay silent before the usage it last reported is dropped. A running broker can
+    // legitimately skip up to MaxUsageReportSuppressRounds reports, when its usage barely changes.
+    private long getRemoteBrokerUsageExpiryMillis() {
+        return TimeUnit.SECONDS.toMillis(getPublishPeriodInSeconds(resourceUsagePublishPeriodInSeconds))
+                * (MaxUsageReportSuppressRounds + 1 + RemoteBrokerUsageExpiryExtraRounds);
+    }
+
     // Periodically calculate the updated quota for all RGs in the background,
     // from the reports received from other brokers.
     // [Visibility for unit testing.]
@@ -629,12 +662,14 @@ public class ResourceGroupService implements AutoCloseable{
         // Calculate the quota for the next window for this RG, based on the observed usage.
         final Summary.Timer quotaCalcTimer = rgQuotaCalculationLatency.startTimer();
         BytesAndMessagesCount updatedQuota = new BytesAndMessagesCount();
+        final long remoteBrokerUsageExpiryMillis = getRemoteBrokerUsageExpiryMillis();
         this.resourceGroupsMap.forEach((rgName, resourceGroup) -> {
             BytesAndMessagesCount globalUsageStats;
             BytesAndMessagesCount localUsageStats;
             BytesAndMessagesCount confCounts;
             for (ResourceGroupMonitoringClass monClass : ResourceGroupMonitoringClass.values()) {
                 try {
+                    resourceGroup.removeStaleRemoteBrokerUsage(monClass, remoteBrokerUsageExpiryMillis);
                     globalUsageStats = resourceGroup.getGlobalUsageStats(monClass);
                     localUsageStats = resourceGroup.getLocalUsageStatsFromBrokerReports(monClass);
                     confCounts = resourceGroup.getConfLimits(monClass);
@@ -690,8 +725,7 @@ public class ResourceGroupService implements AutoCloseable{
         // Check any re-scheduling requirements for next time.
         // Use the same period as getResourceUsagePublishIntervalInSecs;
         // cancel and re-schedule this task if the period of execution has changed.
-        ServiceConfiguration config = pulsar.getConfiguration();
-        long newPeriodInSeconds = config.getResourceUsageTransportPublishIntervalInSecs();
+        long newPeriodInSeconds = getPublishPeriodInSeconds(resourceUsagePublishPeriodInSeconds);
         if (schedulersRunning.get() && newPeriodInSeconds != this.resourceUsagePublishPeriodInSeconds) {
             if (this.calculateQuotaPeriodicTask == null) {
                 log.error("calculateQuotaForAllResourceGroups: Unable to find running task to cancel when "
@@ -732,13 +766,19 @@ public class ResourceGroupService implements AutoCloseable{
                 && hasActiveResourceGroups();
     }
 
+    private long getPublishPeriodInSeconds(long currentPeriod) {
+        // Dynamic overrides stored before validation was added can still be non-positive.
+        long period = pulsar.getConfiguration().getResourceUsageTransportPublishIntervalInSecs();
+        return period > 0 ? period : currentPeriod;
+    }
+
     // Start periodic aggregation/quota schedulers if we actually need them.
     private void maybeStartSchedulers() {
         if (!hasActiveResourceGroups()) {
             return;
         }
         if (schedulersRunning.compareAndSet(false, true)) {
-            final long periodInSecs = pulsar.getConfiguration().getResourceUsageTransportPublishIntervalInSecs();
+            final long periodInSecs = getPublishPeriodInSeconds(resourceUsagePublishPeriodInSeconds);
             this.aggregateLocalUsagePeriodInSeconds = this.resourceUsagePublishPeriodInSeconds = periodInSecs;
             this.aggregateLocalUsagePeriodicTask = pulsar.getExecutor().scheduleAtFixedRate(
                     catchingAndLoggingThrowables(this::aggregateResourceGroupLocalUsages),
@@ -776,7 +816,7 @@ public class ResourceGroupService implements AutoCloseable{
     private void initialize() {
         // Store the configured interval. Do not start periodic tasks unconditionally here.
         // Schedulers are started by maybeStartSchedulers() when the first tenant/namespace is registered.
-        final long periodInSecs = pulsar.getConfiguration().getResourceUsageTransportPublishIntervalInSecs();
+        final long periodInSecs = getPublishPeriodInSeconds(resourceUsagePublishPeriodInSeconds);
         this.aggregateLocalUsagePeriodInSeconds = this.resourceUsagePublishPeriodInSeconds = periodInSecs;
         // if any tenant/namespace registrations already exist, maybeStartSchedulers() will start the schedulers now.
         maybeStartSchedulers();
@@ -829,7 +869,8 @@ public class ResourceGroupService implements AutoCloseable{
 
     // The task that periodically re-calculates the quota budget for local usage.
     private ScheduledFuture<?> calculateQuotaPeriodicTask;
-    private long resourceUsagePublishPeriodInSeconds;
+    private long resourceUsagePublishPeriodInSeconds =
+            ServiceConfiguration.DEFAULT_RESOURCE_USAGE_PUBLISH_INTERVAL_SECS;
 
     // Allow a pluggable scale on time units; for testing periodic functionality.
     private TimeUnit timeUnitScale;
@@ -847,6 +888,11 @@ public class ResourceGroupService implements AutoCloseable{
 
     // Convenient shorthand, for MaxUsageReportSuppressRounds converted to a time interval in milliseconds.
     protected static long maxIntervalForSuppressingReportsMSecs;
+
+    // The number of publish rounds, on top of the longest silence of a running broker (MaxUsageReportSuppressRounds + 1
+    // rounds), after which the usage reported by a remote broker is considered stale: it allows for the delay between
+    // a broker publishing its usage and another broker receiving it.
+    protected static final int RemoteBrokerUsageExpiryExtraRounds = 2;
 
     // The percentage difference that is considered "within limits" to suppress usage reporting.
     // Setting this to 0 will also make us report in every round.

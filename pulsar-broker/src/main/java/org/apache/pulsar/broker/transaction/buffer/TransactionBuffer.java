@@ -23,6 +23,8 @@ import io.netty.buffer.ByteBuf;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import org.apache.bookkeeper.mledger.Position;
+import org.apache.bookkeeper.mledger.PublishTrace;
+import org.apache.pulsar.broker.service.Topic.PublishContext;
 import org.apache.pulsar.broker.transaction.exception.TransactionException;
 import org.apache.pulsar.broker.transaction.exception.buffer.TransactionBufferException;
 import org.apache.pulsar.client.api.transaction.TxnID;
@@ -73,6 +75,21 @@ public interface TransactionBuffer {
      * @throws TransactionException.TransactionSealedException if the transaction has been sealed.
      */
     CompletableFuture<Position> appendBufferToTxn(TxnID txnId, long sequenceId, ByteBuf buffer);
+
+    /** Carry a native SEND through providers that support publish tracing. */
+    default CompletableFuture<Position> appendBufferToTxn(TxnID txnId, long sequenceId, ByteBuf buffer,
+                                                           PublishContext context) {
+        PublishTrace trace = PublishTrace.from(context);
+        if (trace != null) {
+            trace.path("custom_txn");
+        }
+        return appendBufferToTxn(txnId, sequenceId, buffer);
+    }
+
+    /** Also identifies a duplicate transactional SEND, which never reaches append admission. */
+    default String publishTracePath() {
+        return "custom_txn";
+    }
 
     /**
      * Open a {@link TransactionBufferReader} to read entries of a given transaction

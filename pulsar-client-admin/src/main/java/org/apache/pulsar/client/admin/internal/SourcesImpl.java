@@ -116,8 +116,8 @@ public class SourcesImpl extends ComponentResource implements Sources, Source {
         final CompletableFuture<Void> future = new CompletableFuture<>();
         try {
             RequestBuilder builder =
-                    post(source.path(sourceConfig.getTenant())
-                            .path(sourceConfig.getNamespace()).path(sourceConfig.getName()).getUri().toASCIIString())
+                    post(requestUrl(source.path(sourceConfig.getTenant())
+                            .path(sourceConfig.getNamespace()).path(sourceConfig.getName())))
                     .addBodyPart(new StringPart("sourceConfig", objectWriter()
                             .writeValueAsString(sourceConfig), MediaType.APPLICATION_JSON));
 
@@ -187,8 +187,8 @@ public class SourcesImpl extends ComponentResource implements Sources, Source {
         final CompletableFuture<Void> future = new CompletableFuture<>();
         try {
             RequestBuilder builder =
-                    put(source.path(sourceConfig.getTenant()).path(sourceConfig.getNamespace())
-                            .path(sourceConfig.getName()).getUri().toASCIIString())
+                    put(requestUrl(source.path(sourceConfig.getTenant()).path(sourceConfig.getNamespace())
+                            .path(sourceConfig.getName())))
                     .addBodyPart(new StringPart("sourceConfig", objectWriter()
                             .writeValueAsString(sourceConfig), MediaType.APPLICATION_JSON));
 

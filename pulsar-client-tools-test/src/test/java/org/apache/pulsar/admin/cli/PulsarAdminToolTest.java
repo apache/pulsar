@@ -390,7 +390,7 @@ public class PulsarAdminToolTest {
           "set-offload-policies myprop/clust/ns2 -d filesystem -oat 100M -oats 1h -oae 1h -orp bookkeeper-first"));
         verify(mockNamespaces).setOffloadPolicies("myprop/clust/ns2",
           OffloadPoliciesImpl.create("filesystem", null, null,
-            null, null, null, null, null, 64 * 1024 * 1024, 1024 * 1024,
+            null, null, null, null, null, null, null,
             100 * 1024 * 1024L, 3600L, 3600 * 1000L, OffloadedReadPriority.BOOKKEEPER_FIRST));
 
         // S3 offload
@@ -1584,7 +1584,7 @@ public class PulsarAdminToolTest {
         cmdTopics.run(split("set-offload-policies persistent://myprop/clust/ns1/ds1 -d filesystem -oat 100M "
                 + "-oats 1h -oae 1h -orp bookkeeper-first"));
         OffloadPoliciesImpl offloadPolicies = OffloadPoliciesImpl.create("filesystem", null, null,
-                null, null, null, null, null, 64 * 1024 * 1024, 1024 * 1024,
+                null, null, null, null, null, null, null,
           100 * 1024 * 1024L, 3600L, 3600 * 1000L,
                 OffloadedReadPriority.BOOKKEEPER_FIRST);
         verify(mockTopics).setOffloadPolicies("persistent://myprop/clust/ns1/ds1", offloadPolicies);

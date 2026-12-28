@@ -33,13 +33,22 @@ import org.apache.pulsar.common.conf.InternalConfigurationData;
 import org.apache.pulsar.common.naming.TopicVersion;
 import org.apache.pulsar.common.policies.data.BrokerInfo;
 import org.apache.pulsar.common.policies.data.NamespaceOwnershipStatus;
-import org.apache.pulsar.common.util.Codec;
+import org.apache.pulsar.common.policies.data.PublishTraceRequest;
+import org.apache.pulsar.common.policies.data.PublishTraceResponse;
 
 public class BrokersImpl extends BaseResource implements Brokers {
+    private final WebTarget publishTrace;
+
+    @Override
+    public CompletableFuture<PublishTraceResponse> startPublishTraceAsync(PublishTraceRequest request) {
+        return PublishTraceStart.execute(this, publishTrace.path("brokers"), request);
+    }
+
     private final WebTarget adminBrokers;
 
     public BrokersImpl(WebTarget web, Authentication auth, long requestTimeoutMs) {
         super(auth, requestTimeoutMs);
+        publishTrace = web.path("/admin/v2/publish-trace");
         adminBrokers = web.path("admin/v2/brokers");
     }
 
@@ -95,8 +104,8 @@ public class BrokersImpl extends BaseResource implements Brokers {
 
     @Override
     public CompletableFuture<Void> updateDynamicConfigurationAsync(String configName, String configValue) {
-        String value = Codec.encode(configValue);
-        WebTarget path = adminBrokers.path("configuration").path(configName).path(value);
+        WebTarget path = WebTargets.addParts(adminBrokers.path("configuration").path(configName),
+                new String[] {configValue});
         return asyncPostRequest(path, Entity.entity("", MediaType.APPLICATION_JSON));
     }
 

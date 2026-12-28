@@ -18,6 +18,7 @@
  */
 package org.apache.pulsar.client.impl.conf;
 
+import static com.google.common.base.Preconditions.checkArgument;
 import com.fasterxml.jackson.annotation.JsonIgnore;
 import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
@@ -203,7 +204,7 @@ public class ClientConfigurationData implements Serializable, Cloneable {
     @ApiModelProperty(
             name = "concurrentLookupRequest",
             value = "The number of concurrent lookup requests that can be sent on each broker connection. "
-                    + "Setting a maximum prevents overloading a broker."
+                    + "Setting a maximum prevents overloading a broker. The value must be greater than 0."
     )
     private int concurrentLookupRequest = 5000;
 
@@ -353,6 +354,19 @@ public class ClientConfigurationData implements Serializable, Cloneable {
     private long memoryLimitBytes = 64 * 1024 * 1024;
 
     @ApiModelProperty(
+            name = "maxMessageUncompressedSize",
+            value = "Max uncompressed size (in bytes) of a received message payload. A compressed message"
+                    + " whose uncompressed size is larger is not delivered and is left unacknowledged, the same way"
+                    + " as a message that cannot be decompressed. For a batch, the limit applies to the"
+                    + " uncompressed payload of the whole batch. A chunked message may be up to this size"
+                    + " for each of its chunks. The limit is never lower than the broker's maxMessageSize, which"
+                    + " the client receives when it connects: a lower value is raised to it. Setting this to 0 or a"
+                    + " negative value disables the limit. When it is not set, the limit is 256 MB or 50% of the"
+                    + " JVM's max direct memory, whichever is lower."
+    )
+    private Long maxMessageUncompressedSize = null;
+
+    @ApiModelProperty(
             name = "proxyServiceUrl",
             value = "URL of proxy service. proxyServiceUrl and proxyProtocol must be mutually inclusive."
     )
@@ -434,6 +448,11 @@ public class ClientConfigurationData implements Serializable, Cloneable {
 
     public void setAuthentication(Authentication authentication) {
         this.authentication = authentication;
+    }
+
+    public void setConcurrentLookupRequest(int concurrentLookupRequest) {
+        checkArgument(concurrentLookupRequest > 0, "maxConcurrentLookupRequests needs to be > 0");
+        this.concurrentLookupRequest = concurrentLookupRequest;
     }
 
     public boolean isUseTls() {

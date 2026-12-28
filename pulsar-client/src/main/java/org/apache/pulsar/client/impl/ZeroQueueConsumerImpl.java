@@ -108,31 +108,40 @@ public class ZeroQueueConsumerImpl<T> extends ConsumerImpl<T> {
     }
 
     private Message<T> fetchSingleMessageFromBroker() throws PulsarClientException {
-        // Just being cautious
-        if (incomingMessages.size() > 0) {
-            log.error("The incoming message queue should never be greater than 0 when Queue size is 0");
-            clearIncomingMessages();
-        }
-
         Message<T> message;
         try {
-            // if cnx is null or if the connection breaks the connectionOpened function will send the flow again
-            synchronized (this) {
-                waitingOnReceiveForZeroQueueSize = true;
-                if (isConnected()) {
-                    increaseAvailablePermits(cnx());
-                }
-            }
             do {
-                message = incomingMessages.take();
+                synchronized (this) {
+                    // A cancelled or interrupted receive may have left a message in the queue.
+                    message = incomingMessages.poll();
+                    // Reconnect supplies the permit if we are already waiting.
+                    if (message == null && !waitingOnReceiveForZeroQueueSize) {
+                        waitingOnReceiveForZeroQueueSize = true;
+                        if (isConnected()) {
+                            increaseAvailablePermits(cnx());
+                        }
+                    }
+                }
+                if (message == null) {
+                    message = incomingMessages.takeWithTerminationSignal();
+                }
+                if (message == null) {
+                    // Queue was terminated during close(). Preserve the existing exception type
+                    // (generic PulsarClientException wrapping the synthetic signal). Do NOT touch
+                    // the interrupt flag — close() is the signal, not a thread interrupt. Count
+                    // the failed receive on the public stats counter so termination matches the
+                    // other failure paths that go through the InterruptedException catch.
+                    stats.incrementNumReceiveFailed();
+                    throw new PulsarClientException(new InterruptedException("Queue is terminated"));
+                }
                 decreaseIncomingMessageSize(message);
-                lastDequeuedMessageId = message.getMessageId();
                 ClientCnx msgCnx = ((MessageImpl<?>) message).getCnx();
                 // synchronized need to prevent race between connectionOpened and the check "msgCnx == cnx()"
                 synchronized (this) {
                     // if message received due to an old flow - discard it and wait for the message from the
                     // latest flow command
                     if (msgCnx == cnx()) {
+                        lastDequeuedMessageId = message.getMessageId();
                         waitingOnReceiveForZeroQueueSize = false;
                         break;
                     }
@@ -143,13 +152,13 @@ public class ZeroQueueConsumerImpl<T> extends ConsumerImpl<T> {
             stats.updateNumMsgsReceived(message);
             return message;
         } catch (InterruptedException e) {
+            // A real interrupt cleared the thread's flag when the wait aborted. Restore it so
+            // callers can detect the interrupt after they receive PulsarClientException.
+            Thread.currentThread().interrupt();
             stats.incrementNumReceiveFailed();
             throw PulsarClientException.unwrap(e);
         } finally {
-            // Finally blocked is invoked in case the block on incomingMessages is interrupted
             waitingOnReceiveForZeroQueueSize = false;
-            // Clearing the queue in case there was a race with messageReceived
-            clearIncomingMessages();
         }
     }
 
@@ -246,6 +255,8 @@ public class ZeroQueueConsumerImpl<T> extends ConsumerImpl<T> {
                                              MessageIdImpl messageId, Schema<T> schema,
                                              int redeliveryCount, List<Long> ackSet, long consumerEpoch) {
         if (this.isBatch(messageMetadata)) {
+            // The caller expects this method to release byteBuf even when it rejects the batch.
+            byteBuf.release();
             rejectBatchMessageByClosingConsumer(messageId);
         } else {
             super.processPayloadByProcessor(brokerEntryMetadata, messageMetadata, byteBuf, messageId, schema,

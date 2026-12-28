@@ -19,6 +19,8 @@
 package org.apache.pulsar.functions.utils;
 
 import static org.apache.pulsar.common.functions.FunctionConfig.ProcessingGuarantees.EFFECTIVELY_ONCE;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.expectThrows;
@@ -35,10 +37,15 @@ import org.apache.pulsar.common.functions.FunctionConfig;
 import org.apache.pulsar.common.functions.ProducerConfig;
 import org.apache.pulsar.common.functions.Resources;
 import org.apache.pulsar.common.io.BatchSourceConfig;
+import org.apache.pulsar.common.io.ConnectorDefinition;
 import org.apache.pulsar.common.io.SourceConfig;
+import org.apache.pulsar.common.util.ObjectMapperFactory;
 import org.apache.pulsar.config.validation.ConfigValidationAnnotations;
+import org.apache.pulsar.functions.api.Record;
 import org.apache.pulsar.functions.proto.Function;
+import org.apache.pulsar.io.core.BatchSource;
 import org.apache.pulsar.io.core.BatchSourceTriggerer;
+import org.apache.pulsar.io.core.Source;
 import org.apache.pulsar.io.core.SourceContext;
 import org.testng.annotations.Test;
 
@@ -69,6 +76,52 @@ public class SourceConfigUtilsTest {
 
         @Override
         public void stop() {
+
+        }
+    }
+
+    static class TestSource implements Source<String> {
+
+        @Override
+        public void open(Map<String, Object> config, SourceContext sourceContext) {
+
+        }
+
+        @Override
+        public Record<String> read() {
+            return null;
+        }
+
+        @Override
+        public void close() {
+
+        }
+    }
+
+    static class TestBatchSource implements BatchSource<String> {
+
+        @Override
+        public void open(Map<String, Object> config, SourceContext context) {
+
+        }
+
+        @Override
+        public void discover(Consumer<byte[]> taskEater) {
+
+        }
+
+        @Override
+        public void prepare(byte[] task) {
+
+        }
+
+        @Override
+        public Record<String> readNext() {
+            return null;
+        }
+
+        @Override
+        public void close() {
 
         }
     }
@@ -244,6 +297,17 @@ public class SourceConfigUtilsTest {
     }
 
     @Test
+    public void testMergePartialResourcesKeepsOmittedValues() throws Exception {
+        SourceConfig sourceConfig = createSourceConfig();
+        sourceConfig.setResources(new Resources(1.0, 2048L, 4096L));
+        SourceConfig newSourceConfig = ObjectMapperFactory.getMapper().reader().readValue(
+                "{\"tenant\":\"test-tenant\",\"namespace\":\"test-namespace\",\"name\":\"test-source\","
+                        + "\"resources\":{\"disk\":8192}}", SourceConfig.class);
+        SourceConfig mergedConfig = SourceConfigUtils.validateUpdate(sourceConfig, newSourceConfig);
+        assertEquals(mergedConfig.getResources(), new Resources(1.0, 2048L, 8192L));
+    }
+
+    @Test
     public void testMergeRuntimeFlags() {
         SourceConfig sourceConfig = createSourceConfig();
         SourceConfig newFunctionConfig = createUpdatedSourceConfig("runtimeFlags", "-Dfoo=bar2");
@@ -287,6 +351,42 @@ public class SourceConfigUtilsTest {
                 new Gson().toJson(sourceConfig),
                 new Gson().toJson(mergedConfig)
         );
+    }
+
+    @Test
+    public void testMergeWithoutBatchSourceConfig() {
+        SourceConfig sourceConfig = createSourceConfigWithBatch();
+        SourceConfig newSourceConfig = createUpdatedSourceConfig("parallelism", 101);
+        SourceConfig mergedConfig = SourceConfigUtils.validateUpdate(sourceConfig, newSourceConfig);
+        assertEquals(mergedConfig.getParallelism(), Integer.valueOf(101));
+        assertEquals(mergedConfig.getBatchSourceConfig(), sourceConfig.getBatchSourceConfig());
+
+        mergedConfig.setParallelism(sourceConfig.getParallelism());
+        assertThat(new Gson().toJsonTree(mergedConfig)).isEqualTo(new Gson().toJsonTree(sourceConfig));
+    }
+
+    @Test(expectedExceptions = IllegalArgumentException.class,
+            expectedExceptionsMessageRegExp = "Sources cannot be update between regular sources and batchsource")
+    public void testMergeBatchSourceConfigIntoRegularSource() {
+        SourceConfigUtils.validateUpdate(createSourceConfig(), createSourceConfigWithBatch());
+    }
+
+    @Test
+    public void testMergeRegularSourceClassIntoBatchSource() {
+        SourceConfig sourceConfig = createSourceConfigWithBatch();
+        sourceConfig.setClassName(TestBatchSource.class.getName());
+        sourceConfig.setSerdeClassName(null);
+        LoadedFunctionPackage sourcePackage =
+                new LoadedFunctionPackage(getClass().getClassLoader(), ConnectorDefinition.class);
+        assertEquals(SourceConfigUtils.validateAndExtractDetails(sourceConfig, sourcePackage, false)
+                .getSourceClassName(), TestBatchSource.class.getName());
+
+        SourceConfig newSourceConfig = createUpdatedSourceConfig("className", TestSource.class.getName());
+        newSourceConfig.setSerdeClassName(null);
+        SourceConfig mergedConfig = SourceConfigUtils.validateUpdate(sourceConfig, newSourceConfig);
+        assertThatThrownBy(() -> SourceConfigUtils.validateAndExtractDetails(mergedConfig, sourcePackage, false))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("batch source config is specified");
     }
 
     @Test
@@ -439,5 +539,29 @@ public class SourceConfigUtilsTest {
             throw new RuntimeException("Something wrong with the test", e);
         }
         return sourceConfig;
+    }
+
+    @Test
+    public void testMergeBatchBuilder() {
+        SourceConfigUtils.ExtractedSourceDetails sourceDetails =
+                new SourceConfigUtils.ExtractedSourceDetails(null, null);
+        // An update starts from the config read back from the metadata.
+        SourceConfig existingConfig = SourceConfigUtils.convertFromDetails(
+                SourceConfigUtils.convert(createSourceConfig(), sourceDetails));
+        SourceConfig newConfig = new SourceConfig();
+        newConfig.setTenant(existingConfig.getTenant());
+        newConfig.setNamespace(existingConfig.getNamespace());
+        newConfig.setName(existingConfig.getName());
+
+        newConfig.setBatchBuilder("KEY_BASED");
+        SourceConfig mergedConfig = SourceConfigUtils.validateUpdate(existingConfig, newConfig);
+        assertThat(mergedConfig).isNotEqualTo(existingConfig);
+        Function.ProducerSpec producerSpec =
+                SourceConfigUtils.convert(mergedConfig, sourceDetails).getSink().getProducerSpec();
+        assertThat(producerSpec.getBatchBuilder()).isEqualTo("KEY_BASED");
+        assertThat(producerSpec.getMaxPendingMessages()).isEqualTo(100);
+
+        newConfig.setBatchBuilder("DEFAULT");
+        assertThat(SourceConfigUtils.validateUpdate(existingConfig, newConfig)).isEqualTo(existingConfig);
     }
 }

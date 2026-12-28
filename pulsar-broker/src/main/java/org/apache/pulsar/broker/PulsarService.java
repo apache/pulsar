@@ -523,9 +523,14 @@ public class PulsarService implements AutoCloseable, ShutdownService {
             // It only tells the Pulsar clients that this service is not ready to serve for the lookup requests
             state = State.Closing;
 
-            if (healthChecker != null) {
-                healthChecker.close();
-                healthChecker = null;
+            HealthChecker healthCheckerToClose;
+            // Under the lock of getHealthChecker(), to also close a checker that is still being created
+            synchronized (this) {
+                healthCheckerToClose = this.healthChecker;
+                this.healthChecker = null;
+            }
+            if (healthCheckerToClose != null) {
+                healthCheckerToClose.close();
             }
 
             // close the service in reverse order v.s. in which they are started
@@ -637,10 +642,15 @@ public class PulsarService implements AutoCloseable, ShutdownService {
                 transactionBufferClient.close();
             }
 
-
+            PulsarClient client;
+            // Take the client under the getClient() lock, so a concurrent getClient()
+            // cannot publish one after we read it.
+            synchronized (this) {
+                client = this.client;
+                this.client = null;
+            }
             if (client != null) {
                 client.close();
-                client = null;
             }
 
             if (nsService != null) {
@@ -1548,7 +1558,8 @@ public class PulsarService implements AutoCloseable, ShutdownService {
      * check the current pulsar service is running, including Started and Init state.
      */
     public boolean isRunning() {
-        return this.state == State.Started || this.state == State.Init;
+        State s = this.state;
+        return s == State.Started || s == State.Init;
     }
 
     /**
@@ -1633,13 +1644,18 @@ public class PulsarService implements AutoCloseable, ShutdownService {
             throws PulsarServerException {
         try {
             if (StringUtils.isNotBlank(offloadPolicies.getManagedLedgerOffloadDriver())) {
-                checkNotNull(offloadPolicies.getOffloadersDirectory(),
+                // Policies that do not set the offloaders directory use the broker's one.
+                String offloadersDirectory = offloadPolicies.getOffloadersDirectory();
+                if (offloadersDirectory == null) {
+                    offloadersDirectory = config.getOffloadersDirectory();
+                }
+                checkNotNull(offloadersDirectory,
                     "Offloader driver is configured to be '%s' but no offloaders directory is configured.",
                         offloadPolicies.getManagedLedgerOffloadDriver());
 
                 synchronized (this) {
                     Offloaders offloaders = offloadersCache.getOrLoadOffloaders(
-                            offloadPolicies.getOffloadersDirectory(), config.getNarExtractionDirectory());
+                            offloadersDirectory, config.getNarExtractionDirectory());
 
                     LedgerOffloaderFactory<?> offloaderFactory = offloaders.getOffloaderFactory(
                             offloadPolicies.getManagedLedgerOffloadDriver());
@@ -1721,7 +1737,8 @@ public class PulsarService implements AutoCloseable, ShutdownService {
     protected synchronized OrderedScheduler getOffloaderScheduler(OffloadPoliciesImpl offloadPolicies) {
         if (this.offloaderScheduler == null) {
             this.offloaderScheduler = OrderedScheduler.newSchedulerBuilder()
-                    .numThreads(offloadPolicies.getManagedLedgerOffloadMaxThreads())
+                    .numThreads(Objects.requireNonNullElse(offloadPolicies.getManagedLedgerOffloadMaxThreads(),
+                            OffloadPoliciesImpl.DEFAULT_OFFLOAD_MAX_THREADS))
                     .name("offloader").build();
         }
         return this.offloaderScheduler;
@@ -1729,8 +1746,10 @@ public class PulsarService implements AutoCloseable, ShutdownService {
 
     protected synchronized OrderedScheduler getOffloaderReadScheduler(OffloadPoliciesImpl offloadPolicies) {
         if (this.offloaderReadExecutor == null) {
+            Integer readThreads = offloadPolicies.getManagedLedgerOffloadReadThreads();
             this.offloaderReadExecutor = OrderedScheduler.newSchedulerBuilder()
-                    .numThreads(offloadPolicies.getManagedLedgerOffloadReadThreads())
+                    .numThreads(readThreads != null ? readThreads
+                            : OffloadPoliciesImpl.DEFAULT_OFFLOAD_READ_THREADS)
                     .name("offloader-read").build();
         }
         return this.offloaderReadExecutor;
@@ -1764,6 +1783,10 @@ public class PulsarService implements AutoCloseable, ShutdownService {
 
     public synchronized PulsarClient getClient() throws PulsarServerException {
         if (this.client == null) {
+            // The close closes the client once, so a client created once the service is closing could outlive it
+            if (!isRunning()) {
+                throw new PulsarServerException("Broker is not running");
+            }
             try {
                 this.client = createClientImpl(null, null);
             } catch (Exception e) {

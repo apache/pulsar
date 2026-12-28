@@ -22,6 +22,7 @@ import static org.apache.pulsar.broker.service.persistent.PersistentTopic.DEDUPL
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doAnswer;
 import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertTrue;
 import java.lang.reflect.Field;
@@ -33,6 +34,7 @@ import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Supplier;
 import lombok.SneakyThrows;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.pulsar.broker.BrokerTestUtil;
@@ -46,6 +48,7 @@ import org.apache.pulsar.broker.transaction.buffer.TransactionBuffer;
 import org.apache.pulsar.broker.transaction.buffer.TransactionBufferProvider;
 import org.apache.pulsar.broker.transaction.buffer.impl.TransactionBufferDisable;
 import org.apache.pulsar.common.naming.TopicName;
+import org.apache.pulsar.common.util.FutureUtil;
 import org.apache.pulsar.compaction.CompactionServiceFactory;
 import org.awaitility.Awaitility;
 import org.awaitility.reflect.WhiteboxImpl;
@@ -272,6 +275,7 @@ public class OrphanPersistentTopicTest extends ProducerConsumerBase {
     }
 
     @Test(timeOut = 60 * 1000, dataProvider = "whetherTimeoutOrNot")
+    @SuppressWarnings("unchecked")
     public void testTopicLoadAndDeleteAtTheSameTime(boolean injectTimeout) throws Exception {
         if (injectTimeout) {
             pulsar.getConfig().setTopicLoadTimeoutSeconds(5);
@@ -282,20 +286,35 @@ public class OrphanPersistentTopicTest extends ProducerConsumerBase {
         admin.topics().createNonPartitionedTopic(tpName);
         admin.namespaces().unload(ns);
 
-        // Inject a race condition: load topic and delete topic execute at the same time.
+        // Inject a race condition: load topic and delete topic execute at the same time. The deletion runs in the
+        // first ownership check of the load, after the topic future is cached, and off the calling thread, because
+        // the synchronous deletion of the managed ledger needs the metadata store threads.
         AtomicInteger mockRaceConditionCounter = new AtomicInteger();
         NamespaceService namespaceService = pulsar.getNamespaceService();
         doAnswer(invocation -> {
-            TopicName paramTp = (TopicName) invocation.getArguments()[0];
-            if (paramTp.toString().equalsIgnoreCase(tpName) && mockRaceConditionCounter.incrementAndGet() <= 1) {
-                if (injectTimeout) {
-                    Thread.sleep(10 * 1000);
+            Supplier<CompletableFuture<Boolean>> checker =
+                    (Supplier<CompletableFuture<Boolean>>) invocation.callRealMethod();
+            return (Supplier<CompletableFuture<Boolean>>) () -> {
+                if (mockRaceConditionCounter.incrementAndGet() > 1) {
+                    return checker.get();
                 }
-                log.info("Race condition occurs {} times", mockRaceConditionCounter.get());
-                pulsar.getDefaultManagedLedgerFactory().delete(TopicName.get(tpName).getPersistenceNamingEncoding());
-            }
-            return invocation.callRealMethod();
-        }).when(namespaceService).checkBundleOwnership(any(TopicName.class), any());
+                return CompletableFuture.runAsync(() -> {
+                    try {
+                        if (injectTimeout) {
+                            // Longer than the topic load timeout.
+                            Thread.sleep(10 * 1000);
+                        }
+                        log.info("Race condition occurs {} times", mockRaceConditionCounter.get());
+                        pulsar.getDefaultManagedLedgerFactory()
+                                .delete(TopicName.get(tpName).getPersistenceNamingEncoding());
+                    } catch (Exception e) {
+                        throw FutureUtil.wrapToCompletionException(e);
+                    }
+                }).thenCompose(__ -> checker.get());
+            };
+        }).when(namespaceService).newTopicOwnershipChecker(TopicName.get(tpName));
+        // After the stubbing, because the ownership change starts loads in the background, which use the same spy.
+        admin.lookups().lookupTopic(tpName);
 
         // Verify: the consumer create failed due to pulsar does not allow to create topic automatically.
         try {
@@ -303,6 +322,8 @@ public class OrphanPersistentTopicTest extends ProducerConsumerBase {
         } catch (Exception ex) {
             log.warn("Expected error", ex);
         }
+        assertTrue(mockRaceConditionCounter.get() > 0, "the load did not check the ownership of the topic");
+        Awaitility.await().untilAsserted(() -> assertFalse(pulsar.getBrokerService().getTopics().containsKey(tpName)));
 
         // Verify: the consumer create successfully after allowing to create topic automatically.
         Consumer consumer = pulsarClient.newConsumer().topic(tpName).subscriptionName("s1").subscribe();

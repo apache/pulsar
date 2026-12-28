@@ -211,7 +211,16 @@ public class PersistentSubscription extends AbstractSubscription {
         return replicatedSubscriptionSnapshotCache != null;
     }
 
+    /**
+     * A non-durable subscription cannot be replicated: the remote cluster would create a durable subscription for it,
+     * which stays after this one is gone.
+     *
+     * @return true if the replicated property of the cursor was updated
+     */
     public boolean setReplicated(boolean replicated) {
+        if (replicated && cursor != null && !cursor.isDurable()) {
+            return false;
+        }
         replicatedControlled = replicated;
 
         if (!replicated || !config.isEnableReplicatedSubscriptions()) {
@@ -1071,9 +1080,20 @@ public class PersistentSubscription extends AbstractSubscription {
                             log.debug("[{}][{}] Successfully reset subscription to position {}", topicName, subName,
                                     finalPosition);
                         }
-                        if (dispatcher != null) {
-                            dispatcher.cursorIsReset();
-                            dispatcher.afterAckMessages(null, finalPosition);
+                        try {
+                            pendingAckHandle.rebuildIndividualAckPositionsAfterReset();
+                            if (dispatcher != null) {
+                                dispatcher.cursorIsReset();
+                                dispatcher.afterAckMessages(null, finalPosition);
+                            }
+                        } catch (RuntimeException e) {
+                            // The cursor has already persisted the reset. Release the fence even if
+                            // rebuilding pending acks or resuming the dispatcher fails.
+                            log.error("[{}][{}] Error while resetting cursor", topicName, subName, e);
+                            IS_FENCED_UPDATER.set(PersistentSubscription.this, FALSE);
+                            inProgressResetCursorFuture = null;
+                            future.completeExceptionally(new BrokerServiceException(e));
+                            return;
                         }
                         IS_FENCED_UPDATER.set(PersistentSubscription.this, FALSE);
                         inProgressResetCursorFuture = null;
@@ -1209,26 +1229,28 @@ public class PersistentSubscription extends AbstractSubscription {
             return fenceFuture;
         }
 
-        fenceFuture = new CompletableFuture<>();
+        // If the close fails immediately, resumeAfterFence() clears the field before this method returns.
+        CompletableFuture<Void> closeFuture = new CompletableFuture<>();
+        fenceFuture = closeFuture;
 
         // block any further consumers on this subscription
         IS_FENCED_UPDATER.set(this, TRUE);
 
         (dispatcher != null
-                ? dispatcher.close(disconnectConsumers, assignedBrokerLookupData)
+                ? FutureUtil.supplySafely(() -> dispatcher.close(disconnectConsumers, assignedBrokerLookupData))
                 : CompletableFuture.completedFuture(null))
                 // checkActiveConsumers is false since we just closed all of them if we wanted.
                 .thenCompose(__ -> closeCursor(false)).thenRun(() -> {
                     log.info("[{}][{}] Successfully closed the subscription", topicName, subName);
-                    fenceFuture.complete(null);
+                    closeFuture.complete(null);
                 }).exceptionally(exception -> {
                     log.error("[{}][{}] Error closing the subscription", topicName, subName, exception);
-                    fenceFuture.completeExceptionally(exception);
+                    closeFuture.completeExceptionally(exception);
                     resumeAfterFence();
                     return null;
                 });
 
-        return fenceFuture;
+        return closeFuture;
     }
 
     /**
@@ -1295,7 +1317,7 @@ public class PersistentSubscription extends AbstractSubscription {
             this.close(true, Optional.empty()).thenRun(() -> {
                 closeSubscriptionFuture.complete(null);
             }).exceptionally(ex -> {
-                log.error("[{}][{}] Error disconnecting and closing subscription", topicName, subName, ex);
+                logDeleteFailure("Error disconnecting and closing subscription", ex, true);
                 closeSubscriptionFuture.completeExceptionally(ex);
                 return null;
             });
@@ -1303,14 +1325,14 @@ public class PersistentSubscription extends AbstractSubscription {
             this.closeCursor(true).thenRun(() -> {
                 closeSubscriptionFuture.complete(null);
             }).exceptionally(exception -> {
-                log.error("[{}][{}] Error closing subscription", topicName, subName, exception);
+                logDeleteFailure("Error closing subscription", exception, true);
                 closeSubscriptionFuture.completeExceptionally(exception);
                 return null;
             });
         }
 
         // cursor close handles pending delete (ack) operations
-        closeSubscriptionFuture.thenCompose(v -> topic.unsubscribe(subName)).thenAccept(v -> {
+        closeSubscriptionFuture.thenCompose(v -> topic.unsubscribe(subName, this)).thenAccept(v -> {
             synchronized (this) {
                 (dispatcher != null ? dispatcher.close() : CompletableFuture.completedFuture(null)).thenRun(() -> {
                     log.info("[{}][{}] Successfully deleted subscription", topicName, subName);
@@ -1326,13 +1348,42 @@ public class PersistentSubscription extends AbstractSubscription {
                 });
             }
         }).exceptionally(exception -> {
+            if (closeIfConsumersConnected) {
+                // The dispatcher was closed too, and it disconnects every new consumer until it is reset
+                resumeAfterFence();
+            }
             IS_FENCED_UPDATER.set(this, FALSE);
-            log.error("[{}][{}] Error deleting subscription", topicName, subName, exception);
+            logDeleteFailure("Error deleting subscription", exception, false);
             deleteFuture.completeExceptionally(exception);
             return null;
         });
 
         return deleteFuture;
+    }
+
+    /**
+     * Log a failure of one of the stages of the subscription delete.
+     *
+     * <p>Deleting a subscription that still has connected consumers is an expected precondition failure: the
+     * request is rejected with {@code 412 Precondition Failed} and the caller either closes the consumers first
+     * or repeats the delete with {@code force}. It says nothing about the health of the broker, so it is logged
+     * as a warning without a stack trace rather than as an error, which would page on a client-side mistake.
+     *
+     * <p>{@code logSubscriptionBusy} is set by the stage where the {@link SubscriptionBusyException} originates,
+     * so that it is reported once; the terminal stage logs it at debug level only, since it merely forwards the
+     * same failure to the caller.
+     */
+    private void logDeleteFailure(String message, Throwable exception, boolean logSubscriptionBusy) {
+        Throwable cause = FutureUtil.unwrapCompletionException(exception);
+        if (cause instanceof SubscriptionBusyException) {
+            if (logSubscriptionBusy) {
+                log.warn("{} [{}][{}]: {}", message, topicName, subName, cause.getMessage());
+            } else if (log.isDebugEnabled()) {
+                log.debug("{} [{}][{}]: {}", message, topicName, subName, cause.getMessage());
+            }
+        } else {
+            log.error("{} [{}][{}]", message, topicName, subName, cause);
+        }
     }
 
     /**
@@ -1446,10 +1497,12 @@ public class PersistentSubscription extends AbstractSubscription {
 
         Dispatcher dispatcher = this.dispatcher;
         if (dispatcher != null) {
-            Map<Consumer, List<Range>> consumerKeyHashRanges = getType() == SubType.Key_Shared
+            Map<Consumer, List<Range>> consumerKeyHashRanges =
+                    getType() == SubType.Key_Shared
+                            && !getStatsOptions.isSkipKeySharedConsumerDetails()
                     ? ((StickyKeyDispatcher) dispatcher).getConsumerKeyHashRanges() : null;
             dispatcher.getConsumers().forEach(consumer -> {
-                ConsumerStatsImpl consumerStats = consumer.getStats();
+                ConsumerStatsImpl consumerStats = collectConsumerStats(consumer, dispatcher, getStatsOptions, subStats);
                 if (!getStatsOptions.isExcludeConsumers()) {
                     subStats.consumers.add(consumerStats);
                 }
@@ -1478,9 +1531,6 @@ public class PersistentSubscription extends AbstractSubscription {
                                 .collect(Collectors.toList());
                     }
                 }
-                subStats.drainingHashesCount += consumerStats.drainingHashesCount;
-                subStats.drainingHashesClearedTotal += consumerStats.drainingHashesClearedTotal;
-                subStats.drainingHashesUnackedMessages += consumerStats.drainingHashesUnackedMessages;
             });
 
             subStats.filterProcessedMsgCount = dispatcher.getFilterProcessedMsgCount();
@@ -1573,6 +1623,25 @@ public class PersistentSubscription extends AbstractSubscription {
             subStats.earliestMsgPublishTimeInBacklog = -1;
             return CompletableFuture.completedFuture(subStats);
         }
+    }
+
+    private static ConsumerStatsImpl collectConsumerStats(Consumer consumer, Dispatcher dispatcher,
+                                                         GetStatsOptions options, SubscriptionStatsImpl subStats) {
+        if (options.isSkipKeySharedConsumerDetails()) {
+            return consumer.getStatsWithoutDrainingHashes();
+        }
+        if (options.isExcludeConsumers()) {
+            if (dispatcher instanceof PersistentStickyKeyDispatcherMultipleConsumers stickyKeyDispatcher
+                    && stickyKeyDispatcher.getDrainingHashesTracker() != null) {
+                stickyKeyDispatcher.getDrainingHashesTracker().addToSubscriptionStats(consumer, subStats);
+            }
+            return consumer.getStatsWithoutDrainingHashes();
+        }
+        ConsumerStatsImpl stats = consumer.getStats();
+        subStats.drainingHashesCount += stats.drainingHashesCount;
+        subStats.drainingHashesClearedTotal += stats.drainingHashesClearedTotal;
+        subStats.drainingHashesUnackedMessages += stats.drainingHashesUnackedMessages;
+        return stats;
     }
 
     private CompletableFuture<Long> getEarliestMessagePublishTimeOfPos(ManagedLedger ml, Position pos) {

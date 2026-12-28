@@ -19,6 +19,7 @@
 package org.apache.pulsar.client.admin.internal;
 
 import static com.google.common.base.Preconditions.checkArgument;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.google.gson.Gson;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
@@ -37,6 +38,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 import javax.ws.rs.client.Entity;
+import javax.ws.rs.client.Invocation.Builder;
 import javax.ws.rs.client.InvocationCallback;
 import javax.ws.rs.client.WebTarget;
 import javax.ws.rs.core.GenericType;
@@ -51,9 +53,11 @@ import org.apache.pulsar.client.admin.OffloadProcessStatus;
 import org.apache.pulsar.client.admin.PulsarAdminException;
 import org.apache.pulsar.client.admin.PulsarAdminException.NotFoundException;
 import org.apache.pulsar.client.admin.Topics;
+import org.apache.pulsar.client.admin.internal.http.AsyncHttpConnector;
 import org.apache.pulsar.client.api.Authentication;
 import org.apache.pulsar.client.api.Message;
 import org.apache.pulsar.client.api.MessageId;
+import org.apache.pulsar.client.api.MessageIdAdv;
 import org.apache.pulsar.client.api.Schema;
 import org.apache.pulsar.client.api.SubscriptionType;
 import org.apache.pulsar.client.api.TransactionIsolationLevel;
@@ -87,6 +91,8 @@ import org.apache.pulsar.common.policies.data.PartitionedTopicStats;
 import org.apache.pulsar.common.policies.data.PersistencePolicies;
 import org.apache.pulsar.common.policies.data.PersistentTopicInternalStats;
 import org.apache.pulsar.common.policies.data.PublishRate;
+import org.apache.pulsar.common.policies.data.PublishTraceRequest;
+import org.apache.pulsar.common.policies.data.PublishTraceResponse;
 import org.apache.pulsar.common.policies.data.RetentionPolicies;
 import org.apache.pulsar.common.policies.data.SubscribeRate;
 import org.apache.pulsar.common.policies.data.TopicStats;
@@ -94,11 +100,39 @@ import org.apache.pulsar.common.protocol.Commands;
 import org.apache.pulsar.common.stats.AnalyzeSubscriptionBacklogResult;
 import org.apache.pulsar.common.util.Codec;
 import org.apache.pulsar.common.util.DateFormatter;
+import org.apache.pulsar.common.util.ObjectMapperFactory;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 public class TopicsImpl extends BaseResource implements Topics {
     private final WebTarget adminTopics;
+    private final WebTarget publishTrace;
+
+    /** Check the local broker client's authenticated fan-out identity before dispatching any requests. */
+    public CompletableFuture<Boolean> checkPublishTraceFanoutAsync() {
+        return requestAsync(publishTrace.path("internal/access")).thenCompose(builder -> {
+            FutureCallback<Boolean> callback = new FutureCallback<Boolean>() { };
+            builder.async().get(callback);
+            return callback.future();
+        });
+    }
+
+    public CompletableFuture<PublishTraceResponse> startLogicalPublishTraceAsync(PublishTraceRequest request,
+                                                                                long expiresAt) {
+        ObjectNode body = ObjectMapperFactory.getMapper().getObjectMapper().valueToTree(request);
+        body.put("expires_at_epoch_ms", expiresAt);
+        // Reapplying after a lost reply could hide an earlier installation, especially across ownership changes.
+        CompletableFuture<Builder> owner = requestAsync(publishTrace.path("internal/topics"))
+                .thenApply(builder -> builder.property(AsyncHttpConnector.DISABLE_RETRIES, true));
+        return asyncPostRequest(owner, Entity.json(body),
+                new FutureCallback<PublishTraceResponse>() { });
+    }
+
+    @Override
+    public CompletableFuture<PublishTraceResponse> startPublishTraceAsync(PublishTraceRequest request) {
+        return PublishTraceStart.execute(this, publishTrace.path("topics"), request);
+    }
+
     private final WebTarget adminV2Topics;
     // CHECKSTYLE.OFF: MemberName
     private static final String BATCH_HEADER = "X-Pulsar-num-batch-message";
@@ -141,6 +175,7 @@ public class TopicsImpl extends BaseResource implements Topics {
     public TopicsImpl(WebTarget web, Authentication auth, long requestTimeoutMs) {
         super(auth, requestTimeoutMs);
         adminTopics = web.path("/admin");
+        publishTrace = web.path("/admin/v2/publish-trace");
         adminV2Topics = web.path("/admin/v2");
     }
 
@@ -1073,14 +1108,34 @@ public class TopicsImpl extends BaseResource implements Topics {
         String encodedSubName = Codec.encode(subscriptionName);
         WebTarget path = topicPath(tn, "subscription", encodedSubName);
         path = path.queryParam("replicated", replicated);
-        Object payload = messageId;
+        Object payload;
         if (properties != null && !properties.isEmpty()) {
-            ResetCursorData resetCursorData = messageId != null
-                    ? new ResetCursorData(messageId) : new ResetCursorData(MessageId.latest);
+            ResetCursorData resetCursorData = startingAt(messageId != null ? messageId : MessageId.latest);
             resetCursorData.setProperties(properties);
             payload = resetCursorData;
+        } else {
+            MessageIdAdv firstChunkMessageId = getFirstChunkMessageId(messageId);
+            payload = firstChunkMessageId != null ? firstChunkMessageId : messageId;
         }
         return asyncPutRequest(path, Entity.entity(payload, MediaType.APPLICATION_JSON));
+    }
+
+    /**
+     * Create the {@link ResetCursorData} to start at the given message, including it. The position of a chunked
+     * message is that of its last chunk, so it has to start at the first chunk instead.
+     */
+    private static ResetCursorData startingAt(MessageId messageId) {
+        ResetCursorData resetCursorData = new ResetCursorData(messageId);
+        MessageIdAdv firstChunkMessageId = getFirstChunkMessageId(messageId);
+        if (firstChunkMessageId != null) {
+            resetCursorData.setLedgerId(firstChunkMessageId.getLedgerId());
+            resetCursorData.setEntryId(firstChunkMessageId.getEntryId());
+        }
+        return resetCursorData;
+    }
+
+    private static MessageIdAdv getFirstChunkMessageId(MessageId messageId) {
+        return messageId instanceof MessageIdAdv ? ((MessageIdAdv) messageId).getFirstChunkMessageId() : null;
     }
 
     @Override
@@ -1161,7 +1216,7 @@ public class TopicsImpl extends BaseResource implements Topics {
         TopicName tn = validateTopic(topic);
         String encodedSubName = Codec.encode(subName);
         final WebTarget path = topicPath(tn, "subscription", encodedSubName, "resetcursor");
-        ResetCursorData resetCursorData = new ResetCursorData(messageId);
+        ResetCursorData resetCursorData = isExcluded ? new ResetCursorData(messageId) : startingAt(messageId);
         resetCursorData.setExcluded(isExcluded);
         return asyncPostRequest(path, Entity.entity(resetCursorData, MediaType.APPLICATION_JSON));
     }
@@ -1203,6 +1258,15 @@ public class TopicsImpl extends BaseResource implements Topics {
         return asyncGetRequest(path, new FutureCallback<LongRunningProcessStatus>(){});
     }
 
+    private static MessageId lastChunkPosition(MessageId messageId) {
+        MessageIdAdv id = messageId instanceof MessageIdAdv ? (MessageIdAdv) messageId : null;
+        if (id != null && id.getFirstChunkMessageId() != null) {
+            // ChunkMessageIdImpl already points to the last chunk but refers to itself during JSON serialization.
+            return new MessageIdImpl(id.getLedgerId(), id.getEntryId(), id.getPartitionIndex());
+        }
+        return messageId;
+    }
+
     @Override
     public void triggerOffload(String topic, MessageId messageId) throws PulsarAdminException {
         sync(() -> triggerOffloadAsync(topic, messageId));
@@ -1214,8 +1278,8 @@ public class TopicsImpl extends BaseResource implements Topics {
         WebTarget path = topicPath(tn, "offload");
         final CompletableFuture<Void> future = new CompletableFuture<>();
         try {
-            request(path).async().put(Entity.entity(messageId, MediaType.APPLICATION_JSON)
-                    , new InvocationCallback<MessageIdImpl>() {
+            request(path).async().put(Entity.entity(lastChunkPosition(messageId), MediaType.APPLICATION_JSON),
+                    new InvocationCallback<MessageIdImpl>() {
                         @Override
                         public void completed(MessageIdImpl response) {
                             future.complete(null);
@@ -1497,6 +1561,8 @@ public class TopicsImpl extends BaseResource implements Topics {
                                                              BrokerEntryMetadata brokerEntryMetadata) {
         List<Message<byte[]>> ret = new ArrayList<>();
         int batchSize = Integer.parseInt(properties.get(BATCH_HEADER));
+        // The batch carries the first message's keys for routing. Other messages may have no keys.
+        msgMetadataBuilder.clearPartitionKey().clearPartitionKeyB64Encoded().clearOrderingKey();
         ByteBuf buf = Unpooled.wrappedBuffer(data);
         for (int i = 0; i < batchSize; i++) {
             String batchMsgId = msgId + ":" + i;
@@ -1504,13 +1570,32 @@ public class TopicsImpl extends BaseResource implements Topics {
             try {
                 ByteBuf singleMessagePayload =
                         Commands.deSerializeSingleMessageInBatch(buf, singleMessageMetadata, i, batchSize);
-                if (singleMessageMetadata.getPropertiesCount() > 0) {
-                    for (KeyValue entry : singleMessageMetadata.getPropertiesList()) {
-                        properties.put(entry.getKey(), entry.getValue());
-                    }
+                Map<String, String> messageProperties = new TreeMap<>(properties);
+                for (KeyValue entry : singleMessageMetadata.getPropertiesList()) {
+                    messageProperties.put(entry.getKey(), entry.getValue());
                 }
-                MessageImpl message = new MessageImpl<>(topic, batchMsgId, properties, singleMessagePayload,
-                        Schema.BYTES, msgMetadataBuilder);
+                MessageImpl<byte[]> message = new MessageImpl<>(topic, batchMsgId, messageProperties,
+                        singleMessagePayload, Schema.BYTES, msgMetadataBuilder);
+                MessageMetadata metadata = message.getMessageBuilder();
+                if (singleMessageMetadata.hasPartitionKey()) {
+                    metadata.setPartitionKey(singleMessageMetadata.getPartitionKey())
+                            .setPartitionKeyB64Encoded(singleMessageMetadata.isPartitionKeyB64Encoded());
+                }
+                if (singleMessageMetadata.hasOrderingKey()) {
+                    metadata.setOrderingKey(singleMessageMetadata.getOrderingKey());
+                }
+                if (singleMessageMetadata.hasEventTime()) {
+                    metadata.setEventTime(singleMessageMetadata.getEventTime());
+                }
+                if (singleMessageMetadata.hasSequenceId()) {
+                    metadata.setSequenceId(singleMessageMetadata.getSequenceId());
+                }
+                if (singleMessageMetadata.hasNullValue()) {
+                    metadata.setNullValue(singleMessageMetadata.isNullValue());
+                }
+                if (singleMessageMetadata.hasNullPartitionKey()) {
+                    metadata.setNullPartitionKey(singleMessageMetadata.isNullPartitionKey());
+                }
                 if (brokerEntryMetadata != null) {
                     message.setBrokerEntryMetadata(brokerEntryMetadata);
                 }
@@ -1581,7 +1666,7 @@ public class TopicsImpl extends BaseResource implements Topics {
         final CompletableFuture<AnalyzeSubscriptionBacklogResult> future = new CompletableFuture<>();
         Entity entity = null;
         if (startPosition.isPresent()) {
-            ResetCursorData resetCursorData = new ResetCursorData(startPosition.get());
+            ResetCursorData resetCursorData = startingAt(startPosition.get());
             entity = Entity.entity(resetCursorData, MediaType.APPLICATION_JSON);
         } else {
             entity = null;
@@ -1614,7 +1699,7 @@ public class TopicsImpl extends BaseResource implements Topics {
 
         final CompletableFuture<Long> future = new CompletableFuture<>();
         try {
-            request(path).async().put(Entity.entity(messageId, MediaType.APPLICATION_JSON),
+            request(path).async().put(Entity.entity(lastChunkPosition(messageId), MediaType.APPLICATION_JSON),
                     new InvocationCallback<Long>() {
 
                 @Override

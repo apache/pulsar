@@ -58,6 +58,7 @@ import org.apache.pulsar.broker.transaction.buffer.metadata.v2.TransactionBuffer
 import org.apache.pulsar.client.api.MessageId;
 import org.apache.pulsar.client.impl.PulsarClientImpl;
 import org.apache.pulsar.client.impl.conf.ClientConfigurationData;
+import org.apache.pulsar.common.partition.PartitionedTopicMetadata;
 import org.testng.annotations.Test;
 
 @Test(groups = "broker")
@@ -134,6 +135,8 @@ public class SnapshotSegmentAbortedTxnProcessorCloseTest {
             when(managedLedger.getLedgersInfo()).thenReturn(new TreeMap<>());
             ManagedLedgerFactory managedLedgerFactory = mock(ManagedLedgerFactory.class);
             ReadOnlyManagedLedger readOnlyManagedLedger = mock(ReadOnlyManagedLedger.class);
+            when(brokerService.fetchPartitionedTopicMetadataAsync(any()))
+                    .thenReturn(CompletableFuture.completedFuture(new PartitionedTopicMetadata()));
             when(brokerService.getManagedLedgerFactoryForTopic(any()))
                     .thenReturn(CompletableFuture.completedFuture(managedLedgerFactory));
             doAnswer(invocation -> {

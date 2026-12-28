@@ -18,15 +18,56 @@
  */
 package org.apache.bookkeeper.mledger.offload.jcloud.provider;
 
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockConstruction;
+import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
+import com.amazonaws.auth.STSAssumeRoleSessionCredentialsProvider;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
 import org.jclouds.domain.Credentials;
+import org.mockito.MockedConstruction;
 import org.testng.annotations.Test;
 
 public class TieredStorageConfigurationTest {
+
+    @Test
+    public void testAssumeRoleSessionNameFallsBackToDefault() {
+        assertThat(assumeRoleArguments(Map.of(
+                TieredStorageConfiguration.BLOB_STORE_PROVIDER_KEY, "aws-s3",
+                TieredStorageConfiguration.S3_ROLE_FIELD, "arn:aws:iam::123456789012:role/offloader")))
+                .containsExactly("arn:aws:iam::123456789012:role/offloader",
+                        TieredStorageConfiguration.DEFAULT_S3_ROLE_SESSION_NAME);
+    }
+
+    @Test
+    public void testAssumeRoleUsesConfiguredSessionName() {
+        assertThat(assumeRoleArguments(Map.of(
+                TieredStorageConfiguration.BLOB_STORE_PROVIDER_KEY, "aws-s3",
+                TieredStorageConfiguration.S3_ROLE_FIELD, "arn:aws:iam::123456789012:role/offloader",
+                TieredStorageConfiguration.S3_ROLE_SESSION_NAME_FIELD, "my-session")))
+                .containsExactly("arn:aws:iam::123456789012:role/offloader", "my-session");
+    }
+
+    private static List<Object> assumeRoleArguments(Map<String, String> props) {
+        TieredStorageConfiguration config = new TieredStorageConfiguration(props);
+        STSAssumeRoleSessionCredentialsProvider roleProvider = mock(STSAssumeRoleSessionCredentialsProvider.class);
+        List<Object> arguments = new ArrayList<>();
+        try (MockedConstruction<STSAssumeRoleSessionCredentialsProvider.Builder> builders = mockConstruction(
+                STSAssumeRoleSessionCredentialsProvider.Builder.class,
+                (builder, context) -> {
+                    arguments.addAll(context.arguments());
+                    when(builder.build()).thenReturn(roleProvider);
+                })) {
+            config.getProviderCredentials();
+            assertThat(builders.constructed()).hasSize(1);
+        }
+        return arguments;
+    }
 
     /*
      * Previous property names, for backwards-compatibility.
@@ -210,6 +251,25 @@ public class TieredStorageConfigurationTest {
         assertEquals(config.getBucket(), "test bucket");
         assertEquals(config.getMaxBlockSizeInBytes(), Integer.valueOf(12));
         assertEquals(config.getReadBufferSizeInBytes(), Integer.valueOf(500));
+    }
+
+    /**
+     * Confirm the block and read buffer sizes used when they are not configured.
+     */
+    @Test
+    public final void defaultBlockAndReadBufferSizeTest() {
+        Map<String, String> map = new HashMap<>();
+        map.put(TieredStorageConfiguration.BLOB_STORE_PROVIDER_KEY, JCloudBlobStoreProvider.AWS_S3.getDriver());
+        TieredStorageConfiguration config = new TieredStorageConfiguration(map);
+        assertEquals(config.getMaxBlockSizeInBytes(), Integer.valueOf(64 * 1024 * 1024));
+        assertEquals(config.getReadBufferSizeInBytes(), Integer.valueOf(1024 * 1024));
+
+        map = new HashMap<>();
+        map.put(TieredStorageConfiguration.BLOB_STORE_PROVIDER_KEY,
+                JCloudBlobStoreProvider.GOOGLE_CLOUD_STORAGE.getDriver());
+        config = new TieredStorageConfiguration(map);
+        assertEquals(config.getMaxBlockSizeInBytes(), Integer.valueOf(128 * 1024 * 1024));
+        assertEquals(config.getReadBufferSizeInBytes(), Integer.valueOf(1024 * 1024));
     }
 
     @Test

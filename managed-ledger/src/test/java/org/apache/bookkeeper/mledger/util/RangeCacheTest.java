@@ -380,4 +380,28 @@ public class RangeCacheTest {
         // the value should be found
         assertEquals(s.s, "129");
     }
+
+    @Test
+    public void pressureClearStopsAtOriginalKeyWhenTailChanges() {
+        RangeCache<Integer, RefString> cache = new RangeCache<>();
+        cache.put(0, new RefString("0") {
+            @Override
+            protected void deallocate() {
+                super.deallocate();
+                cache.removeRange(2, 2, true);
+                cache.put(3, new RefString("3"));
+            }
+        });
+        cache.put(1, new RefString("1"));
+        cache.put(2, new RefString("2"));
+        try {
+            assertEquals(cache.removeMatching(value -> value.matchingKey != 1).getLeft().intValue(), 1);
+            assertFalse(cache.exists(0));
+            assertTrue(cache.exists(1));
+            assertFalse(cache.exists(2));
+            assertTrue(cache.exists(3));
+        } finally {
+            cache.clear();
+        }
+    }
 }

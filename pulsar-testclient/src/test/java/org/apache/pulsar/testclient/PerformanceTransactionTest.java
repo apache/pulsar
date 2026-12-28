@@ -44,8 +44,8 @@ import org.apache.pulsar.common.policies.data.ClusterData;
 import org.apache.pulsar.common.policies.data.TenantInfoImpl;
 import org.awaitility.Awaitility;
 import org.testng.Assert;
-import org.testng.annotations.AfterMethod;
-import org.testng.annotations.BeforeMethod;
+import org.testng.annotations.AfterClass;
+import org.testng.annotations.BeforeClass;
 import org.testng.annotations.Test;
 
 @Slf4j
@@ -56,13 +56,17 @@ public class PerformanceTransactionTest extends MockedPulsarServiceBaseTest {
     private final String testTopic = "persistent://" + myNamespace + "/test-";
     private final AtomicInteger lastExitCode = new AtomicInteger(0);
 
-    @BeforeMethod
+    // The tests share a broker: each one uses topics of its own
+    @BeforeClass
     @Override
     protected void setup() throws Exception {
         ServiceConfiguration serviceConfiguration = getDefaultConf();
         serviceConfiguration.setTopicLevelPoliciesEnabled(false);
         serviceConfiguration.setTransactionCoordinatorEnabled(true);
         super.internalSetup(serviceConfiguration);
+        // Every send and every transactional ack is an add to the mock BookKeeper, which sleeps 1 ms for each by
+        // default
+        pulsarTestContext.getMockBookKeeper().setDefaultAddEntryDelayMillis(0);
         PerfClientUtils.setExitProcedure(code -> {
             log.error("JVM exit code is {}", code);
             if (code != 0) {
@@ -80,7 +84,7 @@ public class PerformanceTransactionTest extends MockedPulsarServiceBaseTest {
                         new PartitionedTopicMetadata(1));
     }
 
-    @AfterMethod(alwaysRun = true)
+    @AfterClass(alwaysRun = true)
     @Override
     protected void cleanup() throws Exception {
         super.internalCleanup();
@@ -171,7 +175,7 @@ public class PerformanceTransactionTest extends MockedPulsarServiceBaseTest {
 
     @Test
     public void testProduceTxnMessage() throws InterruptedException, PulsarClientException {
-        String argString = "%s -r 50 -u %s -m %d -txn";
+        String argString = "%s -r 1000 -u %s -m %d -txn";
         String topic = testTopic + UUID.randomUUID();
         int totalMessage = 100;
         String args = String.format(argString, topic, pulsar.getBrokerServiceUrl(), totalMessage);
@@ -214,7 +218,8 @@ public class PerformanceTransactionTest extends MockedPulsarServiceBaseTest {
 
     @Test
     public void testConsumeTxnMessage() throws Exception {
-        String argString = "%s -r 50 -u %s -txn -ss %s -st %s -sp %s -ntxn %d -tto 5";
+        // The rate (-r) only paces the run.
+        String argString = "%s -r 1000 -u %s -txn -ss %s -st %s -sp %s -ntxn %d -tto 5";
         String subName = "sub";
         String topic = testTopic + UUID.randomUUID();
         String args = String.format(argString, topic, pulsar.getBrokerServiceUrl(), subName,

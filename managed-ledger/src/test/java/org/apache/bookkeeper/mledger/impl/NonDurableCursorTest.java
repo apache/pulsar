@@ -20,7 +20,7 @@ package org.apache.bookkeeper.mledger.impl;
 
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.apache.bookkeeper.mledger.impl.ManagedLedgerImpl.ENTRIES_ADDED_COUNTER_UPDATER;
-import static org.assertj.core.api.AssertionsForInterfaceTypes.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNotEquals;
@@ -28,7 +28,6 @@ import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.fail;
 import com.google.common.collect.Iterables;
-import io.netty.buffer.ByteBuf;
 import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
@@ -37,21 +36,16 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicReference;
 import lombok.Cleanup;
 import org.apache.bookkeeper.mledger.AsyncCallbacks;
-import org.apache.bookkeeper.mledger.AsyncCallbacks.AddEntryCallback;
-import org.apache.bookkeeper.mledger.AsyncCallbacks.MarkDeleteCallback;
 import org.apache.bookkeeper.mledger.Entry;
 import org.apache.bookkeeper.mledger.ManagedCursor;
 import org.apache.bookkeeper.mledger.ManagedLedger;
 import org.apache.bookkeeper.mledger.ManagedLedgerConfig;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
-import org.apache.bookkeeper.mledger.ManagedLedgerFactory;
 import org.apache.bookkeeper.mledger.ManagedLedgerFactoryConfig;
 import org.apache.bookkeeper.mledger.Position;
 import org.apache.bookkeeper.mledger.PositionFactory;
-import org.apache.bookkeeper.mledger.util.ManagedLedgerTestUtil;
 import org.apache.bookkeeper.test.MockedBookKeeperTestCase;
 import org.apache.commons.lang3.tuple.Pair;
 import org.apache.pulsar.common.api.proto.CommandSubscribe;
@@ -340,53 +334,27 @@ public class NonDurableCursorTest extends MockedBookKeeperTestCase {
     @Test(timeOut = 20000)
     void markDeleteWithErrors() throws Exception {
         ManagedLedger ledger = factory.open("my_test_ledger");
-        ManagedCursor cursor = ledger.openCursor("c1");
-        ledger.addEntry("dummy-entry-1".getBytes(Encoding));
-        ledger.addEntry("dummy-entry-2".getBytes(Encoding));
-        List<Entry> entries = cursor.readEntries(100);
-        assertEquals(entries.size(), 2);
-        cursor.markDelete(entries.get(0).getPosition());
+        @Cleanup
+        ManagedCursor cursor = ledger.newNonDurableCursor(PositionFactory.LATEST);
+        assertFalse(cursor.isDurable());
 
-        stopBookKeeper();
+        Position p1 = ledger.addEntry("dummy-entry-1".getBytes(Encoding));
+        Position p2 = ledger.addEntry("dummy-entry-2".getBytes(Encoding));
+        List<Entry> entries = cursor.readEntries(2);
+        try {
+            assertEquals(entries.size(), 2);
+            cursor.markDelete(entries.get(0).getPosition());
+            assertEquals(cursor.getMarkDeletedPosition(), p1);
 
-        // Mark-delete should succeed if BK is down
-        cursor.markDelete(entries.get(1).getPosition());
+            // Non-durable acknowledgments need neither a cursor ledger nor the metadata store fallback.
+            stopBookKeeper();
+            stopMetadataStore();
 
-        entries.forEach(Entry::release);
-    }
-
-    @Test(timeOut = 20000)
-    void markDeleteAcrossLedgers() throws Exception {
-        ManagedLedger ml1 = factory.open("my_test_ledger");
-        ManagedCursor mc1 = ml1.openCursor("c1");
-
-        // open ledger id 3 for ml1
-        // markDeletePosition for mc1 is 3:-1
-        // readPosition is 3:0
-
-        ml1.close();
-        mc1.close();
-
-        // force removal of this ledger from the cache
-        factory.close(ml1);
-
-        ManagedLedger ml2 = factory.open("my_test_ledger");
-        ManagedCursor mc2 = ml2.openCursor("c1");
-
-        // open ledger id 5 for ml2
-        // this entry is written at 5:0
-        Position pos = ml2.addEntry("dummy-entry-1".getBytes(Encoding));
-
-        List<Entry> entries = mc2.readEntries(1);
-        assertEquals(entries.size(), 1);
-        assertEquals(new String(entries.get(0).getData(), Encoding), "dummy-entry-1");
-        entries.forEach(Entry::release);
-
-        mc2.delete(pos);
-
-        // verify if the markDeletePosition moves from 3:-1 to 5:0
-        assertEquals(mc2.getMarkDeletedPosition(), pos);
-        assertEquals(mc2.getMarkDeletedPosition().getNext(), mc2.getReadPosition());
+            cursor.markDelete(entries.get(1).getPosition());
+            assertEquals(cursor.getMarkDeletedPosition(), p2);
+        } finally {
+            entries.forEach(Entry::release);
+        }
     }
 
     @Test(timeOut = 20000)
@@ -535,71 +503,20 @@ public class NonDurableCursorTest extends MockedBookKeeperTestCase {
     }
 
     @Test(timeOut = 20000)
-    public void asyncMarkDeleteBlocking() throws Exception {
-        ManagedLedgerConfig config = new ManagedLedgerConfig();
-        config.setMaxEntriesPerLedger(10);
-        config.setMetadataMaxEntriesPerLedger(5);
-        ManagedLedger ledger = factory.open("my_test_ledger", config);
-        final ManagedCursor c1 = ledger.openCursor("c1");
-        final AtomicReference<Position> lastPosition = new AtomicReference<Position>();
-
-        final int num = 100;
-        final CountDownLatch latch = new CountDownLatch(num);
-        for (int i = 0; i < num; i++) {
-            ledger.asyncAddEntry("entry".getBytes(Encoding), new AddEntryCallback() {
-                @Override
-                public void addFailed(ManagedLedgerException exception, Object ctx) {
-                }
-
-                @Override
-                public void addComplete(Position position, ByteBuf entryData, Object ctx) {
-                    lastPosition.set(position);
-                    c1.asyncMarkDelete(position, new MarkDeleteCallback() {
-                        @Override
-                        public void markDeleteFailed(ManagedLedgerException exception, Object ctx) {
-                        }
-
-                        @Override
-                        public void markDeleteComplete(Object ctx) {
-                            latch.countDown();
-                        }
-                    }, null);
-                }
-            }, null);
-        }
-
-        latch.await();
-        assertEquals(c1.getNumberOfEntries(), 0);
-
-        // Reopen
-        @Cleanup("shutdown")
-        ManagedLedgerFactory factory2 = new ManagedLedgerFactoryImpl(metadataStore, bkc);
-        ledger = ManagedLedgerTestUtil.retry(() -> factory2.open("my_test_ledger"));
-        ManagedCursor c2 = ledger.openCursor("c1");
-
-        // Since all entries are consumed, we should move mark delete position to nextLedgerId:-1.
-        // See PR https://github.com/apache/pulsar/pull/25087.
-        Awaitility.await().untilAsserted(
-                () -> assertThat(c2.getMarkDeletedPosition()).isGreaterThanOrEqualTo(lastPosition.get()));
-    }
-
-    @Test(timeOut = 20000)
     void unorderedMarkDelete() throws Exception {
         ManagedLedger ledger = factory.open("my_test_ledger");
-        final ManagedCursor c1 = ledger.openCursor("c1");
+        ManagedCursor cursor = ledger.newNonDurableCursor(PositionFactory.LATEST);
+        assertFalse(cursor.isDurable());
 
         Position p1 = ledger.addEntry("entry-1".getBytes(Encoding));
         Position p2 = ledger.addEntry("entry-2".getBytes(Encoding));
 
-        c1.markDelete(p2);
-        try {
-            c1.markDelete(p1);
-            fail("Should have thrown exception");
-        } catch (ManagedLedgerException e) {
-            // ok
-        }
-
-        assertEquals(c1.getMarkDeletedPosition(), p2);
+        cursor.markDelete(p2);
+        assertEquals(cursor.getMarkDeletedPosition(), p2);
+        assertThatThrownBy(() -> cursor.markDelete(p1))
+                .isInstanceOf(ManagedLedgerException.class)
+                .hasCauseInstanceOf(IllegalArgumentException.class);
+        assertEquals(cursor.getMarkDeletedPosition(), p2);
     }
 
     @Test(timeOut = 20000)

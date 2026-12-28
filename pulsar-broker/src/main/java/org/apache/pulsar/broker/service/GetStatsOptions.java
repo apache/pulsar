@@ -50,4 +50,15 @@ public class GetStatsOptions {
      * Whether to exclude consumers.
      */
     private final boolean excludeConsumers;
+
+    /**
+     * Whether to skip collecting Key_Shared consumer hash ranges and draining hash statistics.
+     */
+    private final boolean skipKeySharedConsumerDetails;
+
+    public GetStatsOptions(boolean getPreciseBacklog, boolean subscriptionBacklogSize,
+                           boolean getEarliestTimeInBacklog, boolean excludePublishers, boolean excludeConsumers) {
+        this(getPreciseBacklog, subscriptionBacklogSize, getEarliestTimeInBacklog,
+                excludePublishers, excludeConsumers, false);
+    }
 }

@@ -254,7 +254,7 @@ public final class ServerCnxThrottleTracker {
      *
      * @return {@code true} if any throttling condition is active, {@code false} otherwise
      */
-    private boolean hasThrottled() {
+    boolean hasThrottled() {
         for (int stat : states) {
             if (stat > 0) {
                 return true;
@@ -306,10 +306,7 @@ public final class ServerCnxThrottleTracker {
         ThrottleRes res = doMarkThrottled(type);
         recordMetricsAfterThrottling(type, res);
         if (res == ThrottleRes.ConnectionStateChanged && isChannelActive()) {
-            if (log.isDebugEnabled()) {
-                log.debug("[{}] Setting auto read to false", serverCnx.toString());
-            }
-            serverCnx.ctx().channel().config().setAutoRead(false);
+            serverCnx.updateReadPermission();
         }
     }
 
@@ -338,10 +335,7 @@ public final class ServerCnxThrottleTracker {
         ThrottleRes res = doUnmarkThrottled(type);
         recordMetricsAfterUnthrottling(type, res);
         if (res == ThrottleRes.ConnectionStateChanged && isChannelActive()) {
-            if (log.isDebugEnabled()) {
-                log.debug("[{}] Setting auto read to true", serverCnx.toString());
-            }
-            serverCnx.ctx().channel().config().setAutoRead(true);
+            serverCnx.updateReadPermission();
         }
     }
 

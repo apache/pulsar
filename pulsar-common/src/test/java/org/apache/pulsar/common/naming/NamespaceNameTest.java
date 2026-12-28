@@ -18,10 +18,13 @@
  */
 package org.apache.pulsar.common.naming;
 
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertNotEquals;
 import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertTrue;
+import java.util.Arrays;
 import org.testng.annotations.Test;
 
 public class NamespaceNameTest {
@@ -185,5 +188,27 @@ public class NamespaceNameTest {
         assertTrue(ns.isGlobal());
         assertNull(ns.getCluster());
         assertEquals(ns.getPersistentTopicName("my-topic"), "persistent://my-tenant/my-namespace/my-topic");
+    }
+
+    @Test
+    public void testNamespaceNameWithDotOnlyPartIsRejected() {
+        for (String namespace : Arrays.asList("./ns", "../ns", "tenant/.", "tenant/..")) {
+            assertThatThrownBy(() -> NamespaceName.get(namespace))
+                    .as(namespace).isInstanceOf(IllegalArgumentException.class);
+        }
+        assertThatThrownBy(() -> NamespaceName.get("..", "ns")).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> NamespaceName.get("tenant", "..")).isInstanceOf(IllegalArgumentException.class);
+        assertThat(NamespaceName.get("ten.ant/...").getLocalName()).isEqualTo("...");
+    }
+
+    @Test
+    public void testNamedEntityRejectsEmptyAndDotOnlyNames() {
+        assertThat(NamedEntity.isAllowed("")).isFalse();
+        assertThat(NamedEntity.isAllowed(".")).isFalse();
+        assertThat(NamedEntity.isAllowed("..")).isFalse();
+        assertThat(NamedEntity.isAllowed("...")).isTrue();
+        assertThat(NamedEntity.isAllowed(".a")).isTrue();
+        assertThat(NamedEntity.isAllowed("a.")).isTrue();
+        assertThatThrownBy(() -> NamedEntity.checkName("..")).isInstanceOf(IllegalArgumentException.class);
     }
 }

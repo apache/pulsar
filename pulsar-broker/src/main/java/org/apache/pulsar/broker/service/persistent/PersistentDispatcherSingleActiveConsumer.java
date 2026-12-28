@@ -22,6 +22,8 @@ import static org.apache.bookkeeper.mledger.util.ManagedLedgerUtils.readEntriesW
 import static org.apache.pulsar.broker.service.persistent.PersistentTopic.MESSAGE_RATE_BACKOFF_MS;
 import static org.apache.pulsar.common.protocol.Commands.DEFAULT_CONSUMER_EPOCH;
 import com.google.common.annotations.VisibleForTesting;
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Optional;
@@ -50,6 +52,7 @@ import org.apache.pulsar.broker.service.SendMessageInfo;
 import org.apache.pulsar.broker.service.Subscription;
 import org.apache.pulsar.broker.transaction.exception.buffer.TransactionBufferException;
 import org.apache.pulsar.client.api.MessageId;
+import org.apache.pulsar.common.api.proto.CommandAck.AckType;
 import org.apache.pulsar.common.api.proto.CommandSubscribe.SubType;
 import org.apache.pulsar.common.util.Backoff;
 import org.apache.pulsar.common.util.Codec;
@@ -190,25 +193,10 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
             readBatchSize = newReadBatchSize;
         }
 
-        readFailureBackoff.reduceToHalf();
-
         Consumer currentConsumer = getActiveConsumer();
 
-        if (isKeyHashRangeFiltered) {
-            Iterator<Entry> iterator = entries.iterator();
-            while (iterator.hasNext()) {
-                Entry entry = iterator.next();
-                byte[] key = peekStickyKey(entry.getDataBuffer());
-                Consumer consumer = stickyKeyConsumerSelector.select(key);
-                // Skip the entry if it's not for current active consumer.
-                if (consumer == null || currentConsumer != consumer) {
-                    entry.release();
-                    iterator.remove();
-                }
-            }
-        }
-
         if (currentConsumer == null || readConsumer != currentConsumer || topic.isTransferring()) {
+            readFailureBackoff.reduceToHalf();
             // Active consumer has changed since the read request has been issued, or the topic is being transferred to
             // another broker. We need to rewind the cursor and re-issue the read request for the new consumer.
             if (log.isDebugEnabled()) {
@@ -227,13 +215,82 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
                 readMoreEntries(currentConsumer);
             }
         } else {
+            if (isKeyHashRangeFiltered) {
+                dropEntriesOutsideOfKeyHashRange(entries, currentConsumer);
+            }
             EntryBatchSizes batchSizes = EntryBatchSizes.get(entries.size());
             SendMessageInfo sendMessageInfo = SendMessageInfo.getThreadLocal();
             EntryBatchIndexesAcks batchIndexesAcks = EntryBatchIndexesAcks.get(entries.size());
-            filterEntriesForConsumer(entries, batchSizes, sendMessageInfo, batchIndexesAcks, cursor, false,
-                    currentConsumer);
+            try {
+                filterEntriesForConsumer(entries, batchSizes, sendMessageInfo, batchIndexesAcks, cursor, false,
+                        currentConsumer);
+            } catch (Throwable t) {
+                log.error("[{}-{}] Filtering entries for consumer failed, reading the undispatched entries again",
+                        name, currentConsumer, t);
+                // This callback runs in whenCompleteAsync, which swallows the exception: without handling it here,
+                // no new read would be scheduled and the undispatched entries would never reach the consumer.
+                batchSizes.recyle();
+                batchIndexesAcks.recycle();
+                recoverFromFilterFailure(entries, currentConsumer);
+                return;
+            }
+            // Filter failures retry with the same backoff as read failures.
+            readFailureBackoff.reduceToHalf();
             dispatchEntriesToConsumer(currentConsumer, entries, batchSizes, batchIndexesAcks, sendMessageInfo, epoch);
         }
+    }
+
+    /**
+     * Release and remove the entries that are outside of the key hash range of the active consumer.
+     * <p>
+     * The consumer never gets these entries, so it can't acknowledge them. The ones after the last message in its
+     * range would stay in the backlog, and the end of a terminated topic would never be reported. So they are
+     * acknowledged here, except for:
+     * <ul>
+     * <li>A durable cursor, because the next consumer of the subscription can have another range.
+     * <li>A consumer that reads compacted data, because the backlog doesn't count the compacted messages of trimmed
+     * ledgers. The end could be reported before the consumer has read them.
+     * </ul>
+     */
+    private void dropEntriesOutsideOfKeyHashRange(List<Entry> entries, Consumer currentConsumer) {
+        List<Position> droppedPositions = new ArrayList<>();
+        Iterator<Entry> iterator = entries.iterator();
+        while (iterator.hasNext()) {
+            Entry entry = iterator.next();
+            Consumer consumer = stickyKeyConsumerSelector.select(peekStickyKey(entry.getDataBuffer()));
+            if (consumer != currentConsumer) {
+                droppedPositions.add(entry.getPosition());
+                entry.release();
+                iterator.remove();
+            }
+        }
+        if (!droppedPositions.isEmpty() && !cursor.isDurable() && !currentConsumer.readCompacted()) {
+            subscription.acknowledgeMessage(droppedPositions, AckType.Individual, Collections.emptyMap());
+        }
+    }
+
+    /**
+     * Release the entries of a read that failed while filtering, and read them again after the read failure
+     * backoff. The entries the filter handling already settled (they are null in the list) were acknowledged or
+     * scheduled for redelivery by the filter handling itself, so only the entries that still hold memory are read
+     * again: the cursor goes back to the first of them. Nothing of this read was sent to the consumer, because the
+     * entries are sent only after the filtering completed.
+     */
+    private void recoverFromFilterFailure(List<Entry> entries, Consumer currentConsumer) {
+        Position firstUndispatchedPosition = null;
+        for (Entry entry : entries) {
+            if (entry != null) {
+                if (firstUndispatchedPosition == null) {
+                    firstUndispatchedPosition = entry.getPosition();
+                }
+                entry.release();
+            }
+        }
+        if (firstUndispatchedPosition != null) {
+            // A compacted entry can precede the mark-delete position if its original ledger was trimmed.
+            cursor.seek(firstUndispatchedPosition, currentConsumer.readCompacted());
+        }
+        scheduleReadEntriesWithDelay(currentConsumer, readFailureBackoff.next());
     }
 
     protected void dispatchEntriesToConsumer(Consumer currentConsumer, List<Entry> entries,
@@ -518,10 +575,10 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
                 checkAndApplyReachedEndOfTopicOrTopicMigration(consumers);
             }
         } else if (exception.getCause() instanceof TransactionBufferException.TransactionNotSealedException
-                || exception.getCause() instanceof ManagedLedgerException.OffloadReadHandleClosedException) {
+                || exception instanceof ManagedLedgerException.OffloadReadHandleClosedException) {
             waitTimeMillis = 1;
             if (log.isDebugEnabled()) {
-                log.debug("[{}] Error reading transaction entries : {}, - Retrying to read in {} seconds", name,
+                log.debug("[{}] Error reading entries : {}, - Retrying to read in {} seconds", name,
                         exception.getMessage(), waitTimeMillis / 1000.0);
             }
         } else if (!(exception instanceof TooManyRequestsException)) {

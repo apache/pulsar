@@ -19,9 +19,17 @@
 package org.apache.bookkeeper.mledger.util;
 
 import lombok.extern.slf4j.Slf4j;
+import org.apache.bookkeeper.mledger.ManagedLedgerConfig;
 
 @Slf4j
 public abstract class ManagedLedgerTestUtil {
+
+    /**
+     * Creates the default test config.
+     */
+    public static ManagedLedgerConfig defaultConfig() {
+        return new ManagedLedgerConfig();
+    }
 
     public static <T> T retry(ThrowingSupplier<T> supplier) {
         return retry(10, supplier);

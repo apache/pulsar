@@ -69,6 +69,7 @@ import org.apache.pulsar.common.policies.data.OffloadPoliciesImpl;
 import org.jclouds.blobstore.BlobStore;
 import org.jclouds.blobstore.domain.Blob;
 import org.jclouds.blobstore.domain.BlobBuilder;
+import org.jclouds.blobstore.domain.BlobMetadata;
 import org.jclouds.blobstore.domain.MultipartPart;
 import org.jclouds.blobstore.domain.MultipartUpload;
 import org.jclouds.blobstore.domain.PageSet;
@@ -211,7 +212,7 @@ public class BlobStoreManagedLedgerOffloader implements LedgerOffloader {
             }
             if (readHandle.getLength() <= 0) {
                 log.warn("[{}] Ledger [{}] has zero length, but it contains {} entries."
-                    + " Attempting to offload ledger since it contains entries.", topicName, readHandle.getId(),
+                    + " Reading the entries to get the length.", topicName, readHandle.getId(),
                     readHandle.getLastAddConfirmed() + 1);
             }
             OffloadIndexBlockBuilder indexBuilder = OffloadIndexBlockBuilder.create()
@@ -248,9 +249,17 @@ public class BlobStoreManagedLedgerOffloader implements LedgerOffloader {
                 int partId = 1;
                 long start = System.nanoTime();
                 long entryBytesWritten = 0;
+                long ledgerLength = readHandle.getLength();
+                if (ledgerLength <= 0) {
+                    ledgerLength = BlockAwareSegmentInputStreamImpl.readLedgerLength(
+                            readHandle, this.offloaderStats, topicName);
+                    log.info("[{}] Read the entries of the zero-length ledger [{}] to get the length {} in {} ms",
+                            topicName, readHandle.getId(), ledgerLength,
+                            TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start));
+                }
                 while (startEntry <= readHandle.getLastAddConfirmed()) {
-                    int blockSize = BlockAwareSegmentInputStreamImpl
-                        .calculateBlockSize(config.getMaxBlockSizeInBytes(), readHandle, startEntry, entryBytesWritten);
+                    int blockSize = BlockAwareSegmentInputStreamImpl.calculateBlockSize(
+                            config.getMaxBlockSizeInBytes(), readHandle, ledgerLength, startEntry, entryBytesWritten);
 
                     try (BlockAwareSegmentInputStream blockStream = new BlockAwareSegmentInputStreamImpl(
                             readHandle, startEntry, blockSize, this.offloaderStats, managedLedgerName)) {
@@ -264,12 +273,15 @@ public class BlobStoreManagedLedgerOffloader implements LedgerOffloader {
 
                         indexBuilder.addBlock(startEntry, partId, blockSize);
 
-                        if (blockStream.getEndEntryId() != -1) {
-                            startEntry = blockStream.getEndEntryId() + 1;
-                        } else {
-                            // could not read entry from ledger.
-                            break;
+                        if (blockStream.getEndEntryId() == -1) {
+                            throw new IOException(String.format("The data block of %d bytes that starts at entry %d"
+                                    + " of ledger %d holds no entry, and the last entry of the ledger is %d."
+                                    + " The ledger length %d is smaller than the entries of the ledger, or the"
+                                    + " entry does not fit into a data block of at most %d bytes",
+                                    blockSize, startEntry, readHandle.getId(), readHandle.getLastAddConfirmed(),
+                                    ledgerLength, config.getMaxBlockSizeInBytes()));
                         }
+                        startEntry = blockStream.getEndEntryId() + 1;
                         entryBytesWritten += blockStream.getBlockEntryBytesCount();
                         partId++;
                         this.offloaderStats.recordOffloadBytes(topicName, blockStream.getBlockEntryBytesCount());
@@ -279,6 +291,7 @@ public class BlobStoreManagedLedgerOffloader implements LedgerOffloader {
                 }
 
                 String etag = writeBlobStore.completeMultipartUpload(mpu, parts);
+                verifyUploadedDataObject(writeBlobStore, dataBlockKey, parts, etag);
                 log.info("Ledger {}, upload finished, etag {}", readHandle.getId(), etag);
                 mpu = null;
             } catch (Throwable t) {
@@ -332,6 +345,34 @@ public class BlobStoreManagedLedgerOffloader implements LedgerOffloader {
             }
         });
         return promise;
+    }
+
+    /**
+     * Checks that the blob store holds the data object with the length of the uploaded parts, after it reported
+     * the multipart upload as completed. A blob store can report a failed completion as a success. S3 can answer
+     * CompleteMultipartUpload with 200 OK and an error document in the body, and jclouds does not parse that
+     * body for an error. A data object for which the blob store reports no length passes the check.
+     *
+     * <p>The check is correct only for a blob store with read-after-write consistency. A blob store without it
+     * can report an existing data object as missing, and the offload then fails. The next offload attempt uses
+     * a new key, so the blob store can report the data object of that attempt as missing too.
+     */
+    private void verifyUploadedDataObject(BlobStore blobStore, String dataBlockKey, List<MultipartPart> parts,
+                                          String etag) throws IOException {
+        BlobMetadata dataObject = blobStore.blobMetadata(config.getBucket(), dataBlockKey);
+        if (dataObject == null) {
+            throw new IOException(String.format("The blob store reported the multipart upload of data object %s"
+                    + " in bucket %s as completed with ETag %s, but the data object does not exist",
+                    dataBlockKey, config.getBucket(), etag));
+        }
+        long partsLength = parts.stream().mapToLong(MultipartPart::partSize).sum();
+        Long dataObjectLength = dataObject.getContentMetadata().getContentLength();
+        if (dataObjectLength != null && dataObjectLength != partsLength) {
+            throw new IOException(String.format("The blob store reported the multipart upload of data object %s"
+                    + " in bucket %s as completed with ETag %s, but the data object has %d bytes and the %d"
+                    + " uploaded parts have %d bytes",
+                    dataBlockKey, config.getBucket(), etag, dataObjectLength, parts.size(), partsLength));
+        }
     }
 
     BlobStore blobStore;
@@ -474,7 +515,8 @@ public class BlobStoreManagedLedgerOffloader implements LedgerOffloader {
 
     private void buildIndexAndCompleteResult(long dataObjectLength) {
         try {
-            blobStore.completeMultipartUpload(streamingMpu, streamingParts);
+            final String etag = blobStore.completeMultipartUpload(streamingMpu, streamingParts);
+            verifyUploadedDataObject(blobStore, streamingDataBlockKey, streamingParts, etag);
             streamingIndexBuilder.withDataObjectLength(dataObjectLength);
             final OffloadIndexBlockV2 index = streamingIndexBuilder.buildV2();
             final IndexInputStream indexStream = index.toStream();

@@ -22,8 +22,10 @@ package org.apache.pulsar.broker.transaction.pendingack;
 import static org.apache.pulsar.broker.stats.BrokerOpenTelemetryTestUtil.assertMetricLongSumValue;
 import static org.apache.pulsar.broker.stats.prometheus.PrometheusMetricsClient.Metric;
 import static org.apache.pulsar.broker.stats.prometheus.PrometheusMetricsClient.parseMetrics;
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.when;
@@ -65,6 +67,7 @@ import org.apache.pulsar.broker.stats.OpenTelemetryTransactionPendingAckStoreSta
 import org.apache.pulsar.broker.transaction.TransactionTestBase;
 import org.apache.pulsar.broker.transaction.pendingack.impl.MLPendingAckStore;
 import org.apache.pulsar.broker.transaction.pendingack.impl.PendingAckHandleImpl;
+import org.apache.pulsar.broker.transaction.pendingack.impl.PendingAckHandleState;
 import org.apache.pulsar.client.api.Consumer;
 import org.apache.pulsar.client.api.Message;
 import org.apache.pulsar.client.api.MessageId;
@@ -426,6 +429,58 @@ public class PendingAckPersistentTest extends TransactionTestBase {
                         .put(OpenTelemetryAttributes.PULSAR_TRANSACTION_ACK_STORE_OPERATION_STATUS, "failure")
                         .build(),
                 0);
+    }
+
+    @Test
+    public void testPendingAckMetricsRemovedWhenSubscriptionDeleted() throws Exception {
+        String subName = "testMetricRemoved" + UUID.randomUUID();
+
+        @Cleanup
+        Producer<String> producer = pulsarClient.newProducer(Schema.STRING)
+                .topic(PENDING_ACK_REPLAY_TOPIC)
+                .create();
+        Consumer<String> consumer = pulsarClient.newConsumer(Schema.STRING)
+                .topic(PENDING_ACK_REPLAY_TOPIC)
+                .subscriptionName(subName)
+                .subscriptionType(SubscriptionType.Exclusive)
+                .subscribe();
+
+        for (int i = 0; i < 2; i++) {
+            producer.send(UUID.randomUUID().toString());
+            Message<String> message = consumer.receive(10, TimeUnit.SECONDS);
+            Assert.assertNotNull(message);
+            Transaction txn = pulsarClient.newTransaction()
+                    .withTransactionTimeout(10, TimeUnit.SECONDS).build().get();
+            consumer.acknowledgeCumulativeAsync(message.getMessageId(), txn).get();
+            if (i == 0) {
+                txn.abort().get();
+            } else {
+                txn.commit().get();
+            }
+        }
+
+        List<String> seriesNames = List.of("pulsar_txn_tp_committed_count_total", "pulsar_txn_tp_aborted_count_total",
+                "pulsar_txn_tp_commit_latency_count");
+        for (String name : seriesNames) {
+            Assert.assertEquals(pendingAckSeriesOf(name, subName).size(), 1, name);
+        }
+
+        consumer.close();
+        admin.topics().deleteSubscription(PENDING_ACK_REPLAY_TOPIC, subName);
+
+        for (String name : seriesNames) {
+            Assert.assertEquals(pendingAckSeriesOf(name, subName).size(), 0,
+                    name + " must not be exported for a deleted subscription");
+        }
+    }
+
+    private List<Metric> pendingAckSeriesOf(String metricName, String subName) throws Exception {
+        @Cleanup
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        PrometheusMetricsTestUtil.generate(pulsarServiceList.get(0), true, false, false, out);
+        return parseMetrics(out.toString()).get(metricName).stream()
+                .filter(m -> subName.equals(m.tags.get("subscription")))
+                .toList();
     }
 
     @Test
@@ -988,5 +1043,133 @@ public class PendingAckPersistentTest extends TransactionTestBase {
 
         // can unload success
         admin.topics().unload(topic);
+    }
+
+    @Test(timeOut = 120_000)
+    public void testConsumerReconnectsWhenTopicUnloadedDuringPendingAckRecovery() throws Exception {
+        String topic = BrokerTestUtil.newUniqueName("persistent://" + NAMESPACE1 + "/unload-during-recovery");
+        admin.topics().createNonPartitionedTopic(topic);
+        // With a short operation timeout, a subscribe request that the broker never answers fails within the test.
+        @Cleanup
+        PulsarClient client = PulsarClient.builder().serviceUrl(getPulsarServiceList().get(0).getBrokerServiceUrl())
+                .operationTimeout(3, TimeUnit.SECONDS).enableTransaction(true).build();
+        @Cleanup
+        Consumer<String> consumer = client.newConsumer(Schema.STRING).topic(topic).subscriptionName("sub")
+                .subscriptionType(SubscriptionType.Shared).subscribe();
+        @Cleanup
+        Producer<String> producer = client.newProducer(Schema.STRING).topic(topic).enableBatching(false).create();
+        producer.send("pending");
+        producer.send("unacked");
+        // The open transaction creates the pending ack store, which is recovered when the topic is loaded.
+        Transaction openTxn = client.newTransaction().withTransactionTimeout(5, TimeUnit.MINUTES).build().get();
+        Message<String> pending = consumer.receive(10, TimeUnit.SECONDS);
+        assertThat(pending.getValue()).isEqualTo("pending");
+        consumer.acknowledgeAsync(pending.getMessageId(), openTxn).get();
+
+        // Load the topic again. The consumer waits for the recovery, which waits for the store to open.
+        CompletableFuture<Void> storeOpened = new CompletableFuture<>();
+        delayPendingAckStore(storeOpened);
+        admin.topics().unload(topic);
+        PendingAckHandleImpl handle = Awaitility.await().until(() -> getPendingAckHandle(topic, "sub"),
+                recovering -> recovering != null && recovering.getState() == PendingAckHandleState.State.Initializing
+                        && recovering.pendingAckHandleFuture().getNumberOfDependents() > 0);
+
+        CompletableFuture<Void> unloaded = admin.topics().unloadAsync(topic);
+        Awaitility.await().untilAsserted(() -> assertThat(handle.checkIfClose()).as("handle closed").isTrue());
+        storeOpened.complete(null);
+        unloaded.get(30, TimeUnit.SECONDS);
+
+        Awaitility.await().atMost(20, TimeUnit.SECONDS).untilAsserted(() ->
+                assertThat(consumer.isConnected()).as("consumer connected after the unload").isTrue());
+        producer.send("new");
+        for (String expected : List.of("unacked", "new")) {
+            Message<String> message = consumer.receive(10, TimeUnit.SECONDS);
+            assertThat(message).as("message '%s'", expected).isNotNull();
+            assertThat(message.getValue()).isEqualTo(expected);
+        }
+    }
+
+    /** Makes the pending ack stores that are created from now on available only when the given future completes. */
+    private void delayPendingAckStore(CompletableFuture<Void> storeOpened) {
+        PulsarService pulsar = getPulsarServiceList().get(0);
+        TransactionPendingAckStoreProvider provider = pulsar.getTransactionPendingAckStoreProvider();
+        TransactionPendingAckStoreProvider delayedProvider = mock(TransactionPendingAckStoreProvider.class);
+        when(delayedProvider.checkInitializedBefore(any()))
+                .thenAnswer(invocation -> provider.checkInitializedBefore(invocation.getArgument(0)));
+        when(delayedProvider.newPendingAckStore(any()))
+                .thenAnswer(invocation -> provider.newPendingAckStore(invocation.getArgument(0))
+                        .thenCombine(storeOpened, (store, __) -> store));
+        doReturn(delayedProvider).when(pulsar).getTransactionPendingAckStoreProvider();
+    }
+
+    private PendingAckHandleImpl getPendingAckHandle(String topic, String subscription) {
+        return getPulsarServiceList().get(0).getBrokerService().getTopicReference(topic)
+                .map(loaded -> (PersistentSubscription) loaded.getSubscription(subscription))
+                .map(loaded -> (PendingAckHandleImpl) loaded.getPendingAckHandle())
+                .orElse(null);
+    }
+
+    @DataProvider(name = "unloadBeforeCommit")
+    public Object[][] unloadBeforeCommit() {
+        return new Object[][] {{true}, {false}};
+    }
+
+    @Test(timeOut = 60000, dataProvider = "unloadBeforeCommit")
+    public void testCumulativeAckOfPartialBatchAfterUnload(boolean unloadBeforeCommit) throws Exception {
+        String topic = BrokerTestUtil.newUniqueName(NAMESPACE1 + "/tp");
+        String subName = "sub";
+        int batchSize = 10;
+        int ackedMessages = 4;
+        // Batch index acknowledgment is off by default on this branch.
+        pulsarServiceList.get(0).getConfiguration().setAcknowledgmentAtBatchIndexLevelEnabled(true);
+
+        Consumer<Integer> consumer = subscribeWithBatchIndexAck(topic, subName);
+        @Cleanup
+        Producer<Integer> producer = pulsarClient.newProducer(Schema.INT32)
+                .topic(topic)
+                .batchingMaxMessages(batchSize)
+                .batchingMaxPublishDelay(1, TimeUnit.HOURS)
+                .create();
+        for (int i = 0; i < batchSize; i++) {
+            producer.sendAsync(i);
+        }
+        producer.flush();
+
+        Transaction txn = pulsarClient.newTransaction()
+                .withTransactionTimeout(1, TimeUnit.MINUTES).build().get();
+        for (int i = 0; i < ackedMessages; i++) {
+            Message<Integer> message = consumer.receive(10, TimeUnit.SECONDS);
+            assertThat(message).as("message %s", i).isNotNull();
+            assertThat(((BatchMessageIdImpl) message.getMessageId()).getBatchSize())
+                    .as("all messages must be in one batch").isEqualTo(batchSize);
+            consumer.acknowledgeCumulativeAsync(message.getMessageId(), txn).get();
+        }
+        consumer.close();
+
+        // The pending ack log is replayed when the topic is loaded again.
+        if (unloadBeforeCommit) {
+            admin.topics().unload(topic);
+            txn.commit().get();
+        } else {
+            txn.commit().get();
+            admin.topics().unload(topic);
+        }
+
+        @Cleanup
+        Consumer<Integer> newConsumer = subscribeWithBatchIndexAck(topic, subName);
+        for (int i = ackedMessages; i < batchSize; i++) {
+            Message<Integer> message = newConsumer.receive(10, TimeUnit.SECONDS);
+            assertThat(message).as("message %s was not acknowledged and must be delivered again", i).isNotNull();
+            assertThat(message.getValue()).isEqualTo(i);
+        }
+    }
+
+    private Consumer<Integer> subscribeWithBatchIndexAck(String topic, String subName) throws Exception {
+        return pulsarClient.newConsumer(Schema.INT32)
+                .topic(topic)
+                .subscriptionName(subName)
+                .subscriptionType(SubscriptionType.Exclusive)
+                .enableBatchIndexAcknowledgment(true)
+                .subscribe();
     }
 }

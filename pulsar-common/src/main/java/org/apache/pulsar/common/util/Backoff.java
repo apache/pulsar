@@ -21,7 +21,9 @@ package org.apache.pulsar.common.util;
 import java.time.Clock;
 import java.util.Random;
 import java.util.concurrent.TimeUnit;
+import lombok.AccessLevel;
 import lombok.Data;
+import lombok.Getter;
 
 // All variables are in TimeUnit millis by default
 @Data
@@ -31,6 +33,9 @@ public class Backoff {
     private final long initial;
     private final long max;
     private final Clock clock;
+    // The initial delay limited to the max backoff: the first and the smallest delay
+    @Getter(AccessLevel.NONE)
+    private final long firstDelay;
     private long next;
     private long mandatoryStop;
 
@@ -47,7 +52,10 @@ public class Backoff {
         if (initial == 0 && max == 0 && mandatoryStop == 0) {
             this.mandatoryStopMade = true;
         }
-        this.next = this.initial;
+        // Delays have millisecond precision: limiting the initial delay to a max below 1 ms, such as 0, would make
+        // the callers retry without any delay.
+        this.firstDelay = this.initial > this.max && this.max > 0 ? this.max : this.initial;
+        this.next = firstDelay;
         this.mandatoryStop = unitMandatoryStop.toMillis(mandatoryStop);
         this.clock = clock;
         this.firstBackoffTimeInMillis = 0;
@@ -77,7 +85,7 @@ public class Backoff {
             }
 
             if (timeElapsedSinceFirstBackoff + current > mandatoryStop) {
-                current = Math.max(initial, mandatoryStop - timeElapsedSinceFirstBackoff);
+                current = Math.max(firstDelay, mandatoryStop - timeElapsedSinceFirstBackoff);
                 mandatoryStopMade = true;
             }
         }
@@ -87,17 +95,17 @@ public class Backoff {
         if (current > 10) {
             current -= random.nextInt((int) current / 10);
         }
-        return Math.max(initial, current);
+        return Math.max(firstDelay, current);
     }
 
     public void reduceToHalf() {
-        if (next > initial) {
-            this.next = Math.max(this.next / 2, this.initial);
+        if (next > firstDelay) {
+            this.next = Math.max(this.next / 2, this.firstDelay);
         }
     }
 
     public void reset() {
-        this.next = this.initial;
+        this.next = this.firstDelay;
         this.firstBackoffTimeInMillis = 0;
         this.firstBackoffTimeSet = false;
         if (initial == 0 && max == 0 && mandatoryStop == 0) {

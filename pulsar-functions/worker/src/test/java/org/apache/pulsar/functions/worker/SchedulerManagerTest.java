@@ -32,6 +32,7 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertThrows;
 import static org.testng.Assert.assertTrue;
 import com.google.protobuf.InvalidProtocolBufferException;
@@ -886,6 +887,61 @@ public class SchedulerManagerTest {
         verify(functionRuntimeManager, times(1)).processAssignment(eq(assignment2Updated1));
         verify(functionRuntimeManager, times(1)).processAssignment(eq(assignment2Updated2));
         verify(functionRuntimeManager, times(1)).processAssignment(eq(assignment2Updated3));
+    }
+
+    @Test
+    public void testUpdateTurnsOffSkipToLatest() throws Exception {
+        Function.FunctionMetaData function = Function.FunctionMetaData.newBuilder()
+                .setFunctionDetails(Function.FunctionDetails.newBuilder()
+                        .setName("func-1").setNamespace("namespace-1").setTenant("tenant-1").setParallelism(1)
+                        .setSource(Function.SourceSpec.newBuilder()
+                                .setSubscriptionName("sub-1").setSkipToLatest(true)))
+                .setVersion(5)
+                .build();
+        Function.FunctionMetaData.Builder updatedBuilder = function.toBuilder().setVersion(6);
+        updatedBuilder.getFunctionDetailsBuilder().getSourceBuilder().setSkipToLatest(false);
+        Function.FunctionMetaData functionUpdated = updatedBuilder.build();
+        doReturn(List.of(functionUpdated)).when(functionMetaDataManager).getAllFunctionMetaData();
+
+        ThreadRuntimeFactory factory = mock(ThreadRuntimeFactory.class);
+        doReturn(factory).when(functionRuntimeManager).getRuntimeFactory();
+
+        // the running instance is still assigned with the metadata from before the update
+        Assignment assignment = Assignment.newBuilder()
+                .setWorkerId("worker-1")
+                .setInstance(Function.Instance.newBuilder().setFunctionMetaData(function).setInstanceId(0))
+                .build();
+        Map<String, Assignment> workerAssignments = new HashMap<>();
+        workerAssignments.put(FunctionCommon.getFullyQualifiedInstanceId(assignment.getInstance()), assignment);
+        Map<String, Map<String, Assignment>> currentAssignments = new HashMap<>();
+        currentAssignments.put("worker-1", workerAssignments);
+        doReturn(currentAssignments).when(functionRuntimeManager).getCurrentAssignments();
+
+        doReturn(List.of(WorkerInfo.of("worker-1", "workerHostname-1", 5000)))
+                .when(membershipManager).getCurrentMembership();
+        doReturn(true).when(leaderService).isLeader();
+
+        callSchedule();
+
+        List<Invocation> invocations = getMethodInvocationDetails(message, TypedMessageBuilder.class.getMethod("value",
+                Object.class));
+        assertEquals(invocations.size(), 1);
+        Assignment published = Assignment.parseFrom((byte[]) invocations.get(0).getRawArguments()[0]);
+        Function.FunctionMetaData publishedMetaData = published.getInstance().getFunctionMetaData();
+        assertEquals(publishedMetaData.getVersion(), 6);
+        assertFalse(publishedMetaData.getFunctionDetails().getSource().getSkipToLatest());
+        Assignment expected = Assignment.newBuilder()
+                .setWorkerId("worker-1")
+                .setInstance(Function.Instance.newBuilder().setFunctionMetaData(functionUpdated).setInstanceId(0))
+                .build();
+        assertEquals(published, expected);
+        verify(functionRuntimeManager, times(1)).processAssignment(eq(expected));
+
+        // the assignment now matches the metadata, so another round has nothing to update
+        schedulerManager.schedule().get(30, TimeUnit.SECONDS);
+        verify(message, times(1)).value(any());
+        verify(functionRuntimeManager, times(1)).processAssignment(any());
+        verify(errorNotifier, never()).triggerError(any());
     }
 
     @Test

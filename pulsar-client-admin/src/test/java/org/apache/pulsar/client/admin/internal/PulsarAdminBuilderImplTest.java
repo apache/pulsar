@@ -26,6 +26,7 @@ import java.io.IOException;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
 import lombok.Cleanup;
 import lombok.SneakyThrows;
 import org.apache.pulsar.client.admin.PulsarAdmin;
@@ -76,6 +77,34 @@ public class PulsarAdminBuilderImplTest {
         Assert.assertEquals(clientConfigData.getConnectionTimeoutMs(), 30);
         Assert.assertEquals(clientConfigData.getReadTimeoutMs(), 40);
         Assert.assertEquals(clientConfigData.getConnectionsPerBroker(), 50);
+    }
+
+    @Test
+    public void testPositiveSubSecondAutoCertRefreshTimeStaysEnabled() {
+        PulsarAdminBuilderImpl builder = new PulsarAdminBuilderImpl();
+
+        builder.autoCertRefreshTime(500, TimeUnit.MILLISECONDS);
+        assertThat(builder.getConf().getAutoCertRefreshSeconds()).isEqualTo(1);
+
+        builder.autoCertRefreshTime(2, TimeUnit.MINUTES);
+        assertThat(builder.getConf().getAutoCertRefreshSeconds()).isEqualTo(120);
+
+        builder.autoCertRefreshTime(0, TimeUnit.MILLISECONDS);
+        assertThat(builder.getConf().getAutoCertRefreshSeconds()).as("explicitly disabled").isZero();
+    }
+
+    @Test
+    public void testPositiveSubMillisecondConnectionTimeoutStaysEnabled() {
+        PulsarAdminBuilderImpl builder = new PulsarAdminBuilderImpl();
+
+        builder.connectionTimeout(500, TimeUnit.MICROSECONDS);
+        assertThat(builder.getConf().getConnectionTimeoutMs()).isEqualTo(1);
+
+        builder.connectionTimeout(3, TimeUnit.SECONDS);
+        assertThat(builder.getConf().getConnectionTimeoutMs()).isEqualTo(3000);
+
+        builder.connectionTimeout(0, TimeUnit.MICROSECONDS);
+        assertThat(builder.getConf().getConnectionTimeoutMs()).as("explicitly disabled").isZero();
     }
 
     @Test

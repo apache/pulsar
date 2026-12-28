@@ -32,7 +32,7 @@
   <groupId>org.apache.pulsar</groupId>
   <artifactId>pulsar</artifactId>
 
-  <version>4.0.15-SNAPSHOT</version>
+  <version>4.0.16-SNAPSHOT</version>
 
   <name>Pulsar</name>
   <description>Pulsar is a distributed pub-sub messaging platform with a very
@@ -94,7 +94,7 @@ flexible messaging model and an intuitive client API.</description>
 
     <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
     <project.reporting.outputEncoding>UTF-8</project.reporting.outputEncoding>
-    <project.build.outputTimestamp>2026-10-02T13:01:01Z</project.build.outputTimestamp>
+    <project.build.outputTimestamp>2026-12-22T17:51:19Z</project.build.outputTimestamp>
     <redirectTestOutputToFile>true</redirectTestOutputToFile>
 
     <!-- By default build for local Docker platform.
@@ -184,7 +184,9 @@ flexible messaging model and an intuitive client API.</description>
     <snappy.version>1.1.10.12</snappy.version> <!-- ZooKeeper server -->
     <dropwizardmetrics.version>4.1.12.1</dropwizardmetrics.version> <!-- ZooKeeper server -->
     <curator.version>5.7.1</curator.version>
-    <netty.version>4.1.141.Final</netty.version>
+    <netty.version>4.1.142.Final</netty.version>
+    <!-- overrides the netty-tcnative version managed by netty-bom -->
+    <netty-tcnative.version>2.0.87.Final</netty-tcnative.version>
     <netty-iouring.version>0.0.26.Final</netty-iouring.version>
     <jetty.version>12.1.16</jetty.version>
     <!-- Jetty 9 is used in tiered-storage/file-system tests and pulsar-io/alluxio -->
@@ -193,7 +195,7 @@ flexible messaging model and an intuitive client API.</description>
     <jersey.version>2.42</jersey.version>
     <athenz.version>1.10.62</athenz.version>
     <prometheus.version>0.16.0</prometheus.version>
-    <vertx.version>4.5.36</vertx.version>
+    <vertx.version>4.5.37</vertx.version>
     <rocksdb.version>7.9.2</rocksdb.version>
     <slf4j.version>2.0.18</slf4j.version>
     <commons.collections4.version>4.6.0</commons.collections4.version>
@@ -206,7 +208,7 @@ flexible messaging model and an intuitive client API.</description>
     <bouncycastle.bcpkix-fips.version>2.0.13</bouncycastle.bcpkix-fips.version>
     <bouncycastle.bcutil-fips.version>2.0.8</bouncycastle.bcutil-fips.version>
     <bouncycastle.bc-fips.version>2.0.2</bouncycastle.bc-fips.version>
-    <jackson.version>2.18.12</jackson.version>
+    <jackson.version>2.18.13</jackson.version>
     <fastutil.version>8.5.16</fastutil.version>
     <reflections.version>0.10.2</reflections.version>
     <swagger.version>1.6.2</swagger.version>
@@ -219,8 +221,9 @@ flexible messaging model and an intuitive client API.</description>
     <zt-zip.version>1.18.3</zt-zip.version>
     <protobuf3.version>3.25.5</protobuf3.version>
     <protoc3.version>${protobuf3.version}</protoc3.version>
-    <grpc.version>1.75.0</grpc.version>
+    <grpc.version>1.86.0</grpc.version>
     <google-http-client.version>1.41.0</google-http-client.version>
+    <google-auth-library.version>1.24.1</google-auth-library.version>
     <perfmark.version>0.26.0</perfmark.version>
     <protoc-gen-grpc-java.version>${grpc.version}</protoc-gen-grpc-java.version>
     <gson.version>2.15.0</gson.version>
@@ -254,6 +257,10 @@ flexible messaging model and an intuitive client API.</description>
     <jsonwebtoken.version>0.11.1</jsonwebtoken.version>
     <opencensus.version>0.28.0</opencensus.version>
     <hadoop3.version>3.5.0</hadoop3.version>
+    <!-- Hadoop's shaded Guava and protobuf (org.apache.hadoop.thirdparty); hadoop-common pulls in an older release -->
+    <hadoop-thirdparty.version>1.6.0</hadoop-thirdparty.version>
+    <!-- Maintained fork of com.jcraft:jsch (same com.jcraft.jsch package) used by Hadoop's SFTP filesystem -->
+    <jsch.version>2.28.9</jsch.version>
     <dnsjava3.version>3.6.2</dnsjava3.version>
     <hdfs-offload-version3>${hadoop3.version}</hdfs-offload-version3>
     <hbase.version>2.6.3-hadoop3</hbase.version>
@@ -289,7 +296,7 @@ flexible messaging model and an intuitive client API.</description>
     <!-- use okio version that matches the okhttp3 version -->
     <okio.version>3.18.2</okio.version>
     <!-- pin kotlin-stdlib so that okhttp/okio upgrades don't downgrade it via Maven's nearest-wins resolution -->
-    <kotlin-stdlib.version>2.4.21</kotlin-stdlib.version>
+    <kotlin-stdlib.version>2.5.0</kotlin-stdlib.version>
     <nsq-client.version>1.0</nsq-client.version>
     <cron-utils.version>9.1.6</cron-utils.version>
     <spring.version>7.0.8</spring.version>
@@ -303,7 +310,7 @@ flexible messaging model and an intuitive client API.</description>
     <ant.version>1.10.12</ant.version>
     <seancfoley.ipaddress.version>5.5.0</seancfoley.ipaddress.version>
     <disruptor.version>3.4.3</disruptor.version>
-    <thrift.version>0.24.0</thrift.version>
+    <thrift.version>0.25.0</thrift.version>
 
     <!-- zstd-jni is only used for testcase,
     the core logic is switched to java implementation of zstd in org.apache.commons:commons-compress -->
@@ -369,7 +376,7 @@ flexible messaging model and an intuitive client API.</description>
     <lightproto-maven-plugin.version>0.4</lightproto-maven-plugin.version>
     <build-helper-maven-plugin.version>3.6.0</build-helper-maven-plugin.version>
     <dependency-check-maven.version>12.1.0</dependency-check-maven.version>
-    <roaringbitmap.version>1.6.29</roaringbitmap.version>
+    <roaringbitmap.version>1.6.32</roaringbitmap.version>
     <extra-enforcer-rules.version>1.6.1</extra-enforcer-rules.version>
     <oshi.version>6.4.0</oshi.version>
     <checkerframework.version>3.33.0</checkerframework.version>
@@ -698,13 +705,6 @@ flexible messaging model and an intuitive client API.</description>
       </dependency>
 
       <dependency>
-        <groupId>io.grpc</groupId>
-        <artifactId>grpc-util</artifactId>
-        <!-- This is only used for JEtcd so far. Once we upgrade Grpc to >= 1.60, we can remove the special version pin -->
-        <version>1.60.0</version>
-      </dependency>
-
-      <dependency>
         <groupId>org.apache.bookkeeper</groupId>
         <artifactId>bookkeeper-common</artifactId>
         <version>${bookkeeper.version}</version>
@@ -764,6 +764,48 @@ flexible messaging model and an intuitive client API.</description>
         <version>${netty.version}</version>
         <type>pom</type>
         <scope>import</scope>
+      </dependency>
+
+      <!-- netty-tcnative version override, takes precedence over the version in netty-bom -->
+      <dependency>
+        <groupId>io.netty</groupId>
+        <artifactId>netty-tcnative-classes</artifactId>
+        <version>${netty-tcnative.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>io.netty</groupId>
+        <artifactId>netty-tcnative-boringssl-static</artifactId>
+        <version>${netty-tcnative.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>io.netty</groupId>
+        <artifactId>netty-tcnative-boringssl-static</artifactId>
+        <version>${netty-tcnative.version}</version>
+        <classifier>linux-x86_64</classifier>
+      </dependency>
+      <dependency>
+        <groupId>io.netty</groupId>
+        <artifactId>netty-tcnative-boringssl-static</artifactId>
+        <version>${netty-tcnative.version}</version>
+        <classifier>linux-aarch_64</classifier>
+      </dependency>
+      <dependency>
+        <groupId>io.netty</groupId>
+        <artifactId>netty-tcnative-boringssl-static</artifactId>
+        <version>${netty-tcnative.version}</version>
+        <classifier>osx-x86_64</classifier>
+      </dependency>
+      <dependency>
+        <groupId>io.netty</groupId>
+        <artifactId>netty-tcnative-boringssl-static</artifactId>
+        <version>${netty-tcnative.version}</version>
+        <classifier>osx-aarch_64</classifier>
+      </dependency>
+      <dependency>
+        <groupId>io.netty</groupId>
+        <artifactId>netty-tcnative-boringssl-static</artifactId>
+        <version>${netty-tcnative.version}</version>
+        <classifier>windows-x86_64</classifier>
       </dependency>
 
       <dependency>
@@ -1256,7 +1298,25 @@ flexible messaging model and an intuitive client API.</description>
             <groupId>org.bouncycastle</groupId>
             <artifactId>*</artifactId>
           </exclusion>
+          <!-- grpc-xds contains a shaded copy of CEL -->
+          <exclusion>
+            <groupId>dev.cel</groupId>
+            <artifactId>*</artifactId>
+          </exclusion>
         </exclusions>
+      </dependency>
+
+      <!-- keep the transitive google-auth-library dependencies on the same version -->
+      <dependency>
+        <groupId>com.google.auth</groupId>
+        <artifactId>google-auth-library-credentials</artifactId>
+        <version>${google-auth-library.version}</version>
+      </dependency>
+
+      <dependency>
+        <groupId>com.google.auth</groupId>
+        <artifactId>google-auth-library-oauth2-http</artifactId>
+        <version>${google-auth-library.version}</version>
       </dependency>
 
       <dependency>
@@ -1314,6 +1374,13 @@ flexible messaging model and an intuitive client API.</description>
         <groupId>io.github.oxia-db</groupId>
         <artifactId>oxia-client</artifactId>
         <version>${oxia.version}</version>
+        <exclusions>
+          <!-- grpc-netty-shaded is used instead. grpc-netty 1.86+ requires Netty 4.2 -->
+          <exclusion>
+            <groupId>io.grpc</groupId>
+            <artifactId>grpc-netty</artifactId>
+          </exclusion>
+        </exclusions>
       </dependency>
       <dependency>
         <groupId>io.github.oxia-db</groupId>
@@ -1408,6 +1475,21 @@ flexible messaging model and an intuitive client API.</description>
         <version>${commons.collections4.version}</version>
       </dependency>
 
+      <dependency>
+        <groupId>org.apache.hadoop.thirdparty</groupId>
+        <artifactId>hadoop-shaded-guava</artifactId>
+        <version>${hadoop-thirdparty.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>org.apache.hadoop.thirdparty</groupId>
+        <artifactId>hadoop-shaded-protobuf_3_25</artifactId>
+        <version>${hadoop-thirdparty.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>com.github.mwiede</groupId>
+        <artifactId>jsch</artifactId>
+        <version>${jsch.version}</version>
+      </dependency>
       <!-- support only hadoop 3 since hadoop 2 is EOL -->
       <dependency>
         <groupId>org.apache.hadoop</groupId>
@@ -1669,6 +1751,16 @@ flexible messaging model and an intuitive client API.</description>
       <dependency>
         <groupId>org.jetbrains.kotlin</groupId>
         <artifactId>kotlin-stdlib</artifactId>
+        <version>${kotlin-stdlib.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>org.jetbrains.kotlin</groupId>
+        <artifactId>kotlin-stdlib-jdk7</artifactId>
+        <version>${kotlin-stdlib.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>org.jetbrains.kotlin</groupId>
+        <artifactId>kotlin-stdlib-jdk8</artifactId>
         <version>${kotlin-stdlib.version}</version>
       </dependency>
 

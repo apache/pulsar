@@ -114,6 +114,7 @@ public class Packages extends PackagesBase {
     @ApiResponses(
         value = {
             @ApiResponse(code = 204, message = "Upload the specified package successfully."),
+            @ApiResponse(code = 404, message = "The namespace does not exist."),
             @ApiResponse(code = 412, message = "The package name is illegal."),
             @ApiResponse(code = 500, message = "Internal server error."),
             @ApiResponse(code = 503, message = "Package Management Service is not enabled in the broker.")

@@ -98,11 +98,11 @@ public class LocalRunner implements AutoCloseable {
     private final String connectorsDir;
     private final String functionsDir;
     private final Thread shutdownHook;
-    private final int instanceLivenessCheck;
     private UserCodeClassLoader userCodeClassLoader;
     private UserCodeClassLoader transformFunctionCodeClassLoader;
     private RuntimeFactory runtimeFactory;
     private HTTPServer metricsServer;
+    private Timer statusCheckTimer;
 
     public enum RuntimeEnv {
         THREAD,
@@ -203,8 +203,7 @@ public class LocalRunner implements AutoCloseable {
     @Option(names = "--metricsPortStart", description = "The starting port range for metrics server. When running "
             + "instances as threads, one metrics server is used to host the stats for all instances.", hidden = true)
     protected Integer metricsPortStart;
-    @Option(names = "--exitOnError", description = "The starting port range for metrics server. When running "
-            + "instances as threads, one metrics server is used to host the stats for all instances.", hidden = true)
+    @Option(names = "--exitOnError", description = "Exit instead of restarting failed instances.", hidden = true)
     protected boolean exitOnError;
 
     private static final String DEFAULT_SERVICE_URL = "pulsar://localhost:6650";
@@ -260,7 +259,6 @@ public class LocalRunner implements AutoCloseable {
         this.functionsDir = functionsDirectory != null ? functionsDirectory : getPulsarDirectory("functions");
         this.metricsPortStart = metricsPortStart;
         this.exitOnError = exitOnError;
-        this.instanceLivenessCheck = exitOnError ? 0 : 30000;
         shutdownHook = new Thread(() -> {
             try {
                 LocalRunner.this.close();
@@ -310,6 +308,11 @@ public class LocalRunner implements AutoCloseable {
                 // ignore possible "Shutdown in progress"
             }
 
+            if (statusCheckTimer != null) {
+                statusCheckTimer.cancel();
+                statusCheckTimer = null;
+            }
+
             if (metricsServer != null) {
                 metricsServer.stop();
             }
@@ -344,7 +347,6 @@ public class LocalRunner implements AutoCloseable {
     }
 
     public void start(boolean blocking) throws Exception {
-        List<RuntimeSpawner> local = new LinkedList<>();
         synchronized (this) {
             if (!running.compareAndSet(false, true)) {
                 throw new IllegalArgumentException("Pulsar Function local run already started!");
@@ -455,22 +457,20 @@ public class LocalRunner implements AutoCloseable {
                 startProcessMode(functionDetails, parallelism, instanceIdOffset, serviceUrl,
                         stateStorageServiceUrl, authConfig, userCodeFile, transformFunctionFile);
             }
-            local.addAll(spawners);
-        }
 
-        if (blocking) {
-            if (exitOnError) {
-                for (RuntimeSpawner spawner : local) {
-                    spawner.join();
-                    log.info("RuntimeSpawner quit because of", spawner.getRuntime().getDeathException());
-                }
-                close();
-            } else {
-                synchronized (this) {
-                    while (running.get()) {
-                        this.wait();
+            while (blocking && running.get()) {
+                if (exitOnError) {
+                    // Joining in order would hide a failed instance behind a healthy one.
+                    for (RuntimeSpawner spawner : spawners) {
+                        var runtime = spawner.getRuntime();
+                        if (runtime != null && !runtime.isAlive()) {
+                            log.info("RuntimeSpawner quit because of {}", runtime.getDeathException());
+                            close();
+                            return;
+                        }
                     }
                 }
+                this.wait(exitOnError ? 1000 : 0);
             }
         }
     }
@@ -536,6 +536,10 @@ public class LocalRunner implements AutoCloseable {
         return new UserCodeClassLoader(classLoader, classLoaderCreated);
     }
 
+    private int getInstanceLivenessCheckMs() {
+        return exitOnError ? 0 : 30000;
+    }
+
     private void startProcessMode(org.apache.pulsar.functions.proto.Function.FunctionDetails functionDetails,
                                            int parallelism, int instanceIdOffset, String serviceUrl,
                                            String stateStorageServiceUrl, AuthenticationConfig authConfig,
@@ -589,17 +593,19 @@ public class LocalRunner implements AutoCloseable {
                     transformFunctionFile,
                     null,
                     runtimeFactory,
-                    instanceLivenessCheck);
+                    getInstanceLivenessCheckMs());
             spawners.add(runtimeSpawner);
             runtimeSpawner.start();
         }
-        Timer statusCheckTimer = new Timer();
+        List<RuntimeSpawner> instances = List.copyOf(spawners);
+        statusCheckTimer = new Timer();
         statusCheckTimer.scheduleAtFixedRate(new TimerTask() {
             @Override
             public void run() {
-                CompletableFuture<String>[] futures = new CompletableFuture[spawners.size()];
+                @SuppressWarnings({"unchecked", "rawtypes"})
+                CompletableFuture<String>[] futures = new CompletableFuture[instances.size()];
                 int index = 0;
-                for (RuntimeSpawner spawner : spawners) {
+                for (RuntimeSpawner spawner : instances) {
                     futures[index] = spawner.getFunctionStatusAsJson(index);
                     index++;
                 }
@@ -615,7 +621,6 @@ public class LocalRunner implements AutoCloseable {
                 }
             }
         }, 30000, 30000);
-        java.lang.Runtime.getRuntime().addShutdownHook(new Thread(statusCheckTimer::cancel));
     }
 
 
@@ -696,7 +701,7 @@ public class LocalRunner implements AutoCloseable {
                     transformFunctionFile,
                     null,
                     runtimeFactory,
-                    instanceLivenessCheck);
+                    getInstanceLivenessCheckMs());
             spawners.add(runtimeSpawner);
             runtimeSpawner.start();
         }
