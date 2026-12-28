@@ -18,23 +18,37 @@
  */
 package org.apache.pulsar.broker.service;
 
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.fail;
+import io.netty.buffer.Unpooled;
 import io.netty.util.HashedWheelTimer;
+import java.nio.charset.StandardCharsets;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import lombok.Cleanup;
+import org.apache.pulsar.client.api.Message;
 import org.apache.pulsar.client.api.Producer;
 import org.apache.pulsar.client.api.ProducerAccessMode;
 import org.apache.pulsar.client.api.PulsarClient;
 import org.apache.pulsar.client.api.PulsarClientException.ProducerBusyException;
 import org.apache.pulsar.client.api.PulsarClientException.ProducerFencedException;
 import org.apache.pulsar.client.api.Schema;
+import org.apache.pulsar.client.impl.ClientCnx;
+import org.apache.pulsar.client.impl.ConsumerImpl;
+import org.apache.pulsar.client.impl.ProducerImpl;
 import org.apache.pulsar.client.impl.PulsarClientImpl;
+import org.apache.pulsar.common.api.proto.MessageMetadata;
 import org.apache.pulsar.common.naming.TopicName;
+import org.apache.pulsar.common.protocol.ByteBufPair;
+import org.apache.pulsar.common.protocol.Commands;
+import org.apache.pulsar.common.protocol.Commands.ChecksumType;
 import org.awaitility.Awaitility;
 import org.testng.Assert;
 import org.testng.annotations.AfterClass;
@@ -53,6 +67,10 @@ public class ExclusiveProducerTest extends BrokerTestBase {
     @AfterClass(alwaysRun = true)
     protected void cleanup() throws Exception {
         internalCleanup();
+    }
+
+    private Optional<Topic> getTopicReference(String topic) {
+        return pulsar.getBrokerService().getTopicReference(topic);
     }
 
     @DataProvider(name = "topics")
@@ -75,6 +93,15 @@ public class ExclusiveProducerTest extends BrokerTestBase {
                 { ProducerAccessMode.ExclusiveWithFencing, Boolean.FALSE },
                 { ProducerAccessMode.WaitForExclusive, Boolean.TRUE },
                 { ProducerAccessMode.WaitForExclusive, Boolean.FALSE }
+        };
+    }
+
+    @DataProvider(name = "fencedAccessMode")
+    public static Object[][] fencedAccessMode() {
+        return new Object[][] {
+                { ProducerAccessMode.Shared },
+                { ProducerAccessMode.Exclusive },
+                { ProducerAccessMode.ExclusiveWithFencing },
         };
     }
 
@@ -140,9 +167,6 @@ public class ExclusiveProducerTest extends BrokerTestBase {
         p3.close();
 
         // test now WaitForExclusive vs ExclusiveWithFencing
-
-        // use two different Clients, because sometimes fencing a Producer triggers connection close
-        // making the test unreliable.
 
         @Cleanup
         PulsarClient pulsarClient2 = PulsarClient.builder()
@@ -218,13 +242,21 @@ public class ExclusiveProducerTest extends BrokerTestBase {
     @Test(dataProvider = "topics")
     public void testProducerTasksCleanupWhenUsingExclusiveProducers(String type, boolean partitioned) throws Exception {
         String topic = newTopic(type, partitioned);
-        Producer<String> p1 = pulsarClient.newProducer(Schema.STRING)
+
+        // Use a dedicated client so we can assert zero pending timeouts without interference
+        // from operations on the shared client.
+        @Cleanup
+        PulsarClient dedicatedClient = PulsarClient.builder()
+                .serviceUrl(pulsar.getBrokerServiceUrl())
+                .build();
+
+        Producer<String> p1 = dedicatedClient.newProducer(Schema.STRING)
                 .topic(topic)
                 .accessMode(ProducerAccessMode.Exclusive)
                 .create();
 
         try {
-            pulsarClient.newProducer(Schema.STRING)
+            dedicatedClient.newProducer(Schema.STRING)
                     .topic(topic)
                     .accessMode(ProducerAccessMode.Exclusive)
                     .create();
@@ -235,7 +267,7 @@ public class ExclusiveProducerTest extends BrokerTestBase {
 
         p1.close();
 
-        HashedWheelTimer timer = (HashedWheelTimer) ((PulsarClientImpl) pulsarClient).timer();
+        HashedWheelTimer timer = (HashedWheelTimer) ((PulsarClientImpl) dedicatedClient).timer();
         Awaitility.await().untilAsserted(() -> Assert.assertEquals(timer.pendingTimeouts(), 0));
     }
 
@@ -449,6 +481,108 @@ public class ExclusiveProducerTest extends BrokerTestBase {
                 .subscribe();
 
         simpleTest(topic);
+    }
+
+    @Test
+    public void testFencingDoesNotDeadlockWithConcurrentProducerClose() throws Exception {
+        String topic = newTopic("persistent", false);
+        @Cleanup
+        Producer<String> p1 = pulsarClient.newProducer(Schema.STRING)
+                .topic(topic)
+                .accessMode(ProducerAccessMode.ExclusiveWithFencing)
+                .create();
+        AbstractTopic brokerTopic = (AbstractTopic) getTopicReference(topic).orElseThrow();
+        var brokerP1 = brokerTopic.getProducers().get(p1.getProducerName());
+
+        @Cleanup("shutdownNow")
+        ExecutorService fencingThread = Executors.newSingleThreadExecutor();
+        CompletableFuture<CompletableFuture<Void>> closing = new CompletableFuture<>();
+        Thread closingThread = new Thread(() -> closing.complete(brokerP1.close(true)), "test-closing-producer");
+        closingThread.setDaemon(true);
+
+        // The test thread holds the topic lock, so that a regression fails the timed get instead of leaving a real
+        // deadlock behind, which would block the broker shared with the other tests.
+        brokerTopic.lock.writeLock().lock();
+        try {
+            closingThread.start();
+            Awaitility.await().until(() -> brokerTopic.lock.hasQueuedThread(closingThread));
+            // What AbstractTopic#incrementTopicEpochIfNeeded does when fencing out p1 with the topic lock held
+            fencingThread.submit(() -> brokerP1.fence()).get(5, TimeUnit.SECONDS);
+        } finally {
+            brokerTopic.lock.writeLock().unlock();
+        }
+        closing.get(10, TimeUnit.SECONDS).get(10, TimeUnit.SECONDS);
+    }
+
+    @Test(dataProvider = "fencedAccessMode")
+    public void testFencingKeepsConnectionOfFencedProducer(ProducerAccessMode fencedAccessMode) throws Exception {
+        String fencedTopic = newTopic("persistent", false);
+        String otherTopic = newTopic("persistent", false);
+
+        @Cleanup
+        PulsarClient fencedClient = newPulsarClient();
+        ProducerImpl<String> fenced = (ProducerImpl<String>) fencedClient.newProducer(Schema.STRING)
+                .topic(fencedTopic)
+                .accessMode(fencedAccessMode)
+                .enableBatching(false)
+                .create();
+        ProducerImpl<String> otherProducer = (ProducerImpl<String>) fencedClient.newProducer(Schema.STRING)
+                .topic(otherTopic)
+                .enableBatching(false)
+                .create();
+        ConsumerImpl<String> otherConsumer = (ConsumerImpl<String>) fencedClient.newConsumer(Schema.STRING)
+                .topic(otherTopic)
+                .subscriptionName("sub")
+                .subscribe();
+        fenced.send("before-fencing");
+
+        ClientCnx cnx = fenced.getClientCnx();
+        assertThat(otherProducer.getClientCnx()).as("connection of the producer on the other topic").isSameAs(cnx);
+        assertThat(otherConsumer.getClientCnx()).as("connection of the consumer on the other topic").isSameAs(cnx);
+        AbstractTopic brokerTopic = (AbstractTopic) getTopicReference(fencedTopic).orElseThrow();
+        long fencedProducerId = brokerTopic.getProducers().get(fenced.getProducerName()).getProducerId();
+
+        @Cleanup
+        PulsarClient fencingClient = newPulsarClient();
+        @Cleanup
+        Producer<String> fencing = fencingClient.newProducer(Schema.STRING)
+                .topic(fencedTopic)
+                .accessMode(ProducerAccessMode.ExclusiveWithFencing)
+                .create();
+        var brokerFencing = brokerTopic.getProducers().get(fencing.getProducerName());
+        assertThat(brokerFencing).as("producer that fenced").isNotNull();
+
+        Awaitility.await().untilAsserted(() ->
+                assertThat(fenced.isConnected()).as("fenced producer is connected").isFalse());
+        if (fencedAccessMode != ProducerAccessMode.Shared) {
+            // The send fails when the broker has rejected the reconnect of the fenced producer
+            assertThatThrownBy(() -> fenced.send("after-fencing"))
+                    .as("send of the fenced producer")
+                    .isInstanceOf(ProducerFencedException.class);
+        }
+        assertThat(brokerTopic.getProducers().get(fencing.getProducerName()))
+                .as("producer that fenced, after the reconnect of the fenced producer")
+                .isSameAs(brokerFencing);
+        fencing.send("after-fencing");
+
+        // Stands in for a message that the fenced producer sent before it received the close command
+        MessageMetadata metadata = new MessageMetadata()
+                .setProducerName(fenced.getProducerName())
+                .setSequenceId(1)
+                .setPublishTime(System.currentTimeMillis());
+        ByteBufPair inFlightSend = Commands.newSend(fencedProducerId, 1, 1, ChecksumType.None, metadata,
+                Unpooled.wrappedBuffer("in-flight".getBytes(StandardCharsets.UTF_8)));
+        cnx.ctx().writeAndFlush(inFlightSend).get(10, TimeUnit.SECONDS);
+
+        // The broker handles the messages of a connection in order, so it has handled the message above when the
+        // message below arrives
+        otherProducer.send("after-fencing");
+        Message<String> received = otherConsumer.receive(10, TimeUnit.SECONDS);
+        assertThat(received).as("message on the other topic after the fencing").isNotNull();
+        assertThat(received.getValue()).as("value of the message on the other topic").isEqualTo("after-fencing");
+        assertThat(cnx.ctx().channel().isActive()).as("connection of the fenced producer is active").isTrue();
+        assertThat(otherProducer.getClientCnx()).as("connection of the producer on the other topic").isSameAs(cnx);
+        assertThat(otherConsumer.getClientCnx()).as("connection of the consumer on the other topic").isSameAs(cnx);
     }
 
     private String newTopic(String type, boolean isPartitioned) throws Exception {

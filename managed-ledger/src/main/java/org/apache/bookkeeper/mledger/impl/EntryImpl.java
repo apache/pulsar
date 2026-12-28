@@ -24,6 +24,8 @@ import io.netty.buffer.Unpooled;
 import io.netty.util.Recycler;
 import io.netty.util.Recycler.Handle;
 import io.netty.util.ReferenceCounted;
+import lombok.Getter;
+import lombok.Setter;
 import org.apache.bookkeeper.client.api.LedgerEntry;
 import org.apache.bookkeeper.mledger.Entry;
 import org.apache.bookkeeper.mledger.Position;
@@ -46,6 +48,9 @@ public final class EntryImpl extends AbstractCASReferenceCounted implements Entr
     private long ledgerId;
     private long entryId;
     private Position position;
+    @Getter
+    @Setter
+    private boolean sharedPublishCacheEntry;
     ByteBuf data;
 
     private Runnable onDeallocate;
@@ -210,6 +215,7 @@ public final class EntryImpl extends AbstractCASReferenceCounted implements Entr
         }
         data.release();
         data = null;
+        sharedPublishCacheEntry = false;
         timestamp = -1;
         ledgerId = -1;
         entryId = -1;

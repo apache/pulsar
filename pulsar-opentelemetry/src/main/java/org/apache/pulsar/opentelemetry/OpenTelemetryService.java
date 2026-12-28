@@ -73,6 +73,10 @@ public class OpenTelemetryService implements Closeable {
                                 @VisibleForTesting Consumer<AutoConfiguredOpenTelemetrySdkBuilder> builderCustomizer) {
         checkArgument(StringUtils.isNotBlank(clusterName), "Cluster name cannot be empty");
         var sdkBuilder = AutoConfiguredOpenTelemetrySdk.builder();
+        // The owner of this service closes it, which closes the SDK. A JVM shutdown hook registered by the SDK
+        // would never be removed and would keep every SDK instance, and what its instruments reference, reachable
+        // until the JVM exits.
+        sdkBuilder.disableShutdownHook();
 
         sdkBuilder.addPropertiesSupplier(() -> Map.of(
                 OTEL_SDK_DISABLED_KEY, "true",

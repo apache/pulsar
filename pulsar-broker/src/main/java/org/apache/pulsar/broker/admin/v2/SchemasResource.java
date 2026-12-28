@@ -44,6 +44,7 @@ import lombok.extern.slf4j.Slf4j;
 import org.apache.pulsar.broker.admin.impl.SchemasResourceBase;
 import org.apache.pulsar.broker.service.schema.exceptions.IncompatibleSchemaException;
 import org.apache.pulsar.broker.service.schema.exceptions.InvalidSchemaDataException;
+import org.apache.pulsar.broker.web.RestException;
 import org.apache.pulsar.common.protocol.schema.DeleteSchemaResponse;
 import org.apache.pulsar.common.protocol.schema.GetAllVersionsSchemaResponse;
 import org.apache.pulsar.common.protocol.schema.GetSchemaResponse;
@@ -106,6 +107,7 @@ public class SchemasResource extends SchemasResourceBase {
     @ApiOperation(value = "Get the schema of a topic at a given version", response = GetSchemaResponse.class)
     @ApiResponses(value = {
             @ApiResponse(code = 307, message = "Current broker doesn't serve the namespace of this topic"),
+            @ApiResponse(code = 400, message = "The schema version is not a number"),
             @ApiResponse(code = 401, message = "Client is not authorized or Don't have admin permission"),
             @ApiResponse(code = 403, message = "Client is not authenticated"),
             @ApiResponse(code = 404,
@@ -125,7 +127,7 @@ public class SchemasResource extends SchemasResourceBase {
                 .thenApply(this::convertToSchemaResponse)
                 .thenAccept(response::resume)
                 .exceptionally(ex -> {
-                    if (shouldPrintErrorLog(ex)) {
+                    if (shouldPrintErrorLog(ex) && !isBadRequest(ex)) {
                         log.error("[{}] Failed to get schema for topic {} with version {}",
                                 clientAppId(), topicName, version, ex);
                     }
@@ -190,7 +192,9 @@ public class SchemasResource extends SchemasResourceBase {
         getSchemaMetadataAsync(authoritative)
                 .thenAccept(response::resume)
                 .exceptionally(ex -> {
-                    log.error("[{}] Failed to get schema metadata for topic {}", clientAppId(), topicName, ex);
+                    if (shouldPrintErrorLog(ex)) {
+                        log.error("[{}] Failed to get schema metadata for topic {}", clientAppId(), topicName, ex);
+                    }
                     resumeAsyncResponseExceptionally(response, ex);
                     return null;
                 });
@@ -236,6 +240,8 @@ public class SchemasResource extends SchemasResourceBase {
     @ApiOperation(value = "Update the schema of a topic", response = PostSchemaResponse.class)
     @ApiResponses(value = {
         @ApiResponse(code = 307, message = "Current broker doesn't serve the namespace of this topic"),
+        @ApiResponse(code = 400,
+                message = "Invalid schema type, schema is missing or KEY_VALUE schema data is invalid"),
         @ApiResponse(code = 401, message = "Client is not authorized or Don't have admin permission"),
         @ApiResponse(code = 403, message = "Client is not authenticated"),
         @ApiResponse(code = 404, message = "Tenant or Namespace or Topic doesn't exist"),
@@ -261,12 +267,9 @@ public class SchemasResource extends SchemasResourceBase {
                 .exceptionally(ex -> {
                     Throwable root = FutureUtil.unwrapCompletionException(ex);
                     if (root instanceof IncompatibleSchemaException) {
-                        response.resume(Response
-                                .status(Response.Status.CONFLICT.getStatusCode(), root.getMessage())
-                                .build());
+                        response.resume(new RestException(Response.Status.CONFLICT, root.getMessage()));
                     } else if (root instanceof InvalidSchemaDataException) {
-                        response.resume(Response.status(422, /* Unprocessable Entity */
-                                root.getMessage()).build());
+                        response.resume(new RestException(422 /* Unprocessable Entity */, root.getMessage()));
                     } else {
                         if (shouldPrintErrorLog(ex)) {
                             log.error("[{}] Failed to post schemas for topic {}", clientAppId(), topicName, root);
@@ -284,10 +287,13 @@ public class SchemasResource extends SchemasResourceBase {
     @ApiOperation(value = "test the schema compatibility", response = IsCompatibilityResponse.class)
     @ApiResponses(value = {
             @ApiResponse(code = 307, message = "Current broker doesn't serve the namespace of this topic"),
+            @ApiResponse(code = 400,
+                    message = "Invalid schema type, schema is missing or KEY_VALUE schema data is invalid"),
             @ApiResponse(code = 401, message = "Client lacks permission to produce or consume on this topic"),
             @ApiResponse(code = 403, message = "Client is not authenticated"),
             @ApiResponse(code = 404, message = "Tenant or Namespace or Topic doesn't exist"),
             @ApiResponse(code = 412, message = "Failed to find the ownership for the topic"),
+            @ApiResponse(code = 422, message = "Invalid schema data"),
             @ApiResponse(code = 500, message = "Internal Server Error"),
     })
     public void testCompatibility(
@@ -308,10 +314,16 @@ public class SchemasResource extends SchemasResourceBase {
                                 .schemaCompatibilityStrategy(pair.getRight().name()).build())
                         .build()))
                 .exceptionally(ex -> {
-                    if (shouldPrintErrorLog(ex)) {
-                        log.error("[{}] Failed to test compatibility for topic {}", clientAppId(), topicName, ex);
+                    Throwable root = FutureUtil.unwrapCompletionException(ex);
+                    if (root instanceof InvalidSchemaDataException) {
+                        response.resume(new RestException(422 /* Unprocessable Entity */,
+                                root.getMessage()));
+                    } else {
+                        if (shouldPrintErrorLog(ex)) {
+                            log.error("[{}] Failed to test compatibility for topic {}", clientAppId(), topicName, ex);
+                        }
+                        resumeAsyncResponseExceptionally(response, ex);
                     }
-                    resumeAsyncResponseExceptionally(response, ex);
                     return null;
                 });
     }
@@ -323,6 +335,8 @@ public class SchemasResource extends SchemasResourceBase {
     @ApiOperation(value = "get the version of the schema", response = LongSchemaVersion.class)
     @ApiResponses(value = {
             @ApiResponse(code = 307, message = "Current broker doesn't serve the namespace of this topic"),
+            @ApiResponse(code = 400,
+                    message = "Invalid schema type, schema is missing or KEY_VALUE schema data is invalid"),
             @ApiResponse(code = 401, message = "Client is not authorized or Don't have admin permission"),
             @ApiResponse(code = 403, message = "Client is not authenticated"),
             @ApiResponse(code = 404, message = "Tenant or Namespace or Topic doesn't exist"),

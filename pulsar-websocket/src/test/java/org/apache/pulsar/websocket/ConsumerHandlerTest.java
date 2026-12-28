@@ -40,12 +40,14 @@ import org.apache.pulsar.broker.authentication.AuthenticationDataSource;
 import org.apache.pulsar.broker.authentication.AuthenticationService;
 import org.apache.pulsar.broker.authorization.AuthorizationService;
 import org.apache.pulsar.client.api.Consumer;
+import org.apache.pulsar.client.api.MessageId;
 import org.apache.pulsar.client.api.PulsarClient;
 import org.apache.pulsar.client.api.Schema;
 import org.apache.pulsar.client.impl.ConsumerBuilderImpl;
 import org.apache.pulsar.client.impl.ProducerBuilderImpl;
 import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.policies.data.TopicOperation;
+import org.eclipse.jetty.ee8.websocket.api.Session;
 import org.eclipse.jetty.ee8.websocket.server.JettyServerUpgradeResponse;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
@@ -222,6 +224,36 @@ public class ConsumerHandlerTest {
         assertThat(fixture.builder.getConf().getDeadLetterPolicy().getDeadLetterTopic()).isEmpty();
     }
 
+    @DataProvider
+    public Object[][] malformedMessageIds() {
+        return new Object[][] {
+                // Invalid base64: Base64 decoding raises IllegalArgumentException
+                {"{\"type\":\"ack\",\"messageId\":\"!!!\"}"},
+                {"{\"type\":\"negativeAcknowledge\",\"messageId\":\"!!!\"}"},
+                // Missing messageId: decoding raises NullPointerException
+                {"{\"type\":\"ack\"}"},
+                {"{\"type\":\"negativeAcknowledge\"}"}
+        };
+    }
+
+    @Test(dataProvider = "malformedMessageIds")
+    public void testMalformedAckMessageIdClosesSession(String command) throws Exception {
+        Fixture fixture = new Fixture(false);
+        // A receive that never completes: only the ack/nack command matters for this test
+        when(fixture.consumer.receiveAsync()).thenReturn(new CompletableFuture<>());
+        ConsumerHandler handler = fixture.create(new HashMap<>(), false);
+        Session session = mock(Session.class);
+        handler.onWebSocketConnect(session);
+
+        handler.onWebSocketText(command);
+
+        // The session must be closed with the same error the IOException path uses
+        verify(session).close(eq(WebSocketError.FailedToDeserializeFromJSON.getCode()),
+                eq(WebSocketError.FailedToDeserializeFromJSON.getDescription()));
+        verify(fixture.consumer, never()).acknowledgeAsync(any(MessageId.class));
+        verify(fixture.consumer, never()).negativeAcknowledge(any(MessageId.class));
+    }
+
     private static Map<String, String[]> dlqParams(String destination) {
         Map<String, String[]> params = new HashMap<>();
         params.put("maxRedeliverCount", new String[] {"1"});
@@ -238,6 +270,8 @@ public class ConsumerHandlerTest {
         private final ServiceConfiguration config = new ServiceConfiguration();
         private final ConsumerBuilderImpl<byte[]> builder = spy(new ConsumerBuilderImpl<>(null, Schema.BYTES));
         private final JettyServerUpgradeResponse response = mock(JettyServerUpgradeResponse.class);
+        @SuppressWarnings("unchecked")
+        private final Consumer<byte[]> consumer = mock(Consumer.class);
 
         @SuppressWarnings({"unchecked", "deprecation"})
         Fixture(boolean authorizationEnabled) throws Exception {
@@ -245,7 +279,7 @@ public class ConsumerHandlerTest {
             AuthenticationService authentication = mock(AuthenticationService.class);
             when(service.getPulsarClient()).thenReturn(client);
             when(client.newConsumer()).thenReturn(builder);
-            doReturn(mock(Consumer.class)).when(builder).subscribe();
+            doReturn(consumer).when(builder).subscribe();
             when(service.getCryptoKeyReader()).thenReturn(Optional.empty());
             when(service.addConsumer(any())).thenReturn(true);
             when(service.isAuthenticationEnabled()).thenReturn(true);

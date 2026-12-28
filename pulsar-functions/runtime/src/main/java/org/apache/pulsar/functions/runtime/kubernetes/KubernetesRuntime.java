@@ -434,8 +434,7 @@ public class KubernetesRuntime implements Runtime {
         Futures.addCallback(response, new FutureCallback<InstanceCommunication.MetricsData>() {
             @Override
             public void onFailure(Throwable throwable) {
-                InstanceCommunication.MetricsData.Builder builder = InstanceCommunication.MetricsData.newBuilder();
-                retval.complete(builder.build());
+                retval.completeExceptionally(throwable);
             }
 
             @Override

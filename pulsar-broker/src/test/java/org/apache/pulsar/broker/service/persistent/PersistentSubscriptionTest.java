@@ -20,12 +20,15 @@ package org.apache.pulsar.broker.service.persistent;
 
 import static org.apache.bookkeeper.mledger.ManagedCursor.CURSOR_INTERNAL_PROPERTY_PREFIX;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doCallRealMethod;
 import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockConstruction;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.testng.Assert.assertEquals;
@@ -39,6 +42,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.TimeUnit;
@@ -53,6 +57,7 @@ import org.apache.bookkeeper.mledger.impl.ManagedCursorContainer;
 import org.apache.bookkeeper.mledger.impl.ManagedCursorImpl;
 import org.apache.bookkeeper.mledger.impl.ManagedLedgerImpl;
 import org.apache.commons.lang3.tuple.MutablePair;
+import org.apache.pulsar.broker.namespace.NamespaceService;
 import org.apache.pulsar.broker.resources.NamespaceResources;
 import org.apache.pulsar.broker.service.BrokerServiceException.SubscriptionFencedException;
 import org.apache.pulsar.broker.service.Consumer;
@@ -64,10 +69,14 @@ import org.apache.pulsar.broker.transaction.pendingack.PendingAckStore;
 import org.apache.pulsar.broker.transaction.pendingack.TransactionPendingAckStoreProvider;
 import org.apache.pulsar.broker.transaction.pendingack.impl.PendingAckHandleImpl;
 import org.apache.pulsar.broker.transaction.pendingack.impl.PendingAckHandleState;
+import org.apache.pulsar.client.api.Range;
 import org.apache.pulsar.client.api.transaction.TxnID;
 import org.apache.pulsar.common.api.proto.CommandAck.AckType;
 import org.apache.pulsar.common.api.proto.CommandSubscribe;
+import org.apache.pulsar.common.api.proto.CommandSubscribe.SubType;
+import org.apache.pulsar.common.api.proto.KeySharedMode;
 import org.apache.pulsar.common.api.proto.TxnAction;
+import org.apache.pulsar.common.naming.NamespaceBundle;
 import org.apache.pulsar.common.policies.data.Policies;
 import org.apache.pulsar.common.policies.data.stats.ConsumerStatsImpl;
 import org.apache.pulsar.common.policies.data.stats.SubscriptionStatsImpl;
@@ -134,6 +143,45 @@ public class PersistentSubscriptionTest {
             pulsarTestContext.close();
             pulsarTestContext = null;
         }
+    }
+
+    @Test
+    public void testTopicCloseCanBeRetriedAfterDispatcherCloseFailsImmediately() {
+        RuntimeException failure = new RuntimeException("dispatcher close failed");
+        Dispatcher testDispatcher = mock(Dispatcher.class);
+        doReturn(CompletableFuture.failedFuture(failure), CompletableFuture.completedFuture(null))
+                .when(testDispatcher).close(anyBoolean(), any());
+
+        assertTopicCloseFailsAndCanBeRetried(testDispatcher, failure);
+    }
+
+    @Test
+    public void testTopicCloseCanBeRetriedAfterDispatcherCloseThrows() {
+        RuntimeException failure = new RuntimeException("dispatcher close failed");
+        Dispatcher testDispatcher = mock(Dispatcher.class);
+        doThrow(failure).doReturn(CompletableFuture.completedFuture(null))
+                .when(testDispatcher).close(anyBoolean(), any());
+
+        assertTopicCloseFailsAndCanBeRetried(testDispatcher, failure);
+    }
+
+    private void assertTopicCloseFailsAndCanBeRetried(Dispatcher testDispatcher, Throwable failure) {
+        persistentSubscription.dispatcher = testDispatcher;
+        topic.getSubscriptions().put(subName, persistentSubscription);
+        doAnswer(invocation -> {
+            invocation.<AsyncCallbacks.CloseCallback>getArgument(0).closeComplete(null);
+            return null;
+        }).when(ledgerMock).asyncClose(any(AsyncCallbacks.CloseCallback.class), any());
+        NamespaceService namespaceService = pulsarTestContext.getPulsarService().getNamespaceService();
+        doReturn(CompletableFuture.completedFuture(mock(NamespaceBundle.class)))
+                .when(namespaceService).getBundleAsync(any());
+
+        assertThat(topic.close()).as("close while the dispatcher fails to close")
+                .failsWithin(5, TimeUnit.SECONDS)
+                .withThrowableThat().havingRootCause().isSameAs(failure);
+        assertThat(topic.isClosingOrDeleting()).as("topic is closing after the failed close").isFalse();
+
+        assertThat(topic.close()).as("close after the dispatcher has recovered").succeedsWithin(5, TimeUnit.SECONDS);
     }
 
     @Test
@@ -401,6 +449,32 @@ public class PersistentSubscriptionTest {
     }
 
     @Test
+    public void testGetStatsAsyncSkipsKeySharedHashRangesWhenConsumerDetailsSkipped() throws Exception {
+        var dispatcher = mock(PersistentStickyKeyDispatcherMultipleConsumers.class);
+        persistentSubscription.dispatcher = dispatcher;
+        doReturn(SubType.Key_Shared).when(dispatcher).getType();
+        doReturn(new CopyOnWriteArrayList<>(List.of(consumerMock))).when(dispatcher).getConsumers();
+        doReturn(KeySharedMode.AUTO_SPLIT).when(dispatcher).getKeySharedMode();
+        doReturn(true).when(dispatcher).isAllowOutOfOrderDelivery();
+        doReturn(new ConsumerStatsImpl()).when(consumerMock).getStatsWithoutDrainingHashes();
+        doReturn(new ConsumerStatsImpl()).when(consumerMock).getStats();
+        doReturn(Map.of(consumerMock, List.of(Range.of(0, 10)))).when(dispatcher).getConsumerKeyHashRanges();
+
+        var options = GetStatsOptions.builder().skipKeySharedConsumerDetails(true).build();
+        var summary = persistentSubscription.getStatsAsync(options).get(5, TimeUnit.SECONDS);
+        verify(dispatcher, never()).getConsumerKeyHashRanges();
+        assertThat(summary.consumers).hasSize(1);
+        assertThat(summary.consumers.get(0).keyHashRangeArrays).isNull();
+
+        var details = persistentSubscription.getStatsAsync(GetStatsOptions.builder().build())
+                .get(5, TimeUnit.SECONDS);
+        verify(dispatcher).getConsumerKeyHashRanges();
+        assertThat(details.consumers).hasSize(1);
+        assertThat(details.consumers.get(0).keyHashRangeArrays).hasSize(1);
+        assertThat(details.consumers.get(0).keyHashRangeArrays.get(0)).containsExactly(0, 10);
+    }
+
+    @Test
     public void testReplicatedAckReleasesPendingAcksOutsideSubscriptionMonitor() throws Exception {
         Dispatcher testDispatcher = mock(Dispatcher.class);
         persistentSubscription.dispatcher = testDispatcher;
@@ -477,6 +551,30 @@ public class PersistentSubscriptionTest {
 
         verify(cursorMock, never()).asyncMarkDelete(any(), any(), any(), any());
         verify(testDispatcher, never()).markDeletePositionMoveForward();
+    }
+
+    @Test
+    public void testResetCursorWhenPendingAckRebuildFails() {
+        CompletableFuture<Void> persisted = new CompletableFuture<>();
+        doAnswer(invocation -> {
+            AsyncCallbacks.ResetCursorCallback callback = invocation.getArgument(2);
+            persisted.thenRun(() -> callback.resetComplete(null));
+            return null;
+        }).when(cursorMock).asyncResetCursor(any(), anyBoolean(), any());
+
+        try (var handles = mockConstruction(PendingAckHandleImpl.class)) {
+            var subscription = new PersistentSubscription(topic, subName, cursorMock, false);
+            var failure = new IllegalStateException("Failed to rebuild pending acks");
+            doThrow(failure).doNothing().when(handles.constructed().get(0)).rebuildIndividualAckPositionsAfterReset();
+
+            Position target = PositionFactory.create(1, 20);
+            CompletableFuture<Void> reset = subscription.resetCursor(target);
+            assertThat(reset).isNotDone();
+            persisted.complete(null);
+
+            assertThatThrownBy(() -> reset.get(5, TimeUnit.SECONDS)).hasRootCause(failure);
+            assertThat(subscription.resetCursor(target)).succeedsWithin(5, TimeUnit.SECONDS);
+        }
     }
 
     public static class CustomTransactionPendingAckStoreProvider implements TransactionPendingAckStoreProvider {

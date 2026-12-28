@@ -19,7 +19,6 @@
 package org.apache.pulsar.broker.service;
 
 import com.google.common.annotations.VisibleForTesting;
-import io.netty.channel.ChannelHandler;
 import io.netty.channel.ChannelInitializer;
 import io.netty.channel.socket.SocketChannel;
 import io.netty.handler.flow.FlowControlHandler;
@@ -31,6 +30,7 @@ import lombok.Data;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.pulsar.broker.PulsarService;
 import org.apache.pulsar.broker.ServiceConfiguration;
+import org.apache.pulsar.broker.ServiceConfiguration.RequestFrameMemoryMode;
 import org.apache.pulsar.common.protocol.ByteBufPair;
 import org.apache.pulsar.common.protocol.FrameDecoderUtil;
 import org.apache.pulsar.common.protocol.OptionalProxyProtocolDecoder;
@@ -46,6 +46,7 @@ public class PulsarChannelInitializer extends ChannelInitializer<SocketChannel> 
     private final PulsarService pulsar;
     private final String listenerName;
     private final boolean enableTls;
+    private final RequestFrameMemoryController requestMemory;
     private final ServiceConfiguration brokerConf;
     private PulsarSslFactory sslFactory;
 
@@ -74,7 +75,8 @@ public class PulsarChannelInitializer extends ChannelInitializer<SocketChannel> 
                         TimeUnit.SECONDS);
             }
         }
-        this.brokerConf = pulsar.getConfiguration();
+        this.brokerConf = serviceConfig;
+        this.requestMemory = enableTls ? null : pulsar.getBrokerService().getRequestFrameMemoryController();
     }
 
     @Override
@@ -82,6 +84,9 @@ public class PulsarChannelInitializer extends ChannelInitializer<SocketChannel> 
         // disable auto read explicitly so that requests aren't served until auto read is enabled
         // ServerCnx must enable auto read in channelActive after PulsarService is ready to accept incoming requests
         ch.config().setAutoRead(false);
+        if (requestMemory != null) {
+            ch.config().setAllocator(requestMemory.getPool().allocator());
+        }
         ch.config().setWriteBufferHighWaterMark(pulsar.getConfig().getPulsarChannelWriteBufferHighWaterMark());
         ch.config().setWriteBufferLowWaterMark(pulsar.getConfig().getPulsarChannelWriteBufferLowWaterMark());
         ch.pipeline().addLast("consolidation", new FlushConsolidationHandler(1024, true));
@@ -99,9 +104,11 @@ public class PulsarChannelInitializer extends ChannelInitializer<SocketChannel> 
         // as they like for any given input. so, disabling auto-read on `ByteToMessageDecoder` doesn't work properly and
         // ServerCnx ends up reading higher number of messages and broker can not throttle the messages by disabling
         // auto-read.
-        ch.pipeline().addLast("flowController", new FlowControlHandler());
-        // using "ChannelHandler" type to workaround an IntelliJ bug that shows a false positive error
-        ChannelHandler cnx = newServerCnx(pulsar, listenerName);
+        ServerCnx cnx = newServerCnx(pulsar, listenerName);
+        var flowControl = requestMemory != null
+                && brokerConf.getInProgressRequestFrameMemoryLimitEnabled() == RequestFrameMemoryMode.ENABLED
+                ? cnx.configureRequestMemory(requestMemory) : new FlowControlHandler();
+        ch.pipeline().addLast("flowController", flowControl);
         ch.pipeline().addLast("handler", cnx);
     }
 

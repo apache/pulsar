@@ -18,10 +18,12 @@
  */
 package org.apache.pulsar.client.admin.internal;
 
+import java.net.URI;
 import java.util.Map;
 import java.util.Map.Entry;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
@@ -47,6 +49,7 @@ import org.apache.pulsar.client.admin.PulsarAdminException.NotAuthorizedExceptio
 import org.apache.pulsar.client.admin.PulsarAdminException.NotFoundException;
 import org.apache.pulsar.client.admin.PulsarAdminException.PreconditionFailedException;
 import org.apache.pulsar.client.admin.PulsarAdminException.ServerSideErrorException;
+import org.apache.pulsar.client.admin.internal.http.AsyncHttpConnector;
 import org.apache.pulsar.client.api.Authentication;
 import org.apache.pulsar.client.api.AuthenticationDataProvider;
 import org.apache.pulsar.client.api.PulsarClientException;
@@ -72,6 +75,12 @@ public abstract class BaseResource {
     public Builder request(final WebTarget target) throws PulsarAdminException {
         try {
             return requestAsync(target).get();
+        } catch (ExecutionException e) {
+            // requestAsync fails with an IllegalArgumentException only when it rejects the request path
+            if (e.getCause() instanceof IllegalArgumentException) {
+                throw new PulsarAdminException(e.getCause());
+            }
+            throw new GettingAuthenticationDataException(e);
         } catch (Exception e) {
             throw new GettingAuthenticationDataException(e);
         }
@@ -82,6 +91,14 @@ public abstract class BaseResource {
         CompletableFuture<Builder> builderFuture = new CompletableFuture<>();
         CompletableFuture<Map<String, String>> authFuture = new CompletableFuture<>();
         try {
+            URI uri = target.getUri();
+            try {
+                // check the path before the authentication stage, which can send requests to the same URI
+                AsyncHttpConnector.validateRequestPath(uri);
+            } catch (IllegalArgumentException e) {
+                builderFuture.completeExceptionally(e);
+                return builderFuture;
+            }
             AuthenticationDataProvider authData = auth.getAuthData(target.getUri().getHost());
 
             if (authData.hasDataForHttp()) {
@@ -150,6 +167,22 @@ public abstract class BaseResource {
         } catch (PulsarAdminException cae) {
             callback.failed(cae);
         }
+    }
+
+    protected <T, R> CompletableFuture<R> asyncPostRequest(WebTarget target, Entity<T> entity,
+                                                           FutureCallback<R> callback) {
+        return asyncPostRequest(requestAsync(target), entity, callback);
+    }
+
+    protected <T, R> CompletableFuture<R> asyncPostRequest(CompletableFuture<Builder> request, Entity<T> entity,
+                                                           FutureCallback<R> callback) {
+        return request.handle((builder, error) -> {
+            if (error != null) {
+                throw new CompletionException(new GettingAuthenticationDataException(error));
+            }
+            builder.async().post(entity, callback);
+            return callback.future();
+        }).thenCompose(future -> future);
     }
 
     public <T> CompletableFuture<Void> asyncPostRequest(final WebTarget target, Entity<T> entity) {

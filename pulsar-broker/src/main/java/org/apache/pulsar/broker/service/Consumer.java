@@ -59,6 +59,7 @@ import org.apache.pulsar.client.api.MessageId;
 import org.apache.pulsar.client.api.transaction.TxnID;
 import org.apache.pulsar.common.api.proto.CommandAck;
 import org.apache.pulsar.common.api.proto.CommandAck.AckType;
+import org.apache.pulsar.common.api.proto.CommandConsumerStatsResponse;
 import org.apache.pulsar.common.api.proto.CommandSubscribe.SubType;
 import org.apache.pulsar.common.api.proto.CommandTopicMigrated.ResourceType;
 import org.apache.pulsar.common.api.proto.KeyLongValue;
@@ -162,7 +163,6 @@ public class Consumer {
     private static final long [] EMPTY_ACK_SET = new long[0];
 
     private static final double avgPercent = 0.9;
-    private boolean preciseDispatcherFlowControl;
     private Position readPositionWhenJoining;
     private final String clientAddress; // IP address only, no port number included
     private final MessageId startMessageId;
@@ -235,7 +235,6 @@ public class Consumer {
         // Ensure we start from compacted view
         this.startMessageId = (readCompacted && startMessageId == null) ? MessageId.earliest : startMessageId;
 
-        this.preciseDispatcherFlowControl = cnx.isPreciseDispatcherFlowControl();
         PERMITS_RECEIVED_WHILE_CONSUMER_BLOCKED_UPDATER.set(this, 0);
         MESSAGE_PERMITS_UPDATER.set(this, 0);
         UNACKED_MESSAGES_UPDATER.set(this, 0);
@@ -403,14 +402,22 @@ public class Consumer {
                     } else {
                         remainingUnacked = batchSize;
                     }
-                    sendingAllowed =
-                            pendingAcks.addPendingAckIfAllowed(entry.getLedgerId(), entry.getEntryId(),
+                    int replacedRemainingUnacked =
+                            pendingAcks.addPendingAckAndGetReplaced(entry.getLedgerId(), entry.getEntryId(),
                                     remainingUnacked, stickyKeyHash);
+                    sendingAllowed = replacedRemainingUnacked != PendingAcksMap.PENDING_ACK_ADD_NOT_ALLOWED;
+                    if (replacedRemainingUnacked > 0) {
+                        // The entry is sent again while it is still pending, for example after an aborted
+                        // transaction. Its replaced remaining count is already in unackedMessages.
+                        unackedMessages -= replacedRemainingUnacked;
+                    }
                     if (!sendingAllowed) {
                         // sending isn't allowed when pending acks doesn't accept adding the entry
                         // this happens when Key_Shared draining hashes contains the stickyKeyHash
                         // because of race conditions, it might be resolved at the time of sending
                         totalEntries--;
+                        // the entry never entered pendingAcks, so no ack can ever decrement it
+                        unackedMessages -= remainingUnacked;
                         entries.set(i, null);
                         entry.release();
                         if (log.isDebugEnabled()) {
@@ -496,6 +503,11 @@ public class Consumer {
     @VisibleForTesting
     void incrementUnackedMessagesForTesting(int unackedMessages) {
         incrementUnackedMessages(unackedMessages);
+    }
+
+    @VisibleForTesting
+    void decrementUnackedMessagesAndReconcileBlockedStateForTesting(int messagesToRemove) {
+        decrementUnackedMessagesAndReconcileBlockedState(messagesToRemove);
     }
 
     public boolean isWritable() {
@@ -738,6 +750,8 @@ public class Consumer {
                 }
                 AckSetStateUtil.getAckSetState(position).setAckSet(ackSets);
                 ackedCount = getAckedCountForTransactionAck(batchSize, ackSets);
+                // If the transaction is later aborted, PendingAckHandleImpl removes the pending ack of the
+                // entry from the consumers and the dispatcher redelivers it, which counts it again.
                 if (ackedCount > 0) {
                     boolean updated = ackOwnerConsumer.updateRemainingUnacked(
                             position.getLedgerId(), position.getEntryId(), (int) ackedCount);
@@ -1108,6 +1122,20 @@ public class Consumer {
     }
 
     public ConsumerStatsImpl getStats() {
+        ConsumerStatsImpl scalarStats = getStatsWithoutDrainingHashes();
+        var updater = drainingHashesConsumerStatsUpdater;
+        if (updater == null) {
+            return scalarStats;
+        }
+        // Only this request should retain the list of draining hashes.
+        ConsumerStatsImpl snapshot = scalarStats.clone();
+        updater.accept(this, snapshot);
+        return snapshot;
+    }
+
+    /** Refresh the scalar stats without reading or modifying draining hash details on the shared stats object. */
+    @SuppressWarnings("deprecation")
+    public ConsumerStatsImpl getStatsWithoutDrainingHashes() {
         stats.msgOutCounter = msgOutCounter.longValue();
         stats.bytesOutCounter = bytesOutCounter.longValue();
         stats.lastAckedTimestamp = lastAckedTimestamp;
@@ -1121,10 +1149,20 @@ public class Consumer {
         if (readPositionWhenJoining != null) {
             stats.readPositionWhenJoining = readPositionWhenJoining.toString();
         }
-        if (drainingHashesConsumerStatsUpdater != null) {
-            drainingHashesConsumerStatsUpdater.accept(this, stats);
-        }
         return stats;
+    }
+
+    void populateStatsResponse(CommandConsumerStatsResponse response) {
+        response.setMsgRateOut(stats.msgRateOut)
+                .setMsgThroughputOut(stats.msgThroughputOut)
+                .setMsgRateRedeliver(stats.msgRateRedeliver)
+                .setConsumerName(consumerName)
+                .setAvailablePermits(getAvailablePermits())
+                .setUnackedMessages(unackedMessages)
+                .setBlockedConsumerOnUnackedMsgs(blockedConsumerOnUnackedMsgs)
+                .setAddress(stats.getAddress())
+                .setConnectedSince(stats.getConnectedSince())
+                .setMessageAckRate(stats.messageAckRate);
     }
 
     public long getMsgOutCounter() {
@@ -1370,6 +1408,22 @@ public class Consumer {
         }
     }
 
+    /**
+     * Remove the pending ack of the given entry and decrement the consumer's unacked message counter by its remaining
+     * unacked count. This is used when the entry is handed back to the dispatcher for redelivery without the consumer
+     * asking for it, for example when a transaction that acknowledged part of the entry is aborted: the entry can be
+     * delivered to another consumer, so this consumer must not keep a stale pending ack.
+     *
+     * @param ledgerId the ledger ID of the entry
+     * @param entryId the entry ID of the entry
+     */
+    public void removePendingAckAndDecrementUnacked(long ledgerId, long entryId) {
+        IntIntPair removed = removePendingAckAndGet(ledgerId, entryId);
+        if (removed != null) {
+            decrementUnackedMessagesAndReconcileBlockedState(removed.leftInt());
+        }
+    }
+
     public int getPriorityLevel() {
         return priorityLevel;
     }
@@ -1474,7 +1528,7 @@ public class Consumer {
     }
 
     public boolean isPreciseDispatcherFlowControl() {
-        return preciseDispatcherFlowControl;
+        return cnx.isPreciseDispatcherFlowControl();
     }
 
     public void setReadPositionWhenJoining(Position readPositionWhenJoining) {

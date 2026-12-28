@@ -18,11 +18,14 @@
  */
 package org.apache.pulsar.common.compression;
 
+import com.google.common.annotations.VisibleForTesting;
+import io.airlift.compress.MalformedInputException;
 import io.airlift.compress.lz4.Lz4Compressor;
 import io.airlift.compress.lz4.Lz4Decompressor;
 import io.airlift.compress.lz4.Lz4RawCompressor;
 import io.airlift.compress.lz4.Lz4RawDecompressor;
 import io.netty.buffer.ByteBuf;
+import io.netty.buffer.ByteBufAllocator;
 import io.netty.util.concurrent.FastThreadLocal;
 import java.io.IOException;
 import java.nio.ByteBuffer;
@@ -32,6 +35,22 @@ import org.apache.pulsar.common.allocator.PulsarByteBufAllocator;
  * LZ4 Compression.
  */
 public class CompressionCodecLZ4 implements CompressionCodec {
+
+    private static final String CODEC_NAME = "LZ4";
+
+    // Each byte of an LZ4 block decodes to at most 255 bytes: a match length is extended by up to 255 per byte
+    private static final long MAX_EXPANSION_RATIO = 255;
+
+    private final ByteBufAllocator allocator;
+
+    public CompressionCodecLZ4() {
+        this(PulsarByteBufAllocator.DEFAULT);
+    }
+
+    @VisibleForTesting
+    CompressionCodecLZ4(ByteBufAllocator allocator) {
+        this.allocator = allocator;
+    }
 
     private static final FastThreadLocal<Lz4Compressor> LZ4_COMPRESSOR = new FastThreadLocal<Lz4Compressor>() {
         @Override
@@ -59,7 +78,7 @@ public class CompressionCodecLZ4 implements CompressionCodec {
         int uncompressedLength = source.readableBytes();
         int maxLength = Lz4RawCompressor.maxCompressedLength(uncompressedLength);
 
-        ByteBuf target = PulsarByteBufAllocator.DEFAULT.buffer(maxLength, maxLength);
+        ByteBuf target = allocator.buffer(maxLength, maxLength);
 
         int compressedLength;
         if (source.hasMemoryAddress() && target.hasMemoryAddress()) {
@@ -85,21 +104,39 @@ public class CompressionCodecLZ4 implements CompressionCodec {
 
     @Override
     public ByteBuf decode(ByteBuf encoded, int uncompressedLength) throws IOException {
-        ByteBuf uncompressed = PulsarByteBufAllocator.DEFAULT.buffer(uncompressedLength, uncompressedLength);
+        UncompressedSizeChecks.checkNotNegative(CODEC_NAME, uncompressedLength);
+        // An LZ4 block expands at most MAX_EXPANSION_RATIO times
+        UncompressedSizeChecks.checkInputCanProduce(CODEC_NAME, encoded, uncompressedLength,
+                MAX_EXPANSION_RATIO * encoded.readableBytes());
+        ByteBuf uncompressed = allocator.buffer(uncompressedLength, uncompressedLength);
+        try {
+            int decompressedLength;
+            if (encoded.hasMemoryAddress() && uncompressed.hasMemoryAddress()) {
+                decompressedLength = Lz4RawDecompressor.decompress(null,
+                        encoded.memoryAddress() + encoded.readerIndex(),
+                        encoded.memoryAddress() + encoded.writerIndex(), null, uncompressed.memoryAddress(),
+                        uncompressed.memoryAddress() + uncompressedLength);
+            } else {
+                ByteBuffer uncompressedNio = uncompressed.nioBuffer(0, uncompressedLength);
+                ByteBuffer encodedNio = encoded.nioBuffer(encoded.readerIndex(), encoded.readableBytes());
+                encodedNio = AirliftUtils.ensureAirliftSupported(encodedNio);
+                LZ4_DECOMPRESSOR.get().decompress(encodedNio, uncompressedNio);
+                decompressedLength = uncompressedNio.position();
+            }
+            UncompressedSizeChecks.checkDecompressedSize(CODEC_NAME, decompressedLength, uncompressedLength);
 
-        if (encoded.hasMemoryAddress() && uncompressed.hasMemoryAddress()) {
-            Lz4RawDecompressor.decompress(null, encoded.memoryAddress() + encoded.readerIndex(),
-                    encoded.memoryAddress() + encoded.writerIndex(), null, uncompressed.memoryAddress(),
-                    uncompressed.memoryAddress() + uncompressedLength);
-        } else {
-            ByteBuffer uncompressedNio = uncompressed.nioBuffer(0, uncompressedLength);
-            ByteBuffer encodedNio = encoded.nioBuffer(encoded.readerIndex(), encoded.readableBytes());
-            encodedNio = AirliftUtils.ensureAirliftSupported(encodedNio);
-            LZ4_DECOMPRESSOR.get().decompress(encodedNio, uncompressedNio);
+            uncompressed.writerIndex(uncompressedLength);
+            return uncompressed;
+        } catch (MalformedInputException | IllegalArgumentException e) {
+            // The ByteBuffer decompressor reports some malformed input as an invalid output position
+            uncompressed.release();
+            throw new IOException("Invalid " + CODEC_NAME + " input", e);
+        } catch (Throwable t) {
+            // The output buffer is only ever handed to the caller on success: release it when the decompressor
+            // rejects the input, whether as malformed or as not fitting the advertised uncompressed size.
+            uncompressed.release();
+            throw t;
         }
-
-        uncompressed.writerIndex(uncompressedLength);
-        return uncompressed;
     }
 
 }

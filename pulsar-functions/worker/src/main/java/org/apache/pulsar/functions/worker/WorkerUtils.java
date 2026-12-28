@@ -114,7 +114,9 @@ public final class WorkerUtils {
     public static void downloadFromBookkeeper(Namespace namespace,
                                               File outputFile,
                                               String packagePath) throws IOException {
-        downloadFromBookkeeper(namespace, new FileOutputStream(outputFile), packagePath);
+        try (FileOutputStream outputStream = new FileOutputStream(outputFile)) {
+            downloadFromBookkeeper(namespace, outputStream, packagePath);
+        }
     }
 
     public static void downloadFromBookkeeper(Namespace namespace,
@@ -361,7 +363,11 @@ public final class WorkerUtils {
 
                     functionInstanceStats.setMetrics(functionInstanceStatsData);
                 } catch (InterruptedException | ExecutionException e) {
-                    log.warn("Failed to collect metrics for function instance {}", fullyQualifiedInstanceName, e);
+                    log.warn("Failed to collect metrics for function instance {} (instanceId {})",
+                            fullyQualifiedInstanceName, instanceId, e);
+                    if (functionRuntimeSpawner.getRuntimeFactory().externallyManaged()) {
+                        functionInstanceStats.setMetrics(null);
+                    }
                 }
             }
         }

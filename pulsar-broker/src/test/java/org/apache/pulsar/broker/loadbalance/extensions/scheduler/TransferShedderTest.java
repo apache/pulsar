@@ -986,6 +986,32 @@ public class TransferShedderTest {
     }
 
     @Test
+    public void testBundleSwapWithAndWithoutDebugMode() {
+        var ctx = getContext();
+        var high = "broker1:8080";
+        var low = "broker2:8080";
+        var brokerRegistry = ctx.brokerRegistry();
+        doReturn(CompletableFuture.completedFuture(Map.of(
+                high, getMockBrokerLookupData(), low, getMockBrokerLookupData())))
+                .when(brokerRegistry).getAvailableBrokerLookupDataAsync();
+        ctx.topBundleLoadDataStore().pushAsync(high, getTopBundlesLoad("my-tenant/my-namespaceA",
+                14_000_000, 14_000_000, 14_000_000, 14_000_000, 44_000_000));
+        ctx.topBundleLoadDataStore().pushAsync(low, getTopBundlesLoad("my-tenant/my-namespaceB", 16_000_000));
+        ctx.brokerLoadDataStore().pushAsync(high, getCpuLoad(ctx, 100, high));
+        ctx.brokerLoadDataStore().pushAsync(low, getCpuLoad(ctx, 20, low));
+
+        // Swapping 16 MB/s back lets the fourth 14 MB/s bundle fit the 40 MB/s target.
+        for (boolean debugMode : List.of(true, false)) {
+            ctx.brokerConfiguration().setLoadBalancerDebugModeEnabled(debugMode);
+            var shedder = new TransferShedder(new UnloadCounter());
+            Assertions.assertThat(shedder.findBundlesForUnloading(ctx, Map.of(), Map.of()))
+                    .as("debugMode=%s", debugMode)
+                    .extracting(decision -> decision.getUnload().sourceBroker())
+                    .containsExactlyInAnyOrder(high, high, high, high, low);
+        }
+    }
+
+    @Test
     public void testUnloadBundlesGreaterThanTargetThroughput() throws IllegalAccessException {
         UnloadCounter counter = new UnloadCounter();
         TransferShedder transferShedder = new TransferShedder(counter);

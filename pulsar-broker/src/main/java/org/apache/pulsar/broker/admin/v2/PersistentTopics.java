@@ -126,7 +126,7 @@ public class PersistentTopics extends PersistentTopicsBase {
         internalGetListAsync(asyncResponse, Optional.ofNullable(bundle))
             .thenAccept(topicList -> asyncResponse.resume(filterSystemTopic(topicList, includeSystemTopic)))
             .exceptionally(ex -> {
-                if (isNot307And404Exception(ex) && !isTopicListLimitRejection(ex)) {
+                if (isNot307And4xxException(ex) && !isTopicListLimitRejection(ex)) {
                     log.error("[{}] Failed to get topic list {}", clientAppId(), namespaceName, ex);
                 }
                 resumeAsyncResponseExceptionally(asyncResponse, ex);
@@ -157,7 +157,7 @@ public class PersistentTopics extends PersistentTopicsBase {
                 .thenAccept(partitionedTopicList -> asyncResponse.resume(
                         filterSystemTopic(partitionedTopicList, includeSystemTopic)))
                 .exceptionally(ex -> {
-                    if (isNot307And404Exception(ex) && !isTopicListLimitRejection(ex)) {
+                    if (isNot307And4xxException(ex) && !isTopicListLimitRejection(ex)) {
                         log.error("[{}] Failed to get partitioned topic list {}", clientAppId(), namespaceName, ex);
                     }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
@@ -192,7 +192,9 @@ public class PersistentTopics extends PersistentTopicsBase {
             validateTopicName(tenant, namespace, encodedTopic);
             internalGetPermissionsOnTopic().thenAccept(permissions -> asyncResponse.resume(permissions))
                     .exceptionally(ex -> {
-                        log.error("[{}] Failed to get permissions for topic {}", clientAppId(), topicName, ex);
+                        if (isNot307And4xxException(ex)) {
+                            log.error("[{}] Failed to get permissions for topic {}", clientAppId(), topicName, ex);
+                        }
                         resumeAsyncResponseExceptionally(asyncResponse, ex);
                         return null;
                     });
@@ -309,7 +311,9 @@ public class PersistentTopics extends PersistentTopicsBase {
             validateCreateTopic(topicName);
             internalCreatePartitionedTopic(asyncResponse, numPartitions, createLocalTopicOnly);
         } catch (Exception e) {
-            log.error("[{}] Failed to create partitioned topic {}", clientAppId(), topicName, e);
+            if (isNot307And4xxException(e)) {
+                log.error("[{}] Failed to create partitioned topic {}", clientAppId(), topicName, e);
+            }
             resumeAsyncResponseExceptionally(asyncResponse, e);
         }
     }
@@ -349,7 +353,7 @@ public class PersistentTopics extends PersistentTopicsBase {
         internalCreateNonPartitionedTopicAsync(authoritative, properties)
                 .thenAccept(__ -> asyncResponse.resume(Response.noContent().build()))
                 .exceptionally(ex -> {
-                    if (isNot307And404Exception(ex) && !isConflictException(ex)) {
+                    if (isNot307And4xxException(ex) && !isConflictException(ex)) {
                         log.error("[{}] Failed to create non-partitioned topic {}", clientAppId(), topicName, ex);
                     }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
@@ -830,24 +834,27 @@ public class PersistentTopics extends PersistentTopicsBase {
     }
 
     /**
-     * It updates number of partitions of an existing partitioned topic. It requires partitioned-topic to be
-     * already exist and number of new partitions must be greater than existing number of partitions. Decrementing
-     * number of partitions requires deletion of topic which is not supported.
+     * Updates the partition count of an existing partitioned topic. Repeating the current count creates missing
+     * partitions and copies missing durable subscriptions from partition 0.
      */
     @POST
     @Path("/{tenant}/{namespace}/{topic}/partitions")
-    @ApiOperation(value = "Increment partitions of an existing partitioned topic.",
-            notes = "It increments partitions of existing partitioned-topic")
+    @ApiOperation(value = "Update the partition count of an existing partitioned topic.",
+            notes = "A larger count expands the topic. The current count repairs missing partitions and"
+                    + " copies missing durable subscriptions from partition 0.")
     @ApiResponses(value = {
             @ApiResponse(code = 204, message = "Update topic partition successful."),
             @ApiResponse(code = 307, message = "Current broker doesn't serve the namespace of this topic"),
             @ApiResponse(code = 401, message = "Unauthenticated"),
             @ApiResponse(code = 403, message = "Forbidden/Unauthorized"),
             @ApiResponse(code = 404, message = "Topic does not exist"),
-            @ApiResponse(code = 422, message = "The number of partitions should be more than 0 and"
-                    + " less than or equal to maxNumPartitionsPerPartitionedTopic"
-                    + " and number of new partitions must be greater than existing number of partitions"),
+            @ApiResponse(code = 409, message = "The topic is unpartitioned, validation observes a"
+                    + " deletion marker, unexpected partitions exist with force disabled, a repair observes a"
+                    + " lower count, or rechecking a deletion marker detects a conflicting count change."),
             @ApiResponse(code = 412, message = "Partitioned topic name is invalid"),
+            @ApiResponse(code = 422, message = "The requested count must be at least the current count"
+                    + " and within the maxNumPartitionsPerPartitionedTopic limit when enabled. A replicated update"
+                    + " requires the local cluster to be in the replication cluster list."),
             @ApiResponse(code = 500, message = "Internal server error")
     })
     public void updatePartitionedTopic(
@@ -877,7 +884,7 @@ public class PersistentTopics extends PersistentTopicsBase {
                     asyncResponse.resume(Response.noContent().build());
                 })
                 .exceptionally(ex -> {
-                    if (isNot307And404Exception(ex) && !isConflictException(ex)) {
+                    if (isNot307And4xxException(ex) && !isConflictException(ex)) {
                         log.error("[{}][{}] Failed to update partition to {}",
                                 clientAppId(), topicName, numPartitions, ex);
                     }
@@ -897,7 +904,7 @@ public class PersistentTopics extends PersistentTopicsBase {
                     "Don't have permission to administrate resources on this tenant"),
             @ApiResponse(code = 403, message = "Don't have admin permission"),
             @ApiResponse(code = 404, message = "Tenant does not exist"),
-            @ApiResponse(code = 409, message = "Partitioned topic does not exist"),
+            @ApiResponse(code = 409, message = "Partitioned topic is being deleted"),
             @ApiResponse(code = 412, message = "Partitioned topic name is invalid"),
             @ApiResponse(code = 500, message = "Internal server error")
     })
@@ -951,7 +958,7 @@ public class PersistentTopics extends PersistentTopicsBase {
                         if (AdminResource.isNotFoundException(t)) {
                             log.info("[{}] Failed to get partitioned metadata topic {}: {}",
                                     clientAppId(), topicName, ex.getMessage());
-                        } else {
+                        } else if (isNot307And4xxException(t)) {
                             log.error("[{}] Failed to get partitioned metadata topic {}",
                                     clientAppId(), topicName, t);
                         }
@@ -987,7 +994,7 @@ public class PersistentTopics extends PersistentTopicsBase {
         internalGetPropertiesAsync(authoritative)
                 .thenAccept(asyncResponse::resume)
                 .exceptionally(ex -> {
-                    if (isNot307And404Exception(ex)) {
+                    if (isNot307And4xxException(ex)) {
                         log.error("[{}] Failed to get topic {} properties", clientAppId(), topicName, ex);
                     }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
@@ -1006,6 +1013,7 @@ public class PersistentTopics extends PersistentTopicsBase {
         @ApiResponse(code = 403, message = "Don't have admin permission"),
         @ApiResponse(code = 404, message = "Namespace or topic or subscription does not exist"),
         @ApiResponse(code = 405, message = "Method Not Allowed"),
+        @ApiResponse(code = 409, message = "Partitioned topic is being deleted or concurrent modification"),
         @ApiResponse(code = 500, message = "Internal server error"),
         @ApiResponse(code = 503, message = "Failed to validate global cluster configuration")
     })
@@ -1024,7 +1032,7 @@ public class PersistentTopics extends PersistentTopicsBase {
         internalUpdatePropertiesAsync(authoritative, properties)
             .thenAccept(__ -> asyncResponse.resume(Response.noContent().build()))
             .exceptionally(ex -> {
-                if (isNot307And404Exception(ex)) {
+                if (isNot307And4xxException(ex) && !isConflictException(ex)) {
                     log.error("[{}] Failed to update topic {} properties", clientAppId(), topicName, ex);
                 }
                 resumeAsyncResponseExceptionally(asyncResponse, ex);
@@ -1041,7 +1049,7 @@ public class PersistentTopics extends PersistentTopicsBase {
             @ApiResponse(code = 401, message = "Don't have permission to administrate resources on this tenant"),
             @ApiResponse(code = 403, message = "Don't have admin permission"),
             @ApiResponse(code = 404, message = "Partitioned topic does not exist"),
-            @ApiResponse(code = 409, message = "Concurrent modification"),
+            @ApiResponse(code = 409, message = "Concurrent modification or partitioned topic is being deleted"),
             @ApiResponse(code = 412, message = "Partitioned topic name is invalid"),
             @ApiResponse(code = 500, message = "Internal server error")
     })
@@ -1059,7 +1067,7 @@ public class PersistentTopics extends PersistentTopicsBase {
         internalRemovePropertiesAsync(authoritative, key)
                 .thenAccept(__ -> asyncResponse.resume(Response.noContent().build()))
                 .exceptionally(ex -> {
-                    if (isNot307And404Exception(ex)) {
+                    if (isNot307And4xxException(ex) && !isConflictException(ex)) {
                         log.error("[{}] Failed to remove key {} in properties on topic {}",
                                 clientAppId(), key, topicName, ex);
                     }
@@ -1172,15 +1180,15 @@ public class PersistentTopics extends PersistentTopicsBase {
         validateTopicName(tenant, namespace, encodedTopic);
 
         getPulsarResources().getNamespaceResources().getPartitionedTopicResources()
-                .partitionedTopicExistsAsync(topicName).thenAccept(exists -> {
-            if (exists) {
-                RestException restException = new RestException(Response.Status.CONFLICT,
-                        String.format("%s is a partitioned topic, instead of calling delete topic, please call"
-                                + " delete-partitioned-topic.", topicName));
-                resumeAsyncResponseExceptionally(asyncResponse, restException);
-                return;
-            }
-            internalDeleteTopicAsync(authoritative, force)
+                .partitionedTopicExistsAsync(topicName)
+                .thenCompose(exists -> {
+                    if (exists) {
+                        throw new RestException(Response.Status.CONFLICT,
+                                String.format("%s is a partitioned topic, instead of calling delete topic, please call"
+                                        + " delete-partitioned-topic.", topicName));
+                    }
+                    return internalDeleteTopicAsync(authoritative, force);
+                })
                 .thenAccept(__ -> asyncResponse.resume(Response.noContent().build()))
                 .exceptionally(ex -> {
                     Throwable t = FutureUtil.unwrapCompletionException(ex);
@@ -1193,14 +1201,12 @@ public class PersistentTopics extends PersistentTopicsBase {
                     } else if (isManagedLedgerNotFoundException(t)) {
                         ex = new RestException(Response.Status.NOT_FOUND,
                                 getTopicNotFoundErrorMessage(topicName.toString()));
-                    } else if (isNot307And404Exception(ex)) {
+                    } else if (isNot307And4xxException(ex)) {
                         log.error("[{}] Failed to delete topic {}", clientAppId(), topicName, t);
                     }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
-        });
-
     }
 
     @DELETE
@@ -1315,7 +1321,7 @@ public class PersistentTopics extends PersistentTopicsBase {
                 .thenAccept(asyncResponse::resume)
                 .exceptionally(ex -> {
                     // If the exception is not redirect exception we need to log it.
-                    if (isNot307And404Exception(ex)) {
+                    if (isNot307And4xxException(ex)) {
                         log.error("[{}] Failed to get stats for {}", clientAppId(), topicName, ex);
                     }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
@@ -1349,7 +1355,7 @@ public class PersistentTopics extends PersistentTopicsBase {
         internalGetInternalStatsAsync(authoritative, metadata)
                 .thenAccept(asyncResponse::resume)
                 .exceptionally(ex -> {
-                    if (isNot307And404Exception(ex)) {
+                    if (isNot307And4xxException(ex)) {
                         log.error("[{}] Failed to get internal stats for topic {}", clientAppId(), topicName, ex);
                     }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
@@ -1501,18 +1507,29 @@ public class PersistentTopics extends PersistentTopicsBase {
         internalDeleteSubscriptionAsync(subName, authoritative, force)
                 .thenRun(() -> asyncResponse.resume(Response.noContent().build()))
                 .exceptionally(ex -> {
+                    // A delete rejected because consumers are still connected is an expected precondition: the
+                    // subscription logs it as a warning where it is raised, on the broker that owns it, and this
+                    // stage only forwards the answer, so it logs it at debug level to avoid reporting the same
+                    // client-side mistake twice. Nothing is logged for it on the partitions the delete was fanned
+                    // out to. Any other failure is still an error.
                     Throwable cause = FutureUtil.unwrapCompletionException(ex);
-
-                    // If the exception is not redirect exception we need to log it.
+                    boolean busy = isSubscriptionBusyException(cause);
                     if (!isRedirectException(cause)) {
-                        log.error("[{}] Failed to delete subscription {} from topic {}", clientAppId(), subName,
-                                topicName, cause);
+                        if (busy) {
+                            if (log.isDebugEnabled()) {
+                                log.debug("[{}] Failed to delete subscription {} from topic {}: {}", clientAppId(),
+                                        subName, topicName, cause.getMessage());
+                            }
+                        } else if (isNot307And4xxException(cause)) {
+                            log.error("[{}] Failed to delete subscription {} from topic {}", clientAppId(), subName,
+                                    topicName, cause);
+                        }
                     }
 
-                    if (cause instanceof BrokerServiceException.SubscriptionBusyException) {
+                    if (busy) {
                         resumeAsyncResponseExceptionally(asyncResponse,
                                 new RestException(Response.Status.PRECONDITION_FAILED,
-                                        "Subscription has active connected consumers"));
+                                        SUBSCRIPTION_BUSY_MESSAGE));
                     } else {
                         resumeAsyncResponseExceptionally(asyncResponse, cause);
                     }
@@ -1812,7 +1829,7 @@ public class PersistentTopics extends PersistentTopicsBase {
             .thenAccept(__ -> asyncResponse.resume(Response.noContent().build()))
             .exceptionally(ex -> {
                 Throwable t = FutureUtil.unwrapCompletionException(ex);
-                if (!isRedirectException(t)) {
+                if (isNot307And4xxException(t)) {
                     log.error("[{}][{}] Failed to reset cursor on subscription {} to time {}",
                         clientAppId(), topicName, encodedSubName, timestamp, t);
                 }
@@ -2030,7 +2047,7 @@ public class PersistentTopics extends PersistentTopicsBase {
         internalPeekNthMessageAsync(decode(encodedSubName), messagePosition, authoritative)
                 .thenAccept(asyncResponse::resume)
                 .exceptionally(ex -> {
-                    if (isNot307And404Exception(ex)) {
+                    if (isNot307And4xxException(ex)) {
                         log.error("[{}] Failed to get peek nth message for topic {} subscription {}", clientAppId(),
                                 topicName, decode(encodedSubName), ex);
                     }
@@ -2079,7 +2096,7 @@ public class PersistentTopics extends PersistentTopicsBase {
         internalExamineMessageAsync(initialPosition, messagePosition, authoritative)
             .thenAccept(asyncResponse::resume)
             .exceptionally(ex -> {
-                if (isNot307And404Exception(ex)) {
+                if (isNot307And4xxException(ex)) {
                     log.error("[{}] Failed to examine a specific message on the topic {}", clientAppId(), topicName,
                             ex);
                 }
@@ -2128,7 +2145,7 @@ public class PersistentTopics extends PersistentTopicsBase {
                 .thenAccept(asyncResponse::resume)
                 .exceptionally(ex -> {
                     // If the exception is not redirect exception we need to log it.
-                    if (isNot307And404Exception(ex)) {
+                    if (isNot307And4xxException(ex)) {
                         log.error("[{}] Failed to get message with ledgerId {} entryId {} from {}",
                                 clientAppId(), ledgerId, entryId, topicName, ex);
                     }
@@ -2173,7 +2190,7 @@ public class PersistentTopics extends PersistentTopicsBase {
                     }
                 })
                 .exceptionally(ex -> {
-                    if (isNot307And404Exception(ex)) {
+                    if (isNot307And4xxException(ex)) {
                         log.error("[{}] Failed to get message ID by timestamp {} from {}",
                             clientAppId(), timestamp, topicName, ex);
                     }
@@ -2209,7 +2226,7 @@ public class PersistentTopics extends PersistentTopicsBase {
                         log.warn("[{}] Failed to get topic backlog {}: Namespace does not exist", clientAppId(),
                                 namespaceName);
                         ex = new RestException(Response.Status.NOT_FOUND, "Namespace does not exist");
-                    } else if (isNot307And404Exception(ex)) {
+                    } else if (isNot307And4xxException(ex)) {
                         log.error("[{}] Failed to get estimated backlog for topic {}", clientAppId(), encodedTopic, ex);
                     }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
@@ -2467,9 +2484,9 @@ public class PersistentTopics extends PersistentTopicsBase {
         validateTopicName(tenant, namespace, encodedTopic);
         validateTopicPolicyOperationAsync(topicName, PolicyName.TTL, PolicyOperation.READ)
             .thenCompose(__ -> preValidation(authoritative))
-            .thenCompose(__ -> getTopicPoliciesAsyncWithRetry(topicName, isGlobal))
+            .thenCompose(__ -> getTopicPolicyValueAsyncWithRetry(topicName, applied, isGlobal,
+                    TopicPolicies::getMessageTTLInSeconds))
             .thenAccept(op -> asyncResponse.resume(op
-                .map(TopicPolicies::getMessageTTLInSeconds)
                 .orElseGet(() -> {
                     if (applied) {
                         Integer otherLevelTTL = getNamespacePolicies(namespaceName).message_ttl_in_seconds;
@@ -3449,7 +3466,7 @@ public class PersistentTopics extends PersistentTopicsBase {
         internalTerminateAsync(authoritative)
                 .thenAccept(asyncResponse::resume)
                 .exceptionally(ex -> {
-                    if (isNot307And404Exception(ex)) {
+                    if (isNot307And4xxException(ex)) {
                         log.error("[{}] Failed to terminated topic {}", clientAppId(), topicName, ex);
                     }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
@@ -3548,7 +3565,7 @@ public class PersistentTopics extends PersistentTopicsBase {
         internalCompactionStatusAsync(authoritative)
                 .thenAccept(asyncResponse::resume)
                 .exceptionally(ex -> {
-                    if (isNot307And404Exception(ex)) {
+                    if (isNot307And4xxException(ex)) {
                         log.error("[{}] Failed to get the status of a compaction operation for the topic {}",
                                 clientAppId(), topicName, ex);
                     }
@@ -3689,7 +3706,7 @@ public class PersistentTopics extends PersistentTopicsBase {
             validateTopicName(tenant, namespace, encodedTopic);
             internalTrimTopic(asyncResponse, authoritative).exceptionally(ex -> {
                 // If the exception is not redirect exception we need to log it.
-                if (isNot307And404Exception(ex)) {
+                if (isNot307And4xxException(ex)) {
                     log.error("[{}] Failed to trim topic {}", clientAppId(), topicName, ex);
                 }
                 resumeAsyncResponseExceptionally(asyncResponse, ex);
@@ -4572,7 +4589,7 @@ public class PersistentTopics extends PersistentTopicsBase {
             .thenAccept(__ -> asyncResponse.resume(Response.noContent().build()))
             .exceptionally(ex -> {
                 Throwable t = FutureUtil.unwrapCompletionException(ex);
-                if (!isRedirectException(t)) {
+                if (isNot307And4xxException(t)) {
                     log.error("[{}] Failed to truncate topic {}", clientAppId(), topicName, t);
                 }
                 if (t instanceof PulsarAdminException.NotFoundException) {
@@ -5121,7 +5138,7 @@ public class PersistentTopics extends PersistentTopicsBase {
         internalGetMessageIDByIndexAsync(index, authoritative)
                 .thenAccept(asyncResponse::resume)
                 .exceptionally(ex -> {
-                    if (!isRedirectException(ex)) {
+                    if (isNot307And4xxException(ex)) {
                         log.error("[{}] Failed to get message id by index for topic {}, index {}",
                                 clientAppId(), topicName, index, ex);
                     }

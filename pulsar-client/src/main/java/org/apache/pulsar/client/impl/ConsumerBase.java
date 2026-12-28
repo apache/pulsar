@@ -105,6 +105,8 @@ public abstract class ConsumerBase<T> extends HandlerState implements Consumer<T
     private final AtomicBoolean interceptorsClosed = new AtomicBoolean();
     protected final BatchReceivePolicy batchReceivePolicy;
     protected final ConcurrentLinkedQueue<OpBatchReceive<T>> pendingBatchReceives;
+    // Batch drains are serialized on the pinned executor. Permit credits can arrive on other threads.
+    protected volatile boolean drainingBatch;
     private static final AtomicLongFieldUpdater<ConsumerBase> INCOMING_MESSAGES_SIZE_UPDATER = AtomicLongFieldUpdater
             .newUpdater(ConsumerBase.class, "incomingMessagesSize");
     protected volatile long incomingMessagesSize = 0;
@@ -158,24 +160,17 @@ public abstract class ConsumerBase<T> extends HandlerState implements Consumer<T
         if (conf.getBatchReceivePolicy() != null) {
             BatchReceivePolicy userBatchReceivePolicy = conf.getBatchReceivePolicy();
             if (userBatchReceivePolicy.getMaxNumMessages() > this.maxReceiverQueueSize) {
-                this.batchReceivePolicy = BatchReceivePolicy.builder()
-                        .maxNumMessages(this.maxReceiverQueueSize)
-                        .maxNumBytes(userBatchReceivePolicy.getMaxNumBytes())
-                        .messagesFromMultiTopicsEnabled(userBatchReceivePolicy.isMessagesFromMultiTopicsEnabled())
-                        .timeout((int) userBatchReceivePolicy.getTimeoutMs(), TimeUnit.MILLISECONDS)
-                        .build();
+                this.batchReceivePolicy = userBatchReceivePolicy.withMessageLimits(
+                        this.maxReceiverQueueSize, userBatchReceivePolicy.getMaxNumBytes());
                 log.warn("BatchReceivePolicy maxNumMessages: {} is greater than maxReceiverQueueSize: {}, "
                                 + "reset to maxReceiverQueueSize. batchReceivePolicy: {}",
                         userBatchReceivePolicy.getMaxNumMessages(), this.maxReceiverQueueSize,
                         this.batchReceivePolicy.toString());
             } else if (userBatchReceivePolicy.getMaxNumMessages() <= 0
                     && userBatchReceivePolicy.getMaxNumBytes() <= 0) {
-                this.batchReceivePolicy = BatchReceivePolicy.builder()
-                        .maxNumMessages(BatchReceivePolicy.DEFAULT_POLICY.getMaxNumMessages())
-                        .maxNumBytes(BatchReceivePolicy.DEFAULT_POLICY.getMaxNumBytes())
-                        .messagesFromMultiTopicsEnabled(userBatchReceivePolicy.isMessagesFromMultiTopicsEnabled())
-                        .timeout((int) userBatchReceivePolicy.getTimeoutMs(), TimeUnit.MILLISECONDS)
-                        .build();
+                this.batchReceivePolicy = userBatchReceivePolicy.withMessageLimits(
+                        BatchReceivePolicy.DEFAULT_POLICY.getMaxNumMessages(),
+                        BatchReceivePolicy.DEFAULT_POLICY.getMaxNumBytes());
                 log.warn("BatchReceivePolicy maxNumMessages: {} or maxNumBytes: {} is less than 0. "
                                 + "Reset to DEFAULT_POLICY. batchReceivePolicy: {}",
                         userBatchReceivePolicy.getMaxNumMessages(), userBatchReceivePolicy.getMaxNumBytes(),
@@ -652,9 +647,10 @@ public abstract class ConsumerBase<T> extends HandlerState implements Consumer<T
         if (!conf.isRetryEnable()) {
             return FutureUtil.failedFuture(new PulsarClientException(RECONSUME_LATER_ERROR_MSG));
         }
-        if (!isCumulativeAcknowledgementAllowed(conf.getSubscriptionType())) {
+        if (!isCumulativeAcknowledgementAllowed()) {
             return FutureUtil.failedFuture(new PulsarClientException.InvalidConfigurationException(
-                    "Cannot use cumulative acks on a non-exclusive subscription"));
+                    "Cumulative retries require Exclusive or Failover. Retry letter topics use Shared. "
+                            + "Use reconsumeLater() for individual messages."));
         }
         return doReconsumeLater(message, AckType.Cumulative, customProperties, delayTime, unit);
     }
@@ -699,9 +695,10 @@ public abstract class ConsumerBase<T> extends HandlerState implements Consumer<T
         } catch (PulsarClientException e) {
             return FutureUtil.failedFuture(e);
         }
-        if (!isCumulativeAcknowledgementAllowed(conf.getSubscriptionType())) {
+        if (!isCumulativeAcknowledgementAllowed()) {
             return FutureUtil.failedFuture(new PulsarClientException.InvalidConfigurationException(
-                    "Cannot use cumulative acks on a non-exclusive/non-failover subscription"));
+                    "Cumulative acknowledgments require Exclusive or Failover. Retry letter topics use Shared. "
+                            + "Use acknowledge() for individual messages."));
         }
 
         TransactionImpl txnImpl = null;
@@ -815,6 +812,11 @@ public abstract class ConsumerBase<T> extends HandlerState implements Consumer<T
     @Override
     public abstract CompletableFuture<Void> closeAsync();
 
+    @Override
+    protected void setState(State newState) {
+        getAndUpdateState(current -> current == State.Closed ? State.Closed : newState);
+    }
+
     /** Whether the consumer has reached a state it does not leave: closing, closed or failed. */
     protected boolean isTerminalState() {
         State state = getState();
@@ -850,8 +852,9 @@ public abstract class ConsumerBase<T> extends HandlerState implements Consumer<T
         }
     }
 
-    private boolean isCumulativeAcknowledgementAllowed(SubscriptionType type) {
-        return SubscriptionType.Shared != type && SubscriptionType.Key_Shared != type;
+    private boolean isCumulativeAcknowledgementAllowed() {
+        SubType type = getSubType();
+        return type != SubType.Shared && type != SubType.Key_Shared;
     }
 
     protected SubType getSubType() {
@@ -1114,10 +1117,15 @@ public abstract class ConsumerBase<T> extends HandlerState implements Consumer<T
         // and released by a concurrent clear of the queue before poll(), and poll() could then return a different
         // message than the one that was checked.
         Message<T> msg;
-        while ((msg = incomingMessages.pollIf(m -> canAddToBatchReceive(messages, m))) != null) {
-            messageProcessed(msg);
-            Message<T> interceptMsg = beforeConsume(msg);
-            messages.add(interceptMsg);
+        drainingBatch = true;
+        try {
+            while ((msg = incomingMessages.pollIf(m -> canAddToBatchReceive(messages, m))) != null) {
+                messageProcessed(msg);
+                Message<T> interceptMsg = beforeConsume(msg);
+                messages.add(interceptMsg);
+            }
+        } finally {
+            drainingBatch = false;
         }
         completePendingBatchReceive(batchReceiveFuture, messages);
     }

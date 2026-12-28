@@ -27,6 +27,7 @@ import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -36,14 +37,20 @@ import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.fail;
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
 import lombok.Getter;
 import lombok.Setter;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.pulsar.client.api.Consumer;
 import org.apache.pulsar.client.api.ConsumerBuilder;
+import org.apache.pulsar.client.api.Message;
 import org.apache.pulsar.client.api.MessageId;
 import org.apache.pulsar.client.api.Producer;
 import org.apache.pulsar.client.api.ProducerBuilder;
@@ -57,7 +64,9 @@ import org.apache.pulsar.client.api.schema.GenericSchema;
 import org.apache.pulsar.client.api.schema.RecordSchemaBuilder;
 import org.apache.pulsar.client.api.schema.SchemaBuilder;
 import org.apache.pulsar.client.impl.ConnectionPool;
+import org.apache.pulsar.client.impl.MessageIdImpl;
 import org.apache.pulsar.client.impl.PulsarClientImpl;
+import org.apache.pulsar.client.impl.TypedMessageBuilderImpl;
 import org.apache.pulsar.client.impl.schema.AutoConsumeSchema;
 import org.apache.pulsar.common.functions.FunctionConfig;
 import org.apache.pulsar.common.functions.FunctionConfig.ProcessingGuarantees;
@@ -68,11 +77,16 @@ import org.apache.pulsar.functions.instance.ProducerCache;
 import org.apache.pulsar.functions.instance.SinkRecord;
 import org.apache.pulsar.functions.instance.stats.ComponentStatsManager;
 import org.apache.pulsar.functions.sink.PulsarSink.PulsarSinkProcessorBase;
+import org.apache.pulsar.functions.source.PulsarRecord;
+import org.apache.pulsar.functions.source.SingleConsumerPulsarSource;
+import org.apache.pulsar.functions.source.SingleConsumerPulsarSourceConfig;
 import org.apache.pulsar.functions.source.TopicSchema;
 import org.apache.pulsar.io.core.SinkContext;
+import org.apache.pulsar.io.core.SourceContext;
 import org.testng.Assert;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 @Slf4j
@@ -161,6 +175,244 @@ public class PulsarSinkTest {
         pulsarConfig.setSerdeClassName(TopicSchema.DEFAULT_SERDE);
         pulsarConfig.setTypeClassName(String.class.getName());
         return pulsarConfig;
+    }
+
+    @DataProvider
+    public Object[][] deliveryTimes() {
+        List<Object[]> cases = new ArrayList<>();
+        for (ProcessingGuarantees guarantee : ProcessingGuarantees.values()) {
+            for (Long timestamp : new Long[]{null, 1893456000000L, 0L, 1L, Long.MAX_VALUE}) {
+                cases.add(new Object[]{timestamp, false, guarantee});
+                cases.add(new Object[]{timestamp, true, guarantee});
+            }
+        }
+        return cases.toArray(new Object[0][]);
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void testFailedPublishBlocksHigherSequenceUntilReplay() throws Exception {
+        PulsarClient client = getPulsarClient();
+        PulsarSinkConfig config = getPulsarConfigs();
+        config.setProcessingGuarantees(ProcessingGuarantees.EFFECTIVELY_ONCE);
+        PulsarSink<String> sink = new PulsarSink<>(client, config, Map.of(),
+                mock(ComponentStatsManager.class), getClass().getClassLoader(), producerCache);
+        sink.open(Map.of(), mock(SinkContext.class));
+        SingleConsumerPulsarSourceConfig input = new SingleConsumerPulsarSourceConfig();
+        input.setOrderFunctionResults(true);
+        input.setProcessingGuarantees(ProcessingGuarantees.EFFECTIVELY_ONCE);
+        SourceContext context = mock(SourceContext.class);
+        Consumer<String> consumer = mock(Consumer.class);
+        when(consumer.acknowledgeCumulativeAsync(any(Message.class)))
+                .thenReturn(CompletableFuture.completedFuture(null));
+        class Source extends SingleConsumerPulsarSource<String> {
+            Source() {
+                super(client, input, Map.of(), PulsarSinkTest.class.getClassLoader());
+                sourceContext = context;
+            }
+
+            PulsarRecord<String> record(int sequence) {
+                Message<String> message = mock(Message.class);
+                when(message.getTopicName()).thenReturn("input");
+                when(message.getMessageId()).thenReturn(new MessageIdImpl(0, sequence, -1));
+                return (PulsarRecord<String>) buildRecord(consumer, message);
+            }
+        }
+        Source source = new Source();
+        TypedMessageBuilder<?> builder = client.newProducer().create().newMessage();
+        doReturn(builder).when(builder).property(anyString(), anyString());
+        CompletableFuture<MessageId> first = new CompletableFuture<>();
+        when(builder.sendAsync()).thenReturn(first).thenReturn(CompletableFuture.completedFuture(MessageId.latest));
+        sink.write(new SinkRecord<>(source.record(1), "one"));
+        PulsarRecord<String> second = source.record(2);
+        sink.write(new SinkRecord<>(second, "two"));
+        PulsarRecord<String> filtered = source.record(3);
+        filtered.ack();
+        verify(builder).sendAsync();
+        first.completeExceptionally(new IOException("publish failed"));
+        verify(context).fatal(any());
+        verify(client.newProducer()).enableBatching(false);
+        Assert.expectThrows(ExecutionException.class, () -> filtered.getCompletion().get(5, TimeUnit.SECONDS));
+        verify(builder).sendAsync();
+        verify(consumer, never()).acknowledgeCumulativeAsync(any(Message.class));
+
+        Source replay = new Source();
+        sink.write(new SinkRecord<>(replay.record(1), "one"));
+        sink.write(new SinkRecord<>(replay.record(2), "two"));
+        verify(builder, times(3)).sendAsync();
+        verify(consumer, times(2)).acknowledgeCumulativeAsync(any(Message.class));
+    }
+
+    @Test
+    public void testDeferredSendSnapshotsReusedBytes() throws Exception {
+        PulsarSink<byte[]> sink = new PulsarSink<>(getPulsarClient(), getPulsarConfigs(), Map.of(),
+                mock(ComponentStatsManager.class), getClass().getClassLoader(), producerCache);
+        var processor = sink.new PulsarSinkEffectivelyOnceProcessor();
+        CompletableFuture<Void> previous = new CompletableFuture<>();
+        CompletableFuture<Byte> sent = new CompletableFuture<>();
+        byte[] value = {1};
+        var builder = new TypedMessageBuilderImpl<byte[]>(null, Schema.BYTES) {
+            @Override
+            public CompletableFuture<MessageId> sendAsync() {
+                sent.complete(getMessage().getData()[0]);
+                return CompletableFuture.completedFuture(MessageId.latest);
+            }
+        };
+        Message<byte[]> message = mock(Message.class);
+        when(message.getMessageId()).thenReturn(new MessageIdImpl(0, 2, -1));
+        var input = PulsarRecord.<byte[]>builder().message(message).previousRecord(previous)
+                .ackFunction(() -> { }).build();
+        processor.sendOutputMessage(builder.value(value), new SinkRecord<>(input, value));
+        assertFalse(sent.isDone());
+        value[0] = 2;
+        previous.complete(null);
+        assertEquals(sent.get(5, TimeUnit.SECONDS).byteValue(), (byte) 1);
+    }
+
+    @Test
+    public void testImmediateSendSnapshotsReusedBytesOnFirstRecord() throws Exception {
+        PulsarSink<byte[]> sink = new PulsarSink<>(getPulsarClient(), getPulsarConfigs(), Map.of(),
+                mock(ComponentStatsManager.class), getClass().getClassLoader(), producerCache);
+        var processor = sink.new PulsarSinkEffectivelyOnceProcessor();
+        CompletableFuture<byte[]> sent = new CompletableFuture<>();
+        byte[] value = {1};
+        var builder = new TypedMessageBuilderImpl<byte[]>(null, Schema.BYTES) {
+            @Override
+            public CompletableFuture<MessageId> sendAsync() {
+                sent.complete(getMessage().getData());
+                return CompletableFuture.completedFuture(MessageId.latest);
+            }
+        };
+        Message<byte[]> message = mock(Message.class);
+        when(message.getMessageId()).thenReturn(new MessageIdImpl(0, 1, -1));
+        var input = PulsarRecord.<byte[]>builder().message(message)
+                .ackFunction(() -> { }).build();
+        processor.sendOutputMessage(builder.value(value), new SinkRecord<>(input, value));
+        value[0] = 2;
+        assertEquals(sent.get(5, TimeUnit.SECONDS)[0], (byte) 1);
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void testSourceConnectorKeepsBatchingInEffectivelyOnceMode() throws Exception {
+        PulsarClient client = getPulsarClient();
+        PulsarSinkConfig config = getPulsarConfigs();
+        config.setProcessingGuarantees(ProcessingGuarantees.EFFECTIVELY_ONCE);
+        PulsarSink<String> sink = new PulsarSink<>(client, config, Map.of(),
+                mock(ComponentStatsManager.class), getClass().getClassLoader(), producerCache);
+        sink.open(Map.of(), mock(SinkContext.class));
+        Record<String> source = mock(Record.class);
+        when(source.getDeliverAtTime()).thenReturn(Optional.empty());
+        when(source.getDestinationTopic()).thenReturn(Optional.of(TOPIC));
+        when(source.getEventTime()).thenReturn(Optional.of(123L));
+        when(source.getPartitionId()).thenReturn(Optional.of("partition-1"));
+        when(source.getRecordSequence()).thenReturn(Optional.of(7L));
+        when(source.getProperties()).thenReturn(Map.of());
+        TypedMessageBuilder<?> builder = client.newProducer().create().newMessage();
+        when(builder.sendAsync()).thenReturn(CompletableFuture.completedFuture(MessageId.earliest));
+
+        sink.write(new SinkRecord<>(source, "value"));
+
+        verify(builder).sendAsync();
+        verify(client.newProducer(), never()).enableBatching(false);
+        verify(source).ack();
+        sink.close();
+    }
+
+    @Test(dataProvider = "deliveryTimes")
+    @SuppressWarnings("unchecked")
+    public void testDeliverAtTime(Long timestamp, boolean forwardProperties, ProcessingGuarantees guarantee)
+            throws Exception {
+        PulsarClient pulsarClient = getPulsarClient();
+        PulsarSinkConfig config = getPulsarConfigs();
+        config.setForwardSourceMessageProperty(forwardProperties);
+        config.setProcessingGuarantees(guarantee);
+        PulsarSink<String> sink = new PulsarSink<>(pulsarClient, config, Map.of(),
+                mock(ComponentStatsManager.class), getClass().getClassLoader(), producerCache);
+        sink.open(Map.of(), mock(SinkContext.class));
+        Record<String> source = mock(Record.class);
+        when(source.getDeliverAtTime()).thenReturn(Optional.ofNullable(timestamp));
+        // A similarly named user property remains ordinary data.
+        Map<String, String> properties = Map.of("pulsar.deliver_at", "not-a-timestamp");
+        when(source.getProperties()).thenReturn(properties);
+        when(source.getDestinationTopic()).thenReturn(Optional.of("routed-topic"));
+        when(source.getEventTime()).thenReturn(Optional.of(123L));
+        when(source.getPartitionId()).thenReturn(Optional.of("partition-1"));
+        when(source.getRecordSequence()).thenReturn(Optional.of(7L));
+        TypedMessageBuilder<?> builder = pulsarClient.newProducer().create().newMessage();
+        CompletableFuture<MessageId> sent = new CompletableFuture<>();
+        when(builder.sendAsync()).thenReturn(sent);
+
+        sink.write(new SinkRecord<>(source, "value"));
+
+        if (timestamp == null) {
+            verify(builder, never()).deliverAt(anyLong());
+        } else {
+            verify(builder).deliverAt(timestamp);
+        }
+        verify(builder).eventTime(123L);
+        verify(builder, times(forwardProperties ? 1 : 0)).properties(properties);
+        verify(pulsarClient.newProducer()).topic("routed-topic");
+        verify(builder).sendAsync();
+        verify(source, never()).ack();
+        sent.complete(MessageId.earliest);
+        boolean autoAck = guarantee == ProcessingGuarantees.ATLEAST_ONCE
+                || guarantee == ProcessingGuarantees.EFFECTIVELY_ONCE;
+        verify(source, times(autoAck ? 1 : 0)).ack();
+        if (guarantee == ProcessingGuarantees.EFFECTIVELY_ONCE) {
+            verify(builder).sequenceId(7L);
+        }
+        verify(source, never()).fail();
+        sink.close();
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void testInvalidDeliveryTimeFailsRecordAndContinues() throws Exception {
+        PulsarClient pulsarClient = getPulsarClient();
+        ComponentStatsManager stats = mock(ComponentStatsManager.class);
+        PulsarSink<String> sink = new PulsarSink<>(pulsarClient, getPulsarConfigs(), Map.of(),
+                stats, getClass().getClassLoader(), producerCache);
+        sink.open(Map.of(), mock(SinkContext.class));
+        Record<String> source = mock(Record.class);
+        when(source.getDeliverAtTime()).thenReturn(Optional.of(-1L));
+        TypedMessageBuilder<?> builder = pulsarClient.newProducer().create().newMessage();
+
+        sink.write(new SinkRecord<>(source, "value"));
+
+        verify(builder, never()).sendAsync();
+        verify(source, never()).ack();
+        verify(source).fail();
+        verify(stats).incrSinkExceptions(any(IllegalArgumentException.class));
+        Record<String> nextSource = mock(Record.class);
+        when(nextSource.getDeliverAtTime()).thenReturn(Optional.of(1893456000000L));
+        sink.write(new SinkRecord<>(nextSource, "next"));
+        verify(builder).deliverAt(1893456000000L);
+        verify(builder).sendAsync();
+        verify(nextSource).ack();
+        sink.close();
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void testDelayedPublishFailureFailsSource() throws Exception {
+        PulsarClient pulsarClient = getPulsarClient();
+        ComponentStatsManager stats = mock(ComponentStatsManager.class);
+        PulsarSink<String> sink = new PulsarSink<>(pulsarClient, getPulsarConfigs(), Map.of(),
+                stats, getClass().getClassLoader(), producerCache);
+        sink.open(Map.of(), mock(SinkContext.class));
+        Record<String> source = mock(Record.class);
+        when(source.getDeliverAtTime()).thenReturn(Optional.of(1893456000000L));
+        TypedMessageBuilder<?> builder = pulsarClient.newProducer().create().newMessage();
+        when(builder.sendAsync()).thenReturn(CompletableFuture.failedFuture(new IOException("Publish failed")));
+
+        sink.write(new SinkRecord<>(source, "value"));
+
+        verify(builder).deliverAt(1893456000000L);
+        verify(source).fail();
+        verify(source, never()).ack();
+        verify(stats).incrSinkExceptions(any(Exception.class));
+        sink.close();
     }
 
     @Getter

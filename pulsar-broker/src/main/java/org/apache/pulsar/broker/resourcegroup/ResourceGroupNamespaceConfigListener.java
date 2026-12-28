@@ -67,7 +67,7 @@ public class ResourceGroupNamespaceConfigListener implements Consumer<Notificati
             }
             Policies policy = optionalPolicies.get();
             reconcileNamespaceResourceGroup(nsName, policy);
-        });
+        }, pulsarService.getExecutor());
     }
 
     private void loadAllNamespaceResourceGroups() {
@@ -115,20 +115,24 @@ public class ResourceGroupNamespaceConfigListener implements Consumer<Notificati
             }
             if (current != null && !policy.resource_group_name.equals(current.resourceGroupName)) {
                 delete = true;
+                add = true;
             }
         }
+        boolean unregistering = delete;
         try {
             if (delete) {
                 LOG.info("Unregistering namespace {} from resource group {}", ns, current.resourceGroupName);
                 rgService.unRegisterNameSpace(current.resourceGroupName, ns);
             }
             if (add) {
+                unregistering = false;
                 LOG.info("Registering namespace {} with resource group {}", ns, policy.resource_group_name);
                 rgService.registerNameSpace(policy.resource_group_name, ns);
             }
         } catch (PulsarAdminException e) {
             LOG.error("Failed to {} namespace {} with resource group {}",
-                    delete ? "unregister" : "register", ns, policy.resource_group_name, e);
+                    unregistering ? "unregister" : "register", ns,
+                    unregistering ? current.resourceGroupName : policy.resource_group_name, e);
         }
     }
 

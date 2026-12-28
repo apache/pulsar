@@ -55,7 +55,7 @@ import org.testng.annotations.Test;
 
 public class ManagedCursorContainerTest {
 
-    private static class MockManagedCursor implements ManagedCursor {
+    static class MockManagedCursor implements ManagedCursor {
 
         ManagedCursorContainer container;
         Position position;

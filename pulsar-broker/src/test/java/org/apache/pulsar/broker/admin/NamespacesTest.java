@@ -2641,4 +2641,28 @@ public class NamespacesTest extends MockedPulsarServiceBaseTest {
         resetBroker();
     }
 
+    @Test
+    public void testUnloadNamespaceBundleWithMalformedBundleRange() throws Exception {
+        String bundledNsLocal = "test-unload-malformed-bundle-range";
+        List<String> boundaries = List.of("0x00000000", "0xffffffff");
+        BundlesData bundleData = BundlesData.builder()
+                .boundaries(boundaries)
+                .numBundles(boundaries.size() - 1)
+                .build();
+        createBundledTestNamespaces(this.testTenant, this.testLocalCluster, bundledNsLocal, bundleData);
+
+        // a range without an upper or lower boundary, and a range with more than two boundaries
+        for (String bundleRange : List.of("0x00000000_", "_", "0x00000000_0xffffffff_",
+                "0x00000000_0x80000000_0xffffffff")) {
+            AsyncResponse response = mock(AsyncResponse.class);
+            namespaces.unloadNamespaceBundle(response, testTenant, testLocalCluster, bundledNsLocal, bundleRange,
+                    false, null);
+            ArgumentCaptor<RestException> captor = ArgumentCaptor.forClass(RestException.class);
+            verify(response, timeout(5000).times(1)).resume(captor.capture());
+            assertEquals(captor.getValue().getResponse().getStatus(),
+                    Response.Status.PRECONDITION_FAILED.getStatusCode(),
+                    "Malformed bundle range '" + bundleRange + "' should return 412");
+        }
+    }
+
 }

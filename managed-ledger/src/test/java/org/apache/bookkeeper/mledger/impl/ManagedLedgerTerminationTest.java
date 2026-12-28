@@ -18,6 +18,8 @@
  */
 package org.apache.bookkeeper.mledger.impl;
 
+import static org.apache.bookkeeper.mledger.util.ManagedLedgerTestUtil.defaultConfig;
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
@@ -37,13 +39,17 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import lombok.Cleanup;
 import org.apache.bookkeeper.client.BKException;
+import org.apache.bookkeeper.client.PulsarMockLedgerHandle;
 import org.apache.bookkeeper.mledger.AsyncCallbacks.AddEntryCallback;
+import org.apache.bookkeeper.mledger.AsyncCallbacks.FindEntryCallback;
 import org.apache.bookkeeper.mledger.AsyncCallbacks.OpenCursorCallback;
 import org.apache.bookkeeper.mledger.AsyncCallbacks.TerminateCallback;
 import org.apache.bookkeeper.mledger.Entry;
 import org.apache.bookkeeper.mledger.ManagedCursor;
+import org.apache.bookkeeper.mledger.ManagedCursor.FindPositionConstraint;
 import org.apache.bookkeeper.mledger.ManagedLedger;
 import org.apache.bookkeeper.mledger.ManagedLedgerConfig;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
@@ -194,23 +200,82 @@ public class ManagedLedgerTerminationTest extends MockedBookKeeperTestCase {
         reopened.close();
     }
 
-    @Test(timeOut = 20000)
-    public void openEarliestCursorOnReopenedEmptyTerminatedLedger() throws Exception {
-        String name = "empty-terminated-fresh-earliest";
+    @DataProvider(name = "reopenedEmptyTerminatedLedgers")
+    public Object[][] reopenedEmptyTerminatedLedgers() {
+        return new Object[][] {{true, false}, {false, false}, {true, true}, {false, true}};
+    }
+
+    @Test(timeOut = 20000, dataProvider = "reopenedEmptyTerminatedLedgers")
+    public void openEarliestCursorOnReopenedEmptyTerminatedLedger(boolean durable, boolean ledgerLost)
+            throws Exception {
+        String name = "empty-terminated-fresh-earliest-" + durable + "-" + ledgerLost;
         ManagedLedgerConfig config = new ManagedLedgerConfig();
         ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open(name, config);
-        Position terminatedPosition = ledger.terminate();
+        Position terminatedPosition;
+        try {
+            terminatedPosition = ledger.terminate();
+        } finally {
+            ledger.close();
+        }
         assertEquals(terminatedPosition.getEntryId(), -1L);
-        ledger.close();
+        if (ledgerLost) {
+            bkc.deleteLedger(terminatedPosition.getLedgerId());
+        }
 
+        @Cleanup
         ManagedLedgerImpl reopened = (ManagedLedgerImpl) factory.open(name, config);
         assertTrue(reopened.isTerminated());
-        // Recovery discards the empty data ledger and creates no new ledger after termination.
-        assertTrue(reopened.getLedgersInfo().isEmpty());
-        ManagedCursor cursor = reopened.openCursor("fresh-earliest", InitialPosition.Earliest);
+        // Recovery creates no new ledger after termination, and discards the empty data ledger only if it is lost.
+        if (ledgerLost) {
+            assertThat(reopened.getLedgersInfo()).isEmpty();
+        } else {
+            assertThat(reopened.getLedgersInfo()).containsOnlyKeys(terminatedPosition.getLedgerId());
+        }
+
+        AtomicBoolean ledgerPredicateInvoked = new AtomicBoolean();
+        CompletableFuture<Position> ledgerPosition = reopened.asyncFindPosition(entry -> {
+            ledgerPredicateInvoked.set(true);
+            entry.release();
+            return true;
+        });
+        assertThat(ledgerPosition.get(5, TimeUnit.SECONDS))
+                .isEqualTo(ledgerLost ? null : terminatedPosition.getNext());
+        assertThat(ledgerPredicateInvoked.get()).as("the empty ledger has no entries to search").isFalse();
+
+        @Cleanup
+        ManagedCursor cursor = durable ? reopened.openCursor("fresh-earliest", InitialPosition.Earliest)
+                : reopened.newNonDurableCursor(PositionFactory.EARLIEST, "fresh-earliest");
+        assertEquals(cursor.isDurable(), durable);
         assertEquals(reopened.getFirstPosition(), terminatedPosition);
         assertEquals(cursor.getMarkDeletedPosition(), terminatedPosition);
         assertEquals(cursor.getReadPosition(), terminatedPosition.getNext());
+
+        Object findContext = new Object();
+        CompletableFuture<Position> foundPosition = new CompletableFuture<>();
+        AtomicInteger callbackCount = new AtomicInteger();
+        AtomicReference<Object> callbackContext = new AtomicReference<>();
+        cursor.asyncFindNewestMatching(FindPositionConstraint.SearchAllAvailableEntries, entry -> {
+            entry.release();
+            throw new AssertionError("Searching an empty ledger must not read an entry");
+        }, new FindEntryCallback() {
+            @Override
+            public void findEntryComplete(Position position, Object ctx) {
+                callbackCount.incrementAndGet();
+                callbackContext.set(ctx);
+                foundPosition.complete(position);
+            }
+
+            @Override
+            public void findEntryFailed(ManagedLedgerException exception, Optional<Position> failedReadPosition,
+                                        Object ctx) {
+                callbackCount.incrementAndGet();
+                foundPosition.completeExceptionally(exception);
+            }
+        }, findContext);
+        assertThat(foundPosition.get(5, TimeUnit.SECONDS)).isNull();
+        assertThat(callbackContext.get()).isSameAs(findContext);
+        assertThat(callbackCount.get()).isOne();
+
         assertFalse(cursor.hasMoreEntries());
         assertEquals(cursor.readEntries(1), Collections.emptyList());
         try {
@@ -219,8 +284,6 @@ public class ManagedLedgerTerminationTest extends MockedBookKeeperTestCase {
         } catch (NoMoreEntriesToReadException expected) {
             // The fresh cursor must complete normally before reporting terminal exhaustion.
         }
-        cursor.close();
-        reopened.close();
     }
 
     @Test(timeOut = 20000)
@@ -260,6 +323,122 @@ public class ManagedLedgerTerminationTest extends MockedBookKeeperTestCase {
         } catch (ManagedLedgerTerminatedException e) {
             // Expected
         }
+    }
+
+    @DataProvider(name = "terminationMetadataFailures")
+    public Object[][] terminationMetadataFailures() {
+        return new Object[][] {{false}, {true}};
+    }
+
+    @Test(timeOut = 20000, dataProvider = "terminationMetadataFailures")
+    public void duplicateTerminateWaitsForDurableMetadata(boolean metadataFails) throws Exception {
+        String ledgerName = "my_test_ledger";
+        String mlPath = "/managed-ledgers/" + ledgerName;
+        CompletableFuture<Void> updateGate = new CompletableFuture<>();
+        AtomicBoolean interceptNextPut = new AtomicBoolean();
+        CountDownLatch putIntercepted = new CountDownLatch(1);
+        AtomicInteger putCount = new AtomicInteger();
+        MetadataStoreException injectedFailure = new MetadataStoreException("termination metadata unavailable");
+        FaultInjectionMetadataStore spyStore = spy(metadataStore);
+        doAnswer(inv -> {
+            putCount.incrementAndGet();
+            if (!interceptNextPut.compareAndSet(true, false)) {
+                return inv.callRealMethod();
+            }
+            String path = inv.getArgument(0);
+            byte[] value = inv.getArgument(1);
+            Optional<Long> expectedVersion = inv.getArgument(2);
+            putIntercepted.countDown();
+            return updateGate.thenCompose(ignore -> metadataFails
+                    ? CompletableFuture.failedFuture(injectedFailure)
+                    : metadataStore.put(path, value, expectedVersion));
+        }).when(spyStore).put(eq(mlPath), any(byte[].class), any());
+
+        @Cleanup("shutdown")
+        ManagedLedgerFactoryImpl spyStoreFactory = new ManagedLedgerFactoryImpl(spyStore, bkc);
+        ManagedLedgerConfig config = defaultConfig();
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) spyStoreFactory.open(ledgerName, config);
+        Position lastPosition = ledger.addEntry("entry-0".getBytes());
+        int putsBeforeTerminate = putCount.get();
+        interceptNextPut.set(true);
+
+        CompletableFuture<Position> terminated = terminateAsync(ledger);
+        CompletableFuture<Position> duplicate;
+        try {
+            assertThat(putIntercepted.await(5, TimeUnit.SECONDS)).isTrue();
+            // Writes are rejected before the final metadata update is durable. A replayed terminate must still wait.
+            assertThat(ledger.getState()).isEqualTo(ManagedLedgerImpl.State.Terminated);
+            duplicate = terminateAsync(ledger);
+            assertThat(terminated.isDone()).isFalse();
+            assertThat(duplicate.isDone())
+                    .as("Duplicate terminate waits for the metadata persistence result").isFalse();
+            assertThat(putCount.get()).isEqualTo(putsBeforeTerminate + 1);
+            assertThat(spyStoreFactory.getManagedLedgerInfo(ledgerName).terminatedPosition).isNull();
+        } finally {
+            updateGate.complete(null);
+        }
+
+        if (metadataFails) {
+            Throwable failure = terminated.handle((position, error) -> error).get(5, TimeUnit.SECONDS);
+            assertThat(failure).isInstanceOf(ManagedLedgerException.class)
+                    .hasRootCauseMessage(injectedFailure.getMessage());
+            assertThat(duplicate.handle((position, error) -> error).get(5, TimeUnit.SECONDS)).isSameAs(failure);
+            assertThat(spyStoreFactory.getManagedLedgerInfo(ledgerName).terminatedPosition).isNull();
+            // A temporary metadata failure must not turn the next attempt into either a false success or a sticky
+            // failure. It has to retry the durable write after storage recovers.
+            assertThat(terminateAsync(ledger).get(5, TimeUnit.SECONDS)).isEqualTo(lastPosition);
+            assertThat(putCount.get()).isEqualTo(putsBeforeTerminate + 2);
+        } else {
+            assertThat(terminated.get(5, TimeUnit.SECONDS)).isEqualTo(lastPosition);
+            assertThat(duplicate.get(5, TimeUnit.SECONDS)).isEqualTo(lastPosition);
+        }
+        assertTerminatedAt(spyStoreFactory, ledger, lastPosition);
+
+        int putsAfterTermination = putCount.get();
+        assertThat(terminateAsync(ledger).get(5, TimeUnit.SECONDS)).isEqualTo(lastPosition);
+        assertThat(putCount.get()).isEqualTo(putsAfterTermination);
+        ledger.close();
+        ManagedLedger reopened = spyStoreFactory.open(ledgerName, config);
+        CompletableFuture<Position> recoveredTermination = terminateAsync(reopened);
+        assertThat(recoveredTermination.isDone()).as("Recovered durable termination completes immediately").isTrue();
+        assertThat(recoveredTermination.get(5, TimeUnit.SECONDS)).isEqualTo(lastPosition);
+        assertThat(putCount.get()).isEqualTo(putsAfterTermination);
+    }
+
+    @Test(timeOut = 20000)
+    public void duplicateTerminateSharesLedgerCloseFailureAndRecoversOnRetry() throws Exception {
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open("my_test_ledger",
+                defaultConfig());
+        Position lastPosition = ledger.addEntry("entry-0".getBytes());
+        PulsarMockLedgerHandle writeHandle = bkc.getLedgerMap().get(lastPosition.getLedgerId());
+        CompletableFuture<Void> closeGate = bkc.promiseAfter(0);
+        CompletableFuture<Position> terminated = terminateAsync(ledger);
+        CompletableFuture<Position> duplicate = terminateAsync(ledger);
+        try {
+            assertThat(ledger.getState()).isEqualTo(ManagedLedgerImpl.State.Terminated);
+            assertThat(terminated.isDone()).isFalse();
+            assertThat(duplicate.isDone()).as("Duplicate terminate waits for the ledger close result").isFalse();
+            assertThat(factory.getManagedLedgerInfo(ledger.getName()).terminatedPosition).isNull();
+        } finally {
+            closeGate.completeExceptionally(new BKException.BKWriteException());
+        }
+        Throwable failure = terminated.handle((position, error) -> error).get(5, TimeUnit.SECONDS);
+        assertThat(failure).isInstanceOf(ManagedLedgerException.class);
+        assertThat(duplicate.handle((position, error) -> error).get(5, TimeUnit.SECONDS)).isSameAs(failure);
+        assertThat(factory.getManagedLedgerInfo(ledger.getName()).terminatedPosition).isNull();
+
+        // Like a BookKeeper write handle, the mock replays its failed close, so a retry has to recover the ledger
+        // instead. A failure to recover it can be retried as well.
+        bkc.failNow(BKException.Code.BookieHandleNotAvailableException);
+        assertThat(terminateAsync(ledger).handle((position, error) -> error).get(5, TimeUnit.SECONDS))
+                .isInstanceOf(ManagedLedgerException.class);
+        assertThat(factory.getManagedLedgerInfo(ledger.getName()).terminatedPosition).isNull();
+        assertThat(terminateAsync(ledger).get(5, TimeUnit.SECONDS)).isEqualTo(lastPosition);
+        assertThat(writeHandle.getAsyncCloseCount()).as("Retries recover the ledger instead of closing it again")
+                .hasValue(1);
+        assertTerminatedAt(factory, ledger, lastPosition);
+        // The recovered handle replaced the write handle, whose close would still fail
+        ledger.close();
     }
 
     @Test(timeOut = 20000)
@@ -669,4 +848,46 @@ public class ManagedLedgerTerminationTest extends MockedBookKeeperTestCase {
         }
     }
 
+    @Test(timeOut = 20000)
+    public void deleteReopenedTerminatedLedgerWithEmptyLastLedger() throws Exception {
+        String name = "delete-reopened-terminated-empty-ledger";
+        ManagedLedger ledger = factory.open(name);
+        ledger.terminate();
+        ledger.close();
+        assertThat(bkc.getLedgers()).hasSize(1);
+
+        ledger = factory.open(name);
+        assertTrue(ledger.isTerminated());
+        ledger.delete();
+
+        assertThat(bkc.getLedgers()).as("ledgers left after the delete").isEmpty();
+    }
+
+    @Test(timeOut = 20000)
+    public void metadataUpdateOfReopenedTerminatedLedgerKeepsEmptyLastLedger() throws Exception {
+        String name = "update-reopened-terminated-empty-ledger";
+        ManagedLedgerConfig config = new ManagedLedgerConfig();
+        config.setRetentionTime(-1, TimeUnit.HOURS);
+        config.setRetentionSizeInMB(-1);
+        ManagedLedger ledger = factory.open(name, config);
+        Position entry = ledger.addEntry("entry-0".getBytes());
+        ledger.close();
+
+        // Opening the managed ledger creates a new ledger, which is still empty when the termination closes it.
+        ledger = factory.open(name, config);
+        Position terminated = ledger.terminate();
+        assertThat(terminated.getLedgerId()).isGreaterThan(entry.getLedgerId());
+        assertThat(terminated.getEntryId()).isEqualTo(-1);
+        ledger.close();
+
+        // The property update stores the ledger list of the reopened managed ledger.
+        ledger = factory.open(name, config);
+        ledger.setProperty("key", "value");
+        ledger.close();
+
+        // Deletes the ledgers of the stored list.
+        factory.delete(name);
+
+        assertThat(bkc.getLedgers()).as("ledgers left after the delete").isEmpty();
+    }
 }

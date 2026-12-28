@@ -119,6 +119,10 @@ public class RangeEntryCacheImpl implements EntryCache {
 
     @Override
     public boolean insert(EntryImpl entry) {
+        return insert(entry, manager.isMarkSharedPublishEntries());
+    }
+
+    boolean insert(EntryImpl entry, boolean markIfShared) {
         int entryLength = entry.getLength();
         if (!manager.hasSpaceInCache()) {
             if (log.isDebugEnabled()) {
@@ -152,6 +156,7 @@ public class RangeEntryCacheImpl implements EntryCache {
 
         EntryImpl cacheEntry = EntryImpl.create(position, cachedData);
         cachedData.release();
+        cacheEntry.setSharedPublishCacheEntry(!copyEntries && markIfShared);
         if (entries.put(position, cacheEntry)) {
             totalAddedEntriesSize.add(entryLength);
             totalAddedEntriesCount.increment();
@@ -465,7 +470,7 @@ public class RangeEntryCacheImpl implements EntryCache {
                                     totalSize += entry.getLength();
                                     if (shouldCacheEntry) {
                                         EntryImpl cacheEntry = EntryImpl.create(entry);
-                                        insert(cacheEntry);
+                                        insert(cacheEntry, false);
                                         cacheEntry.release();
                                     }
                                 }
@@ -558,4 +563,14 @@ public class RangeEntryCacheImpl implements EntryCache {
     }
 
     private static final Logger log = LoggerFactory.getLogger(RangeEntryCacheImpl.class);
+
+    @VisibleForTesting
+    RangeCache<Position, EntryImpl> getEntries() {
+        return entries;
+    }
+
+    void clearSharedPublishEntries() {
+        var removed = entries.removeMatching(EntryImpl::isSharedPublishCacheEntry);
+        manager.entriesRemoved(removed.getRight(), removed.getLeft());
+    }
 }

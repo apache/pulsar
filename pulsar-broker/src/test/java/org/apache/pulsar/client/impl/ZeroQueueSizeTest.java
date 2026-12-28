@@ -28,6 +28,7 @@ import io.netty.channel.ChannelDuplexHandler;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelPromise;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
@@ -60,6 +61,7 @@ import org.apache.pulsar.client.api.ProducerBuilder;
 import org.apache.pulsar.client.api.PulsarClient;
 import org.apache.pulsar.client.api.PulsarClientException;
 import org.apache.pulsar.client.api.Schema;
+import org.apache.pulsar.client.api.SubscriptionMode;
 import org.apache.pulsar.client.api.SubscriptionType;
 import org.apache.pulsar.common.api.proto.BaseCommand;
 import org.apache.pulsar.common.policies.data.ConsumerStats;
@@ -937,6 +939,68 @@ public class ZeroQueueSizeTest extends BrokerTestBase {
     }
 
     @Test(timeOut = 30000)
+    public void testReceiveAfterCancellationAndInterruption() throws Exception {
+        String topic = newTopicName();
+        @Cleanup ConsumerImpl<String> consumer = (ConsumerImpl<String>) pulsarClient.newConsumer(Schema.STRING)
+                .topic(topic).subscriptionName("sub").receiverQueueSize(0).subscribe();
+        @Cleanup Producer<String> producer = pulsarClient.newProducer(Schema.STRING)
+                .topic(topic).enableBatching(false).create();
+
+        // Both receives leave a permit at the broker after their callers stop waiting.
+        CompletableFuture<Message<String>> async = consumer.receiveAsync();
+        @Cleanup("shutdownNow") ExecutorService executor = Executors.newSingleThreadExecutor();
+        Future<Message<String>> blocking = executor.submit(() -> consumer.receive());
+        Awaitility.await().untilAsserted(() -> assertThat(getBrokerAvailablePermits(topic)).isEqualTo(2));
+        assertThat(async.cancel(false)).isTrue();
+        assertThat(blocking.cancel(true)).isTrue();
+        executor.submit(() -> { }).get(5, TimeUnit.SECONDS);
+
+        producer.send("m0");
+        producer.send("m1");
+        Awaitility.await().until(() -> consumer.numMessagesInQueue() == 2);
+        producer.send("m2");
+
+        assertThat(consumer.receive().getValue()).isEqualTo("m0");
+        assertThat(consumer.receive().getValue()).isEqualTo("m1");
+        // Wait for the broker to process any FLOW commands sent by the two receives.
+        consumer.getLastMessageIdsAsync().get(5, TimeUnit.SECONDS);
+        assertThat(getBrokerAvailablePermits(topic)).isZero();
+        assertThat(consumer.receive().getValue()).isEqualTo("m2");
+    }
+
+    @Test(timeOut = 30000)
+    public void testDisconnectedReceiveDoesNotAdvanceNonDurablePosition() throws Exception {
+        String topic = newTopicName();
+        @Cleanup ConsumerImpl<String> consumer = (ConsumerImpl<String>) pulsarClient.newConsumer(Schema.STRING)
+                .topic(topic).subscriptionName("sub").subscriptionMode(SubscriptionMode.NonDurable)
+                .receiverQueueSize(0).subscribe();
+        @Cleanup Producer<String> producer = pulsarClient.newProducer(Schema.STRING)
+                .topic(topic).enableBatching(false).create();
+
+        MessageId delivered = producer.send("first");
+        assertThat(consumer.receive().getMessageId()).isEqualTo(delivered);
+        CompletableFuture<Message<String>> cancelled = consumer.receiveAsync();
+        Awaitility.await().untilAsserted(() -> assertThat(getBrokerAvailablePermits(topic)).isEqualTo(1));
+        assertThat(cancelled.cancel(false)).isTrue();
+        producer.send("queued");
+        Awaitility.await().until(() -> consumer.numMessagesInQueue() == 1);
+
+        // Hold the disconnected window open while receive discards the old connection's message.
+        @Cleanup("shutdownNow") ExecutorService executor = Executors.newSingleThreadExecutor();
+        ClientCnx connection = consumer.cnx();
+        consumer.getConnectionHandler().setClientCnx(null);
+        try {
+            Future<Message<String>> receive = executor.submit(() -> consumer.receive());
+            Awaitility.await().until(() -> consumer.numMessagesInQueue() == 0);
+            assertThat(receive.cancel(true)).isTrue();
+            executor.submit(() -> { }).get(5, TimeUnit.SECONDS);
+            assertThat(consumer.lastDequeuedMessageId).isEqualTo(delivered);
+        } finally {
+            consumer.getConnectionHandler().setClientCnx(connection);
+        }
+    }
+
+    @Test(timeOut = 30000)
     public void testReceiveAsyncRegisteredAfterReconnectionNotStuck() throws Exception {
         String topicName = newTopicName();
         @Cleanup PulsarClient client = newPulsarClient();
@@ -1155,5 +1219,138 @@ public class ZeroQueueSizeTest extends BrokerTestBase {
                 .hasMessage("java.lang.InterruptedException: Queue is terminated")
                 .hasCauseInstanceOf(InterruptedException.class);
         producer.close();
+    }
+
+    @Test(timeOut = 30000)
+    public void testQueueTerminationLeavesInterruptFlagClear() throws Exception {
+        String topicName = newTopicName();
+        // The shared client of this test base has consumer stats disabled (statsInterval 0);
+        // use a client with stats enabled so getNumReceiveFailed() is recorded.
+        @Cleanup
+        PulsarClient statsClient = newPulsarClient(lookupUrl.toString(), 60);
+        @Cleanup
+        Consumer<byte[]> consumer = statsClient.newConsumer().topic(topicName)
+                .subscriptionName("sub").receiverQueueSize(0).subscribe();
+
+        long receiveFailedBefore = consumer.getStats().getNumReceiveFailed();
+
+        AtomicBoolean flagAfter = new AtomicBoolean(true);
+        AtomicReference<Throwable> caught = new AtomicReference<>();
+        CountDownLatch doneLatch = new CountDownLatch(1);
+        Thread t = new Thread(() -> {
+            try {
+                consumer.receive();
+            } catch (Throwable e) {
+                caught.set(e);
+                flagAfter.set(Thread.currentThread().isInterrupted());
+            } finally {
+                doneLatch.countDown();
+            }
+        });
+        t.start();
+        // Wait until the thread is actually parked inside the queue wait rather than sleeping.
+        Awaitility.await().atMost(5, TimeUnit.SECONDS)
+                .until(() -> t.getState() == Thread.State.WAITING || t.getState() == Thread.State.TIMED_WAITING);
+        consumer.close();
+        assertTrue(doneLatch.await(5, TimeUnit.SECONDS));
+
+        // Close is the signal, not an interrupt — the flag must stay clear.
+        assertTrue(caught.get() instanceof PulsarClientException);
+        Assert.assertFalse(flagAfter.get(),
+                "queue termination from close() must not set the interrupt flag");
+        // The termination branch must count the failed receive the same way the InterruptedException
+        // catch does, so stats reported to users don't silently undercount close-time failures.
+        Assert.assertEquals(consumer.getStats().getNumReceiveFailed(), receiveFailedBefore + 1,
+                "termination branch must bump the public receive-failed counter");
+    }
+
+    @Test(timeOut = 30000)
+    public void testRealInterruptRestoresFlagAfterPulsarClientException() throws Exception {
+        String topicName = newTopicName();
+        @Cleanup
+        Consumer<byte[]> consumer = pulsarClient.newConsumer().topic(topicName)
+                .subscriptionName("sub").receiverQueueSize(0).subscribe();
+
+        AtomicBoolean flagAfter = new AtomicBoolean(false);
+        AtomicReference<Throwable> caught = new AtomicReference<>();
+        CountDownLatch doneLatch = new CountDownLatch(1);
+        Thread t = new Thread(() -> {
+            try {
+                consumer.receive();
+            } catch (Throwable e) {
+                caught.set(e);
+                flagAfter.set(Thread.currentThread().isInterrupted());
+            } finally {
+                doneLatch.countDown();
+            }
+        });
+        t.start();
+        // Wait until the thread has actually entered the queue wait, otherwise the interrupt
+        // races with thread start and the test can report success while the flag was never cleared.
+        Awaitility.await().atMost(5, TimeUnit.SECONDS)
+                .until(() -> t.getState() == Thread.State.WAITING || t.getState() == Thread.State.TIMED_WAITING);
+        t.interrupt();
+        assertTrue(doneLatch.await(5, TimeUnit.SECONDS));
+
+        assertTrue(caught.get() instanceof PulsarClientException);
+        assertTrue(flagAfter.get(),
+                "a real thread interrupt must leave the interrupt flag set so callers can react to it");
+    }
+
+    @Test(timeOut = 30000)
+    public void testInterruptPreservedAcrossConcurrentClose() throws Exception {
+        // Two receive() calls serialise through the zero-queue lock. The second thread is
+        // interrupted while it is waiting for the lock, then close() terminates the queue.
+        // When the second thread acquires the lock and enters take, the queue reports
+        // 'terminated', but the interrupt was real and the flag must survive.
+        String topicName = newTopicName();
+        @Cleanup
+        Consumer<byte[]> consumer = pulsarClient.newConsumer().topic(topicName)
+                .subscriptionName("sub").receiverQueueSize(0).subscribe();
+
+        AtomicBoolean secondFlagAfter = new AtomicBoolean(false);
+        AtomicReference<Throwable> secondCaught = new AtomicReference<>();
+        CountDownLatch bothFinished = new CountDownLatch(2);
+
+        Thread first = new Thread(() -> {
+            try {
+                consumer.receive();
+            } catch (Throwable ignored) {
+            } finally {
+                bothFinished.countDown();
+            }
+        });
+        Thread second = new Thread(() -> {
+            try {
+                consumer.receive();
+            } catch (Throwable e) {
+                secondCaught.set(e);
+                secondFlagAfter.set(Thread.currentThread().isInterrupted());
+            } finally {
+                bothFinished.countDown();
+            }
+        });
+        first.start();
+        // Wait until the first thread actually holds the zero-queue lock and is parked inside
+        // the queue wait — observable as WAITING or TIMED_WAITING state.
+        Awaitility.await().atMost(5, TimeUnit.SECONDS).until(() ->
+                first.getState() == Thread.State.WAITING || first.getState() == Thread.State.TIMED_WAITING);
+        second.start();
+        // Wait until the second thread is parked on the ReentrantLock the first one holds.
+        // ReentrantLock contention parks the thread (WAITING), not a synchronized monitor (BLOCKED).
+        Awaitility.await().atMost(5, TimeUnit.SECONDS).until(() ->
+                second.getState() == Thread.State.WAITING
+                        && Arrays.stream(second.getStackTrace())
+                                .anyMatch(f -> f.getMethodName().equals("internalReceive")));
+        // Interrupt before close so the second thread is already carrying the flag when the queue
+        // is terminated.
+        second.interrupt();
+        consumer.close();
+        assertTrue(bothFinished.await(5, TimeUnit.SECONDS));
+
+        assertTrue(secondCaught.get() instanceof PulsarClientException);
+        assertTrue(secondFlagAfter.get(),
+                "the second thread was interrupted before close(); its flag must survive even if the queue "
+                        + "reports terminated by the time take() runs");
     }
 }

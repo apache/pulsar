@@ -19,6 +19,7 @@
 package org.apache.pulsar.common.policies.data.stats;
 
 import static org.testng.Assert.assertEquals;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 public class TopicStatsImplTest {
@@ -27,8 +28,61 @@ public class TopicStatsImplTest {
     public void testReset() {
         TopicStatsImpl stats = new TopicStatsImpl();
         stats.earliestMsgPublishTimeInBacklogs = 1L;
+        stats.ongoingTxnCount = 1L;
+        stats.abortedTxnCount = 2L;
+        stats.committedTxnCount = 3L;
         stats.reset();
         assertEquals(stats.earliestMsgPublishTimeInBacklogs, 0L);
+        assertEquals(stats.ongoingTxnCount, 0L);
+        assertEquals(stats.abortedTxnCount, 0L);
+        assertEquals(stats.committedTxnCount, 0L);
+    }
+
+    @Test
+    public void testAddAccumulatesTransactionCountsAcrossPartitions() {
+        TopicStatsImpl first = new TopicStatsImpl();
+        first.ongoingTxnCount = 1L;
+        first.abortedTxnCount = 2L;
+        first.committedTxnCount = 3L;
+        TopicStatsImpl second = new TopicStatsImpl();
+        second.ongoingTxnCount = 4L;
+        second.abortedTxnCount = 5L;
+        second.committedTxnCount = 6L;
+
+        PartitionedTopicStatsImpl aggregate = new PartitionedTopicStatsImpl();
+        aggregate.add(first);
+        aggregate.add(second);
+
+        assertEquals(aggregate.ongoingTxnCount, 5L);
+        assertEquals(aggregate.abortedTxnCount, 7L);
+        assertEquals(aggregate.committedTxnCount, 9L);
+    }
+
+    @DataProvider
+    public Object[][] partitionBacklogTimes() {
+        return new Object[][] {
+                {new long[] {100, -1}, 100L},
+                {new long[] {-1, 100}, 100L},
+                {new long[] {100, -1, 200}, 100L},
+                {new long[] {-1, -1}, -1L},
+                {new long[] {0, -1}, 0L},
+                {new long[] {-1, 0}, 0L}
+        };
+    }
+
+    @Test(dataProvider = "partitionBacklogTimes")
+    public void testEarliestBacklogTimeAcrossPartitions(long[] times, long expected) {
+        PartitionedTopicStatsImpl aggregate = new PartitionedTopicStatsImpl();
+        for (long time : times) {
+            TopicStatsImpl partition = new TopicStatsImpl();
+            partition.earliestMsgPublishTimeInBacklogs = time;
+            SubscriptionStatsImpl subscription = new SubscriptionStatsImpl();
+            subscription.earliestMsgPublishTimeInBacklog = time;
+            partition.subscriptions.put("sub", subscription);
+            aggregate.add(partition);
+        }
+        assertEquals(aggregate.subscriptions.get("sub").earliestMsgPublishTimeInBacklog, expected);
+        assertEquals(aggregate.earliestMsgPublishTimeInBacklogs, expected);
     }
 
     @Test

@@ -356,6 +356,25 @@ public class ExtensibleLoadManagerImplTest extends ExtensibleLoadManagerImplBase
         assertTrue(brokerLookupData.isPresent());
     }
 
+    @Test(timeOut = 30_000)
+    public void testAssignedBrokerLookupFailure() throws Exception {
+        var topicAndBundle = getBundleIsNotOwnByChangeEventTopic("assigned-broker-lookup");
+        var topic = topicAndBundle.getLeft().toString();
+        var assigned = primaryLoadManager.assign(Optional.empty(), topicAndBundle.getRight(),
+                LookupOptions.builder().build()).get().orElseThrow();
+        assertEquals(ExtensibleLoadManagerImpl.getAssignedBrokerLookupData(pulsar1, topic).get(),
+                Optional.of(assigned));
+
+        var assignedBrokerId = primaryLoadManager.getServiceUnitStateChannel()
+                .getAssigned(topicAndBundle.getRight().toString()).orElseThrow();
+        var registry = spy(primaryLoadManager.getBrokerRegistry());
+        doReturn(CompletableFuture.failedFuture(new MetadataStoreException("Broker lookup failed")))
+                .when(registry).lookupAsync(assignedBrokerId);
+        doReturn(registry).doCallRealMethod().when(primaryLoadManager).getBrokerRegistry();
+        assertTrue(ExtensibleLoadManagerImpl.getAssignedBrokerLookupData(pulsar1, topic).get().isEmpty());
+        verify(registry).lookupAsync(assignedBrokerId);
+    }
+
     @Test(timeOut = 30 * 1000)
     public void testUnloadUponTopicLookupFailure() throws Exception {
         TopicName topicName =

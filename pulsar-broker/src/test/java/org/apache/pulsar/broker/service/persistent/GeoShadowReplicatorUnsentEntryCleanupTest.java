@@ -18,15 +18,14 @@
  */
 package org.apache.pulsar.broker.service.persistent;
 
+import static java.nio.charset.StandardCharsets.UTF_8;
+import static org.apache.pulsar.common.protocol.Commands.serializeMetadataAndPayload;
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.mockito.Answers.RETURNS_SELF;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
-import static org.mockito.ArgumentMatchers.eq;
-import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.doAnswer;
-import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
@@ -38,26 +37,26 @@ import io.netty.channel.EventLoopGroup;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import org.apache.bookkeeper.mledger.AsyncCallbacks.ReadEntriesCallback;
 import org.apache.bookkeeper.mledger.Entry;
 import org.apache.bookkeeper.mledger.ManagedCursor;
-import org.apache.bookkeeper.mledger.ManagedLedgerException;
+import org.apache.bookkeeper.mledger.Position;
 import org.apache.bookkeeper.mledger.PositionFactory;
 import org.apache.pulsar.broker.PulsarServerException;
 import org.apache.pulsar.broker.PulsarService;
 import org.apache.pulsar.broker.ServiceConfiguration;
+import org.apache.pulsar.broker.service.AbstractReplicator.State;
 import org.apache.pulsar.broker.service.BrokerService;
-import org.apache.pulsar.broker.service.persistent.PersistentReplicator.InFlightTask;
 import org.apache.pulsar.client.admin.PulsarAdmin;
+import org.apache.pulsar.client.api.MessageRoutingMode;
 import org.apache.pulsar.client.api.ProducerBuilder;
-import org.apache.pulsar.client.api.PulsarClientException;
 import org.apache.pulsar.client.api.Schema;
 import org.apache.pulsar.client.impl.MessageImpl;
 import org.apache.pulsar.client.impl.ProducerImpl;
 import org.apache.pulsar.client.impl.PulsarClientImpl;
 import org.apache.pulsar.client.impl.SendCallback;
-import org.apache.pulsar.common.api.proto.MarkerType;
 import org.apache.pulsar.common.api.proto.MessageMetadata;
 import org.apache.pulsar.common.protocol.Commands;
 import org.apache.pulsar.common.schema.SchemaInfo;
@@ -65,317 +64,88 @@ import org.mockito.ArgumentCaptor;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
-/**
- * An unexpected exception while a replicator handles one entry of a read batch must not strand that entry and the
- * entries after it.
- */
 @Test(groups = "broker-replication")
 public class GeoShadowReplicatorUnsentEntryCleanupTest {
 
-    private static final int BATCH_SIZE = 5;
-
     @DataProvider
-    public Object[][] failures() {
-        return new Object[][] {{new IllegalArgumentException("unexpected")}, {new AssertionError("unexpected")}};
+    public Object[][] replicationQueues() {
+        return new Object[][] {{true, 1}, {false, 1}, {true, 1000}, {false, 1000}};
     }
 
-    @Test
-    public void testGeoReplicatorMarkerErrorReleasesUnsentEntries() throws Exception {
-        Fixture fixture = new Fixture();
-        TestGeoReplicator replicator = new TestGeoReplicator(fixture, null);
-        doThrow(new AssertionError("unexpected")).when(fixture.topic)
-                .receivedReplicatedSubscriptionMarker(any(), anyInt(), any());
-
-        List<Entry> entries = entriesWithMarker();
-
-        assertUnsentEntriesReleasedAndRetried(fixture, replicator, entries);
-        assertThat(entries.get(0).getDataBuffer().refCnt()).as("references to the sent entry").isZero();
-    }
-
-    @Test
-    public void testGeoReplicatorSkipsMarkerThatCannotBeHandled() throws Exception {
-        Fixture fixture = new Fixture();
-        TestGeoReplicator replicator = new TestGeoReplicator(fixture, null);
-        doThrow(new IndexOutOfBoundsException("malformed marker")).when(fixture.topic)
-                .receivedReplicatedSubscriptionMarker(any(), anyInt(), any());
-        replicator.readMoreEntries();
-        InFlightTask task = fixture.lastRead();
-        List<Entry> entries = entriesWithMarker();
-
-        replicator.readEntriesComplete(entries, task);
-
-        Entry marker = entries.get(1);
-        verify(fixture.cursor).asyncDelete(eq(marker.getPosition()), any(), any());
-        verify(marker).release();
-        assertThat(marker.getDataBuffer().refCnt()).as("references to the marker").isZero();
-        verify(fixture.producer, times(BATCH_SIZE - 1)).sendAsync(any(), any());
-        assertThat(task.getCompletedEntries()).as("completed entries").isEqualTo(1);
-        verify(fixture.cursor, never()).rewind();
-
-        fixture.sentPayloads.forEach(ByteBuf::release);
-        entries.stream().filter(entry -> entry != marker).forEach(Entry::release);
-    }
-
-    @Test
-    public void testGeoReplicatorSchemaErrorReleasesUnsentEntries() throws Exception {
-        Fixture fixture = new Fixture();
-        // getSchemaInfo returns a failed future for a RuntimeException, so only an Error gets out of it.
-        TestGeoReplicator replicator = new TestGeoReplicator(fixture, new AssertionError("unexpected"));
-
-        List<Entry> entries = entries(BATCH_SIZE);
-        assertUnsentEntriesReleasedAndRetried(fixture, replicator, entries);
-        assertThat(entries.get(0).getDataBuffer().refCnt()).as("references to the sent entry").isZero();
-    }
-
-    @Test(dataProvider = "failures")
-    public void testShadowReplicatorFailureReleasesUnsentEntries(Throwable failure) throws Exception {
-        Fixture fixture = new Fixture();
-        TestShadowReplicator replicator = new TestShadowReplicator(fixture);
-        List<Entry> entries = entries(BATCH_SIZE);
-        when(entries.get(1).getLedgerId()).thenThrow(failure);
-
-        assertUnsentEntriesReleasedAndRetried(fixture, replicator, entries);
-        releaseLeakedReference(entries.get(0));
-    }
-
-    @DataProvider
-    public Object[][] replicatorTypes() {
-        return new Object[][] {{false}, {true}};
-    }
-
-    @Test(dataProvider = "replicatorTypes")
-    public void testSendThatThrowsAfterItsCallbackReleasesTheEntryOnce(boolean shadow) throws Exception {
-        Fixture fixture = new Fixture();
-        PersistentReplicator replicator = newReplicator(fixture, shadow);
-        doAnswer(invocation -> {
-            invocation.getArgument(1, SendCallback.class).sendComplete(null, null);
-            throw new IllegalStateException("unexpected");
-        }).when(fixture.producer).sendAsync(any(), any());
-        List<Entry> entries = entries(BATCH_SIZE);
-        replicator.readMoreEntries();
-        InFlightTask task = fixture.lastRead();
-
-        replicator.readEntriesComplete(entries, task);
-
-        for (Entry entry : entries) {
-            verify(entry).release();
-        }
-        assertThat(task.getCompletedEntries()).as("completed entries").isEqualTo(BATCH_SIZE);
-        if (shadow) {
-            releaseLeakedReference(entries.get(0));
+    @Test(dataProvider = "replicationQueues")
+    public void testFinalAckResumesReadsAfterBackpressure(boolean geo, int queueSize) throws Exception {
+        ReplicatorFixture fixture = newReplicatorFixture();
+        fixture.brokerService.pulsar().getConfiguration().setReplicationProducerQueueSize(queueSize);
+        ProducerImpl<?> producer = mock(ProducerImpl.class);
+        when(producer.isWritable()).thenReturn(true);
+        PersistentReplicator replicator;
+        if (geo) {
+            // Only the first entry is sent, before the fixture's second schema lookup would fail.
+            SchemaFailingGeoReplicator geoReplicator = new SchemaFailingGeoReplicator(fixture, false);
+            geoReplicator.startForTest(producer);
+            replicator = geoReplicator;
         } else {
-            // The mocked producer did not release the payload of the first entry.
-            entries.get(0).getDataBuffer().release();
+            TestShadowReplicator shadowReplicator = new TestShadowReplicator(fixture);
+            shadowReplicator.startForTest(producer);
+            replicator = shadowReplicator;
+        }
+
+        EntryFixture entry = entry(0);
+        try {
+            ReadRequest request = requestRead(fixture, replicator);
+            when(producer.isWritable()).thenReturn(false);
+            request.callback.readEntriesComplete(List.of(entry.entry), request.context);
+            SendCallback callback = capturedCallback(producer);
+            assertThat(replicator.getPermitsIfNoPendingRead()).isEqualTo(queueSize - 1);
+            verify(fixture.executor, never()).execute(any(Runnable.class));
+            verify(fixture.cursor).asyncReadEntriesOrWait(anyInt(), anyLong(), any(), any(), any());
+
+            // Deliver the ACK only after the batch has paused without requesting another read.
+            when(producer.isWritable()).thenReturn(true);
+            // On this branch the send callback resumes reads directly instead of through the executor, so the
+            // permits are captured when the ACK deletes the entry, before the resumed read takes them again.
+            AtomicInteger permitsAfterAck = new AtomicInteger(-1);
+            doAnswer(invocation -> {
+                permitsAfterAck.set(replicator.getPermitsIfNoPendingRead());
+                return null;
+            }).when(fixture.cursor).asyncDelete(any(Position.class), any(), any());
+            callback.sendComplete(null, null);
+            assertThat(permitsAfterAck.get()).isEqualTo(queueSize);
+
+            verify(fixture.executor, never()).schedule(any(Runnable.class), anyLong(), any(TimeUnit.class));
+            verify(fixture.executor, never()).execute(any(Runnable.class));
+            verify(fixture.cursor, times(2)).asyncReadEntriesOrWait(anyInt(), anyLong(), any(), any(), any());
+        } finally {
+            entry.releaseBuffer();
         }
     }
 
-    @Test(dataProvider = "replicatorTypes")
-    public void testFailedSendReleasesTheEntryWhenTheProducerIsGone(boolean shadow) throws Exception {
-        Fixture fixture = new Fixture();
-        PersistentReplicator replicator = newReplicator(fixture, shadow);
+    private static ReadRequest requestRead(ReplicatorFixture fixture, PersistentReplicator replicator) {
+        List<ReadRequest> requests = new ArrayList<>();
         doAnswer(invocation -> {
-            ByteBuf payload = invocation.getArgument(0, MessageImpl.class).getDataBuffer();
-            clearProducer(replicator);
-            invocation.getArgument(1, SendCallback.class)
-                    .sendComplete(new PulsarClientException.AlreadyClosedException("closed"), null);
-            payload.release();
+            requests.add(new ReadRequest(invocation.getArgument(2), invocation.getArgument(3)));
             return null;
-        }).when(fixture.producer).sendAsync(any(), any());
+        }).when(fixture.cursor).asyncReadEntriesOrWait(anyInt(), anyLong(), any(), any(), any());
+
         replicator.readMoreEntries();
-        InFlightTask task = fixture.lastRead();
-        List<Entry> entries = entries(BATCH_SIZE);
 
-        replicator.readEntriesComplete(entries, task);
-
-        for (Entry entry : entries) {
-            verify(entry).release();
-        }
-        assertThat(replicator.getInflightMessagesCount()).as("entries in flight").isZero();
-        verify(fixture.cursor).rewind();
-        if (shadow) {
-            releaseLeakedReference(entries.get(0));
-        } else {
-            assertThat(entries.get(0).getDataBuffer().refCnt()).as("references to the failed entry").isZero();
-        }
+        assertThat(requests).hasSize(1);
+        return requests.get(0);
     }
 
-    @Test(dataProvider = "replicatorTypes")
-    public void testMissingProducerReleasesTheEntries(boolean shadow) throws Exception {
-        Fixture fixture = new Fixture();
-        PersistentReplicator replicator = newReplicator(fixture, shadow);
-        replicator.readMoreEntries();
-        InFlightTask task = fixture.lastRead();
-        List<Entry> entries = entries(BATCH_SIZE);
-        clearProducer(replicator);
-
-        replicator.readEntriesComplete(entries, task);
-
-        for (Entry entry : entries) {
-            verify(entry).release();
-            assertThat(entry.getDataBuffer().refCnt()).as("references to an unsent entry").isZero();
-        }
-        assertThat(replicator.getInflightMessagesCount()).as("entries in flight").isZero();
-        verify(fixture.cursor).rewind();
-        assertThat(replicator.getStats().getMsgOutCount()).as("messages counted as sent").isZero();
+    private static SendCallback capturedCallback(ProducerImpl<?> producer) {
+        ArgumentCaptor<SendCallback> callbackCaptor = ArgumentCaptor.forClass(SendCallback.class);
+        verify(producer).sendAsync(any(), callbackCaptor.capture());
+        return callbackCaptor.getValue();
     }
 
-    @Test(dataProvider = "replicatorTypes")
-    public void testRejectedRetryReleasesUnsentEntries(boolean shadow) throws Exception {
-        Fixture fixture = new Fixture();
-        PersistentReplicator replicator = newReplicator(fixture, shadow);
-        replicator.readMoreEntries();
-        InFlightTask task = fixture.lastRead();
-        List<Entry> entries = entries(BATCH_SIZE);
-        when(entries.get(1).getLength()).thenThrow(new IllegalStateException("unexpected"));
-        doThrow(new RejectedExecutionException("shutting down")).when(fixture.executor)
-                .schedule(any(Runnable.class), anyLong(), any(TimeUnit.class));
-
-        // The replicator does not read more after the batch, because that also schedules on the executor.
-        when(fixture.producer.isWritable()).thenReturn(false);
-
-        replicator.readEntriesComplete(entries, task);
-
-        for (Entry entry : entries.subList(1, BATCH_SIZE)) {
-            verify(entry).release();
-            assertThat(entry.getDataBuffer().refCnt()).as("references to an unsent entry").isZero();
-        }
-        assertThat(task.getCompletedEntries()).as("completed entries").isEqualTo(BATCH_SIZE - 1);
-        fixture.sentPayloads.forEach(ByteBuf::release);
-        entries.get(0).getDataBuffer().release();
-    }
-
-    @DataProvider
-    public Object[][] readsInProgress() {
-        return new Object[][] {{false, false}, {false, true}, {true, false}, {true, true}};
-    }
-
-    /**
-     * A read that started before the failure ends after it. Its result must be discarded and the cursor must be rewound
-     * again, because a read can move the read position past the unsent entries even when it fails.
-     */
-    @Test(dataProvider = "readsInProgress")
-    public void testReadInProgressIsDiscardedAfterFailure(boolean shadow, boolean readFails) throws Exception {
-        Fixture fixture = new Fixture();
-        PersistentReplicator replicator = newReplicator(fixture, shadow);
-        replicator.readMoreEntries();
-        InFlightTask task = fixture.lastRead();
-        List<Entry> entries = entries(BATCH_SIZE);
-        when(entries.get(1).getLength()).thenAnswer(__ -> {
-            replicator.readMoreEntries();
-            throw new IllegalStateException("unexpected");
-        });
-
-        replicator.readEntriesComplete(entries, task);
-
-        InFlightTask readInProgress = fixture.lastRead();
-        assertThat(readInProgress).as("the second read").isNotSameAs(task);
-        verify(fixture.cursor).rewind();
-
-        if (readFails) {
-            replicator.readEntriesFailed(new ManagedLedgerException("read failed"), readInProgress);
-        } else {
-            List<Entry> nextEntries = entries(BATCH_SIZE);
-            replicator.readEntriesComplete(nextEntries, readInProgress);
-            for (Entry entry : nextEntries) {
-                verify(entry).release();
-            }
-        }
-
-        assertThat(readInProgress.isDone()).as("the read in progress is done").isTrue();
-        verify(fixture.producer, times(1)).sendAsync(any(), any());
-        verify(fixture.cursor, times(2)).rewind();
-        fixture.sentPayloads.forEach(ByteBuf::release);
-        entries.get(0).getDataBuffer().release();
-    }
-
-    private static PersistentReplicator newReplicator(Fixture fixture, boolean shadow) throws Exception {
-        return shadow ? new TestShadowReplicator(fixture) : new TestGeoReplicator(fixture, null);
-    }
-
-    private static void clearProducer(PersistentReplicator replicator) {
-        if (replicator instanceof TestShadowReplicator shadowReplicator) {
-            shadowReplicator.clearProducer();
-        } else {
-            ((TestGeoReplicator) replicator).clearProducer();
-        }
-    }
-
-    /**
-     * Completes a read whose second entry fails. The first entry is sent, the others must be released and read again.
-     */
-    private static void assertUnsentEntriesReleasedAndRetried(Fixture fixture, PersistentReplicator replicator,
-                                                              List<Entry> entries) {
-        int permits = replicator.getPermitsIfNoPendingRead();
-        replicator.readMoreEntries();
-        InFlightTask task = fixture.lastRead();
-
-        replicator.readEntriesComplete(entries, task);
-
-        // Only the entry that was handed to the producer stays in flight.
-        assertThat(replicator.getInflightMessagesCount()).as("entries in flight").isEqualTo(1);
-        assertThat(replicator.getPermitsIfNoPendingRead()).as("permits").isEqualTo(permits - 1);
-        verify(entries.get(0), never()).release();
-        for (Entry entry : entries.subList(1, entries.size())) {
-            verify(entry).release();
-            assertThat(entry.getDataBuffer().refCnt()).as("references to an unsent entry").isZero();
-        }
-        // The unsent entries become readable again, but the read waits for the backoff.
-        verify(fixture.cursor).rewind();
-        verify(fixture.cursor, times(1)).asyncReadEntriesOrWait(anyInt(), anyLong(), any(), any(), any());
-
-        Runnable retry = fixture.scheduledTasks.get(0);
-        retry.run();
-
-        verify(fixture.cursor, times(2)).asyncReadEntriesOrWait(anyInt(), anyLong(), any(), any(), any());
-        assertThat(fixture.lastRead()).as("the retry is a new read").isNotSameAs(task);
-
-        // The producer still owns the first entry and completes it once.
-        ArgumentCaptor<SendCallback> callback = ArgumentCaptor.forClass(SendCallback.class);
-        verify(fixture.producer).sendAsync(any(), callback.capture());
-        fixture.sentPayloads.forEach(ByteBuf::release);
-        callback.getValue().sendComplete(null, null);
-        verify(entries.get(0)).release();
-        assertThat(task.isDone()).as("the read batch is done").isTrue();
-    }
-
-    /**
-     * ShadowReplicator retains a sent entry once more than it releases it, until the backport of #25732 is merged.
-     */
-    private static void releaseLeakedReference(Entry sentEntry) {
-        ByteBuf buffer = sentEntry.getDataBuffer();
-        assertThat(buffer.refCnt()).as("references to the sent entry").isLessThanOrEqualTo(1);
-        if (buffer.refCnt() == 1) {
-            buffer.release();
-        }
-    }
-
-    private static List<Entry> entriesWithMarker() {
-        List<Entry> entries = new ArrayList<>();
-        for (int i = 0; i < BATCH_SIZE; i++) {
-            entries.add(entry(i, i == 1 ? MarkerType.REPLICATED_SUBSCRIPTION_UPDATE_VALUE : null));
-        }
-        return entries;
-    }
-
-    private static List<Entry> entries(int count) {
-        List<Entry> entries = new ArrayList<>();
-        for (int i = 0; i < count; i++) {
-            entries.add(entry(i, null));
-        }
-        return entries;
-    }
-
-    private static Entry entry(long entryId, Integer markerType) {
+    private static EntryFixture entry(long entryId) {
+        ByteBuf payload = Unpooled.copiedBuffer("message-" + entryId, UTF_8);
         MessageMetadata metadata = new MessageMetadata()
-                .setProducerName("producer")
                 .setSequenceId(entryId)
-                .setPublishTime(System.currentTimeMillis());
-        if (markerType != null) {
-            metadata.setReplicatedFrom("remote").setMarkerType(markerType);
-        }
-        ByteBuf payload = Unpooled.wrappedBuffer(new byte[] {1});
-        ByteBuf headersAndPayload =
-                Commands.serializeMetadataAndPayload(Commands.ChecksumType.Crc32c, metadata, payload);
+                .setProducerName("test-producer")
+                .setPublishTime(1);
+        ByteBuf headersAndPayload = serializeMetadataAndPayload(Commands.ChecksumType.Crc32c, metadata, payload);
         payload.release();
 
         Entry entry = mock(Entry.class);
@@ -384,104 +154,111 @@ public class GeoShadowReplicatorUnsentEntryCleanupTest {
         when(entry.getPosition()).thenReturn(PositionFactory.create(1, entryId));
         when(entry.getLength()).thenReturn(headersAndPayload.readableBytes());
         when(entry.getDataBuffer()).thenReturn(headersAndPayload);
-        when(entry.release()).thenAnswer(__ -> headersAndPayload.release());
-        return entry;
+        return new EntryFixture(entry, headersAndPayload);
     }
 
-    private static class Fixture {
-        private final List<Runnable> scheduledTasks = new ArrayList<>();
-        private final List<ByteBuf> sentPayloads = new ArrayList<>();
-        private final PersistentTopic topic = mock(PersistentTopic.class);
-        private final ManagedCursor cursor = mock(ManagedCursor.class);
-        private final EventLoopGroup executor = mock(EventLoopGroup.class);
-        private final BrokerService brokerService = mock(BrokerService.class);
-        private final PulsarClientImpl replicationClient = mock(PulsarClientImpl.class);
-        private final ProducerImpl<?> producer = mock(ProducerImpl.class);
+    @SuppressWarnings("unchecked")
+    private static ReplicatorFixture newReplicatorFixture() throws Exception {
+        ServiceConfiguration configuration = new ServiceConfiguration();
+        configuration.setClusterName("local");
+        configuration.setReplicationProducerQueueSize(1000);
+        configuration.setDispatcherMaxReadBatchSize(1000);
+        configuration.setDispatcherMaxReadSizeBytes(1024 * 1024);
 
-        @SuppressWarnings("unchecked")
-        private Fixture() throws Exception {
-            ServiceConfiguration config = new ServiceConfiguration();
-            config.setClusterName("local");
-            PulsarService pulsar = mock(PulsarService.class);
-            when(pulsar.getConfiguration()).thenReturn(config);
-            when(pulsar.getConfig()).thenReturn(config);
-            when(pulsar.getClient()).thenReturn(mock(PulsarClientImpl.class));
-            when(pulsar.getAdminClient()).thenReturn(mock(PulsarAdmin.class));
+        PulsarService pulsar = mock(PulsarService.class);
+        when(pulsar.getConfiguration()).thenReturn(configuration);
+        when(pulsar.getConfig()).thenReturn(configuration);
+        when(pulsar.getClient()).thenReturn(mock(PulsarClientImpl.class));
+        when(pulsar.getAdminClient()).thenReturn(mock(PulsarAdmin.class));
 
-            doAnswer(invocation -> {
-                scheduledTasks.add(invocation.getArgument(0));
-                return null;
-            }).when(executor).schedule(any(Runnable.class), anyLong(), any(TimeUnit.class));
-            when(brokerService.pulsar()).thenReturn(pulsar);
-            when(brokerService.getPulsar()).thenReturn(pulsar);
-            when(brokerService.executor()).thenReturn(executor);
+        BrokerService brokerService = mock(BrokerService.class);
+        when(brokerService.pulsar()).thenReturn(pulsar);
+        when(brokerService.getPulsar()).thenReturn(pulsar);
+        EventLoopGroup executor = mock(EventLoopGroup.class);
+        when(brokerService.executor()).thenReturn(executor);
 
-            when(topic.getName()).thenReturn("persistent://public/default/t1");
-            when(topic.getBrokerService()).thenReturn(brokerService);
-            when(topic.getReplicatorPrefix()).thenReturn("pulsar.repl");
-            when(topic.getMaxReadPosition()).thenReturn(PositionFactory.LATEST);
-            when(cursor.getName()).thenReturn("pulsar.repl.remote");
-            when(cursor.getReadPosition()).thenReturn(PositionFactory.create(1, 0));
-            when(producer.isWritable()).thenReturn(true);
-            doAnswer(invocation -> sentPayloads.add(invocation.getArgument(0, MessageImpl.class).getDataBuffer()))
-                    .when(producer).sendAsync(any(), any());
+        ProducerBuilder<byte[]> producerBuilder = mock(ProducerBuilder.class);
+        when(producerBuilder.topic(any())).thenReturn(producerBuilder);
+        when(producerBuilder.messageRoutingMode(any(MessageRoutingMode.class))).thenReturn(producerBuilder);
+        when(producerBuilder.enableBatching(anyBoolean())).thenReturn(producerBuilder);
+        when(producerBuilder.sendTimeout(anyInt(), any(TimeUnit.class))).thenReturn(producerBuilder);
+        when(producerBuilder.maxPendingMessages(anyInt())).thenReturn(producerBuilder);
+        when(producerBuilder.producerName(any())).thenReturn(producerBuilder);
 
-            ProducerBuilder<byte[]> producerBuilder = mock(ProducerBuilder.class, RETURNS_SELF);
-            when(replicationClient.newProducer(any(Schema.class))).thenReturn(producerBuilder);
-        }
+        PulsarClientImpl replicationClient = mock(PulsarClientImpl.class);
+        when(replicationClient.newProducer(any(Schema.class))).thenReturn(producerBuilder);
 
-        private InFlightTask lastRead() {
-            ArgumentCaptor<Object> context = ArgumentCaptor.forClass(Object.class);
-            verify(cursor, atLeastOnce())
-                    .asyncReadEntriesOrWait(anyInt(), anyLong(), any(), context.capture(), any());
-            return (InFlightTask) context.getValue();
+        PersistentTopic topic = mock(PersistentTopic.class);
+        when(topic.getName()).thenReturn("persistent://prop/ns/replicator-cleanup");
+        when(topic.getReplicatorPrefix()).thenReturn("pulsar.repl");
+        when(topic.getBrokerService()).thenReturn(brokerService);
+        when(topic.getMaxReadPosition()).thenReturn(PositionFactory.create(1, 10000));
+
+        ManagedCursor cursor = mock(ManagedCursor.class);
+        when(cursor.getName()).thenReturn("pulsar.repl.remote");
+        when(cursor.getReadPosition()).thenReturn(PositionFactory.create(1, 1));
+
+        return new ReplicatorFixture(topic, cursor, brokerService, replicationClient, executor);
+    }
+
+    private record ReadRequest(ReadEntriesCallback callback, Object context) {
+    }
+
+    private record EntryFixture(Entry entry, ByteBuf data) {
+        private void releaseBuffer() {
+            data.release(data.refCnt());
         }
     }
 
-    private static class TestGeoReplicator extends GeoPersistentReplicator {
-        private final Error secondSchemaLookupFailure;
-        private int schemaLookups;
+    private record ReplicatorFixture(PersistentTopic topic, ManagedCursor cursor, BrokerService brokerService,
+                                     PulsarClientImpl replicationClient, EventLoopGroup executor) {
+    }
 
-        private TestGeoReplicator(Fixture fixture, Error secondSchemaLookupFailure) throws PulsarServerException {
+    private static final class SchemaFailingGeoReplicator extends GeoPersistentReplicator {
+        private final AtomicInteger schemaRequests = new AtomicInteger();
+        private final boolean error;
+
+        private SchemaFailingGeoReplicator(ReplicatorFixture fixture, boolean error) throws PulsarServerException {
             super(fixture.topic, fixture.cursor, "local", "remote", fixture.brokerService, fixture.replicationClient);
-            this.secondSchemaLookupFailure = secondSchemaLookupFailure;
-            this.producer = fixture.producer;
-            this.state = State.Started;
-        }
-
-        private void clearProducer() {
-            this.producer = null;
+            this.error = error;
         }
 
         @Override
         protected void startProducer() {
-            // The constructor sets a mocked producer.
+            // The test installs a mock producer after construction.
+        }
+
+        private void startForTest(ProducerImpl producer) {
+            this.producer = producer;
+            this.state = State.Started;
         }
 
         @Override
         protected CompletableFuture<SchemaInfo> getSchemaInfo(MessageImpl msg) {
-            if (++schemaLookups == 2 && secondSchemaLookupFailure != null) {
-                throw secondSchemaLookupFailure;
+            if (schemaRequests.incrementAndGet() == 2) {
+                if (error) {
+                    throw new AssertionError("schema preparation failed");
+                }
+                throw new IllegalStateException("schema preparation failed");
             }
             return CompletableFuture.completedFuture(null);
         }
     }
 
-    private static class TestShadowReplicator extends ShadowReplicator {
-        private TestShadowReplicator(Fixture fixture) throws PulsarServerException {
-            super("persistent://public/default/shadow", fixture.topic, fixture.cursor, fixture.brokerService,
+    private static final class TestShadowReplicator extends ShadowReplicator {
+        private TestShadowReplicator(ReplicatorFixture fixture) throws PulsarServerException {
+            super("persistent://prop/ns/shadow", fixture.topic, fixture.cursor, fixture.brokerService,
                     fixture.replicationClient);
-            this.producer = fixture.producer;
-            this.state = State.Started;
-        }
-
-        private void clearProducer() {
-            this.producer = null;
         }
 
         @Override
         protected void startProducer() {
-            // The constructor sets a mocked producer.
+            // The test installs a mock producer after construction.
+        }
+
+        private void startForTest(ProducerImpl producer) {
+            this.producer = producer;
+            this.state = State.Started;
         }
     }
 }

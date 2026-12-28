@@ -36,6 +36,7 @@ import org.apache.pulsar.common.util.collections.LongPairRangeSet.LongPairConsum
 import org.apache.pulsar.common.util.collections.LongPairRangeSet.RangeBoundConsumer;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 public class RangeSetWrapperTest {
@@ -149,6 +150,24 @@ public class RangeSetWrapperTest {
         assertEquals(ranges.get(count++), (Range.openClosed(new LongPair(0, 100), new LongPair(1, 5))));
         assertEquals(ranges.get(count++), (Range.openClosed(new LongPair(1, 10), new LongPair(1, 15))));
         assertEquals(ranges.get(count++), (Range.openClosed(new LongPair(1, 20), new LongPair(2, 10))));
+    }
+
+    @DataProvider
+    public Object[][] rangesStartingAtZero() {
+        LongPair upper = new LongPair(1, 5);
+        return new Object[][] {
+                {Range.closed(new LongPair(1, -1), upper)},
+                {Range.atMost(upper)}
+        };
+    }
+
+    @Test(dataProvider = "rangesStartingAtZero")
+    public void testAddRangeStartingAtZero(Range<LongPair> range) {
+        set = new RangeSetWrapper<>(CONSUMER, REVERSE_CONVERT, managedCursor);
+        set.add(range);
+        Range<LongPair> expected = Range.openClosed(new LongPair(1, -1), new LongPair(1, 5));
+        assertEquals(set.asRanges(), List.of(expected));
+        assertEquals(set.firstRange(), expected);
     }
 
     @Test

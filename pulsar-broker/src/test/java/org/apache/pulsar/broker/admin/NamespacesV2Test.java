@@ -19,6 +19,8 @@
 package org.apache.pulsar.broker.admin;
 
 import static org.apache.pulsar.common.policies.data.PoliciesUtil.getBundles;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
@@ -41,6 +43,7 @@ import org.apache.pulsar.broker.auth.MockedPulsarServiceBaseTest;
 import org.apache.pulsar.broker.namespace.NamespaceService;
 import org.apache.pulsar.broker.web.PulsarWebResource;
 import org.apache.pulsar.broker.web.RestException;
+import org.apache.pulsar.client.admin.PulsarAdminException.NotFoundException;
 import org.apache.pulsar.common.naming.NamespaceName;
 import org.apache.pulsar.common.policies.data.BookieAffinityGroupData;
 import org.apache.pulsar.common.policies.data.BundlesData;
@@ -296,6 +299,18 @@ public class NamespacesV2Test extends MockedPulsarServiceBaseTest {
         BookieAffinityGroupData bookieAffinityGroupDataResp = (BookieAffinityGroupData) asyncRequests(
                 response -> namespaces.getBookieAffinityGroup(response, testTenant, setBookieAffinityGroupNs));
         assertEquals(bookieAffinityGroupDataResp, bookieAffinityGroupDataReq);
+    }
+
+    @Test
+    public void testLocalPolicyWritesForMissingNamespace() throws Exception {
+        for (String ns : List.of(testTenant + "/missing", testTenant + "-missing/" + testNamespace)) {
+            assertThatThrownBy(() -> admin.namespaces().setNamespaceAntiAffinityGroup(ns, "group"))
+                    .isInstanceOf(NotFoundException.class);
+            assertThatThrownBy(() -> admin.namespaces().updateMigrationState(ns, true))
+                    .isInstanceOf(NotFoundException.class);
+            assertThat(getPulsar().getPulsarResources().getLocalPolicies().getLocalPolicies(NamespaceName.get(ns)))
+                    .isEmpty();
+        }
     }
 
     @Test

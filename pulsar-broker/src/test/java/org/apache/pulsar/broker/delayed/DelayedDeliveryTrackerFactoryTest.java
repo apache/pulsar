@@ -18,6 +18,7 @@
  */
 package org.apache.pulsar.broker.delayed;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import java.lang.reflect.Field;
 import java.time.Duration;
 import java.util.Optional;
@@ -27,6 +28,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import lombok.Cleanup;
+import org.apache.bookkeeper.mledger.ManagedCursor;
 import org.apache.commons.lang3.tuple.Pair;
 import org.apache.pulsar.broker.delayed.bucket.RecoverDelayedDeliveryTrackerException;
 import org.apache.pulsar.broker.service.BrokerService;
@@ -41,6 +43,7 @@ import org.apache.pulsar.client.api.Producer;
 import org.apache.pulsar.client.api.ProducerConsumerBase;
 import org.apache.pulsar.client.api.PulsarClientException;
 import org.apache.pulsar.client.api.Schema;
+import org.apache.pulsar.client.api.SubscriptionMode;
 import org.apache.pulsar.client.api.SubscriptionType;
 import org.awaitility.Awaitility;
 import org.mockito.Mockito;
@@ -71,6 +74,20 @@ public class DelayedDeliveryTrackerFactoryTest extends ProducerConsumerBase {
     }
 
     @Test
+    public void testNonDurableSubscriptionUsesInMemoryTracker() throws Exception {
+        String topic = "persistent://public/default/" + UUID.randomUUID();
+        @Cleanup
+        Consumer<byte[]> consumer = pulsarClient.newConsumer().topic(topic).subscriptionName("sub")
+                .subscriptionType(SubscriptionType.Shared).subscriptionMode(SubscriptionMode.NonDurable).subscribe();
+        var dispatcher = (AbstractPersistentDispatcherMultipleConsumers) pulsar.getBrokerService()
+                .getTopicReference(topic).orElseThrow().getSubscription("sub").getDispatcher();
+        var factory = pulsar.getBrokerService().getDelayedDeliveryTrackerFactory();
+        @Cleanup
+        DelayedDeliveryTracker tracker = factory.newTracker(dispatcher);
+        assertThat(tracker).isInstanceOf(InMemoryDelayedDeliveryTracker.class);
+    }
+
+    @Test
     public void testFallbackToInMemoryTracker() throws Exception {
         Pair<BrokerService, AbstractPersistentDispatcherMultipleConsumers> pair =
                 mockDelayedDeliveryTrackerFactoryAndDispatcher();
@@ -88,6 +105,13 @@ public class DelayedDeliveryTrackerFactoryTest extends ProducerConsumerBase {
     }
 
 
+    private static ManagedCursor mockDurableCursor(AbstractPersistentDispatcherMultipleConsumers dispatcher) {
+        ManagedCursor cursor = Mockito.mock(ManagedCursor.class);
+        Mockito.doReturn(true).when(cursor).isDurable();
+        Mockito.doReturn(cursor).when(dispatcher).getCursor();
+        return cursor;
+    }
+
     private Pair<BrokerService, AbstractPersistentDispatcherMultipleConsumers>
     mockDelayedDeliveryTrackerFactoryAndDispatcher() throws Exception {
         BrokerService brokerService = Mockito.spy(pulsar.getBrokerService());
@@ -96,6 +120,7 @@ public class DelayedDeliveryTrackerFactoryTest extends ProducerConsumerBase {
         AbstractPersistentDispatcherMultipleConsumers dispatcher =
                 Mockito.mock(AbstractPersistentDispatcherMultipleConsumers.class);
         Mockito.doReturn("test").when(dispatcher).getName();
+        mockDurableCursor(dispatcher);
 
         @Cleanup
         DelayedDeliveryTrackerFactory originalDelayedDeliveryTrackerFactory =

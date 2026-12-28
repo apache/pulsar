@@ -55,6 +55,7 @@ import org.apache.pulsar.testclient.CmdBase;
 import org.apache.pulsar.testclient.IMessageFormatter;
 import org.apache.pulsar.testclient.PerfClientUtils;
 import org.apache.pulsar.testclient.PositiveNumberParameterConvert;
+import org.apache.pulsar.testclient.TestDurationConverter;
 import org.apache.pulsar.testclient.utils.PaddingDecimalFormat;
 import org.eclipse.jetty.client.HttpClient;
 import org.eclipse.jetty.util.ssl.SslContextFactory;
@@ -134,7 +135,8 @@ public class PerformanceClient extends CmdBase {
     public String formatterClass = "org.apache.pulsar.testclient.DefaultMessageFormatter";
 
     @Option(names = { "-time",
-            "--test-duration" }, description = "Test duration in secs. If <= 0, it will keep publishing")
+            "--test-duration" }, description = "Test duration in secs. If <= 0, it will keep publishing",
+            converter = TestDurationConverter.class)
     public long testTime = 0;
 
     public PerformanceClient() {

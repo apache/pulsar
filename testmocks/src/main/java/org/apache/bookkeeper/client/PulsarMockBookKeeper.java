@@ -47,6 +47,7 @@ import org.apache.bookkeeper.client.AsyncCallback.CreateCallback;
 import org.apache.bookkeeper.client.AsyncCallback.DeleteCallback;
 import org.apache.bookkeeper.client.AsyncCallback.OpenCallback;
 import org.apache.bookkeeper.client.api.DeleteBuilder;
+import org.apache.bookkeeper.client.api.LedgerMetadata;
 import org.apache.bookkeeper.client.api.OpenBuilder;
 import org.apache.bookkeeper.client.api.ReadHandle;
 import org.apache.bookkeeper.client.impl.OpenBuilderBase;
@@ -313,6 +314,13 @@ public class PulsarMockBookKeeper extends BookKeeper {
         }
         scheduler.shutdown();
         ledgers.clear();
+    }
+
+    @Override
+    public CompletableFuture<LedgerMetadata> getLedgerMetadata(long ledgerId) {
+        PulsarMockLedgerHandle lh = ledgers.get(ledgerId);
+        return lh != null ? CompletableFuture.completedFuture(lh.getLedgerMetadata())
+                : FutureUtils.exception(new BKException.BKNoSuchLedgerExistsOnMetadataServerException());
     }
 
     public Set<Long> getLedgers() {

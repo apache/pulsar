@@ -149,8 +149,10 @@ public class PrometheusMetricsGenerator implements AutoCloseable {
                 executor.execute(() -> {
                     try {
                         compressedBuffer.complete(compress(retainedDuplicate));
-                    } catch (Exception e) {
-                        compressedBuffer.completeExceptionally(e);
+                    } catch (Throwable t) {
+                        // also catch Errors (such as OutOfMemoryError), the executor would swallow them
+                        // and leave the cached future pending forever
+                        compressedBuffer.completeExceptionally(t);
                     } finally {
                         retainedDuplicate.release();
                     }
@@ -339,7 +341,10 @@ public class PrometheusMetricsGenerator implements AutoCloseable {
         try {
             SimpleTextOutputStream stream = new SimpleTextOutputStream(buf);
 
-            generateSystemMetrics(stream, pulsar.getConfiguration().getClusterName());
+            String cluster = pulsar.getConfiguration().getClusterName();
+            generateSystemMetrics(stream, cluster);
+            pulsar.getBrokerService().collectRequestFrameMemoryMetrics((name, value) ->
+                    metricStreams.writeSample(name, value, "cluster", cluster, "pulsar_cluster", cluster));
 
             boolean exportTopicMetrics = includeTopicMetrics.getAsBoolean();
             NamespaceStatsAggregator.generate(pulsar, exportTopicMetrics, includeConsumerMetrics.getAsBoolean(),
@@ -554,8 +559,8 @@ public class PrometheusMetricsGenerator implements AutoCloseable {
                     executor.execute(() -> {
                         try {
                             bufferFuture.complete(new ResponseBuffer(generateMetrics(metricsProviders)));
-                        } catch (Exception e) {
-                            bufferFuture.completeExceptionally(e);
+                        } catch (Throwable t) {
+                            bufferFuture.completeExceptionally(t);
                         } finally {
                             if (currentTimeSlot == 0) {
                                 // if the buffer is not cached, release it after the future is completed

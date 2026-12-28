@@ -209,4 +209,10 @@
     <Method name="getAuthorizationService"/>
     <Bug pattern="EI_EXPOSE_REP"/>
   </Match>
+  <Match>
+    <!-- A malformed receiverQueueSize throws a RuntimeException in the try block, answered with 400 -->
+    <Class name="org.apache.pulsar.websocket.ReaderHandler"/>
+    <Method name="&lt;init&gt;"/>
+    <Bug pattern="REC_CATCH_EXCEPTION"/>
+  </Match>
 </FindBugsFilter>

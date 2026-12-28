@@ -18,10 +18,15 @@
  */
 package org.apache.pulsar.packages.management.storage.filesystem;
 
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertTrue;
+import static org.testng.Assert.expectThrows;
 import static org.testng.Assert.fail;
+import com.google.common.io.MoreFiles;
+import com.google.common.io.RecursiveDeleteOption;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.FileNotFoundException;
@@ -35,9 +40,14 @@ import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutionException;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.RandomUtils;
+import org.apache.pulsar.packages.management.core.PackagesManagement;
 import org.apache.pulsar.packages.management.core.PackagesStorage;
 import org.apache.pulsar.packages.management.core.PackagesStorageProvider;
+import org.apache.pulsar.packages.management.core.common.PackageMetadata;
+import org.apache.pulsar.packages.management.core.common.PackageName;
+import org.apache.pulsar.packages.management.core.exceptions.PackagesManagementException.NotFoundException;
 import org.apache.pulsar.packages.management.core.impl.DefaultPackagesStorageConfiguration;
+import org.apache.pulsar.packages.management.core.impl.PackagesManagementImpl;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.Test;
@@ -66,7 +76,7 @@ public class FileSystemPackagesStorageTest {
             storage.closeAsync().get();
         }
 
-        storagePath.toFile().delete();
+        MoreFiles.deleteRecursively(storagePath, RecursiveDeleteOption.ALLOW_INSECURE);
     }
 
     @Test(timeOut = 60000)
@@ -169,6 +179,68 @@ public class FileSystemPackagesStorageTest {
             fail("should throw exception");
         } catch (Exception e) {
             assertEquals(e.getCause().getClass(), IOException.class);
+        }
+    }
+
+    @Test(timeOut = 60000)
+    public void testDeleteMissingPackage() throws Exception {
+        PackagesManagementImpl management = new PackagesManagementImpl();
+        management.initialize(storage);
+        PackageName uploaded = PackageName.get("function://public/default/example-package@v1");
+        PackageName missing = PackageName.get("function://public/default/example-package@v2");
+
+        ExecutionException missingPackage =
+                expectThrows(ExecutionException.class, () -> management.delete(uploaded).get());
+        assertTrue(missingPackage.getCause() instanceof NotFoundException, missingPackage.toString());
+
+        management.upload(uploaded, PackageMetadata.builder().build(), new ByteArrayInputStream(new byte[0])).get();
+        ExecutionException missingVersion =
+                expectThrows(ExecutionException.class, () -> management.delete(missing).get());
+        assertTrue(missingVersion.getCause() instanceof NotFoundException, missingVersion.toString());
+        management.delete(uploaded).get();
+    }
+
+    @Test(timeOut = 60000)
+    public void testRetryAfterPackageDataDeletionFails() throws Exception {
+        PackagesManagementImpl management = new PackagesManagementImpl();
+        management.initialize(storage);
+        PackageName name = PackageName.get("function://public/default/example-package@v1");
+        String dataPath = name.toRestPath() + storage.dataPath();
+
+        // A non-empty directory at the data path makes the filesystem reject its deletion.
+        storage.writeAsync(dataPath + "/child", new ByteArrayInputStream(new byte[0])).get();
+        storage.writeAsync(name.toRestPath() + "/meta", new ByteArrayInputStream(new byte[0])).get();
+        ExecutionException error = expectThrows(ExecutionException.class, () -> management.delete(name).get());
+        assertTrue(error.getCause() instanceof IOException, error.toString());
+        assertFalse(storage.existAsync(name.toRestPath() + "/meta").get());
+
+        storage.deleteAsync(dataPath + "/child").get();
+        management.delete(name).get();
+        assertFalse(storage.existAsync(dataPath).get());
+    }
+
+    @Test(timeOut = 60000)
+    public void testDeleteMissingPackageVersionDoesNotCreateIt() throws IOException {
+        PackagesManagement packages = new PackagesManagementImpl();
+        packages.initialize(storage);
+        PackageName missingVersion = PackageName.get("function://example-tenant/example-namespace/example-package@v2");
+        PackageName uploadedVersion = PackageName.get("function://example-tenant/example-namespace/example-package@v1");
+        try {
+            assertThatThrownBy(() -> packages.delete(missingVersion).join())
+                    .isInstanceOf(CompletionException.class).hasCauseInstanceOf(NotFoundException.class);
+            assertThat(packages.list(missingVersion).join()).isEmpty();
+
+            byte[] data = "test-data".getBytes(StandardCharsets.UTF_8);
+            packages.upload(uploadedVersion, PackageMetadata.builder().build(), new ByteArrayInputStream(data)).join();
+            assertThat(packages.list(uploadedVersion).join()).containsExactly("v1");
+            ByteArrayOutputStream downloaded = new ByteArrayOutputStream();
+            packages.download(uploadedVersion, downloaded).join();
+            assertThat(downloaded.toByteArray()).isEqualTo(data);
+        } finally {
+            Path typeDirectory = storagePath.resolve("function");
+            if (Files.exists(typeDirectory)) {
+                MoreFiles.deleteRecursively(typeDirectory, RecursiveDeleteOption.ALLOW_INSECURE);
+            }
         }
     }
 

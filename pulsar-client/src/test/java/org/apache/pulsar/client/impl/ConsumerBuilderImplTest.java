@@ -46,6 +46,7 @@ import org.apache.pulsar.client.api.Consumer;
 import org.apache.pulsar.client.api.ConsumerBuilder;
 import org.apache.pulsar.client.api.ConsumerCryptoFailureAction;
 import org.apache.pulsar.client.api.ConsumerEventListener;
+import org.apache.pulsar.client.api.ConsumerInterceptor;
 import org.apache.pulsar.client.api.CryptoKeyReader;
 import org.apache.pulsar.client.api.DeadLetterPolicy;
 import org.apache.pulsar.client.api.KeySharedPolicy;
@@ -85,6 +86,23 @@ public class ConsumerBuilderImplTest {
         when(consumerConfigurationData.getTopicsPattern()).thenReturn(Pattern.compile("\\w+"));
         when(consumerConfigurationData.getSubscriptionName()).thenReturn("testSubscriptionName");
         consumerBuilderImpl = new ConsumerBuilderImpl(client, consumerConfigurationData, Schema.BYTES);
+    }
+
+    @Test
+    public void testPositiveSubMillisecondChunkExpirationStaysEnabled() {
+        ConsumerBuilderImpl<byte[]> consumer = new ConsumerBuilderImpl<>(null, Schema.BYTES);
+        ReaderBuilderImpl<byte[]> reader = new ReaderBuilderImpl<>(null, Schema.BYTES);
+        consumer.expireTimeOfIncompleteChunkedMessage(0, TimeUnit.MICROSECONDS);
+        reader.expireTimeOfIncompleteChunkedMessage(0, TimeUnit.MICROSECONDS);
+        assertEquals(consumer.getConf().getExpireTimeOfIncompleteChunkedMessageMillis(), 0L);
+        assertEquals(reader.getConf().getExpireTimeOfIncompleteChunkedMessageMillis(), 0L);
+
+        consumer.expireTimeOfIncompleteChunkedMessage(1, TimeUnit.MICROSECONDS);
+        reader.expireTimeOfIncompleteChunkedMessage(1, TimeUnit.MICROSECONDS);
+        assertThat(Arrays.asList(consumer.getConf().getExpireTimeOfIncompleteChunkedMessageMillis(),
+                reader.getConf().getExpireTimeOfIncompleteChunkedMessageMillis()))
+                .as("consumer and reader chunk expiration in milliseconds")
+                .containsExactly(1L, 1L);
     }
 
     @Test
@@ -524,6 +542,21 @@ public class ConsumerBuilderImplTest {
         assertNull(configurationData.getBatchReceivePolicy());
         assertNull(configurationData.getKeySharedPolicy());
         assertNull(configurationData.getPayloadProcessor());
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void testClonePreservesInterceptorsIndependently() {
+        ConsumerBuilderImpl<byte[]> template = createConsumerBuilder();
+        ConsumerInterceptor<byte[]> shared = mock(ConsumerInterceptor.class);
+        ConsumerInterceptor<byte[]> additional = mock(ConsumerInterceptor.class);
+        template.intercept(shared);
+
+        ConsumerBuilderImpl<byte[]> copy = (ConsumerBuilderImpl<byte[]>) template.clone();
+        copy.intercept(additional);
+
+        assertThat(copy.getInterceptorList()).containsExactly(shared, additional);
+        assertThat(template.getInterceptorList()).containsExactly(shared);
     }
 
     @Test

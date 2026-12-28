@@ -26,6 +26,7 @@ import io.swagger.annotations.ApiResponses;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
@@ -107,7 +108,7 @@ public class NonPersistentTopics extends PersistentTopics {
         validateTopicOwnershipAsync(topicName, authoritative).whenComplete((__, ex) -> {
             if (ex != null) {
                 Throwable actEx = FutureUtil.unwrapCompletionException(ex);
-                if (isNot307And404Exception(actEx)) {
+                if (isNot307And4xxException(actEx)) {
                     log.error("[{}] Failed to get internal stats for topic {}", clientAppId(), topicName, ex);
                 }
                 resumeAsyncResponseExceptionally(asyncResponse, actEx);
@@ -151,7 +152,7 @@ public class NonPersistentTopics extends PersistentTopics {
                 })
                 .thenAccept(asyncResponse::resume)
                 .exceptionally(ex -> {
-                    if (isNot307And404Exception(ex)) {
+                    if (isNot307And4xxException(ex)) {
                         log.error("[{}] Failed to get internal stats for topic {}", clientAppId(), topicName, ex);
                     }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
@@ -195,7 +196,9 @@ public class NonPersistentTopics extends PersistentTopics {
             validatePartitionedTopicName(tenant, namespace, encodedTopic);
             internalCreatePartitionedTopic(asyncResponse, numPartitions, createLocalTopicOnly);
         } catch (Exception e) {
-            log.error("[{}] Failed to create partitioned topic {}", clientAppId(), topicName, e);
+            if (isNot307And4xxException(e)) {
+                log.error("[{}] Failed to create partitioned topic {}", clientAppId(), topicName, e);
+            }
             resumeAsyncResponseExceptionally(asyncResponse, e);
         }
     }
@@ -245,17 +248,15 @@ public class NonPersistentTopics extends PersistentTopics {
                 throw new RestException(Response.Status.PRECONDITION_FAILED,
                         "Partitioned Topic Name should not contain '-partition-'");
             }
-            if (topicName.isGlobal()) {
-                try {
-                    validateGlobalNamespaceOwnership(namespaceName);
-                } catch (Exception e) {
-                    log.error("[{}] Failed to get partitioned stats for {}", clientAppId(), topicName, e);
-                    resumeAsyncResponseExceptionally(asyncResponse, e);
-                    return;
-                }
-            }
-            getPartitionedTopicMetadataAsync(topicName,
-                    authoritative, false).thenAccept(partitionMetadata -> {
+            validateTopicOperationAsync(topicName, TopicOperation.GET_STATS)
+                    .thenCompose(__ -> {
+                        if (topicName.isGlobal()) {
+                            return validateGlobalNamespaceOwnershipAsync(namespaceName);
+                        }
+                        return CompletableFuture.completedFuture(null);
+                    })
+                    .thenCompose(__ -> getPartitionedTopicMetadataAsync(topicName, authoritative, false))
+                    .thenAccept(partitionMetadata -> {
                 if (partitionMetadata.partitions == 0) {
                     asyncResponse.resume(new RestException(Status.NOT_FOUND,
                             String.format("Partitioned topic not found %s", topicName.toString())));
@@ -284,6 +285,12 @@ public class NonPersistentTopics extends PersistentTopics {
                 }
 
                 FutureUtil.waitForAll(topicStatsFutureList).handle((result, exception) -> {
+                    Optional<Throwable> failure = getFailureOfAllPartitionStats(topicStatsFutureList);
+                    if (failure.isPresent()) {
+                        log.error("Failed to get partitioned stats for {}", topicName, failure.get());
+                        resumeAsyncResponseExceptionally(asyncResponse, failure.get());
+                        return null;
+                    }
                     CompletableFuture<TopicStats> statFuture = null;
                     for (int i = 0; i < topicStatsFutureList.size(); i++) {
                         statFuture = topicStatsFutureList.get(i);
@@ -321,7 +328,9 @@ public class NonPersistentTopics extends PersistentTopics {
                     return null;
                 });
             }).exceptionally(ex -> {
-                log.error("[{}] Failed to get partitioned stats for {}", clientAppId(), topicName, ex);
+                if (isNot307And4xxException(ex)) {
+                    log.error("[{}] Failed to get partitioned stats for {}", clientAppId(), topicName, ex);
+                }
                 resumeAsyncResponseExceptionally(asyncResponse, ex);
                 return null;
             });
@@ -494,7 +503,7 @@ public class NonPersistentTopics extends PersistentTopics {
                                 () -> CompletableFuture.completedFuture(getNonPersistentTopicsOfBundle(nsBundle))))
                         .thenAccept(asyncResponse::resume)
                         .exceptionally(ex -> {
-                            if (isNot307And404Exception(ex) && !isTopicListLimitRejection(ex)) {
+                            if (isNot307And4xxException(ex) && !isTopicListLimitRejection(ex)) {
                                 log.error("[{}] Failed to list topics on namespace bundle {}/{}", clientAppId(),
                                         namespaceName, bundleRange, ex);
                             }
@@ -503,7 +512,7 @@ public class NonPersistentTopics extends PersistentTopics {
                         });
             }
         }).exceptionally(ex -> {
-            if (isNot307And404Exception(ex)) {
+            if (isNot307And4xxException(ex)) {
                 log.error("[{}] Failed to list topics on namespace bundle {}/{}", clientAppId(),
                         namespaceName, bundleRange, ex);
             }

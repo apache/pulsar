@@ -29,6 +29,7 @@ public final class TopicLoadingTracePoints {
     public static final String NAMESPACE_POLICIES = "namespace-policies";
     public static final String LOCAL_POLICIES = "local-policies";
     public static final String OWNERSHIP = "ownership";
+    public static final String OWNERSHIP_BEFORE_TOPIC_POLICIES = "ownership-before-topic-policies";
     public static final String MAX_CONCURRENT_LOADING_LIMITATION = "max-concurrent-loading-limitation";
     public static final String PROPERTIES = "properties";
     public static final String MAX_TOPICS_PER_NAMESPACE = "max-topics-per-namespace";

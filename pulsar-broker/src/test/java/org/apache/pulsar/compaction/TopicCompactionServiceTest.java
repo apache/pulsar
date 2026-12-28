@@ -24,27 +24,36 @@ import static org.testng.Assert.assertEquals;
 import static org.testng.AssertJUnit.assertNotNull;
 import static org.testng.AssertJUnit.fail;
 import com.google.common.util.concurrent.ThreadFactoryBuilder;
+import io.netty.buffer.ByteBuf;
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
 import lombok.Cleanup;
 import org.apache.bookkeeper.client.BookKeeper;
 import org.apache.bookkeeper.mledger.Entry;
 import org.apache.bookkeeper.mledger.Position;
 import org.apache.bookkeeper.mledger.PositionFactory;
 import org.apache.pulsar.broker.auth.MockedPulsarServiceBaseTest;
+import org.apache.pulsar.client.api.CompressionType;
+import org.apache.pulsar.client.api.MessageId;
 import org.apache.pulsar.client.api.MessageRoutingMode;
 import org.apache.pulsar.client.api.Producer;
 import org.apache.pulsar.client.impl.MessageImpl;
 import org.apache.pulsar.common.api.proto.BrokerEntryMetadata;
 import org.apache.pulsar.common.api.proto.MessageMetadata;
+import org.apache.pulsar.common.api.proto.SingleMessageMetadata;
+import org.apache.pulsar.common.compression.CompressionCodecProvider;
 import org.apache.pulsar.common.policies.data.ClusterData;
 import org.apache.pulsar.common.policies.data.TenantInfoImpl;
 import org.apache.pulsar.common.protocol.Commands;
+import org.apache.pulsar.common.util.FutureUtil;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.Test;
@@ -197,5 +206,64 @@ public class TopicCompactionServiceTest extends MockedPulsarServiceBaseTest {
         metadata = Commands.parseMessageMetadata(entry.getDataBuffer());
         assertEquals(metadata.getPartitionKey(), "a");
         entry.release();
+    }
+
+    /**
+     * Compaction keeps a batch whose uncompressed size is above maxMessageUncompressedSize as it is.
+     */
+    @Test
+    public void testBatchAboveMaxUncompressedSizeIsKept() throws Exception {
+        String topic = "persistent://prop-xyz/ns1/batch-above-max-uncompressed-size";
+        // the limit is never lower than maxMessageSize
+        conf.setMaxMessageSize(1000);
+        conf.setMaxMessageUncompressedSize(100);
+        assertEquals(conf.getMaxMessageUncompressedSize(), 1000);
+        PulsarTopicCompactionService service = new PulsarTopicCompactionService(topic, bk, () -> compactor,
+                conf.getMaxMessageUncompressedSize());
+
+        @Cleanup
+        Producer<byte[]> producer = pulsarClient.newProducer().topic(topic)
+                .compressionType(CompressionType.LZ4)
+                .batchingMaxMessages(20)
+                .batchingMaxPublishDelay(1, TimeUnit.HOURS)
+                .messageRoutingMode(MessageRoutingMode.SinglePartition)
+                .create();
+        List<CompletableFuture<MessageId>> sends = new ArrayList<>();
+        for (int i = 0; i < 20; i++) {
+            sends.add(producer.newMessage().key("k" + (i % 2)).value(new byte[100]).sendAsync());
+        }
+        FutureUtil.waitForAll(sends).get();
+
+        service.compact().join();
+        Long compactedLedger = admin.topics().getInternalStats(topic).cursors.get(COMPACTION_SUBSCRIPTION)
+                .properties.get(COMPACTED_TOPIC_LEDGER_PROPERTY);
+        String[] markDeletePosition = admin.topics().getInternalStats(topic).cursors.get(COMPACTION_SUBSCRIPTION)
+                .markDeletePosition.split(":");
+        service.getCompactedTopic().newCompactedLedger(PositionFactory.create(Long.parseLong(markDeletePosition[0]),
+                Long.parseLong(markDeletePosition[1])), compactedLedger).join();
+
+        List<Entry> entries = service.readCompactedEntries(PositionFactory.EARLIEST, 2).join();
+        assertEquals(entries.size(), 1);
+        MessageMetadata metadata = Commands.parseMessageMetadata(entries.get(0).getDataBuffer());
+        assertEquals(metadata.getNumMessagesInBatch(), 20);
+        // branch-4.0 marks the messages a rebatch drops as compacted out (later branches keep compacted batch
+        // indexes in the metadata): the batch is kept as it is when none of its messages is compacted out
+        ByteBuf uncompressedPayload = CompressionCodecProvider.getCompressionCodec(metadata.getCompression())
+                .decode(entries.get(0).getDataBuffer(), metadata.getUncompressedSize());
+        try {
+            SingleMessageMetadata singleMessageMetadata = new SingleMessageMetadata();
+            int compactedOut = 0;
+            for (int i = 0; i < metadata.getNumMessagesInBatch(); i++) {
+                Commands.deSerializeSingleMessageInBatch(uncompressedPayload, singleMessageMetadata, i,
+                        metadata.getNumMessagesInBatch()).release();
+                if (singleMessageMetadata.isCompactedOut()) {
+                    compactedOut++;
+                }
+            }
+            assertEquals(compactedOut, 0, "the batch is kept as it is");
+        } finally {
+            uncompressedPayload.release();
+        }
+        entries.forEach(Entry::release);
     }
 }

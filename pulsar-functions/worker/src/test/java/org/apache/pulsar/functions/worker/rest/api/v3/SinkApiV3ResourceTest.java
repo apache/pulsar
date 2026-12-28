@@ -42,16 +42,19 @@ import java.util.HashMap;
 import java.util.LinkedList;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Consumer;
 import javax.ws.rs.core.Response;
 import org.apache.distributedlog.api.namespace.Namespace;
 import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.core.config.Configurator;
 import org.apache.pulsar.broker.authentication.AuthenticationParameters;
 import org.apache.pulsar.client.admin.PulsarAdminException;
+import org.apache.pulsar.common.functions.ConsumerConfig;
 import org.apache.pulsar.common.functions.UpdateOptionsImpl;
 import org.apache.pulsar.common.functions.Utils;
 import org.apache.pulsar.common.io.SinkConfig;
 import org.apache.pulsar.common.util.RestException;
+import org.apache.pulsar.functions.api.SerDe;
 import org.apache.pulsar.functions.api.examples.RecordFunction;
 import org.apache.pulsar.functions.api.utils.IdentityFunction;
 import org.apache.pulsar.functions.instance.InstanceUtils;
@@ -63,9 +66,11 @@ import org.apache.pulsar.functions.worker.WorkerConfig;
 import org.apache.pulsar.functions.worker.WorkerUtils;
 import org.apache.pulsar.functions.worker.rest.api.SinksImpl;
 import org.glassfish.jersey.media.multipart.FormDataContentDisposition;
+import org.mockito.ArgumentCaptor;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 import org.testng.Assert;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 /**
@@ -74,6 +79,14 @@ import org.testng.annotations.Test;
 public class SinkApiV3ResourceTest extends AbstractFunctionsResourceTest {
 
     private static final String sink = "test-sink";
+    private static File getPulsarApiExamplesJar() {
+        return new File(System.getProperty("pulsar-functions-api-examples.jar.path"));
+    }
+
+    private static File getPulsarIODataGenNar() {
+        return new File(System.getProperty("pulsar-io-data-generator.nar.path"));
+    }
+
 
     private SinksImpl resource;
 
@@ -424,6 +437,25 @@ public class SinkApiV3ResourceTest extends AbstractFunctionsResourceTest {
                     sinkConfig,
                     null);
         }
+    }
+
+    @Test
+    public void testRegisterSinkRequiresConsumePermissionOnInputs() throws Exception {
+        mockInstanceUtils();
+        mockWorkerUtils();
+        when(mockedManager.containsFunction(eq(TENANT), eq(NAMESPACE), eq(sink))).thenReturn(false);
+        ComponentRegistration registration = (inputTopics, topicsPattern, subscriptionName, authParams) -> {
+            SinkConfig sinkConfig = createDefaultSinkConfig();
+            sinkConfig.setTopicToSerdeClassName(null);
+            sinkConfig.setInputs(inputTopics);
+            sinkConfig.setTopicsPattern(topicsPattern);
+            sinkConfig.setSourceSubscriptionName(subscriptionName);
+            try (FileInputStream inputStream = new FileInputStream(getPulsarIOCassandraNar())) {
+                resource.registerSink(TENANT, NAMESPACE, sink, inputStream, mockedFormData, null, sinkConfig,
+                        authParams);
+            }
+        };
+        verifyRegistrationRequiresConsumePermissionOnInputs(sink, registration);
     }
 
     @Test(expectedExceptions = RestException.class, expectedExceptionsMessageRegExp = "Sink test-sink already exists")
@@ -871,6 +903,104 @@ public class SinkApiV3ResourceTest extends AbstractFunctionsResourceTest {
         updateDefaultSink();
     }
 
+    @DataProvider
+    public Object[][] topicEncodings() {
+        return new Object[][] {{DEFAULT_SERDE}, {"STRING"}};
+    }
+
+    @Test(dataProvider = "topicEncodings")
+    public void testUpdateSinkPreservesReceiverQueueSizeWithTopicEncoding(String encoding) throws Exception {
+        mockWorkerUtils();
+        mockFunctionCommon(TENANT, NAMESPACE, sink);
+        SinkConfig update = new SinkConfig();
+        update.setParallelism(PARALLELISM + 1);
+        update.setInputSpecs(new HashMap<>(Map.of("test_src",
+                ConsumerConfig.builder().receiverQueueSize(20).build())));
+        if (DEFAULT_SERDE.equals(encoding)) {
+            update.setTopicToSerdeClassName(Map.of("test_src", encoding));
+        } else {
+            update.setTopicToSchemaType(Map.of("test_src", encoding));
+        }
+        var existing = mockExistingInput("test_src", spec -> {
+            spec.setReceiverQueueSize(receiverQueueSizeOf(10));
+            if (!DEFAULT_SERDE.equals(encoding)) {
+                spec.clearSerdeClassName().setSchemaType(encoding);
+            }
+        });
+        resource.updateSink(TENANT, NAMESPACE, sink, null, null, null, update, null, null);
+
+        var metadata = ArgumentCaptor.forClass(FunctionMetaData.class);
+        Mockito.verify(mockedManager).updateFunctionOnLeader(metadata.capture(), eq(false));
+        var reloaded = FunctionMetaData.parseFrom(metadata.getValue().toByteArray());
+        assertEquals(reloaded.getFunctionDetails().getParallelism(), PARALLELISM + 1);
+        var input = reloaded.getFunctionDetails().getSource().getInputSpecsOrThrow("test_src");
+        assertEquals(input.getSerdeClassName(), existing.getSerdeClassName());
+        assertEquals(input.getSchemaType(), existing.getSchemaType());
+        assertTrue(input.hasReceiverQueueSize());
+        assertEquals(input.getReceiverQueueSize().getValue(), 20, encoding);
+    }
+
+    @Test(expectedExceptions = RestException.class, expectedExceptionsMessageRegExp = "Update contains no change")
+    public void testUpdateSinkWithOnlyAnExistingTopicEncoding() throws Exception {
+        mockWorkerUtils();
+        mockFunctionCommon(TENANT, NAMESPACE, sink);
+        mockExistingInput("test_src", spec -> spec.setReceiverQueueSize(receiverQueueSizeOf(10)));
+
+        SinkConfig update = new SinkConfig();
+        update.setTopicToSerdeClassName(Map.of("test_src", DEFAULT_SERDE));
+        resource.updateSink(TENANT, NAMESPACE, sink, null, null, null, update, null, null);
+    }
+
+    @Test
+    public void testUpdateSinkAppliesReceiverQueueSizeWhenTopicsPatternIsRepeated() throws Exception {
+        mockWorkerUtils();
+        mockFunctionCommon(TENANT, NAMESPACE, sink);
+        mockExistingInput("test_src",
+                spec -> spec.setIsRegexPattern(true).setReceiverQueueSize(receiverQueueSizeOf(10)));
+
+        SinkConfig update = new SinkConfig();
+        update.setTopicsPattern("test_src");
+        update.setInputSpecs(new HashMap<>(Map.of("test_src",
+                ConsumerConfig.builder().isRegexPattern(true).receiverQueueSize(20).build())));
+        update.setParallelism(PARALLELISM + 1);
+        resource.updateSink(TENANT, NAMESPACE, sink, null, null, null, update, null, null);
+
+        var metadata = ArgumentCaptor.forClass(FunctionMetaData.class);
+        Mockito.verify(mockedManager).updateFunctionOnLeader(metadata.capture(), eq(false));
+        var input = metadata.getValue().getFunctionDetails().getSource().getInputSpecsOrThrow("test_src");
+        assertTrue(input.getIsRegexPattern());
+        assertTrue(input.hasReceiverQueueSize());
+        assertEquals(input.getReceiverQueueSize().getValue(), 20);
+    }
+
+    @Test(expectedExceptions = RestException.class, expectedExceptionsMessageRegExp = "Update contains no change")
+    public void testUpdateSinkWithOnlyAnExistingTopicsPattern() throws Exception {
+        mockWorkerUtils();
+        mockFunctionCommon(TENANT, NAMESPACE, sink);
+        mockExistingInput("test_src",
+                spec -> spec.setIsRegexPattern(true).setReceiverQueueSize(receiverQueueSizeOf(20)));
+
+        SinkConfig update = new SinkConfig();
+        update.setTopicsPattern("test_src");
+        resource.updateSink(TENANT, NAMESPACE, sink, null, null, null, update, null, null);
+    }
+
+    private static Function.ConsumerSpec.ReceiverQueueSize receiverQueueSizeOf(int value) {
+        return Function.ConsumerSpec.ReceiverQueueSize.newBuilder().setValue(value).build();
+    }
+
+    private Function.ConsumerSpec mockExistingInput(String topic,
+                                                    Consumer<Function.ConsumerSpec.Builder> change) {
+        var metaData = mockedFunctionMetaData.toBuilder();
+        var source = metaData.getFunctionDetailsBuilder().getSourceBuilder();
+        var builder = source.getInputSpecsOrThrow(topic).toBuilder();
+        change.accept(builder);
+        var spec = builder.build();
+        source.putInputSpecs(topic, spec);
+        when(mockedManager.getFunctionMetaData(eq(TENANT), eq(NAMESPACE), eq(sink))).thenReturn(metaData.build());
+        return spec;
+    }
+
     @Test
     public void testUpdateSinkWithUrl() throws Exception {
         Configurator.setRootLevel(Level.DEBUG);
@@ -947,6 +1077,43 @@ public class SinkApiV3ResourceTest extends AbstractFunctionsResourceTest {
             assertEquals(re.getResponse().getStatusInfo(), Response.Status.INTERNAL_SERVER_ERROR);
             throw re;
         }
+    }
+
+    public abstract static class StringSerDe implements SerDe<String> {
+    }
+
+    @DataProvider
+    public Object[][] transformSerdes() {
+        return new Object[][] {{DEFAULT_SERDE}, {StringSerDe.class.getName()}};
+    }
+
+    @Test(dataProvider = "transformSerdes")
+    public void testUpdateSinkWithExternalTransform(String serde) throws Exception {
+        mockWorkerUtils();
+        SinkConfig config = createDefaultSinkConfig();
+        config.setTopicToSerdeClassName(Collections.singletonMap("test_src", serde));
+        String transform = getPulsarApiExamplesJar().toURI().toString();
+        config.setTransformFunction(transform);
+        config.setTransformFunctionClassName(RecordFunction.class.getName());
+        resource.registerSink(TENANT, NAMESPACE, sink, null, null, getPulsarIOCassandraNar().toURI().toString(),
+                config, null);
+
+        ArgumentCaptor<FunctionMetaData> metadata = ArgumentCaptor.forClass(FunctionMetaData.class);
+        Mockito.verify(mockedManager).updateFunctionOnLeader(metadata.capture(), eq(false));
+        FunctionMetaData existing = metadata.getValue();
+        assertEquals(existing.getFunctionDetails().getSource().getTypeClassName(), String.class.getName());
+        when(mockedManager.containsFunction(TENANT, NAMESPACE, sink)).thenReturn(true);
+        when(mockedManager.getFunctionMetaData(TENANT, NAMESPACE, sink)).thenReturn(existing);
+
+        SinkConfig update = new SinkConfig();
+        update.setParallelism(PARALLELISM + 1);
+        resource.updateSink(TENANT, NAMESPACE, sink, null, null, null, update, null, null);
+
+        Mockito.verify(mockedManager, times(2)).updateFunctionOnLeader(metadata.capture(), eq(false));
+        FunctionMetaData updated = metadata.getValue();
+        assertEquals(updated.getTransformFunctionPackageLocation().getPackagePath(), transform);
+        assertEquals(updated.getFunctionDetails().getSource().getTypeClassName(), String.class.getName());
+        assertEquals(updated.getFunctionDetails().getSink().getTypeClassName(), String.class.getName());
     }
 
     @Test

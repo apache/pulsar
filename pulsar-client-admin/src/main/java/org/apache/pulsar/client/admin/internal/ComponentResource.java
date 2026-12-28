@@ -20,12 +20,14 @@ package org.apache.pulsar.client.admin.internal;
 
 import com.fasterxml.jackson.databind.ObjectReader;
 import com.fasterxml.jackson.databind.ObjectWriter;
+import java.net.URI;
 import java.util.Map;
 import java.util.Map.Entry;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import javax.ws.rs.client.WebTarget;
 import org.apache.pulsar.client.admin.PulsarAdminException;
+import org.apache.pulsar.client.admin.internal.http.AsyncHttpConnector;
 import org.apache.pulsar.client.api.Authentication;
 import org.apache.pulsar.client.api.AuthenticationDataProvider;
 import org.apache.pulsar.common.sasl.SaslConstants;
@@ -39,6 +41,18 @@ public class ComponentResource extends BaseResource {
 
     protected ComponentResource(Authentication auth, long requestTimeoutMs) {
         super(auth, requestTimeoutMs);
+    }
+
+    /**
+     * Returns the URL of the target for a request that is built directly with AsyncHttpClient, after the same
+     * path check that {@link AsyncHttpConnector} applies to the other requests.
+     *
+     * @throws IllegalArgumentException if a segment of the path is "." or ".."
+     */
+    protected static String requestUrl(WebTarget target) {
+        URI uri = target.getUri();
+        AsyncHttpConnector.validateRequestPath(uri);
+        return uri.toASCIIString();
     }
 
     public RequestBuilder addAuthHeaders(WebTarget target, RequestBuilder requestBuilder) throws PulsarAdminException {

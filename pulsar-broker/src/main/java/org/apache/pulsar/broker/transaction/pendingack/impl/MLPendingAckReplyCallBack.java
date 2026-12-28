@@ -21,6 +21,7 @@ package org.apache.pulsar.broker.transaction.pendingack.impl;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.RejectedExecutionException;
 import org.apache.bookkeeper.mledger.Position;
 import org.apache.bookkeeper.mledger.PositionFactory;
 import org.apache.bookkeeper.mledger.impl.AckSetStateUtil;
@@ -47,22 +48,32 @@ public class MLPendingAckReplyCallBack implements PendingAckReplyCallBack {
 
     @Override
     public void replayComplete() {
-        pendingAckHandle.getInternalPinnedExecutor().execute(() -> {
-            log.info("Topic name : [{}], SubName : [{}] pending ack state reply success!",
-                    pendingAckHandle.getTopicName(), pendingAckHandle.getSubName());
-
-            if (pendingAckHandle.changeToReadyState()) {
-                pendingAckHandle.completeHandleFuture();
-                log.info("Topic name : [{}], SubName : [{}] pending ack handle cache request success!",
+        try {
+            pendingAckHandle.getInternalPinnedExecutor().execute(() -> {
+                log.info("Topic name : [{}], SubName : [{}] pending ack state reply success!",
                         pendingAckHandle.getTopicName(), pendingAckHandle.getSubName());
-            } else {
-                log.error("Topic name : [{}], SubName : [{}] pending ack state reply fail! current state: {}",
-                        pendingAckHandle.getTopicName(), pendingAckHandle.getSubName(), pendingAckHandle.state);
-                replayFailed(new BrokerServiceException.ServiceUnitNotReadyException("Failed"
-                        + " to change PendingAckHandle state to Ready, current state is : " + pendingAckHandle.state));
-            }
-            pendingAckHandle.handleCacheRequest();
-        });
+
+                if (pendingAckHandle.changeToReadyState()) {
+                    pendingAckHandle.completeHandleFuture();
+                    log.info("Topic name : [{}], SubName : [{}] pending ack handle cache request success!",
+                            pendingAckHandle.getTopicName(), pendingAckHandle.getSubName());
+                } else {
+                    log.error("Topic name : [{}], SubName : [{}] pending ack state reply fail! current state: {}",
+                            pendingAckHandle.getTopicName(), pendingAckHandle.getSubName(), pendingAckHandle.state);
+                    replayFailed(new BrokerServiceException.ServiceUnitNotReadyException("Failed"
+                            + " to change PendingAckHandle state to Ready, current state is : "
+                            + pendingAckHandle.state));
+                }
+                pendingAckHandle.handleCacheRequest();
+            });
+        } catch (RejectedExecutionException e) {
+            // The transaction executor was shut down (the broker is closing) after the replay finished but
+            // before the hand-off. Report the failure here, otherwise the handle future and the requests
+            // queued while the handle was initializing would stay pending.
+            log.error("Topic name : [{}], SubName : [{}] pending ack state reply fail, the executor rejected the "
+                    + "hand-off", pendingAckHandle.getTopicName(), pendingAckHandle.getSubName(), e);
+            replayFailed(e);
+        }
     }
 
     @Override
@@ -88,8 +99,21 @@ public class MLPendingAckReplyCallBack implements PendingAckReplyCallBack {
                 if (ackType == AckType.Cumulative) {
                     PendingAckMetadata pendingAckMetadata =
                             pendingAckMetadataEntry.getPendingAckMetadatasList().get(0);
-                    pendingAckHandle.handleCumulativeAckRecover(txnID,
-                            PositionFactory.create(pendingAckMetadata.getLedgerId(), pendingAckMetadata.getEntryId()));
+                    Position position;
+                    if (pendingAckMetadata.getAckSetsCount() == 0) {
+                        position = PositionFactory.create(pendingAckMetadata.getLedgerId(),
+                                pendingAckMetadata.getEntryId());
+                    } else {
+                        // Only a part of the batch was acknowledged. A position without the ack set stands for the
+                        // whole entry, so the commit would also acknowledge the other messages of the batch.
+                        long[] ackSet = new long[pendingAckMetadata.getAckSetsCount()];
+                        for (int i = 0; i < ackSet.length; i++) {
+                            ackSet[i] = pendingAckMetadata.getAckSetAt(i);
+                        }
+                        position = AckSetStateUtil.createPositionWithAckSet(pendingAckMetadata.getLedgerId(),
+                                pendingAckMetadata.getEntryId(), ackSet);
+                    }
+                    pendingAckHandle.handleCumulativeAckRecover(txnID, position);
                 } else {
                     List<MutablePair<Position, Integer>> positions = new ArrayList<>();
                     pendingAckMetadataEntry.getPendingAckMetadatasList().forEach(pendingAckMetadata -> {

@@ -21,8 +21,10 @@ package org.apache.pulsar.broker.transaction.buffer.impl;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.LinkedList;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.CompletionStage;
@@ -57,8 +59,10 @@ import org.apache.pulsar.broker.transaction.buffer.metadata.v2.TransactionBuffer
 import org.apache.pulsar.broker.transaction.buffer.metadata.v2.TxnIDData;
 import org.apache.pulsar.client.api.Schema;
 import org.apache.pulsar.client.api.transaction.TxnID;
+import org.apache.pulsar.client.impl.JavaStringHash;
 import org.apache.pulsar.client.impl.MessageIdImpl;
 import org.apache.pulsar.client.impl.PulsarClientImpl;
+import org.apache.pulsar.client.util.MathUtils;
 import org.apache.pulsar.common.events.EventType;
 import org.apache.pulsar.common.naming.NamespaceName;
 import org.apache.pulsar.common.naming.SystemTopicNames;
@@ -116,6 +120,13 @@ public class SnapshotSegmentAbortedTxnProcessorImpl extends AbstractSnapshotAbor
      * </p>
      */
     private final LinkedMap<Position, TransactionBufferSnapshotIndex> indexes = new LinkedMap<>();
+
+    /**
+     * Held while snapshot recovery writes {@link #unsealedTxnIds}, {@link #segmentIndex}, {@link #aborts} and
+     * {@link #indexes}, and while {@link #generateSnapshotStats(boolean)} reads them. Recovery runs on the recovery
+     * executor without the transaction buffer's monitor, and stats can be requested before recovery finishes.
+     */
+    private final Object recoveryLock = new Object();
 
     private final PersistentTopic topic;
 
@@ -205,6 +216,10 @@ public class SnapshotSegmentAbortedTxnProcessorImpl extends AbstractSnapshotAbor
             positionsNeedToDelete.add(positionNeedToDelete);
 
             TxnID theLatestDeletedTxnID = segmentIndex.remove(0);
+            // A retried abort can end multiple segments. An earlier segment may have removed this ID already.
+            if (!aborts.containsKey(theLatestDeletedTxnID)) {
+                continue;
+            }
             while (!aborts.firstKey().equals(theLatestDeletedTxnID)) {
                 aborts.remove(0);
             }
@@ -247,7 +262,9 @@ public class SnapshotSegmentAbortedTxnProcessorImpl extends AbstractSnapshotAbor
         final var snapshot = indexes.getSnapshot();
         final var startReadCursorPosition = PositionFactory.create(snapshot.getMaxReadPositionLedgerId(),
                 snapshot.getMaxReadPositionEntryId());
-        this.unsealedTxnIds = convertTypeToTxnID(snapshot.getAborts());
+        synchronized (recoveryLock) {
+            this.unsealedTxnIds = convertTypeToTxnID(snapshot.getAborts());
+        }
         // Read snapshot segment to recover aborts
         final var snapshotSegmentTopicName = TopicName.get(TopicDomain.persistent.toString(),
                 TopicName.get(topic.getName()).getNamespaceObject(),
@@ -260,7 +277,9 @@ public class SnapshotSegmentAbortedTxnProcessorImpl extends AbstractSnapshotAbor
             // If there is no segment index, the persistent worker will write segment begin from 0.
             persistentWorker.sequenceID.set(this.indexes.get(this.indexes.lastKey()).sequenceID + 1);
         }
-        unsealedTxnIds.forEach(txnID -> aborts.put(txnID, txnID));
+        synchronized (recoveryLock) {
+            unsealedTxnIds.forEach(txnID -> aborts.put(txnID, txnID));
+        }
         return startReadCursorPosition;
     }
 
@@ -268,7 +287,10 @@ public class SnapshotSegmentAbortedTxnProcessorImpl extends AbstractSnapshotAbor
         if (isClosed()) {
             return;
         }
-        final var managedLedger = openReadOnlyManagedLedger(topicName);
+        // The segments topic is partitioned when topics are auto-created as partitioned.
+        final int partitions = wait(topic.getBrokerService().fetchPartitionedTopicMetadataAsync(topicName),
+                "get partitioned metadata of " + topicName).partitions;
+        final Map<TopicName, ReadOnlyManagedLedger> managedLedgers = new HashMap<>();
         boolean hasInvalidIndex = false;
         for (var index : indexes.getIndexList()) {
             if (isClosed()) {
@@ -276,11 +298,19 @@ public class SnapshotSegmentAbortedTxnProcessorImpl extends AbstractSnapshotAbor
             }
             final var position = PositionFactory.create(index.getSegmentLedgerID(), index.getSegmentEntryID());
             final var abortedPosition = PositionFactory.create(index.abortedMarkLedgerID, index.abortedMarkEntryID);
+            final var segmentTopicName = getSegmentTopicName(topicName, partitions, index.getSequenceID());
+            var managedLedger = managedLedgers.get(segmentTopicName);
+            if (managedLedger == null) {
+                managedLedger = openReadOnlyManagedLedger(segmentTopicName);
+                managedLedgers.put(segmentTopicName, managedLedger);
+            }
             try {
                 final var entry = readEntry(managedLedger, position);
                 try {
-                    handleSnapshotSegmentEntry(entry);
-                    this.indexes.put(abortedPosition, index);
+                    synchronized (recoveryLock) {
+                        handleSnapshotSegmentEntry(entry);
+                        this.indexes.put(abortedPosition, index);
+                    }
                 } finally {
                     entry.release();
                 }
@@ -302,6 +332,18 @@ public class SnapshotSegmentAbortedTxnProcessorImpl extends AbstractSnapshotAbor
                     persistentWorker.appendTask(PersistentWorker.OperationType.UpdateIndex,
                             () -> persistentWorker.updateSnapshotIndex(indexes.getSnapshot())));
         }
+    }
+
+    /**
+     * Get the topic that stores a snapshot segment. The segment index doesn't tell the partition of the segment, but
+     * the producer of a partitioned segments topic selects it by the hash of the segment's key.
+     */
+    private TopicName getSegmentTopicName(TopicName topicName, int partitions, long sequenceId) {
+        if (partitions == 0) {
+            return topicName;
+        }
+        final int hash = JavaStringHash.getInstance().makeHash(buildKey(sequenceId));
+        return topicName.getPartition(MathUtils.signSafeMod(hash, partitions));
     }
 
     private ReadOnlyManagedLedger openReadOnlyManagedLedger(TopicName topicName) throws Exception {
@@ -356,13 +398,10 @@ public class SnapshotSegmentAbortedTxnProcessorImpl extends AbstractSnapshotAbor
         }
         final var pulsar = topic.getBrokerService().getPulsar();
         final var topicName = TopicName.get(topic.getName());
-        final var topics = wait(pulsar.getPulsarResources().getTopicResources().listPersistentTopicsAsync(
-                NamespaceName.get(topicName.getNamespace())), "list persistent topics");
-        if (isClosed()) {
-            return null;
-        }
-        if (!topics.contains(TopicDomain.persistent + "://" + topicName.getNamespace() + "/"
-                + SystemTopicNames.TRANSACTION_BUFFER_SNAPSHOT)) {
+        final boolean exists = wait(NamespaceEventsSystemTopicFactory.checkSystemTopicExists(
+                topicName.getNamespaceObject(), EventType.TRANSACTION_BUFFER_SNAPSHOT, pulsar),
+                "check whether the snapshot topic exists");
+        if (isClosed() || !exists) {
             return null;
         }
         final var snapshot = pulsar.getTransactionBufferSnapshotServiceFactory().getTxnBufferSnapshotService()
@@ -377,13 +416,15 @@ public class SnapshotSegmentAbortedTxnProcessorImpl extends AbstractSnapshotAbor
     // This method will be deprecated and removed in version 4.x.0
     private void handleOldSnapshot(TransactionBufferSnapshot snapshot) {
         if (snapshot.getAborts() != null) {
-            snapshot.getAborts().forEach(abortTxnMetadata -> {
-                TxnID txnID = new TxnID(abortTxnMetadata.getTxnIdMostBits(),
-                        abortTxnMetadata.getTxnIdLeastBits());
-                aborts.put(txnID, txnID);
-                //The old data will be written into the first segment.
-                unsealedTxnIds.add(txnID);
-            });
+            synchronized (recoveryLock) {
+                snapshot.getAborts().forEach(abortTxnMetadata -> {
+                    TxnID txnID = new TxnID(abortTxnMetadata.getTxnIdMostBits(),
+                            abortTxnMetadata.getTxnIdLeastBits());
+                    aborts.put(txnID, txnID);
+                    //The old data will be written into the first segment.
+                    unsealedTxnIds.add(txnID);
+                });
+            }
         }
     }
 
@@ -394,24 +435,26 @@ public class SnapshotSegmentAbortedTxnProcessorImpl extends AbstractSnapshotAbor
     }
 
     public TransactionBufferStats generateSnapshotStats(boolean segmentStats) {
-        TransactionBufferStats transactionBufferStats = new TransactionBufferStats();
-        transactionBufferStats.totalAbortedTransactions = this.aborts.size();
-        transactionBufferStats.lastSnapshotTimestamps = this.lastSnapshotTimestamps;
-        SegmentsStats segmentsStats = new SegmentsStats();
-        segmentsStats.currentSegmentCapacity = this.snapshotSegmentCapacity;
-        segmentsStats.lastTookSnapshotSegmentTimestamp = this.lastTakedSnapshotSegmentTimestamp;
-        segmentsStats.unsealedAbortTxnIDSize = this.unsealedTxnIds.size();
-        segmentsStats.segmentsSize = indexes.size();
-        if (segmentStats) {
-            List<SegmentStats> statsList = new ArrayList<>();
-            segmentIndex.forEach((position, txnID) -> {
-                SegmentStats stats = new SegmentStats(txnID.toString(), position.toString());
-                statsList.add(stats);
-            });
-            segmentsStats.segmentStats = statsList;
+        synchronized (recoveryLock) {
+            TransactionBufferStats transactionBufferStats = new TransactionBufferStats();
+            transactionBufferStats.totalAbortedTransactions = this.aborts.size();
+            transactionBufferStats.lastSnapshotTimestamps = this.lastSnapshotTimestamps;
+            SegmentsStats segmentsStats = new SegmentsStats();
+            segmentsStats.currentSegmentCapacity = this.snapshotSegmentCapacity;
+            segmentsStats.lastTookSnapshotSegmentTimestamp = this.lastTakedSnapshotSegmentTimestamp;
+            segmentsStats.unsealedAbortTxnIDSize = this.unsealedTxnIds.size();
+            segmentsStats.segmentsSize = indexes.size();
+            if (segmentStats) {
+                List<SegmentStats> statsList = new ArrayList<>();
+                segmentIndex.forEach((position, txnID) -> {
+                    SegmentStats stats = new SegmentStats(txnID.toString(), position.toString());
+                    statsList.add(stats);
+                });
+                segmentsStats.segmentStats = statsList;
+            }
+            transactionBufferStats.segmentsStats = segmentsStats;
+            return transactionBufferStats;
         }
-        transactionBufferStats.segmentsStats = segmentsStats;
-        return transactionBufferStats;
     }
 
     @Override

@@ -18,8 +18,9 @@
  */
 package org.apache.pulsar.common.compression;
 
-import static com.google.common.base.Preconditions.checkArgument;
+import com.google.common.annotations.VisibleForTesting;
 import io.netty.buffer.ByteBuf;
+import io.netty.buffer.ByteBufAllocator;
 import io.netty.util.concurrent.FastThreadLocal;
 import java.io.IOException;
 import java.util.zip.DataFormatException;
@@ -31,6 +32,22 @@ import org.apache.pulsar.common.allocator.PulsarByteBufAllocator;
  * ZLib Compression.
  */
 public class CompressionCodecZLib implements CompressionCodec {
+
+    private static final String CODEC_NAME = "ZLIB";
+
+    // Deflate decodes at most 258 bytes from a length and distance pair of 2 bits
+    private static final long MAX_EXPANSION_RATIO = 1032;
+
+    private final ByteBufAllocator allocator;
+
+    public CompressionCodecZLib() {
+        this(PulsarByteBufAllocator.DEFAULT);
+    }
+
+    @VisibleForTesting
+    CompressionCodecZLib(ByteBufAllocator allocator) {
+        this.allocator = allocator;
+    }
 
     private final FastThreadLocal<Deflater> deflater = new FastThreadLocal<Deflater>() {
         @Override
@@ -62,7 +79,7 @@ public class CompressionCodecZLib implements CompressionCodec {
         int length = source.readableBytes();
 
         int sizeEstimate = (int) Math.ceil(source.readableBytes() * 1.001) + 14;
-        ByteBuf compressed = PulsarByteBufAllocator.DEFAULT.heapBuffer(sizeEstimate);
+        ByteBuf compressed = allocator.heapBuffer(sizeEstimate);
 
         int offset = 0;
         if (source.hasArray()) {
@@ -96,35 +113,47 @@ public class CompressionCodecZLib implements CompressionCodec {
 
     @Override
     public ByteBuf decode(ByteBuf encoded, int uncompressedLength) throws IOException {
-        ByteBuf uncompressed = PulsarByteBufAllocator.DEFAULT.heapBuffer(uncompressedLength, uncompressedLength);
-
-        int len = encoded.readableBytes();
-
-        byte[] array;
-        int offset;
-        if (encoded.hasArray()) {
-            array = encoded.array();
-            offset = encoded.arrayOffset() + encoded.readerIndex();
-        } else {
-            array = new byte[len];
-            encoded.getBytes(encoded.readerIndex(), array);
-            offset = 0;
-        }
-
-        int resultLength;
-        Inflater inflater = this.inflater.get();
-        inflater.reset();
-        inflater.setInput(array, offset, len);
-
+        UncompressedSizeChecks.checkNotNegative(CODEC_NAME, uncompressedLength);
+        // Deflate expands at most MAX_EXPANSION_RATIO times
+        UncompressedSizeChecks.checkInputCanProduce(CODEC_NAME, encoded, uncompressedLength,
+                MAX_EXPANSION_RATIO * encoded.readableBytes());
+        // Room for one more byte than the uncompressed size, to detect input that decompresses to more
+        int outputLength = UncompressedSizeChecks.outputLength(uncompressedLength);
+        ByteBuf uncompressed = allocator.heapBuffer(outputLength, outputLength);
         try {
-            resultLength = inflater.inflate(uncompressed.array(), uncompressed.arrayOffset(), uncompressedLength);
-        } catch (DataFormatException e) {
-            throw new IOException(e);
+            int len = encoded.readableBytes();
+
+            byte[] array;
+            int offset;
+            if (encoded.hasArray()) {
+                array = encoded.array();
+                offset = encoded.arrayOffset() + encoded.readerIndex();
+            } else {
+                array = new byte[len];
+                encoded.getBytes(encoded.readerIndex(), array);
+                offset = 0;
+            }
+
+            int resultLength;
+            Inflater inflater = this.inflater.get();
+            inflater.reset();
+            inflater.setInput(array, offset, len);
+
+            try {
+                resultLength = inflater.inflate(uncompressed.array(), uncompressed.arrayOffset(), outputLength);
+            } catch (DataFormatException e) {
+                throw new IOException("Invalid " + CODEC_NAME + " input", e);
+            }
+
+            UncompressedSizeChecks.checkDecompressedSize(CODEC_NAME, resultLength, uncompressedLength);
+
+            uncompressed.writerIndex(uncompressedLength);
+            return uncompressed;
+        } catch (Throwable t) {
+            // The output buffer is only ever handed to the caller on success: release it on corrupt input and on a
+            // decoded size that differs from the advertised one alike.
+            uncompressed.release();
+            throw t;
         }
-
-        checkArgument(resultLength == uncompressedLength);
-
-        uncompressed.writerIndex(uncompressedLength);
-        return uncompressed;
     }
 }

@@ -23,7 +23,6 @@ import com.google.common.collect.Multimap;
 import java.util.Map;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.mutable.MutableDouble;
-import org.apache.commons.lang3.mutable.MutableInt;
 import org.apache.commons.lang3.mutable.MutableObject;
 import org.apache.commons.lang3.tuple.Pair;
 import org.apache.pulsar.broker.ServiceConfiguration;
@@ -32,6 +31,7 @@ import org.apache.pulsar.broker.loadbalance.LoadSheddingStrategy;
 import org.apache.pulsar.policies.data.loadbalancer.BrokerData;
 import org.apache.pulsar.policies.data.loadbalancer.BundleData;
 import org.apache.pulsar.policies.data.loadbalancer.LocalBrokerData;
+import org.apache.pulsar.policies.data.loadbalancer.NamespaceBundleStats;
 import org.apache.pulsar.policies.data.loadbalancer.TimeAverageMessageData;
 
 /**
@@ -69,8 +69,8 @@ public class UniformLoadShedder implements LoadSheddingStrategy {
         MutableObject<String> msgThroughputUnderloadedBroker = new MutableObject<>();
         MutableDouble maxMsgRate = new MutableDouble(-1);
         MutableDouble maxThroughput = new MutableDouble(-1);
-        MutableDouble minMsgRate = new MutableDouble(Integer.MAX_VALUE);
-        MutableDouble minThroughput = new MutableDouble(Integer.MAX_VALUE);
+        MutableDouble minMsgRate = new MutableDouble(Double.MAX_VALUE);
+        MutableDouble minThroughput = new MutableDouble(Double.MAX_VALUE);
 
         brokersData.forEach((broker, data) -> {
             double msgRate = data.getLocalData().getMsgRateIn() + data.getLocalData().getMsgRateOut();
@@ -120,11 +120,10 @@ public class UniformLoadShedder implements LoadSheddingStrategy {
                 .getLoadBalancerMsgThroughputMultiplierDifferenceShedderThreshold();
 
         if (isMsgRateThresholdExceeded || isMsgThroughputThresholdExceeded) {
-            MutableInt msgRateRequiredFromUnloadedBundles = new MutableInt(
-                    (int) ((maxMsgRate.getValue() - minMsgRate.getValue()) * conf.getMaxUnloadPercentage()));
-            MutableInt msgThroughputRequiredFromUnloadedBundles = new MutableInt(
-                    (int) ((maxThroughput.getValue() - minThroughput.getValue())
-                            * conf.getMaxUnloadPercentage()));
+            MutableDouble msgRateRequiredFromUnloadedBundles = new MutableDouble(
+                    (maxMsgRate.doubleValue() - minMsgRate.doubleValue()) * conf.getMaxUnloadPercentage());
+            MutableDouble msgThroughputRequiredFromUnloadedBundles = new MutableDouble(
+                    (maxThroughput.doubleValue() - minThroughput.doubleValue()) * conf.getMaxUnloadPercentage());
             if (isMsgRateThresholdExceeded) {
                 if (log.isDebugEnabled()) {
                     log.debug("Found bundles for uniform load balancing. "
@@ -136,7 +135,7 @@ public class UniformLoadShedder implements LoadSheddingStrategy {
                 LocalBrokerData overloadedBrokerData =
                         brokersData.get(msgRateOverloadedBroker.getValue()).getLocalData();
                 if (overloadedBrokerData.getBundles().size() > 1
-                        && (msgRateRequiredFromUnloadedBundles.getValue() >= conf.getMinUnloadMessage())) {
+                        && (msgRateRequiredFromUnloadedBundles.doubleValue() >= conf.getMinUnloadMessage())) {
                     // Sort bundles by msgRate, then pick the bundle which can help to reduce load uniformly with
                     // under-loaded broker
                     loadBundleData.entrySet().stream()
@@ -145,6 +144,10 @@ public class UniformLoadShedder implements LoadSheddingStrategy {
                                 String bundle = e.getKey();
                                 TimeAverageMessageData shortTermData = e.getValue().getShortTermData();
                                 double msgRate = shortTermData.getMsgRateIn() + shortTermData.getMsgRateOut();
+                                NamespaceBundleStats latestStats = getLatestStats(overloadedBrokerData, bundle);
+                                if (latestStats != null) {
+                                    msgRate = Math.max(msgRate, latestStats.msgRateIn + latestStats.msgRateOut);
+                                }
                                 return Pair.of(bundle, msgRate);
                             }).filter(e -> !recentlyUnloadedBundles.containsKey(e.getLeft()))
                             .sorted((e1, e2) -> Double.compare(e2.getRight(), e1.getRight())).forEach((e) -> {
@@ -154,8 +157,9 @@ public class UniformLoadShedder implements LoadSheddingStrategy {
                                 }
                                 String bundle = e.getLeft();
                                 double bundleMsgRate = e.getRight();
-                                if (bundleMsgRate <= (msgRateRequiredFromUnloadedBundles.getValue()
-                                        + 1000/* delta */)) {
+                                if (bundleMsgRate > 0
+                                        && bundleMsgRate <= (msgRateRequiredFromUnloadedBundles.getValue()
+                                                + 1000/* delta */)) {
                                     log.info("Found bundle to unload with msgRate {}", bundleMsgRate);
                                     msgRateRequiredFromUnloadedBundles.add(-bundleMsgRate);
                                     selectedBundlesCache.put(msgRateOverloadedBroker.getValue(), bundle);
@@ -173,8 +177,8 @@ public class UniformLoadShedder implements LoadSheddingStrategy {
                 LocalBrokerData overloadedBrokerData =
                         brokersData.get(msgThroughputOverloadedBroker.getValue()).getLocalData();
                 if (overloadedBrokerData.getBundles().size() > 1
-                        &&
-                        msgThroughputRequiredFromUnloadedBundles.getValue() >= conf.getMinUnloadMessageThroughput()) {
+                        && msgThroughputRequiredFromUnloadedBundles.doubleValue()
+                                >= conf.getMinUnloadMessageThroughput()) {
                     // Sort bundles by throughput, then pick the bundle which can help to reduce load uniformly with
                     // under-loaded broker
                     loadBundleData.entrySet().stream()
@@ -184,6 +188,11 @@ public class UniformLoadShedder implements LoadSheddingStrategy {
                                 TimeAverageMessageData shortTermData = e.getValue().getShortTermData();
                                 double msgThroughput = shortTermData.getMsgThroughputIn()
                                         + shortTermData.getMsgThroughputOut();
+                                NamespaceBundleStats latestStats = getLatestStats(overloadedBrokerData, bundle);
+                                if (latestStats != null) {
+                                    msgThroughput = Math.max(msgThroughput,
+                                            latestStats.msgThroughputIn + latestStats.msgThroughputOut);
+                                }
                                 return Pair.of(bundle, msgThroughput);
                             }).filter(e -> !recentlyUnloadedBundles.containsKey(e.getLeft()))
                             .sorted((e1, e2) -> Double.compare(e2.getRight(), e1.getRight())).forEach((e) -> {
@@ -193,8 +202,9 @@ public class UniformLoadShedder implements LoadSheddingStrategy {
                                 }
                                 String bundle = e.getLeft();
                                 double msgThroughput = e.getRight();
-                                if (msgThroughput <= (msgThroughputRequiredFromUnloadedBundles.getValue()
-                                        + 1000/* delta */)) {
+                                if (msgThroughput > 0
+                                        && msgThroughput <= (msgThroughputRequiredFromUnloadedBundles.getValue()
+                                                + 1000/* delta */)) {
                                     log.info("Found bundle to unload with msgThroughput {}", msgThroughput);
                                     msgThroughputRequiredFromUnloadedBundles.add(-msgThroughput);
                                     selectedBundlesCache.put(msgThroughputOverloadedBroker.getValue(), bundle);
@@ -206,5 +216,15 @@ public class UniformLoadShedder implements LoadSheddingStrategy {
         }
 
         return selectedBundlesCache;
+    }
+
+    /**
+     * The unload budget is computed from the owner's latest per-bundle report, while the short-term average of a
+     * bundle can lag behind it (for example after a leader change). Returns the latest report of the bundle, or
+     * null if the owner did not report it.
+     */
+    private static NamespaceBundleStats getLatestStats(LocalBrokerData ownerData, String bundle) {
+        Map<String, NamespaceBundleStats> lastStats = ownerData.getLastStats();
+        return lastStats != null ? lastStats.get(bundle) : null;
     }
 }

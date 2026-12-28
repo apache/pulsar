@@ -179,6 +179,9 @@ public class WorkerImpl implements Workers<PulsarWorkerService> {
                 for (int i = 0; i < parallelism; ++i) {
                     FunctionInstanceStatsImpl functionInstanceStats =
                             WorkerUtils.getFunctionInstanceStats(fullyQualifiedInstanceName, functionRuntimeInfo, i);
+                    if (functionInstanceStats.getMetrics() == null) {
+                        continue;
+                    }
                     WorkerFunctionInstanceStats workerFunctionInstanceStats = new WorkerFunctionInstanceStats();
                     workerFunctionInstanceStats.setName(FunctionCommon.getFullyQualifiedInstanceId(
                             functionDetails.getTenant(), functionDetails.getNamespace(), functionDetails.getName(), i

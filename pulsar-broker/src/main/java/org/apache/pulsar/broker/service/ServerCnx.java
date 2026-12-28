@@ -24,7 +24,7 @@ import static javax.ws.rs.core.Response.Status.NOT_FOUND;
 import static org.apache.commons.lang3.StringUtils.EMPTY;
 import static org.apache.commons.lang3.StringUtils.isNotBlank;
 import static org.apache.pulsar.broker.admin.impl.PersistentTopicsBase.unsafeGetPartitionedTopicMetadataAsync;
-import static org.apache.pulsar.broker.lookup.TopicLookupBase.lookupTopicAsync;
+import static org.apache.pulsar.broker.lookup.TopicLookupBase.lookupTopicWithoutAuthorizationAsync;
 import static org.apache.pulsar.broker.service.ServerCnxThrottleTracker.ThrottleType;
 import static org.apache.pulsar.broker.service.persistent.PersistentTopic.getMigratedClusterUrlAsync;
 import static org.apache.pulsar.broker.service.schema.BookkeeperSchemaStorage.ignoreUnrecoverableBKException;
@@ -64,6 +64,7 @@ import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.function.BooleanSupplier;
+import java.util.regex.PatternSyntaxException;
 import java.util.stream.Collectors;
 import javax.naming.AuthenticationException;
 import javax.net.ssl.SSLSession;
@@ -94,6 +95,8 @@ import org.apache.pulsar.broker.limiter.ConnectionController;
 import org.apache.pulsar.broker.loadbalance.extensions.ExtensibleLoadManagerImpl;
 import org.apache.pulsar.broker.loadbalance.extensions.data.BrokerLookupData;
 import org.apache.pulsar.broker.namespace.LookupOptions;
+import org.apache.pulsar.broker.resources.NamespaceResources;
+import org.apache.pulsar.broker.resources.PulsarResources;
 import org.apache.pulsar.broker.service.BrokerServiceException.ConsumerBusyException;
 import org.apache.pulsar.broker.service.BrokerServiceException.ServerMetadataException;
 import org.apache.pulsar.broker.service.BrokerServiceException.ServiceUnitNotReadyException;
@@ -113,6 +116,7 @@ import org.apache.pulsar.client.impl.BatchMessageIdImpl;
 import org.apache.pulsar.client.impl.ClientCnx;
 import org.apache.pulsar.client.impl.MessageIdImpl;
 import org.apache.pulsar.client.impl.schema.SchemaInfoUtil;
+import org.apache.pulsar.common.allocator.PulsarByteBufAllocator;
 import org.apache.pulsar.common.api.AuthData;
 import org.apache.pulsar.common.api.proto.BaseCommand;
 import org.apache.pulsar.common.api.proto.CommandAck;
@@ -123,6 +127,7 @@ import org.apache.pulsar.common.api.proto.CommandCloseConsumer;
 import org.apache.pulsar.common.api.proto.CommandCloseProducer;
 import org.apache.pulsar.common.api.proto.CommandConnect;
 import org.apache.pulsar.common.api.proto.CommandConsumerStats;
+import org.apache.pulsar.common.api.proto.CommandConsumerStatsResponse;
 import org.apache.pulsar.common.api.proto.CommandEndTxn;
 import org.apache.pulsar.common.api.proto.CommandEndTxnOnPartition;
 import org.apache.pulsar.common.api.proto.CommandEndTxnOnSubscription;
@@ -172,9 +177,9 @@ import org.apache.pulsar.common.policies.data.BacklogQuota;
 import org.apache.pulsar.common.policies.data.BacklogQuota.BacklogQuotaType;
 import org.apache.pulsar.common.policies.data.ClusterPolicies.ClusterUrl;
 import org.apache.pulsar.common.policies.data.NamespaceOperation;
+import org.apache.pulsar.common.policies.data.Policies;
 import org.apache.pulsar.common.policies.data.TopicOperation;
 import org.apache.pulsar.common.policies.data.TopicType;
-import org.apache.pulsar.common.policies.data.stats.ConsumerStatsImpl;
 import org.apache.pulsar.common.protocol.ByteBufPair;
 import org.apache.pulsar.common.protocol.CommandUtils;
 import org.apache.pulsar.common.protocol.Commands;
@@ -192,6 +197,7 @@ import org.apache.pulsar.common.util.StringInterner;
 import org.apache.pulsar.common.util.collections.ConcurrentLongHashMap;
 import org.apache.pulsar.common.util.netty.NettyChannelUtil;
 import org.apache.pulsar.common.util.netty.NettyFutureUtil;
+import org.apache.pulsar.common.util.netty.PulsarFlowControlHandler;
 import org.apache.pulsar.functions.utils.Exceptions;
 import org.apache.pulsar.metadata.api.MetadataStoreException;
 import org.apache.pulsar.transaction.coordinator.TransactionCoordinatorID;
@@ -211,13 +217,12 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
     private static final Logger PAUSE_RECEIVING_LOG = LoggerFactory.getLogger(ServerCnx.class.getName()
             + ".pauseReceiving");
     private final BrokerService service;
+    private final ServiceConfiguration conf;
     private final SchemaRegistryService schemaService;
     private final String listenerName;
     private final Map<Long, Long> recentlyClosedProducers;
     private final ConcurrentLongHashMap<CompletableFuture<Producer>> producers;
     private final ConcurrentLongHashMap<CompletableFuture<Consumer>> consumers;
-    private final boolean enableSubscriptionPatternEvaluation;
-    private final int maxSubscriptionPatternLength;
     private final TopicListService topicListService;
     private final BrokerInterceptor brokerInterceptor;
     private State state;
@@ -250,7 +255,9 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
     private final boolean schemaValidationEnforced;
     private String authMethod = "none";
     private final int maxMessageSize;
-    private boolean preciseDispatcherFlowControl;
+    private boolean readyForReads;
+    private RequestFrameMemoryController requestMemory;
+    private PulsarFlowControlHandler requestFlowControl;
 
     private boolean encryptionRequireOnProducer;
 
@@ -263,11 +270,7 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
     private static final KeySharedMeta emptyKeySharedMeta = new KeySharedMeta()
             .setKeySharedMode(KeySharedMode.AUTO_SPLIT);
 
-    private final long maxPendingBytesPerThread;
-    private final long resumeThresholdPendingBytesPerThread;
-
     private final long connectionLivenessCheckTimeoutMillis;
-    private final TopicsPattern.RegexImplementation topicsPatternImplementation;
     private final boolean pauseReceivingRequestsIfUnwritable;
     private final TimedSingleThreadRateLimiter requestRateLimiter;
     private final int pauseReceivingCooldownMilliSeconds;
@@ -297,8 +300,7 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
             if (maxPendingBytesPerThread > 0 && pendingBytes > maxPendingBytesPerThread
                     && !limitExceeded) {
                 limitExceeded = true;
-                cnxsPerThread.get().forEach(cnx -> cnx.throttleTracker.markThrottled(
-                        ThrottleType.IOThreadMaxPendingPublishBytesExceeded));
+                cnxsPerThread.get().forEach(this::applyTo);
             }
         }
 
@@ -308,8 +310,16 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
             // we resume all connections sharing the same thread
             if (limitExceeded && pendingBytes <= resumeThresholdPendingBytesPerThread) {
                 limitExceeded = false;
-                cnxsPerThread.get().forEach(cnx -> cnx.throttleTracker.unmarkThrottled(
-                        ThrottleType.IOThreadMaxPendingPublishBytesExceeded));
+                cnxsPerThread.get().forEach(this::applyTo);
+            }
+        }
+
+        void applyTo(ServerCnx cnx) {
+            // Resuming a channel can deliver a buffered publish inline and cross the limit again mid-sweep.
+            if (limitExceeded) {
+                cnx.throttleTracker.markThrottled(ThrottleType.IOThreadMaxPendingPublishBytesExceeded);
+            } else {
+                cnx.throttleTracker.unmarkThrottled(ThrottleType.IOThreadMaxPendingPublishBytesExceeded);
             }
         }
     }
@@ -351,7 +361,7 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
         this.schemaService = pulsar.getSchemaRegistryService();
         this.listenerName = listenerName;
         this.state = State.Start;
-        ServiceConfiguration conf = pulsar.getConfiguration();
+        this.conf = pulsar.getConfiguration();
 
         this.connectionLivenessCheckTimeoutMillis = conf.getConnectionLivenessCheckTimeoutMillis();
 
@@ -371,23 +381,14 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
         this.maxMessageSize = conf.getMaxMessageSize();
         this.maxPendingSendRequests = conf.getMaxPendingPublishRequestsPerConnection();
         this.resumeReadsThreshold = maxPendingSendRequests / 2;
-        this.preciseDispatcherFlowControl = conf.isPreciseDispatcherFlowControl();
         this.encryptionRequireOnProducer = conf.isEncryptionRequireOnProducer();
-        // Assign a portion of max-pending bytes to each IO thread
-        this.maxPendingBytesPerThread = conf.getMaxMessagePublishBufferSizeInMB() * 1024L * 1024L
-                / conf.getNumIOThreads();
-        this.resumeThresholdPendingBytesPerThread = this.maxPendingBytesPerThread / 2;
         this.connectionController = new ConnectionController.DefaultConnectionController(
                 conf.getBrokerMaxConnections(),
                 conf.getBrokerMaxConnectionsPerIp());
         this.maxTopicListInFlightLimiter = pulsar.getBrokerService().getMaxTopicListInFlightLimiter();
-        this.enableSubscriptionPatternEvaluation = conf.isEnableBrokerSideSubscriptionPatternEvaluation();
-        this.maxSubscriptionPatternLength = conf.getSubscriptionPatternMaxLength();
-        this.topicListService = new TopicListService(pulsar, this,
-                enableSubscriptionPatternEvaluation, maxSubscriptionPatternLength);
+        this.topicListService = new TopicListService(pulsar, this);
         this.brokerInterceptor = this.service != null ? this.service.getInterceptor() : null;
         this.throttleTracker = new ServerCnxThrottleTracker(this);
-        topicsPatternImplementation = conf.getTopicsPatternRegexImplementation();
     }
 
     @Override
@@ -411,10 +412,50 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
                 new PulsarCommandSenderImpl(brokerInterceptor, this, this.service.getMaxTopicListInFlightLimiter());
         this.service.getPulsarStats().recordConnectionCreate();
         cnxsPerThread.get().add(this);
+        PendingBytesPerThreadTracker.getInstance().applyTo(this);
         service.getPulsar().runWhenReadyForIncomingRequests(() -> {
-            // enable auto read after PulsarService is ready to accept incoming requests
-            ctx.channel().config().setAutoRead(true);
+            if (ctx.executor().inEventLoop()) {
+                brokerReady();
+            } else {
+                ctx.executor().execute(this::brokerReady);
+            }
         });
+    }
+
+    private void brokerReady() {
+        readyForReads = true;
+        updateReadPermission();
+    }
+
+    PulsarFlowControlHandler configureRequestMemory(RequestFrameMemoryController controller) {
+        requestMemory = controller;
+        requestFlowControl = new PulsarFlowControlHandler(this::canDeliver);
+        return requestFlowControl;
+    }
+
+    static void requestMemoryChanged(RequestFrameMemoryController controller) {
+        if (!controller.isClosed()) {
+            cnxsPerThread.get().forEach(cnx -> {
+                if (cnx.requestMemory == controller) {
+                    cnx.updateReadPermission();
+                }
+            });
+        }
+    }
+
+    private boolean canDeliver() {
+        return readyForReads && isActive && ctx.channel().isActive() && !throttleTracker.hasThrottled()
+                && (requestMemory == null || !requestMemory.isClosed());
+    }
+
+    void updateReadPermission() {
+        if (ctx == null || !isActive || !ctx.channel().isActive()) {
+            return;
+        }
+        ctx.channel().config().setAutoRead(canDeliver() && (requestMemory == null || !requestMemory.isThrottled()));
+        if (requestFlowControl != null) {
+            requestFlowControl.requestDrain();
+        }
     }
 
     @Override
@@ -552,6 +593,10 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
             }
         }
         ctx.close();
+        if (cause instanceof OutOfMemoryError oomException) {
+            // Netty throws this error past the allocator, for example when a buffer fails to grow
+            PulsarByteBufAllocator.notifyOutOfMemory(oomException);
+        }
     }
 
     // ////
@@ -591,11 +636,8 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
     }
 
     @Override
-    protected void handleLookup(CommandLookupTopic lookupParam) {
+    protected void handleLookup(CommandLookupTopic lookup) {
         checkArgument(state == State.Connected);
-
-        // Make a copy since the command is handled asynchronously
-        CommandLookupTopic lookup = new CommandLookupTopic().copyFrom(lookupParam);
 
         final long requestId = lookup.getRequestId();
         final boolean authoritative = lookup.isAuthoritative();
@@ -625,57 +667,65 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
         }
 
         final Semaphore lookupSemaphore = service.getLookupRequestSemaphore();
-        if (lookupSemaphore.tryAcquire()) {
-            isTopicOperationAllowed(topicName, TopicOperation.LOOKUP, authenticationData, originalAuthData).thenApply(
-                    isAuthorized -> {
-                if (isAuthorized) {
-                    final Map<String, String> properties;
-                    if (lookup.getPropertiesCount() > 0) {
-                        properties = new HashMap<>();
-                        for (int i = 0; i < lookup.getPropertiesCount(); i++) {
-                            final var keyValue = lookup.getPropertyAt(i);
-                            properties.put(keyValue.getKey(), keyValue.getValue());
-                        }
-                    } else {
-                        properties = Collections.emptyMap();
-                    }
-                    lookupTopicAsync(getBrokerService().pulsar(), topicName, authoritative,
-                            authRole, originalPrincipal, authenticationData,
-                            originalAuthData != null ? originalAuthData : authenticationData,
-                            requestId, advertisedListenerName, properties).handle((lookupResponse, ex) -> {
-                                if (ex == null) {
-                                    writeAndFlush(lookupResponse);
-                                } else {
-                                    // it should never happen
-                                    log.warn("[{}] lookup failed with error {}, {}", remoteAddress, topicName,
-                                            ex.getMessage(), ex);
-                                    writeAndFlush(newLookupErrorResponse(ServerError.ServiceNotReady,
-                                            ex.getMessage(), requestId));
-                                }
-                                lookupSemaphore.release();
-                                return null;
-                            });
-                } else {
-                    final String msg = "Client is not authorized to Lookup";
-                    log.warn("[{}] {} with role {} on topic {}", remoteAddress, msg, getPrincipal(), topicName);
-                    writeAndFlush(newLookupErrorResponse(ServerError.AuthorizationError, msg, requestId));
-                    lookupSemaphore.release();
-                }
-                return null;
-            }).exceptionally(ex -> {
-                logAuthException(remoteAddress, "lookup", getPrincipal(), Optional.of(topicName), ex);
-                final String msg = "Exception occurred while trying to authorize lookup";
-                writeAndFlush(newLookupErrorResponse(ServerError.AuthorizationError, msg, requestId));
-                lookupSemaphore.release();
-                return null;
-            });
-        } else {
+        if (!lookupSemaphore.tryAcquire()) {
             if (log.isDebugEnabled()) {
                 log.debug("[{}] Failed lookup due to too many lookup-requests {}", remoteAddress, topicName);
             }
             writeAndFlush(newLookupErrorResponse(ServerError.TooManyRequests,
                     "Failed due to too many pending lookup requests", requestId));
+            return;
         }
+
+        final Map<String, String> properties;
+        if (lookup.getPropertiesCount() > 0) {
+            properties = new HashMap<>();
+            for (int i = 0; i < lookup.getPropertiesCount(); i++) {
+                final var keyValue = lookup.getPropertyAt(i);
+                properties.put(keyValue.getKey(), keyValue.getValue());
+            }
+        } else {
+            properties = Collections.emptyMap();
+        }
+        authorizeTopicLookup(topicName, requestId)
+                .thenCompose(failureResponse -> failureResponse != null
+                        ? CompletableFuture.completedFuture(failureResponse)
+                        : lookupTopicWithoutAuthorizationAsync(service.pulsar(), topicName, authoritative, requestId,
+                                advertisedListenerName, properties))
+                .whenComplete((lookupResponse, ex) -> {
+                    try {
+                        if (ex == null) {
+                            writeAndFlush(lookupResponse);
+                        } else {
+                            log.warn("[{}] Lookup failed with error {}, {}", remoteAddress, topicName,
+                                    ex.getMessage(), ex);
+                            writeAndFlush(newLookupErrorResponse(ServerError.ServiceNotReady,
+                                    ex.getMessage(), requestId));
+                        }
+                    } finally {
+                        lookupSemaphore.release();
+                    }
+                });
+    }
+
+    /**
+     * Checks LOOKUP permission and completes with a failure response, or a {@code null} result if allowed.
+     */
+    private CompletableFuture<ByteBuf> authorizeTopicLookup(TopicName topicName, long requestId) {
+        return FutureUtil.supplySafely(
+                () -> isTopicOperationAllowed(topicName, TopicOperation.LOOKUP, authenticationData, originalAuthData))
+                .handle((allowed, ex) -> {
+                    if (ex != null) {
+                        logAuthException(remoteAddress, "lookup", getPrincipal(), Optional.of(topicName), ex);
+                        return newLookupErrorResponse(ServerError.AuthorizationError,
+                                "Exception occurred while trying to authorize lookup", requestId);
+                    }
+                    if (!allowed) {
+                        String msg = "Client is not authorized to Lookup";
+                        log.warn("[{}] {} with role {} on topic {}", remoteAddress, msg, getPrincipal(), topicName);
+                        return newLookupErrorResponse(ServerError.AuthorizationError, msg, requestId);
+                    }
+                    return null;
+                });
     }
 
     private void writeAndFlush(ByteBuf cmd) {
@@ -881,25 +931,14 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
     }
 
     ByteBuf createConsumerStatsResponse(Consumer consumer, long requestId) {
-        ConsumerStatsImpl consumerStats = consumer.getStats();
         Subscription subscription = consumer.getSubscription();
 
         BaseCommand cmd = Commands.newConsumerStatsResponseCommand(ServerError.UnknownError, null, requestId);
-        cmd.getConsumerStatsResponse()
-                .clearErrorCode()
-                .setRequestId(requestId)
-                .setMsgRateOut(consumerStats.msgRateOut)
-                .setMsgThroughputOut(consumerStats.msgThroughputOut)
-                .setMsgRateRedeliver(consumerStats.msgRateRedeliver)
-                .setConsumerName(consumerStats.consumerName)
-                .setAvailablePermits(consumerStats.availablePermits)
-                .setUnackedMessages(consumerStats.unackedMessages)
-                .setBlockedConsumerOnUnackedMsgs(consumerStats.blockedConsumerOnUnackedMsgs)
-                .setAddress(consumerStats.getAddress())
-                .setConnectedSince(consumerStats.getConnectedSince())
+        CommandConsumerStatsResponse response = cmd.getConsumerStatsResponse();
+        consumer.populateStatsResponse(response);
+        response.clearErrorCode()
                 .setMsgBacklog(subscription.getNumberOfEntriesInBacklog(false))
                 .setMsgRateExpired(subscription.getExpiredMessageRate())
-                .setMessageAckRate(consumerStats.messageAckRate)
                 .setType(subscription.getTypeString());
 
         return Commands.serializeWithSize(cmd);
@@ -929,7 +968,8 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
             }
             maybeScheduleAuthenticationCredentialsRefresh();
         }
-        writeAndFlush(Commands.newConnected(clientProtoVersion, maxMessageSize, enableSubscriptionPatternEvaluation));
+        writeAndFlush(Commands.newConnected(clientProtoVersion, maxMessageSize,
+                conf.isEnableBrokerSideSubscriptionPatternEvaluation()));
         state = State.Connected;
         service.getPulsarStats().recordConnectionCreateSuccess();
         if (log.isDebugEnabled()) {
@@ -1670,7 +1710,8 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
                 log.info("client doesn't support topic migration handling {}-{}-{}", topic,
                         remoteAddress, producerId);
             }
-            closeProducer(producer);
+            // closeProducer(producer) waits for the create response, and this producer gets none
+            closeProducer(producer, Optional.empty());
         } else {
             if (clusterURL.isPresent()) {
                 log.info("Topic {} is migrated but replication backlog exist: "
@@ -1985,6 +2026,7 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
 
         topic.addProducer(producer, producerQueuedFuture).thenAcceptAsync(newTopicEpoch -> {
             if (isActive()) {
+                producer.refreshPublishTraceRule();
                 if (producerFuture.complete(producer)) {
                     log.info("[{}] Created new producer: {}, role: {}", remoteAddress, producer, getPrincipal());
                     commandSender.sendProducerSuccessResponse(requestId, producerName,
@@ -2467,7 +2509,8 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
             Consumer consumer = consumerFuture.getNow(null);
 
             Topic topic = consumer.getSubscription().getTopic();
-            topic.checkIfTransactionBufferRecoverCompletely()
+            CompletableFuture<Void> transactionBufferRecoverFuture = topic.checkIfTransactionBufferRecoverCompletely();
+            transactionBufferRecoverFuture
                  .thenCompose(__ -> topic.getLastDispatchablePosition())
                  .thenApply(lastPosition -> {
                      int partitionIndex = TopicName.getPartitionIndex(topic.getName());
@@ -2488,8 +2531,13 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
                              consumer.readCompacted());
                     return null;
                  }).exceptionally(e -> {
-                     writeAndFlush(Commands.newError(requestId,
-                             ServerError.UnknownError, "Failed to recover Transaction Buffer."));
+                     log.warn("[{}] Failed to get last message id of subscription {}", topic.getName(),
+                             consumer.getSubscription().getName(), e);
+                     String errorMessage = transactionBufferRecoverFuture.isCompletedExceptionally()
+                             ? "Failed to recover Transaction Buffer."
+                             : "Failed to get last message id: "
+                                     + FutureUtil.unwrapCompletionException(e).getMessage();
+                     writeAndFlush(Commands.newError(requestId, ServerError.UnknownError, errorMessage));
                      return null;
                  });
         } else {
@@ -2742,97 +2790,164 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
         }
     }
 
+    private CompletableFuture<Optional<Policies>> getNamespacePoliciesAsync(NamespaceName namespaceName) {
+        PulsarResources pulsarResources = getBrokerService().pulsar().getPulsarResources();
+        NamespaceResources namespaceResources =
+                pulsarResources != null ? pulsarResources.getNamespaceResources() : null;
+        if (namespaceResources == null) {
+            return CompletableFuture.completedFuture(Optional.empty());
+        }
+        CompletableFuture<Optional<Policies>> future = namespaceResources.getPoliciesAsync(namespaceName);
+        return future != null ? future : CompletableFuture.completedFuture(Optional.empty());
+    }
+
     private void internalHandleGetTopicsOfNamespace(String namespace, NamespaceName namespaceName, long requestId,
                                                     CommandGetTopicsOfNamespace.Mode mode,
                                                     Optional<String> topicsPattern, Optional<String> topicsHash,
                                                     Semaphore lookupSemaphore) {
-        BooleanSupplier isPermitRequestCancelled = () -> !ctx().channel().isActive();
-        TopicListSizeResultCache.ResultHolder listSizeHolder = service.getTopicListSizeResultCache()
-                .getTopicListSize(namespaceName.toString(), mode);
-        listSizeHolder.getSizeAsync().thenAccept(initialSize -> {
-            maxTopicListInFlightLimiter.withAcquiredPermits(initialSize,
-                    AsyncDualMemoryLimiter.LimitType.HEAP_MEMORY, isPermitRequestCancelled, initialPermits -> {
-                        return getBrokerService().pulsar().getNamespaceService()
-                                .getListOfUserTopics(namespaceName, mode)
-                                .thenCompose(topics -> {
-                                    long actualSize = TopicListMemoryLimiter.estimateTopicListSize(topics);
-                                    listSizeHolder.updateSize(actualSize);
-                                    return maxTopicListInFlightLimiter.withUpdatedPermits(initialPermits, actualSize,
-                                            isPermitRequestCancelled, permits -> {
-                                                boolean filterTopics = false;
-                                                // filter system topic
-                                                List<String> filteredTopics = topics;
+        CompletableFuture<Optional<Policies>> policiesFuture = topicsPattern.isPresent()
+                ? getNamespacePoliciesAsync(namespaceName)
+                : CompletableFuture.completedFuture(Optional.empty());
+        policiesFuture.whenComplete((policiesOpt, policyEx) -> {
+            if (policyEx != null) {
+                Throwable cause = FutureUtil.unwrapCompletionException(policyEx);
+                log.warn("[{}] Error GetTopicsOfNamespace for namespace {}: failed to read namespace policies, "
+                        + "requestId {}", remoteAddress, namespace, requestId, cause);
+                if (ctx().channel().isActive()) {
+                    commandSender.sendErrorResponse(requestId,
+                            BrokerServiceException.getClientErrorCode(new ServerMetadataException(cause)),
+                            cause.getMessage());
+                }
+                lookupSemaphore.release();
+                return;
+            }
+            if (!ctx().channel().isActive()) {
+                lookupSemaphore.release();
+                return;
+            }
+            boolean effectiveEvaluation = policiesOpt
+                    .map(p -> p.enableBrokerSideSubscriptionPatternEvaluation)
+                    .orElseGet(conf::isEnableBrokerSideSubscriptionPatternEvaluation);
+            int effectiveMaxLength = policiesOpt
+                    .map(p -> p.subscriptionPatternMaxLength)
+                    .orElseGet(conf::getSubscriptionPatternMaxLength);
 
-                                                if (enableSubscriptionPatternEvaluation && topicsPattern.isPresent()) {
-                                                    if (topicsPattern.get().length() <= maxSubscriptionPatternLength) {
-                                                        filterTopics = true;
-                                                        filteredTopics = TopicList.filterTopics(filteredTopics,
-                                                                service.getTopicsPatternCache().get(
-                                                                        topicsPattern.get(),
-                                                                        topicsPatternImplementation));
-                                                    } else {
-                                                        log.info(
-                                                                "[{}] Subscription pattern provided [{}] was longer "
-                                                                        + "than maximum {}.", remoteAddress,
-                                                                topicsPattern.get(),
-                                                                maxSubscriptionPatternLength);
+            // Validate the pattern before the topic list is read, so that an invalid pattern is answered with the
+            // non-retriable InvalidTopicName and not with the retriable MetadataError of the failure branch below.
+            // The compiled pattern is not kept: a request that waits for memory permits must not retain it, it is
+            // fetched from the cache again when the topics are filtered.
+            final boolean filterByPattern = effectiveEvaluation && topicsPattern.isPresent()
+                    && topicsPattern.get().length() <= effectiveMaxLength;
+            if (filterByPattern) {
+                try {
+                    service.getTopicsPatternCache().get(topicsPattern.get(),
+                            conf.getTopicsPatternRegexImplementation());
+                } catch (Exception e) {
+                    log.warn("[{}] Error GetTopicsOfNamespace: invalid pattern, namespace: {}, requestId: {}, "
+                            + "topicsPattern: {}", remoteAddress, namespace, requestId, topicsPattern.get(), e);
+                    commandSender.sendErrorResponse(requestId, ServerError.InvalidTopicName,
+                            "Invalid topics pattern: " + e.getMessage());
+                    lookupSemaphore.release();
+                    return;
+                }
+            }
+
+            BooleanSupplier isPermitRequestCancelled = () -> !ctx().channel().isActive();
+            TopicListSizeResultCache.ResultHolder listSizeHolder = service.getTopicListSizeResultCache()
+                    .getTopicListSize(namespaceName.toString(), mode);
+            listSizeHolder.getSizeAsync().thenAccept(initialSize -> {
+                maxTopicListInFlightLimiter.withAcquiredPermits(initialSize,
+                        AsyncDualMemoryLimiter.LimitType.HEAP_MEMORY, isPermitRequestCancelled, initialPermits -> {
+                            return getBrokerService().pulsar().getNamespaceService()
+                                    .getListOfUserTopics(namespaceName, mode)
+                                    .thenCompose(topics -> {
+                                        long actualSize = TopicListMemoryLimiter.estimateTopicListSize(topics);
+                                        listSizeHolder.updateSize(actualSize);
+                                        return maxTopicListInFlightLimiter.withUpdatedPermits(initialPermits,
+                                                actualSize, isPermitRequestCancelled, permits -> {
+                                                    boolean filterTopics = false;
+                                                    // filter system topic
+                                                    List<String> filteredTopics = topics;
+
+                                                    if (effectiveEvaluation && topicsPattern.isPresent()) {
+                                                        if (filterByPattern) {
+                                                            filterTopics = true;
+                                                            TopicsPattern.RegexImplementation regexImpl =
+                                                                    conf.getTopicsPatternRegexImplementation();
+                                                            filteredTopics = TopicList.filterTopics(filteredTopics,
+                                                                    service.getTopicsPatternCache().get(
+                                                                            topicsPattern.get(), regexImpl));
+                                                        } else {
+                                                            log.info("[{}] Subscription pattern provided [{}] "
+                                                                            + "was longer than maximum {}.",
+                                                                    remoteAddress, topicsPattern.get(),
+                                                                    effectiveMaxLength);
+                                                        }
                                                     }
-                                                }
-                                                String hash = TopicList.calculateHash(filteredTopics);
-                                                boolean hashUnchanged =
-                                                        topicsHash.isPresent() && topicsHash.get().equals(hash);
-                                                if (hashUnchanged) {
-                                                    filteredTopics = Collections.emptyList();
-                                                }
-                                                if (log.isDebugEnabled()) {
-                                                    log.debug("[{}] Received CommandGetTopicsOfNamespace for namespace "
-                                                                    + "[//{}] by {}, size:{}", remoteAddress, namespace,
-                                                            requestId,
-                                                            topics.size());
-                                                }
-                                                return commandSender.sendGetTopicsOfNamespaceResponse(filteredTopics,
-                                                        hash,
-                                                        filterTopics, !hashUnchanged, requestId, ex -> {
-                                                            if (!isTopicListRequestCancelled(ex,
-                                                                    "Failed to acquire direct memory permits for "
-                                                                            + "GetTopicsOfNamespace")) {
-                                                                sendTopicListPermitsErrorResponse(requestId, ex,
-                                                                        true, "direct",
-                                                                        "Cannot acquire permits for direct memory");
-                                                            }
-                                                            return CompletableFuture.completedFuture(null);
-                                                        });
-                                            }, t -> {
-                                                if (!isTopicListRequestCancelled(t,
-                                                        "Failed to acquire heap memory permits for "
-                                                                + "GetTopicsOfNamespace")) {
-                                                    sendTopicListPermitsErrorResponse(requestId, t, true,
-                                                            "heap", "Failed due to heap memory limit exceeded");
-                                                }
-                                                return CompletableFuture.completedFuture(null);
-                                            });
-                                }).whenComplete((__, ___) -> {
-                                    lookupSemaphore.release();
-                                }).exceptionally(ex -> {
-                                    log.warn("[{}] Error GetTopicsOfNamespace for namespace [//{}] by {}",
-                                            remoteAddress,
-                                            namespace, requestId);
-                                    listSizeHolder.resetIfInitializing();
-                                    commandSender.sendErrorResponse(requestId,
-                                            BrokerServiceException.getClientErrorCode(new ServerMetadataException(ex)),
-                                            ex.getMessage());
-                                    return null;
-                                });
-                    }, t -> {
-                        listSizeHolder.resetIfInitializing();
-                        if (!isTopicListRequestCancelled(t,
-                                "Failed to acquire initial heap memory permits for GetTopicsOfNamespace")) {
-                            sendTopicListPermitsErrorResponse(requestId, t, listSizeHolder.isMeasured(), "heap",
-                                    "Failed due to heap memory limit exceeded");
-                        }
-                        lookupSemaphore.release();
-                        return CompletableFuture.completedFuture(null);
-                    });
+                                                    String hash = TopicList.calculateHash(filteredTopics);
+                                                    boolean hashUnchanged =
+                                                            topicsHash.isPresent() && topicsHash.get().equals(hash);
+                                                    if (hashUnchanged) {
+                                                        filteredTopics = Collections.emptyList();
+                                                    }
+                                                    if (log.isDebugEnabled()) {
+                                                        log.debug("[{}] Received CommandGetTopicsOfNamespace "
+                                                                        + "for namespace [//{}] by {}, size:{}",
+                                                                remoteAddress, namespace, requestId,
+                                                                topics.size());
+                                                    }
+                                                    return commandSender.sendGetTopicsOfNamespaceResponse(
+                                                            filteredTopics, hash,
+                                                            filterTopics, !hashUnchanged, requestId, ex -> {
+                                                                if (!isTopicListRequestCancelled(ex,
+                                                                        "Failed to acquire direct memory permits for "
+                                                                                + "GetTopicsOfNamespace")) {
+                                                                    sendTopicListPermitsErrorResponse(requestId, ex,
+                                                                            true, "direct",
+                                                                            "Cannot acquire permits for direct memory");
+                                                                }
+                                                                return CompletableFuture.completedFuture(null);
+                                                            });
+                                                }, t -> {
+                                                    if (!isTopicListRequestCancelled(t,
+                                                            "Failed to acquire heap memory permits for "
+                                                                    + "GetTopicsOfNamespace")) {
+                                                        sendTopicListPermitsErrorResponse(requestId, t, true,
+                                                                "heap", "Failed due to heap memory limit exceeded");
+                                                    }
+                                                    return CompletableFuture.completedFuture(null);
+                                                });
+                                    }).whenComplete((__, ___) -> {
+                                        lookupSemaphore.release();
+                                    }).exceptionally(ex -> {
+                                        listSizeHolder.resetIfInitializing();
+                                        Throwable cause = FutureUtil.unwrapCompletionException(ex);
+                                        if (cause instanceof PatternSyntaxException
+                                                || cause instanceof com.google.re2j.PatternSyntaxException) {
+                                            commandSender.sendErrorResponse(requestId, ServerError.InvalidTopicName,
+                                                    "Invalid topics pattern: " + cause.getMessage());
+                                            return null;
+                                        }
+                                        log.warn("[{}] Error GetTopicsOfNamespace for namespace [//{}] by {}",
+                                                remoteAddress,
+                                                namespace, requestId);
+                                        commandSender.sendErrorResponse(requestId,
+                                                BrokerServiceException.getClientErrorCode(
+                                                        new ServerMetadataException(ex)),
+                                                ex.getMessage());
+                                        return null;
+                                    });
+                        }, t -> {
+                            listSizeHolder.resetIfInitializing();
+                            if (!isTopicListRequestCancelled(t,
+                                    "Failed to acquire initial heap memory permits for GetTopicsOfNamespace")) {
+                                sendTopicListPermitsErrorResponse(requestId, t, listSizeHolder.isMeasured(), "heap",
+                                        "Failed due to heap memory limit exceeded");
+                            }
+                            lookupSemaphore.release();
+                            return CompletableFuture.completedFuture(null);
+                        });
+            });
         });
     }
 
@@ -3568,7 +3683,7 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
                     String topicsHash = commandWatchTopicList.hasTopicsHash()
                             ? commandWatchTopicList.getTopicsHash() : null;
                     topicListService.handleWatchTopicList(namespaceName, watcherId, requestId, topicsPatternString,
-                            topicsPatternImplementation, topicsHash, lookupSemaphore, request);
+                            conf.getTopicsPatternRegexImplementation(), topicsHash, lookupSemaphore, request);
                 } else {
                     final String msg = "Proxy Client is not authorized to watchTopicList";
                     log.warn("[{}] {} with role {} on namespace {}", remoteAddress, msg, getPrincipal(), namespaceName);
@@ -3620,6 +3735,17 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
 
     @Override
     public void closeProducer(Producer producer) {
+        CompletableFuture<Producer> producerFuture = producers.get(producer.getProducerId());
+        if (producerFuture != null && !producerFuture.isDone()) {
+            // The create request has no answer yet. A client that receives the close command first ignores that
+            // answer, and reconnects without the topic epoch of the answer.
+            producerFuture.whenCompleteAsync((created, ex) -> {
+                if (created == producer) {
+                    closeProducer(producer);
+                }
+            }, ctx.executor());
+            return;
+        }
         // removes producer-connection from map and send close command to producer
         safelyRemoveProducer(producer);
         closeProducer(producer.getProducerId(), producer.getEpoch(), Optional.empty());
@@ -3773,7 +3899,19 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
         if (++pendingSendRequest == maxPendingSendRequests) {
             throttleTracker.markThrottled(ThrottleType.ConnectionMaxPendingPublishRequestsExceeded);
         }
-        PendingBytesPerThreadTracker.getInstance().incrementPublishBytes(msgSize, maxPendingBytesPerThread);
+        PendingBytesPerThreadTracker.getInstance().incrementPublishBytes(msgSize, maxPendingBytesPerThread());
+    }
+
+    // maxMessagePublishBufferSizeInMB is a dynamic config, so the limit is read when it is used instead of being
+    // cached when the connection is created. A portion of the max-pending bytes is assigned to each IO thread.
+    private long maxPendingBytesPerThread() {
+        return conf.getMaxMessagePublishBufferSizeInMB() * 1024L * 1024L / conf.getNumIOThreads();
+    }
+
+    private long resumeThresholdPendingBytesPerThread() {
+        long maxPendingBytesPerThread = maxPendingBytesPerThread();
+        // A limit that was disabled (<= 0) while the IO thread was throttled must resume the connections.
+        return maxPendingBytesPerThread > 0 ? maxPendingBytesPerThread / 2 : Long.MAX_VALUE;
     }
 
 
@@ -3793,7 +3931,8 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
 
     @Override
     public void completedSendOperation(boolean isNonPersistentTopic, int msgSize) {
-        PendingBytesPerThreadTracker.getInstance().decrementPublishBytes(msgSize, resumeThresholdPendingBytesPerThread);
+        PendingBytesPerThreadTracker.getInstance()
+                .decrementPublishBytes(msgSize, resumeThresholdPendingBytesPerThread());
 
         if (--pendingSendRequest == resumeReadsThreshold) {
             throttleTracker.unmarkThrottled(ThrottleType.ConnectionMaxPendingPublishRequestsExceeded);
@@ -3981,7 +4120,7 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
 
     @Override
     public boolean isPreciseDispatcherFlowControl() {
-        return preciseDispatcherFlowControl;
+        return conf.isPreciseDispatcherFlowControl();
     }
 
     public AuthenticationState getAuthState() {
