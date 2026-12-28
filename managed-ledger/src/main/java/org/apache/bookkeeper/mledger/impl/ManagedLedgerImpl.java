@@ -4850,20 +4850,28 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
         // The cursor publishes its position before notifying us. An active cursor has already been registered,
         // and any later activation will snapshot that published position, so ordinary reads need no monitor.
         if (cursor.isActive()) {
-            updateActiveCursorPosition(cursor, newPosition);
+            if (config.isCacheEvictionByMarkDeletedPosition()) {
+                updateActiveCursorPosition(cursor, newPosition);
+            } else {
+                refreshActiveCursorPosition(cursor);
+            }
             return;
         }
         // Activation snapshots the position and adds the cursor before publishing its active flag. Serialize
         // an inactive cursor's notification with those steps so it cannot be lost before the insertion.
         synchronized (activeCursors) {
-            // Waiting can make the notification's argument stale. Reconcile with the published position,
-            // and retry if an active update overtakes this snapshot before it reaches the container.
-            Position currentPosition;
-            do {
-                currentPosition = getCursorPositionForCacheEviction(cursor);
-                updateActiveCursorPosition(cursor, currentPosition);
-            } while (!currentPosition.equals(getCursorPositionForCacheEviction(cursor)));
+            refreshActiveCursorPosition(cursor);
         }
+    }
+
+    private void refreshActiveCursorPosition(ManagedCursorImpl cursor) {
+        // Reads and seeks publish under the cursor lock but notify after unlocking. Notifications can
+        // arrive out of order, and a newer update can overtake the snapshot on its way to the index.
+        Position currentPosition;
+        do {
+            currentPosition = getCursorPositionForCacheEviction(cursor);
+            updateActiveCursorPosition(cursor, currentPosition);
+        } while (!currentPosition.equals(getCursorPositionForCacheEviction(cursor)));
     }
 
     private Position getCursorPositionForCacheEviction(ManagedCursor cursor) {
