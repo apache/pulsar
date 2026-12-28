@@ -63,6 +63,7 @@ import org.apache.pulsar.client.impl.conf.ProducerConfigurationData;
 import org.apache.pulsar.client.impl.schema.AutoProduceBytesSchema;
 import org.apache.pulsar.client.impl.v5.SegmentRouter.ActiveSegment;
 import org.apache.pulsar.common.scalable.ScalableTopicConstants;
+import org.apache.pulsar.common.util.FutureUtil;
 
 /**
  * V5 Producer implementation for scalable topics.
@@ -94,8 +95,6 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
     private static final int SEND_RETRY_MAX_ATTEMPTS = 10;
     /** Cap on the per-attempt backoff while waiting for the new layout. */
     private static final long SEND_RETRY_MAX_BACKOFF_MS = 500L;
-    /** Failure of a send routed on a layout that changed before its segment producer was created. */
-    private static final String SEGMENT_NOT_ACTIVE = "not found in active segments";
 
     // Per-key ordering states of a send (PendingSend.state).
     /** Not tracked: a send that is done or being re-routed. */
@@ -697,32 +696,33 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
     }
 
     /**
-     * True if {@code t} (or one of its causes) signals that the target segment is gone —
-     * sealed by a split/merge or terminated by a regular-to-scalable migration — so the send
-     * should be retried once the new layout arrives. Handles both the v4 exceptions that fail an
-     * async send and the V5 exceptions, caused by them, that fail a blocking one.
+     * True if {@code failure} signals that the target segment is gone, sealed by a split/merge or terminated by a
+     * regular-to-scalable migration, so that the send should be retried once the new layout arrives.
+     *
+     * <p>Only the type counts, never the text: that can contain the names of the producer and the topic. The
+     * segment may have stored the message of any other failure, a timeout for example, and would have a duplicate in
+     * another segment. The broker reports a terminated topic with its own error code. The cause of an exception
+     * doesn't count either: a plain {@code PulsarClientException} can be a failure of its own, for example of a key
+     * reader that uses a closed client.
      */
-    private static boolean isSegmentGoneError(Throwable t) {
-        for (Throwable cause = t; cause != null; cause = cause.getCause()) {
-            if (cause instanceof org.apache.pulsar.client.api.PulsarClientException.TopicTerminatedException) {
-                return true;
-            }
-            if (cause instanceof org.apache.pulsar.client.api.PulsarClientException.AlreadyClosedException) {
-                return true;
-            }
-            // The per-segment producer-creation path can surface the broker's terminated /
-            // already-closed error as a plain (untyped) PulsarClientException whose message
-            // carries the server-side class name; match on that too. A send routed just before
-            // a layout change, whose segment is not in the layout by the time its producer is
-            // created, is gone the same way and lands on an active segment when re-routed.
-            String msg = cause.getMessage();
-            if (msg != null
-                    && (msg.contains("TopicTerminated") || msg.contains("already terminated")
-                        || msg.contains("AlreadyClosed") || msg.contains(SEGMENT_NOT_ACTIVE))) {
-                return true;
-            }
+    private static boolean isSegmentGoneError(Throwable failure) {
+        Throwable t = FutureUtil.unwrapCompletionException(failure);
+        return t instanceof org.apache.pulsar.client.api.PulsarClientException.TopicTerminatedException
+                || t instanceof org.apache.pulsar.client.api.PulsarClientException.AlreadyClosedException
+                || t instanceof SegmentNotActiveException;
+    }
+
+    /**
+     * Failure of a send routed on a layout that changed before its segment producer was created. The segment doesn't
+     * have the message. Not a {@link PulsarClientException}, so that {@link V5ExceptionMappings} gives a caller of
+     * the API a public type.
+     */
+    private static final class SegmentNotActiveException extends Exception {
+        private static final long serialVersionUID = 1L;
+
+        SegmentNotActiveException(long segmentId) {
+            super("Segment " + segmentId + " not found in active segments");
         }
-        return false;
     }
 
     /**
@@ -1901,8 +1901,7 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
                 }
             }
             if (segment == null) {
-                created.completeExceptionally(
-                        new PulsarClientException("Segment " + id + " " + SEGMENT_NOT_ACTIVE));
+                created.completeExceptionally(new SegmentNotActiveException(id));
                 return created;
             }
 
