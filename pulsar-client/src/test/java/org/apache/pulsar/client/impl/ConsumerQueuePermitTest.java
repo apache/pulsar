@@ -37,6 +37,9 @@ import io.netty.channel.Channel;
 import io.netty.channel.ChannelFuture;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelPromise;
+import io.opentelemetry.sdk.OpenTelemetrySdk;
+import io.opentelemetry.sdk.metrics.SdkMeterProvider;
+import io.opentelemetry.sdk.testing.exporter.InMemoryMetricReader;
 import java.nio.charset.StandardCharsets;
 import java.util.Collections;
 import java.util.List;
@@ -560,8 +563,11 @@ public class ConsumerQueuePermitTest {
             }
         };
 
-        try (TestConsumer fixture = new TestConsumer(false, false, 4, null, interceptor, true,
-                SubscriptionType.Exclusive, false)) {
+        InMemoryMetricReader reader = InMemoryMetricReader.create();
+        SdkMeterProvider provider = SdkMeterProvider.builder().registerMetricReader(reader).build();
+        try (OpenTelemetrySdk sdk = OpenTelemetrySdk.builder().setMeterProvider(provider).build();
+             TestConsumer fixture = new TestConsumer(false, false, 4, null, interceptor, true,
+                     SubscriptionType.Exclusive, false, new InstrumentProvider(sdk))) {
             Connection oldConnection = new Connection();
             CompletableFuture<Void> opened = fixture.consumer.connectionOpened(oldConnection.cnx);
             oldConnection.subscribeReply.complete(null);
@@ -578,6 +584,7 @@ public class ConsumerQueuePermitTest {
             ByteBuf firstFrame = deliverSingleMessage(fixture.consumer, oldConnection.cnx, 1, 1, 0, "stale-same");
             assertThat(firstArrived.await(5, TimeUnit.SECONDS)).isTrue();
             assertThat(firstFrame.refCnt()).isPositive();
+            assertPrefetchMetrics(reader, 1, "stale-same".length());
             try {
                 fixture.consumer.redeliverUnacknowledgedMessages();
             } finally {
@@ -587,6 +594,7 @@ public class ConsumerQueuePermitTest {
 
             assertThat(releaseTimedOut.get()).isFalse();
             assertThat(firstFrame.refCnt()).isZero();
+            assertPrefetchMetrics(reader, 0, 0);
             assertThat(pending.isDone()).isFalse();
             assertThat(fixture.consumer.hasNextPendingReceive()).isTrue();
             assertThat(fixture.consumer.numMessagesInQueue()).isZero();
@@ -630,6 +638,7 @@ public class ConsumerQueuePermitTest {
 
             assertThat(releaseTimedOut.get()).isFalse();
             assertThat(secondFrame.refCnt()).isZero();
+            assertPrefetchMetrics(reader, 0, 0);
             assertThat(pendingAfterReconnect.isDone()).isFalse();
             assertThat(newConnection.sentPermits.get()).isEqualTo(grantsOnNewConnection);
             assertThat(fixture.consumer.getAvailablePermits()).isZero();
@@ -640,6 +649,7 @@ public class ConsumerQueuePermitTest {
             fixture.internalExecutor.submit(() -> { }).get(5, TimeUnit.SECONDS);
             assertThat(onArrivalCalls.get()).isEqualTo(arrivalsBeforeFastPath);
             assertThat(thirdFrame.refCnt()).isZero();
+            assertPrefetchMetrics(reader, 0, 0);
             assertThat(pendingAfterReconnect.isDone()).isFalse();
             assertThat(fixture.consumer.getAvailablePermits()
                     + (newConnection.sentPermits.get() - grantsOnNewConnection)).isEqualTo(1);
@@ -689,6 +699,16 @@ public class ConsumerQueuePermitTest {
         return headersAndPayload;
     }
 
+    private static void assertPrefetchMetrics(InMemoryMetricReader reader, long count, long bytes) {
+        var metrics = reader.collectAllMetrics();
+        assertThat(metrics).filteredOn(m -> m.getName().equals("pulsar.client.consumer.receive_queue.count"))
+                .singleElement().satisfies(m -> assertThat(m.getLongSumData().getPoints())
+                        .singleElement().satisfies(point -> assertThat(point.getValue()).isEqualTo(count)));
+        assertThat(metrics).filteredOn(m -> m.getName().equals("pulsar.client.consumer.receive_queue.size"))
+                .singleElement().satisfies(m -> assertThat(m.getLongSumData().getPoints())
+                        .singleElement().satisfies(point -> assertThat(point.getValue()).isEqualTo(bytes)));
+    }
+
     private static final class TestConsumer implements AutoCloseable {
         private final ExecutorProvider executorProvider = new ExecutorProvider(1, "queue-permit-test");
         private final ExecutorService internalExecutor = Executors.newSingleThreadExecutor();
@@ -715,15 +735,15 @@ public class ConsumerQueuePermitTest {
 
         TestConsumer(boolean hasParentConsumer, boolean startPaused, int receiverQueueSize, BatchReceivePolicy policy) {
             this(hasParentConsumer, startPaused, receiverQueueSize, policy, null, false,
-                    SubscriptionType.Exclusive, true);
+                    SubscriptionType.Exclusive, true, InstrumentProvider.NOOP);
         }
 
         TestConsumer(boolean hasParentConsumer, boolean startPaused, int receiverQueueSize, BatchReceivePolicy policy,
                      ConsumerInterceptor<byte[]> interceptor, boolean poolMessages,
-                     SubscriptionType subscriptionType, boolean autoScaled) {
+                     SubscriptionType subscriptionType, boolean autoScaled, InstrumentProvider instruments) {
             client = ClientTestFixtures.createPulsarClientMock(executorProvider, internalExecutor);
             client.getConfiguration().setStatsIntervalSeconds(0);
-            when(client.instrumentProvider()).thenReturn(InstrumentProvider.NOOP);
+            when(client.instrumentProvider()).thenReturn(instruments);
             when(client.getMemoryLimitController()).thenReturn(new MemoryLimitController(1024 * 1024));
             when(client.getConnection(anyString(), anyInt())).thenReturn(new CompletableFuture<>());
             AtomicLong requestIds = new AtomicLong();

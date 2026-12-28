@@ -1752,8 +1752,10 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
     }
 
     private void executeNotifyCallback(final MessageImpl<T> message) {
+        // A stale message may be recycled or replaced before we undo the prefetch accounting.
+        final int messageSize = message.size();
         messagesPrefetchedGauge.increment();
-        bytesPrefetchedGauge.add(message.size());
+        bytesPrefetchedGauge.add(messageSize);
 
         // Enqueue the message so that it can be retrieved when application calls receive()
         // if the conf.getReceiverQueueSize() is 0 then discard message if no one is waiting for it.
@@ -1765,7 +1767,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             final long msgEpoch = message.getConsumerEpoch();
             final MessageId msgId = message.getMessageId();
             if (!isValidConsumerEpoch(message)) {
-                increaseAvailablePermitsIfSameConnection(msgCnx);
+                onStaleMessageDropped(msgCnx, messageSize);
                 return;
             }
             Message<T> interceptMsg = onArrival(message);
@@ -1796,7 +1798,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                     try {
                         discarded.release();
                     } finally {
-                        increaseAvailablePermitsIfSameConnection(msgCnx);
+                        onStaleMessageDropped(msgCnx, messageSize);
                     }
                     return;
                 }
@@ -2620,7 +2622,9 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         }
     }
 
-    private synchronized void increaseAvailablePermitsIfSameConnection(ClientCnx msgCnx) {
+    private synchronized void onStaleMessageDropped(ClientCnx msgCnx, int messageSize) {
+        messagesPrefetchedGauge.decrement();
+        bytesPrefetchedGauge.subtract(messageSize);
         ClientCnx currentCnx = cnx();
         if (msgCnx == currentCnx) {
             increaseAvailablePermits(currentCnx);
