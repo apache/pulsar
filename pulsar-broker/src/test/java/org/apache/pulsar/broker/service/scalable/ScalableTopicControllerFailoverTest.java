@@ -242,6 +242,9 @@ public class ScalableTopicControllerFailoverTest {
                     broker1.takeOverControllerLock();
                     Awaitility.await().atMost(Duration.ofSeconds(5))
                             .until(() -> first.isLeader() && !second.isLeader());
+                    // The controller is the leader before it records the takeover: wait for the takeover
+                    // itself, which completes after that.
+                    first.takeOverInProgress().get(5, TimeUnit.SECONDS);
                 }
             }
             if (restoreFails) {
