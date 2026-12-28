@@ -131,15 +131,34 @@ public class CompactedTopicUtilsTest {
         TopicCompactionService service = mockService(PositionFactory.create(3, 0));
         ManagedCursorImpl cursor = mockCursor(PositionFactory.create(1, 95), PositionFactory.create(2, -1));
         Mockito.when(cursor.getManagedLedger().getLastTrimmedPosition()).thenReturn(PositionFactory.create(1, 95));
-        Entry compacted = mockEntry(PositionFactory.create(2, 5));
-        Mockito.doReturn(CompletableFuture.completedFuture(new ArrayList<>(List.of(compacted))))
+        Entry compacted = mockEntry(PositionFactory.create(1, 95));
+        Entry retained = mockEntry(PositionFactory.create(2, 5));
+        Mockito.doReturn(CompletableFuture.completedFuture(new ArrayList<>(List.of(compacted, retained))))
                 .when(service).readCompactedEntries(Mockito.any(), Mockito.anyInt());
 
         List<Entry> entries = CompactedTopicUtils.asyncReadCompactedEntries(service, cursor, 10, 1000,
                 PositionFactory.LATEST, false, false, PositionFactory.create(1, 91), null).get();
 
         Assert.assertEquals(entries, List.of(compacted));
-        Mockito.verify(cursor).seek(PositionFactory.create(2, 6), true);
+        Mockito.verify(retained).release();
+        Mockito.verify(cursor).seek(PositionFactory.create(1, 96), true);
+    }
+
+    @Test
+    public void testRedeliveryStopsAtTrimBoundaryWhenLastTrimmedEntryWasSuperseded() throws Exception {
+        TopicCompactionService service = mockService(PositionFactory.create(3, 0));
+        ManagedCursorImpl cursor = mockCursor(PositionFactory.create(1, 94), PositionFactory.create(2, -1));
+        Mockito.when(cursor.getManagedLedger().getLastTrimmedPosition()).thenReturn(PositionFactory.create(1, 95));
+        Entry retained = mockEntry(PositionFactory.create(2, 5));
+        Mockito.doReturn(CompletableFuture.completedFuture(List.of(retained)))
+                .when(service).readCompactedEntries(Mockito.any(), Mockito.anyInt());
+
+        List<Entry> entries = CompactedTopicUtils.asyncReadCompactedEntries(service, cursor, 10, 1000,
+                PositionFactory.LATEST, false, false, PositionFactory.create(1, 91), null).get();
+
+        Assert.assertTrue(entries.isEmpty());
+        Mockito.verify(retained).release();
+        Mockito.verify(cursor).seek(PositionFactory.create(1, 96), true);
     }
 
     @Test
@@ -150,7 +169,7 @@ public class CompactedTopicUtilsTest {
         ManagedCursorImpl cursor = mockCursor(PositionFactory.create(10, 1), PositionFactory.create(10, -1));
         ManagedLedger managedLedger = cursor.getManagedLedger();
         Mockito.doReturn(PositionFactory.create(10, 1)).when(managedLedger).getLastTrimmedPosition();
-        Entry compacted = mockEntry(PositionFactory.create(11, 0));
+        Entry compacted = mockEntry(PositionFactory.create(10, 1));
         Mockito.doReturn(CompletableFuture.completedFuture(new ArrayList<>(List.of(compacted))))
                 .when(service).readCompactedEntries(Mockito.any(), Mockito.anyInt());
         Entry original = mockEntry(PositionFactory.create(10, 1));
@@ -168,6 +187,24 @@ public class CompactedTopicUtilsTest {
         Mockito.verify(service).readCompactedEntries(PositionFactory.create(10, 1), 10);
         Mockito.verify(cursor, Mockito.never()).asyncReadEntries(Mockito.anyInt(), Mockito.anyLong(),
                 Mockito.any(), Mockito.any(), Mockito.any());
+    }
+
+    @Test
+    public void testTrimmedShadowLedgerDoesNotUseStaleEntryCount() throws Exception {
+        TopicCompactionService service = mockService(PositionFactory.create(3, 0));
+        ManagedCursorImpl cursor = mockCursor(PositionFactory.create(1, 2), PositionFactory.create(2, -1));
+        Mockito.when(cursor.getManagedLedger().getLastTrimmedPosition())
+                .thenReturn(PositionFactory.create(1, Long.MAX_VALUE));
+        Entry missing = mockEntry(PositionFactory.create(1, 2));
+        Entry retained = mockEntry(PositionFactory.create(2, 0));
+        Mockito.doReturn(CompletableFuture.completedFuture(List.of(missing, retained)))
+                .when(service).readCompactedEntries(Mockito.any(), Mockito.anyInt());
+
+        List<Entry> entries = CompactedTopicUtils.asyncReadCompactedEntries(service, cursor, 10, 1000,
+                PositionFactory.LATEST, false, false, PositionFactory.create(1, 1), null).get();
+
+        Assert.assertEquals(entries, List.of(missing));
+        Mockito.verify(retained).release();
     }
 
     @Test

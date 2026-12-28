@@ -301,6 +301,18 @@ public class ShadowManagedLedgerImplTest extends MockedBookKeeperTestCase {
     }
 
     @Test(timeOut = 20000)
+    public void testShadowTrimDoesNotTrustTheOpenLedgerEntryCount() throws Exception {
+        ManagedLedgerImpl source = openSourceManagedLedgerWithClosedLedgers("source_trim_count");
+        ShadowManagedLedgerImpl shadow = openShadowManagedLedger("shadow_trim_count", source.getName());
+        // The shadow missed the source's close notification before receiving the removal.
+        for (long count : List.of(0L, 1L)) {
+            long id = shadow.ledgers.firstKey();
+            shadow.doDeleteLedgers(List.of(new LedgerInfo().setLedgerId(id).setEntries(count)));
+            assertEquals(shadow.getLastTrimmedPosition(), PositionFactory.create(id, Long.MAX_VALUE));
+        }
+    }
+
+    @Test(timeOut = 20000)
     public void testShadowTrimSkipsMissingCandidates() throws Exception {
         ManagedLedgerImpl source = openSourceManagedLedgerWithClosedLedgers("source_trim_missing");
         ShadowManagedLedgerImpl shadow = spy(openShadowManagedLedger("shadow_trim_missing", source.getName()));

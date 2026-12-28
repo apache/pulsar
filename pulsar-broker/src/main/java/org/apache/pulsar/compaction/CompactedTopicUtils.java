@@ -81,7 +81,7 @@ public class CompactedTopicUtils {
         if (reached != null && readPosition.compareTo(reached) > 0) {
             reached = readPosition;
         }
-        final Position originalLedgerLimit = reached != null && isRetained(cursor, reached) ? reached : null;
+        final Position originalLedgerLimit = reached == null ? null : originalLedgerLimit(cursor, reached);
         if (originalLedgerLimit != null && readPosition.compareTo(originalLedgerLimit) >= 0) {
             return readOriginalLedger(cursor, maxEntries, bytesToRead, maxReadPosition, wait);
         }
@@ -184,19 +184,24 @@ public class CompactedTopicUtils {
         }
     }
 
-    private static boolean isRetained(ManagedCursor cursor, Position position) {
+    private static Position originalLedgerLimit(ManagedCursor cursor, Position position) {
         Position lastTrimmed = cursor.getManagedLedger().getLastTrimmedPosition();
-        // With only an empty current ledger left, getFirstPosition() can report the last confirmed ledger
-        // with entry id -1 even after it was trimmed. Reject trimmed positions before comparing.
-        if (lastTrimmed != null && position.compareTo(lastTrimmed) <= 0) {
-            return false;
-        }
         Position firstPosition = cursor.getManagedLedger().getFirstPosition();
-        if (firstPosition == null || position.compareTo(firstPosition) > 0) {
-            return true;
+        // With only an empty current ledger left, getFirstPosition() can report the last confirmed ledger
+        // with entry id -1 even after it was trimmed.
+        if ((lastTrimmed == null || position.compareTo(lastTrimmed) > 0)
+                && (firstPosition == null || position.compareTo(firstPosition) > 0)) {
+            return position;
         }
-        // The reader may have finished the ledger before rollover. Its next position then still uses the old id.
-        return lastTrimmed != null
-                && position.compareTo(lastTrimmed.getLedgerId(), lastTrimmed.getEntryId() + 1) == 0;
+        if (lastTrimmed == null) {
+            return null;
+        }
+        // On redelivery, read only the trimmed prefix from the snapshot. The retained log can contain
+        // tombstones that a later compaction removed.
+        if (lastTrimmed.getEntryId() == Long.MAX_VALUE) {
+            return firstPosition != null && firstPosition.getLedgerId() > lastTrimmed.getLedgerId()
+                    ? firstPosition.getNext() : null;
+        }
+        return lastTrimmed.getNext();
     }
 }

@@ -5622,7 +5622,10 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
             invalidateReadHandle(ls.getLedgerId());
 
             // Publish the boundary before readers can observe the next ledger as the first retained one.
-            if (ls.getEntries() > 0) {
+            if (!ownsLedgerData()) {
+                // The source may have trimmed the ledger before the shadow observed its final entry count.
+                lastTrimmedPosition = PositionFactory.create(ls.getLedgerId(), Long.MAX_VALUE);
+            } else if (ls.getEntries() > 0) {
                 lastTrimmedPosition = PositionFactory.create(ls.getLedgerId(), ls.getEntries() - 1);
             }
             ledgers.remove(ls.getLedgerId());
