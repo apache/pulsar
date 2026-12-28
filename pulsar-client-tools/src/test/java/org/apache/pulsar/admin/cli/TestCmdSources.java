@@ -25,6 +25,7 @@ import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertTrue;
@@ -684,6 +685,22 @@ public class TestCmdSources {
     }
 
     @Test
+    public void testUpdateSendsOnlyTheGivenResources() throws Exception {
+        updateSource.name = "my-source";
+        updateSource.disk = DISK;
+
+        updateSource.processArguments();
+        updateSource.runCmd();
+
+        verify(source).updateSource(eq(SourceConfig.builder()
+                .tenant(PUBLIC_TENANT)
+                .namespace(DEFAULT_NAMESPACE)
+                .name(updateSource.name)
+                .resources(new Resources(null, null, DISK))
+                .build()), eq(null), eq(new UpdateOptionsImpl()));
+    }
+
+    @Test
     public void testParseConfigs() throws Exception {
         SourceConfig testSourceConfig = getSourceConfig();
         Map<String, Object> config = testSourceConfig.getConfigs();
@@ -702,5 +719,26 @@ public class TestCmdSources {
         localSourceRunner.deprecatedBrokerServiceUrl = "pulsar://localhost:6650";
         List<String> localRunArgs = localSourceRunner.getLocalRunArgs();
         assertFalse(String.join(",", localRunArgs).contains("--deprecated"));
+    }
+
+    @Test
+    public void testRestartSourceWithInvalidInstanceId() throws Exception {
+        assertFalse(cmdSources.run(new String[] {"restart", "--name", "test", "--instance-id", "abc"}));
+
+        verifyNoInteractions(source);
+    }
+
+    @Test
+    public void testStopSourceWithInvalidInstanceId() throws Exception {
+        assertFalse(cmdSources.run(new String[] {"stop", "--name", "test", "--instance-id", "abc"}));
+
+        verifyNoInteractions(source);
+    }
+
+    @Test
+    public void testStartSourceWithInvalidInstanceId() throws Exception {
+        assertFalse(cmdSources.run(new String[] {"start", "--name", "test", "--instance-id", "abc"}));
+
+        verifyNoInteractions(source);
     }
 }
