@@ -443,14 +443,16 @@ class PositionRangeSet implements LongPairRangeSet<Position> {
                 : PositionFactory.create(LATEST_LEDGER_ID, LATEST_ENTRY_ID);
 
         long lowerEntryIdOpen = (range.hasLowerBound() && range.lowerBoundType().equals(BoundType.CLOSED))
-                ? getSafeEntry(lowerEndpoint) - 1
+                ? Math.max(getSafeEntry(lowerEndpoint), 0) - 1
                 : getSafeEntry(lowerEndpoint);
         long upperEntryIdClosed = (range.hasUpperBound() && range.upperBoundType().equals(BoundType.CLOSED))
                 ? getSafeEntry(upperEndpoint)
                 : getSafeEntry(upperEndpoint) + 1;
 
-        rangeBitmapMap.computeIfAbsent(lowerEndpoint.getLedgerId(), k -> LongBitmaps.create())
-                .add(lowerEntryIdOpen + 1);
+        if (range.hasLowerBound()) {
+            rangeBitmapMap.computeIfAbsent(lowerEndpoint.getLedgerId(), k -> LongBitmaps.create())
+                    .add(lowerEntryIdOpen + 1);
+        }
         addOpenClosed(lowerEndpoint.getLedgerId(), lowerEntryIdOpen,
                 upperEndpoint.getLedgerId(), upperEntryIdClosed);
     }

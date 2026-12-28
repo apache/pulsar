@@ -26,21 +26,30 @@ import org.apache.pulsar.common.util.collections.BitSetRecyclable;
 
 public class PositionAckSetUtil {
 
-    //This method is to compare two ack set whether overlap or not
-    public static boolean isAckSetOverlap(long[] currentAckSet, long[] otherAckSet) {
-        if (currentAckSet == null || otherAckSet == null) {
+    /**
+     * Returns whether a message of the batch is acknowledged in both ack sets, where its bit is 0. Trailing words
+     * without a set bit can be missing in an ack set, so an empty one means that all messages are acknowledged.
+     *
+     * @param ackSet an ack set, or null if there is none
+     * @param otherAckSet an ack set, or null if there is none
+     * @param batchSize the number of messages in the batch. If it isn't known (0), no overlap can be found.
+     */
+    public static boolean isAckSetOverlap(long[] ackSet, long[] otherAckSet, int batchSize) {
+        if (ackSet == null || otherAckSet == null) {
             return false;
         }
+        for (int word = 0, remaining = batchSize; remaining > 0; word++, remaining -= Long.SIZE) {
+            long acknowledgedInBoth = ~(wordOf(ackSet, word) | wordOf(otherAckSet, word));
+            long messages = remaining >= Long.SIZE ? -1L : (1L << remaining) - 1;
+            if ((acknowledgedInBoth & messages) != 0) {
+                return true;
+            }
+        }
+        return false;
+    }
 
-        BitSetRecyclable currentBitSet = BitSetRecyclable.valueOf(currentAckSet);
-        BitSetRecyclable otherBitSet = BitSetRecyclable.valueOf(otherAckSet);
-        currentBitSet.flip(0, currentBitSet.size());
-        otherBitSet.flip(0, otherBitSet.size());
-        currentBitSet.and(otherBitSet);
-        boolean isAckSetRepeated = !currentBitSet.isEmpty();
-        currentBitSet.recycle();
-        otherBitSet.recycle();
-        return isAckSetRepeated;
+    private static long wordOf(long[] ackSet, int word) {
+        return word < ackSet.length ? ackSet[word] : 0;
     }
 
     //This method is do `and` operation for position's ack set
