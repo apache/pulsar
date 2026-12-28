@@ -1151,9 +1151,11 @@ public class ExtensibleLoadManagerImplTest extends ExtensibleLoadManagerImplBase
         admin.namespaces().createNamespace(namespace, 1);
         admin.topics().createPartitionedTopic("persistent://" + namespace + "/test-split", 2);
         // The bundle to cut moves to the other broker right before this request looks up its owner.
+        AtomicReference<PulsarService> dstBroker = new AtomicReference<>();
         beforeOwnerLookup(namespace + "/0x40000000_0xffffffff", (loadManager, bundle) -> {
-            String dstBroker = loadManager == primaryLoadManager ? pulsar2.getBrokerId() : pulsar1.getBrokerId();
-            return loadManager.unloadNamespaceBundleAsync(bundle, Optional.of(dstBroker), false, 5, TimeUnit.SECONDS);
+            dstBroker.set(loadManager == primaryLoadManager ? pulsar2 : pulsar1);
+            return loadManager.unloadNamespaceBundleAsync(bundle, Optional.of(dstBroker.get().getBrokerId()), false, 5,
+                    TimeUnit.SECONDS);
         });
 
         admin.namespaces().splitNamespaceBundle(namespace, "0x00000000_0xffffffff", true,
@@ -1164,6 +1166,11 @@ public class ExtensibleLoadManagerImplTest extends ExtensibleLoadManagerImplBase
                 .atMost(5, TimeUnit.SECONDS)
                 .untilAsserted(() -> assertEquals(admin.namespaces().getBundles(namespace).getBoundaries(),
                         List.of("0x00000000", "0x40000000", "0x80000000", "0xc0000000", "0xffffffff")));
+        assertNotNull(dstBroker.get());
+        for (String bundleRange : List.of("0x40000000_0x80000000", "0x80000000_0xc0000000", "0xc0000000_0xffffffff")) {
+            checkOwnershipState(dstBroker.get().getBrokerServiceUrl(),
+                    pulsar1.getNamespaceService().getNamespaceBundleFactory().getBundle(namespace, bundleRange));
+        }
     }
 
     // Runs the action once, on the broker of the split request, right before the request looks up the bundle owner.
