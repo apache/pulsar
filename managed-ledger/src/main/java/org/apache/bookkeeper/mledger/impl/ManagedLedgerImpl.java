@@ -1188,9 +1188,15 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
     }
 
     @Override
-    public synchronized void asyncOpenCursor(final String cursorName, final InitialPosition initialPosition,
+    public void asyncOpenCursor(final String cursorName, final InitialPosition initialPosition,
             Map<String, Long> properties, Map<String, String> cursorProperties,
-                                             final OpenCursorCallback callback, final Object ctx) {
+            final OpenCursorCallback callback, final Object ctx) {
+        asyncOpenCursor(cursorName, initialPosition, properties, cursorProperties, callback, ctx, true);
+    }
+
+    private synchronized void asyncOpenCursor(final String cursorName, final InitialPosition initialPosition,
+            Map<String, Long> properties, Map<String, String> cursorProperties,
+            final OpenCursorCallback callback, final Object ctx, boolean verifyOwnership) {
         try {
             checkManagedLedgerIsOpen();
             checkFenced();
@@ -1225,6 +1231,23 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
             return;
         }
 
+        if (verifyOwnership && mlOwnershipChecker != null) {
+            FutureUtil.supplySafely(mlOwnershipChecker).whenComplete((owned, error) -> {
+                if (error != null) {
+                    callback.openCursorFailed(ManagedLedgerException.getManagedLedgerException(
+                            FutureUtil.unwrapCompletionException(error)), ctx);
+                    return;
+                }
+                if (!Boolean.TRUE.equals(owned)) {
+                    callback.openCursorFailed(new ManagedLedgerFencedException(
+                            "Managed ledger " + name + " is not owned by this broker"), ctx);
+                    return;
+                }
+                asyncOpenCursor(cursorName, initialPosition, properties, cursorProperties, callback, ctx, false);
+            });
+            return;
+        }
+
         // Create a new one and persist it
         if (log.isDebugEnabled()) {
             log.debug("[{}] Creating new cursor: {}", name, cursorName);
@@ -1245,9 +1268,11 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                     log.info("[{}] Opened new cursor: {}, cost {} ms", name, cursor,
                             System.currentTimeMillis() - startTimeInit);
                     cursor.setActive();
-                    // Update the ack position, ignoring entries written while the cursor was being created.
-                    cursor.initializeCursorPosition(InitialPosition.Earliest == initialPosition
-                            ? getFirstPositionAndCounter() : getLastPositionAndCounter());
+                    if (!cursor.isRecoveredFromExistingCursor()) {
+                        // Update the ack position, ignoring entries written while the cursor was being created.
+                        cursor.initializeCursorPosition(InitialPosition.Earliest == initialPosition
+                                ? getFirstPositionAndCounter() : getLastPositionAndCounter());
+                    }
                     addCursor(cursor);
                     if (!uninitializedCursors.remove(cursorName, cursorFuture)) {
                         return;

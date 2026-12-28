@@ -305,6 +305,7 @@ public class MetaStoreImplCursorPublicationTest extends MockedBookKeeperTestCase
     @Test(dataProvider = "firstSwitchOwnership", timeOut = 45_000)
     public void firstLedgerSwitchAfterConcurrentPropertyUpdate(Boolean ownership) throws Exception {
         boolean confirmedOwner = Boolean.TRUE.equals(ownership);
+        var owned = new AtomicBoolean(true);
         var cluster = new ZooKeeperUtil("/ledgers");
         try {
             cluster.startCluster();
@@ -324,9 +325,11 @@ public class MetaStoreImplCursorPublicationTest extends MockedBookKeeperTestCase
                         public void openLedgerFailed(ManagedLedgerException error, Object ctx) {
                             opened.completeExceptionally(error);
                         }
-                    }, ownership == null ? null : () -> CompletableFuture.completedFuture(ownership), null);
+                    }, ownership == null ? null : () -> CompletableFuture.completedFuture(owned.get()), null);
                     var ledger = opened.get(5, TimeUnit.SECONDS);
                     var cursor = (ManagedCursorImpl) ledger.openCursor("cursor");
+                    // Creating a cursor requires the ownership, so it can only be lost after that.
+                    owned.set(confirmedOwner);
                     var first = ledger.addEntry(new byte[]{1});
                     var second = ledger.addEntry(new byte[]{2});
                     var before = Set.copyOf(bkc.getLedgers());
