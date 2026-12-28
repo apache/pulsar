@@ -129,6 +129,75 @@ public class ConsumerAckTest extends SharedPulsarBaseTest {
         consumer2.acknowledgeCumulativeAsync(messageId).get();
     }
 
+    @DataProvider
+    public Object[][] batchIndexAcks() {
+        return new Object[][]{{true}, {false}};
+    }
+
+    /** Without batch index acks, the client sends nothing until it has the acks of the whole batch. */
+    @Test(timeOut = 60000, dataProvider = "batchIndexAcks")
+    public void testReceiptOfListAckOfPartOfBatch(boolean batchIndexAcks) throws Exception {
+        String topic = newTopicName();
+        @Cleanup
+        Consumer<Integer> consumer = subscribeWithReceipts(topic, batchIndexAcks);
+        List<MessageId> ids = sendAndReceive(topic, consumer, true);
+        assertEquals(ids.stream().map(MessageIdAdvUtils::discardBatch).distinct().count(), 1);
+
+        consumer.acknowledgeAsync(ids.subList(0, 2)).get(10, TimeUnit.SECONDS);
+        assertEquals(getBacklog(topic), 1);
+        consumer.acknowledgeAsync(ids.subList(2, 3)).get(10, TimeUnit.SECONDS);
+        assertEquals(getBacklog(topic), 0);
+    }
+
+    @Test(timeOut = 60000)
+    public void testReceiptOfCumulativeAckBelowLastOne() throws Exception {
+        String topic = newTopicName();
+        @Cleanup
+        Consumer<Integer> consumer = subscribeWithReceipts(topic, true);
+        List<MessageId> ids = sendAndReceive(topic, consumer, false);
+
+        consumer.acknowledgeCumulativeAsync(ids.get(1)).get(10, TimeUnit.SECONDS);
+        Awaitility.await().untilAsserted(() -> assertEquals(getBacklog(topic), 1));
+        consumer.acknowledgeCumulativeAsync(ids.get(0)).get(10, TimeUnit.SECONDS);
+        consumer.acknowledgeCumulativeAsync(ids.get(2)).get(10, TimeUnit.SECONDS);
+        Awaitility.await().untilAsserted(() -> assertEquals(getBacklog(topic), 0));
+    }
+
+    private Consumer<Integer> subscribeWithReceipts(String topic, boolean batchIndexAcks) throws Exception {
+        return pulsarClient.newConsumer(Schema.INT32)
+                .topic(topic)
+                .subscriptionName("sub")
+                .enableBatchIndexAcknowledgment(batchIndexAcks)
+                .isAckReceiptEnabled(true)
+                .subscribe();
+    }
+
+    // Sends 3 messages, in one batch or without batches
+    private List<MessageId> sendAndReceive(String topic, Consumer<Integer> consumer, boolean batch) throws Exception {
+        @Cleanup
+        Producer<Integer> producer = pulsarClient.newProducer(Schema.INT32)
+                .topic(topic)
+                .enableBatching(batch)
+                .batchingMaxMessages(3)
+                .batchingMaxPublishDelay(1, TimeUnit.MINUTES)
+                .create();
+        for (int i = 0; i < 3; i++) {
+            producer.sendAsync(i);
+        }
+        producer.flush();
+        List<MessageId> ids = new ArrayList<>();
+        for (int i = 0; i < 3; i++) {
+            Message<Integer> message = consumer.receive(10, TimeUnit.SECONDS);
+            assertNotNull(message);
+            ids.add(message.getMessageId());
+        }
+        return ids;
+    }
+
+    private long getBacklog(String topic) throws Exception {
+        return admin.topics().getStats(topic, true).getSubscriptions().get("sub").getMsgBacklog();
+    }
+
     @Test
     public void testIndividualAck() throws Exception {
         @Cleanup AckTestData data = prepareDataForAck(newTopicName());
