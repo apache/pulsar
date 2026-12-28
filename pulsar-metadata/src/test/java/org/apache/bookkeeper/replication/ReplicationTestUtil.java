@@ -34,28 +34,21 @@ public class ReplicationTestUtil {
             String basePath) throws KeeperException, InterruptedException {
         List<String> children;
         try {
-            children = zkc.getChildren(basePath, true);
+            children = zkc.getChildren(basePath, false);
         } catch (KeeperException.NoNodeException nne) {
             return false;
         }
 
-        boolean isMatched = false;
         for (String child : children) {
-            if (child.startsWith("urL") && child.contains(String.valueOf(id))) {
-                isMatched = true;
-                break;
-            } else {
-                String path = basePath + '/' + child;
-                try {
-                    if (zkc.getChildren(path, false).size() > 0) {
-                        isMatched = isLedgerInUnderReplication(zkc, id, path);
-                    }
-                } catch (KeeperException.NoNodeException nne) {
-                    return false;
-                }
+            if (child.equals(String.format("urL%010d", id))) {
+                return true;
             }
-
+            // The replication worker deletes empty directories at any time. One that is gone doesn't hold the ledger,
+            // but the others still can.
+            if (isLedgerInUnderReplication(zkc, id, basePath + '/' + child)) {
+                return true;
+            }
         }
-        return isMatched;
+        return false;
     }
 }
