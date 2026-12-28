@@ -127,7 +127,7 @@ public class ActiveManagedCursorContainerNavigableSetImpl implements ActiveManag
         long stamp = rwLock.writeLock();
         try {
             Item item = cursors.get(cursor.getName());
-            if (item == null) {
+            if (item == null || item.cursor != cursor) {
                 return null;
             }
             Position previousSlowestConsumer = internalSlowestReaderPosition();

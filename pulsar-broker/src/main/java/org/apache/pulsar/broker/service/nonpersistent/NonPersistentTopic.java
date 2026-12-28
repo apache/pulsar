@@ -734,7 +734,7 @@ public class NonPersistentTopic extends AbstractTopic implements Topic, TopicPol
         replicator.terminate().thenRun(() -> {
             log.info().attr("name", name).attr("remoteCluster", remoteCluster).log("Successfully removed replicator");
             replicators.remove(remoteCluster, replicator);
-
+            future.complete(null);
         }).exceptionally(e -> {
             log.error()
                     .attr("name", name)

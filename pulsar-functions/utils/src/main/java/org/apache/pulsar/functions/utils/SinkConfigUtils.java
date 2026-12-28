@@ -651,10 +651,8 @@ public class SinkConfigUtils {
         }
 
         if (newConfig.getInputs() != null) {
-            newConfig.getInputs().forEach((topicName -> {
-                newConfig.getInputSpecs().putIfAbsent(topicName,
-                        ConsumerConfig.builder().isRegexPattern(false).build());
-            }));
+            newConfig.getInputs().forEach(topic -> newConfig.getInputSpecs().computeIfAbsent(topic,
+                    key -> literalInputSpec(null, mergedConfig, key)));
         }
         String pattern = newConfig.getTopicsPattern();
         if (!isEmpty(pattern)) {
