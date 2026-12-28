@@ -87,6 +87,15 @@ public class ConsumerTest {
     }
 
     @Test
+    public void testNotifyEndOfTopicOnce() {
+        PulsarCommandSender sender = mock(PulsarCommandSender.class);
+        when(cnx.getCommandSender()).thenReturn(sender);
+        consumer.reachedEndOfTopic();
+        consumer.reachedEndOfTopic();
+        verify(sender).sendReachedEndOfTopic(1);
+    }
+
+    @Test
     public void testCompactedTransactionAckKeepsUnreadTrimmedPosition() {
         var compactedSubscription = mock(PersistentSubscription.class);
         var cursor = mock(ManagedCursor.class);
