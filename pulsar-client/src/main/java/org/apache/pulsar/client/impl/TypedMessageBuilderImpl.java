@@ -56,6 +56,7 @@ public class TypedMessageBuilderImpl<T> implements TypedMessageBuilder<T> {
     private transient ByteBuffer content;
     private final transient TransactionImpl txn;
     private transient T value;
+    private transient byte[] encodedValue;
 
     public TypedMessageBuilderImpl(ProducerBase<?> producer, Schema<T> schema) {
         this(producer, schema, null);
@@ -70,8 +71,20 @@ public class TypedMessageBuilderImpl<T> implements TypedMessageBuilder<T> {
         this.txn = txn;
     }
 
+    /** Encode before deferring a send. A schema may return the caller's mutable byte array. */
+    public void snapshotValue() {
+        beforeSend();
+        // beforeSend already stored key/value and schema ID metadata on this builder.
+        byte[] payload = new byte[content.remaining()];
+        content.duplicate().get(payload);
+        encodedValue = payload;
+        value = null;
+    }
+
     private long beforeSend() {
-        if (value == null) {
+        if (encodedValue != null) {
+            content = ByteBuffer.wrap(encodedValue);
+        } else if (value == null) {
             msgMetadata.setNullValue(true);
         } else {
             AtomicBoolean isKeyValueSchema = new AtomicBoolean(false);

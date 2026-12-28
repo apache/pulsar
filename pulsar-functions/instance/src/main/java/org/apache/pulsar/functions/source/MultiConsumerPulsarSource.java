@@ -52,6 +52,7 @@ public class MultiConsumerPulsarSource<T> extends PushPulsarSource<T> implements
 
     @Override
     public void open(Map<String, Object> config, SourceContext sourceContext) throws Exception {
+        this.sourceContext = sourceContext;
         log.info("Opening pulsar source with config: {}", pulsarSourceConfig);
         Map<String, PulsarSourceConsumerConfig<T>> configs = setupConsumerConfigs();
 

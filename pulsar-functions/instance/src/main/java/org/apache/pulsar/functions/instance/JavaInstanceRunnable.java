@@ -36,6 +36,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.TreeMap;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReadWriteLock;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
@@ -96,6 +97,7 @@ import org.apache.pulsar.functions.sink.PulsarSinkConfig;
 import org.apache.pulsar.functions.sink.PulsarSinkDisable;
 import org.apache.pulsar.functions.source.MultiConsumerPulsarSource;
 import org.apache.pulsar.functions.source.MultiConsumerPulsarSourceConfig;
+import org.apache.pulsar.functions.source.PulsarRecord;
 import org.apache.pulsar.functions.source.PulsarSource;
 import org.apache.pulsar.functions.source.PulsarSourceConfig;
 import org.apache.pulsar.functions.source.SingleConsumerPulsarSource;
@@ -323,8 +325,10 @@ public class JavaInstanceRunnable implements AutoCloseable, Runnable {
             Consumer<Throwable> asyncErrorHandler = throwable -> currentThread.interrupt();
             AsyncResultConsumer asyncResultConsumer = this::handleResult;
 
+            Semaphore pending = new Semaphore(instanceConfig.getMaxPendingAsyncRequests());
             while (!stopRequested) {
                 currentRecord = readInput();
+                acquirePendingPermit(currentRecord, pending);
 
                 // increment number of records received from source
                 stats.incrTotalReceived();
@@ -528,6 +532,15 @@ public class JavaInstanceRunnable implements AutoCloseable, Runnable {
             finalSchema = schema;
         }
         return new OutputRecordSinkRecord(srcRecord, record, decoded, finalSchema);
+    }
+
+    @VisibleForTesting
+    static void acquirePendingPermit(Record<?> record, Semaphore pending) throws InterruptedException {
+        // Filtered results also wait for earlier records, even when there is no output producer.
+        if (record instanceof PulsarRecord<?> input && input.getCompletion() != null) {
+            pending.acquire();
+            input.getCompletion().whenComplete((ignored, error) -> pending.release());
+        }
     }
 
     private Record readInput() throws Exception {
@@ -856,6 +869,8 @@ public class JavaInstanceRunnable implements AutoCloseable, Runnable {
                 pulsarSourceConfig = multiConsumerPulsarSourceConfig;
             }
 
+            // External connectors may cumulatively acknowledge only the last record of a batch.
+            pulsarSourceConfig.setOrderFunctionResults(sink instanceof PulsarSink || sink instanceof PulsarSinkDisable);
             pulsarSourceConfig.setSubscriptionName(
                     StringUtils.isNotBlank(sourceSpec.getSubscriptionName()) ? sourceSpec.getSubscriptionName()
                             : InstanceUtils.getDefaultSubscriptionName(instanceConfig.getFunctionDetails()));
