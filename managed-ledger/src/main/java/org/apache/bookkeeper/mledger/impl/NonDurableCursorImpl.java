@@ -20,6 +20,7 @@ package org.apache.bookkeeper.mledger.impl;
 
 import com.google.common.base.MoreObjects;
 import com.google.common.collect.Range;
+import java.lang.ref.WeakReference;
 import java.util.Map;
 import org.apache.bookkeeper.client.BookKeeper;
 import org.apache.bookkeeper.mledger.AsyncCallbacks.CloseCallback;
@@ -34,19 +35,22 @@ public class NonDurableCursorImpl extends ManagedCursorImpl {
 
     private final boolean readCompacted;
     // A seek recreates the subscription but reuses this cursor when the reader reconnects.
-    // Null until the first successful reset, false for a message ID and true for a timestamp.
-    private volatile Boolean resetByTimestamp;
+    private volatile boolean resetByTimestamp;
+    private volatile Pair<WeakReference<Object>, Long> resetReader;
 
-    public boolean hasBeenReset() {
-        return resetByTimestamp != null;
+    public boolean wasResetFor(Object connection, long consumerId) {
+        var reader = resetReader;
+        return reader != null && reader.getLeft().refersTo(connection) && reader.getRight() == consumerId;
     }
 
     public boolean isResetByTimestamp() {
-        return Boolean.TRUE.equals(resetByTimestamp);
+        return resetByTimestamp;
     }
 
-    public void setResetByTimestamp(boolean resetByTimestamp) {
+    public void recordReset(boolean resetByTimestamp, Object connection, long consumerId) {
         this.resetByTimestamp = resetByTimestamp;
+        // Consumer IDs are connection-local. A cached cursor must not keep the connection alive.
+        resetReader = connection == null ? null : Pair.of(new WeakReference<>(connection), consumerId);
     }
 
     NonDurableCursorImpl(BookKeeper bookkeeper, ManagedLedgerImpl ledger, String cursorName,

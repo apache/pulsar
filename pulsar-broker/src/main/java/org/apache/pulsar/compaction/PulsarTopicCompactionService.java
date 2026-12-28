@@ -129,9 +129,18 @@ public class PulsarTopicCompactionService implements TopicCompactionService {
 
     @Override
     public CompletableFuture<Position> findEntryByPublishTime(long publishTime) {
-        final Predicate<Entry> predicate = entry -> {
-            return Commands.parseMessageMetadata(entry.getDataBuffer()).getPublishTime() >= publishTime;
-        };
+        return findEntry(entry -> Commands.parseMessageMetadata(entry.getDataBuffer()).getPublishTime() >= publishTime);
+    }
+
+    @Override
+    public CompletableFuture<Position> findEntryByTimestamp(long timestamp) {
+        if (compactedTopic.getCompactedTopicContextFuture() == null) {
+            return CompletableFuture.completedFuture(null);
+        }
+        return findEntry(entry -> entry.getEntryTimestamp() >= timestamp);
+    }
+
+    private CompletableFuture<Position> findEntry(Predicate<Entry> predicate) {
         return compactedTopic.findFirstMatchEntry(predicate).thenApply(entry -> {
             if (entry == null) {
                 return null;

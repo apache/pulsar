@@ -1136,16 +1136,12 @@ public class PersistentSubscription extends AbstractSubscription {
                 if (position == null && cursor instanceof NonDurableCursorImpl reader && reader.isReadCompacted()
                         && topic.getTopicCompactionService() != null) {
                     var service = topic.getTopicCompactionService();
-                    FutureUtil.supplySafely(service::getLastMessagePosition).thenCompose(last ->
-                            last.ledgerId() >= 0 && last.publishTime() >= timestamp
-                                    ? service.findEntryByPublishTime(timestamp)
-                                    : CompletableFuture.completedFuture(finalPosition))
+                    FutureUtil.supplySafely(() -> service.findEntryByTimestamp(timestamp))
                             .whenComplete((start, error) -> {
                                 if (error != null) {
                                     failCursorReset(future, error);
                                 } else {
-                                    // Producer time in the snapshot must not skip retained entries
-                                    // that qualified by broker time.
+                                    // Never advance past a qualifying entry in the original ledger.
                                     Position target = start != null && start.compareTo(finalPosition) < 0
                                             ? start : finalPosition;
                                     resetCursorInternal(target, future, true);
@@ -1183,6 +1179,7 @@ public class PersistentSubscription extends AbstractSubscription {
     private CompletableFuture<Void> resetCursorInternal(Position finalPosition, CompletableFuture<Void> future,
                                                         boolean byTimestamp) {
         final CompletableFuture<Void> disconnectFuture;
+        final Consumer resetReader;
 
         // Lock the Subscription object before locking the Dispatcher object to avoid deadlocks.
         // Publish reset admission atomically with the terminal non-durable cleanup check.
@@ -1193,6 +1190,8 @@ public class PersistentSubscription extends AbstractSubscription {
             }
             inProgressResetCursorFuture = future;
             lastCursorResetFuture = future;
+            resetReader = dispatcher instanceof AbstractDispatcherSingleActiveConsumer single
+                    ? single.getActiveConsumer() : null;
             if (dispatcher != null && dispatcher.isConsumerConnected()) {
                 // Removing a shared consumer can schedule redelivery for the remaining consumers.
                 disconnectFuture = FutureUtil.supplySafely(() -> dispatcher.disconnectActiveConsumers(true));
@@ -1258,7 +1257,8 @@ public class PersistentSubscription extends AbstractSubscription {
                                     .log("Successfully reset subscription to position");
                             try {
                                 if (cursor instanceof NonDurableCursorImpl reader && reader.isReadCompacted()) {
-                                    reader.setResetByTimestamp(byTimestamp);
+                                    reader.recordReset(byTimestamp, resetReader == null ? null : resetReader.cnx(),
+                                            resetReader == null ? -1 : resetReader.consumerId());
                                 }
                                 pendingAckHandle.rebuildIndividualAckPositionsAfterReset();
                                 if (dispatcher != null) {

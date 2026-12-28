@@ -1170,7 +1170,7 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                         ? getDurableSubscription(subscriptionName, initialPosition, startMessageRollbackDurationSec,
                         replicatedSubscriptionState, subscriptionProperties, false)
                         : getNonDurableSubscription(subscriptionName, startMessageId, initialPosition,
-                        startMessageRollbackDurationSec, readCompacted, subscriptionProperties);
+                        startMessageRollbackDurationSec, readCompacted, subscriptionProperties, cnx, consumerId);
             } catch (RuntimeException e) {
                 // The failure handler below is what uncounts the consumer.
                 opening = FutureUtil.failedFuture(e);
@@ -1419,7 +1419,7 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
 
     private CompletableFuture<? extends Subscription> getNonDurableSubscription(String subscriptionName,
             MessageId startMessageId, InitialPosition initialPosition, long startMessageRollbackDurationSec,
-            boolean isReadCompacted, Map<String, String> subscriptionProperties) {
+            boolean isReadCompacted, Map<String, String> subscriptionProperties, TransportCnx cnx, long consumerId) {
         log.info()
                 .attr("subscription", subscriptionName)
                 .attr("startMessageId", startMessageId)
@@ -1488,7 +1488,8 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
             final PersistentSubscription finalSubscription = subscription;
             // Older readers resend the initial rollback when reattaching after an explicit seek.
             boolean resumeCompactedReader = isReadCompacted
-                    && subscription.getCursor() instanceof NonDurableCursorImpl reader && reader.hasBeenReset();
+                    && subscription.getCursor() instanceof NonDurableCursorImpl reader
+                    && reader.wasResetFor(cnx, consumerId);
             if (startMessageRollbackDurationSec > 0 && !resumeCompactedReader) {
                 initPropertiesFuture.whenComplete((__, ex) -> {
                     if (ex != null) {

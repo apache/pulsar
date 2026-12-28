@@ -46,6 +46,8 @@ import org.apache.pulsar.client.api.Schema;
 import org.apache.pulsar.client.impl.BatchMessageIdImpl;
 import org.apache.pulsar.client.impl.MessageIdImpl;
 import org.apache.pulsar.client.impl.ReaderImpl;
+import org.apache.pulsar.client.impl.TypedMessageBuilderImpl;
+import org.apache.pulsar.common.intercept.AppendBrokerTimestampMetadataInterceptor;
 import org.apache.pulsar.common.util.FutureUtil;
 import org.awaitility.Awaitility;
 import org.testng.annotations.DataProvider;
@@ -444,6 +446,41 @@ public class GetLastMessageIdCompactedTest extends SharedPulsarBaseTest {
         // cleanup.
         consumer.close();
         producer.close();
+    }
+
+    @Test(dataProvider = "enabledBatch")
+    public void testCompactedTimeStartWithBrokerTimestampAfterTrim(boolean addFreshKey) throws Exception {
+        String topic = newTopicName();
+        var broker = getTopic(newTopicName(), true).get().orElseThrow().getBrokerService();
+        var interceptors = broker.getBrokerEntryMetadataInterceptors();
+        var interceptor = new AppendBrokerTimestampMetadataInterceptor();
+        boolean previous = getConfig().isExposingBrokerEntryMetadataToClientEnabled();
+        interceptors.add(interceptor);
+        getConfig().setExposingBrokerEntryMetadataToClientEnabled(true);
+        try (Producer<String> producer = createProducer(false, topic)) {
+            long timestamp = System.currentTimeMillis();
+            var message = (TypedMessageBuilderImpl<String>) producer.newMessage().key("k0").value("old");
+            message.getMetadataBuilder().setPublishTime(timestamp - TimeUnit.HOURS.toMillis(5))
+                    .setProducerName(producer.getProducerName()).setSequenceId(0).setReplicatedFrom("us-west1");
+            message.send();
+            if (addFreshKey) {
+                producer.newMessage().key("fresh").value("new").send();
+            }
+            triggerCompactionAndWait(topic);
+            triggerLedgerSwitch(topic);
+            clearAllTheLedgersOutdated(topic);
+            @Cleanup
+            Reader<String> reader = pulsarClient.newReader(Schema.STRING).topic(topic)
+                    .startMessageId(MessageId.earliest).readCompacted(true).create();
+            var first = reader.readNext(2, TimeUnit.SECONDS);
+            assertTrue(first.getPublishTime() < timestamp);
+            assertTrue(first.getBrokerPublishTime().orElseThrow() >= timestamp);
+            reader.seek(timestamp);
+            assertEquals(reader.readNext(2, TimeUnit.SECONDS).getKey(), "k0");
+        } finally {
+            interceptors.remove(interceptor);
+            getConfig().setExposingBrokerEntryMetadataToClientEnabled(previous);
+        }
     }
 
     @Test

@@ -48,7 +48,6 @@ import org.apache.bookkeeper.mledger.PositionFactory;
 import org.apache.pulsar.broker.BrokerTestUtil;
 import org.apache.pulsar.broker.auth.MockedPulsarServiceBaseTest;
 import org.apache.pulsar.broker.service.StickyKeyConsumerSelector;
-import org.apache.pulsar.broker.service.persistent.PersistentSubscription;
 import org.apache.pulsar.broker.service.persistent.PersistentTopic;
 import org.apache.pulsar.client.admin.PulsarAdminException;
 import org.apache.pulsar.client.api.Consumer;
@@ -72,6 +71,7 @@ import org.apache.pulsar.client.api.SubscriptionMode;
 import org.apache.pulsar.client.api.TopicMessageId;
 import org.apache.pulsar.client.impl.conf.ReaderConfigurationData;
 import org.apache.pulsar.common.api.proto.CommandSubscribe.InitialPosition;
+import org.apache.pulsar.common.api.proto.CommandSubscribe.SubType;
 import org.apache.pulsar.common.intercept.AppendBrokerTimestampMetadataInterceptor;
 import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.policies.data.ClusterData;
@@ -247,24 +247,40 @@ public class ReaderTest extends MockedPulsarServiceBaseTest {
         message.send();
     }
 
-    @Test
-    public void testCompactedTimeStartLegacyRollback() throws Exception {
-        String topic = "persistent://my-property/my-ns/legacy-rollback";
+    @Test(dataProvider = "compactedReconnect")
+    public void testCompactedTimeStartLegacyRollback(boolean replacement) throws Exception {
+        String topic = BrokerTestUtil.newUniqueName("persistent://my-property/my-ns/legacy-rollback");
         @Cleanup
-        Producer<byte[]> producer = pulsarClient.newProducer().topic(topic).enableBatching(false).create();
+        PulsarClient first = PulsarClient.builder().serviceUrl(pulsar.getBrokerServiceUrl()).build();
+        @Cleanup
+        Producer<byte[]> producer = first.newProducer().topic(topic).enableBatching(false).create();
         sendOldKey(producer);
         producer.newMessage().key("fresh").value(new byte[]{2}).send();
         ((PulsarCompactionServiceFactory) pulsar.getCompactionServiceFactory()).getCompactor().compact(topic).get();
         PersistentTopic persistent = (PersistentTopic) pulsar.getBrokerService().getTopicIfExists(topic).get().get();
-        // A seek leaves the reset cursor cached while the reader resubscribes.
-        var cursor = persistent.getManagedLedger().newNonDurableCursor(PositionFactory.LATEST, subscription,
-                InitialPosition.Latest, true);
-        new PersistentSubscription(persistent, subscription, cursor, false).resetCursor(PositionFactory.EARLIEST).get();
-        // Older clients send both earliest and the original rollback on this subscribe.
+        // Simulate the first subscribe without a client automatically racing to reconnect on seek.
+        var cnx = persistent.getProducers().get(producer.getProducerName()).getCnx();
+        var original = persistent.subscribe(cnx, subscription, 0, SubType.Exclusive, 0, "reader", false,
+                MessageId.earliest, Map.of(), true, InitialPosition.Latest, 7200, false, null).get();
+        if (replacement) {
+            original.getSubscription().resetCursor(System.currentTimeMillis() - TimeUnit.HOURS.toMillis(2)).get();
+        } else {
+            original.getSubscription().resetCursor(PositionFactory.EARLIEST).get();
+        }
+        Awaitility.await().until(() -> persistent.getSubscription(subscription) == null);
+        // Both clients start with consumer ID 0. Only the original reader should keep the seek position.
         @Cleanup
-        Reader<byte[]> reader = pulsarClient.newReader().topic(topic).subscriptionName(subscription)
-                .readCompacted(true).startMessageFromRollbackDuration(2, TimeUnit.HOURS).create();
+        PulsarClient second = PulsarClient.builder().serviceUrl(pulsar.getBrokerServiceUrl()).build();
+        @Cleanup
+        Reader<byte[]> reader = (replacement ? second : first).newReader().topic(topic).subscriptionName(subscription)
+                .readerName("reader").readCompacted(true)
+                .startMessageFromRollbackDuration(replacement ? 6 : 2, TimeUnit.HOURS).create();
         assertEquals(reader.readNext(2, TimeUnit.SECONDS).getKey(), "k0");
+    }
+
+    @DataProvider
+    public Object[][] compactedReconnect() {
+        return new Object[][]{{false}, {true}};
     }
 
     @Test
