@@ -21,6 +21,8 @@ package org.apache.pulsar.broker.loadbalance.extensions.channel;
 
 import static org.apache.pulsar.broker.loadbalance.extensions.channel.ServiceUnitState.StorageType.MetadataStore;
 import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -34,6 +36,8 @@ import lombok.NonNull;
 import org.apache.pulsar.broker.MetadataSessionExpiredPolicy;
 import org.apache.pulsar.broker.PulsarService;
 import org.apache.pulsar.common.util.FutureUtil;
+import org.apache.pulsar.common.util.ObjectMapperFactory;
+import org.apache.pulsar.metadata.api.GetResult;
 import org.apache.pulsar.metadata.api.MetadataStoreException;
 import org.apache.pulsar.metadata.api.MetadataStoreTableView;
 import org.apache.pulsar.metadata.api.extended.MetadataStoreExtended;
@@ -133,6 +137,28 @@ public class ServiceUnitStateMetadataStoreTableViewImpl extends ServiceUnitState
             throw new IllegalStateException(INVALID_STATE_ERROR_MSG);
         }
         return tableview.get(key);
+    }
+
+    @Override
+    public CompletableFuture<ServiceUnitStateData> getLatestAsync(String key, Duration timeout) {
+        if (!isValidState()) {
+            return CompletableFuture.failedFuture(new IllegalStateException(INVALID_STATE_ERROR_MSG));
+        }
+        // Reads the store, because the tableview and its cache only change with the store's notifications.
+        var store = pulsar.getLocalMetadataStore();
+        String path = PATH_PREFIX + "/" + key;
+        return store.sync(path)
+                .thenCompose(__ -> store.get(path))
+                .thenApply(result -> result.map(this::deserialize).orElse(null))
+                .orTimeout(timeout.toMillis(), TimeUnit.MILLISECONDS);
+    }
+
+    private ServiceUnitStateData deserialize(GetResult result) {
+        try {
+            return ObjectMapperFactory.getMapper().reader().readValue(result.getValue(), ServiceUnitStateData.class);
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
     }
 
     @Override

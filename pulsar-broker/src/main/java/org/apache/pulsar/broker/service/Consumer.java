@@ -37,6 +37,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicIntegerFieldUpdater;
 import java.util.concurrent.atomic.AtomicReferenceFieldUpdater;
 import java.util.concurrent.atomic.LongAdder;
@@ -104,6 +105,7 @@ public class Consumer {
     private final LongAdder messageAckCounter;
     private final Rate messageAckRate;
 
+    private final AtomicBoolean usageCountReleased = new AtomicBoolean();
     private volatile long firstMessagesSentTimestamp;
     private volatile long lastConsumedTimestamp;
     private volatile long lastAckedTimestamp;
@@ -183,11 +185,6 @@ public class Consumer {
 
     @Getter
     private final Instant connectedSince = Instant.now();
-
-    /** Set to 1 once a Shared or Key_Shared consumer is told that it reached the end of the topic. */
-    private volatile int endOfTopicNotified = 0;
-    private static final AtomicIntegerFieldUpdater<Consumer> END_OF_TOPIC_NOTIFIED_UPDATER =
-            AtomicIntegerFieldUpdater.newUpdater(Consumer.class, "endOfTopicNotified");
 
     private volatile Attributes openTelemetryAttributes;
     private static final AtomicReferenceFieldUpdater<Consumer, Attributes> OPEN_TELEMETRY_ATTRIBUTES_FIELD_UPDATER =
@@ -546,6 +543,14 @@ public class Consumer {
 
     public boolean isWritable() {
         return cnx.isWritable();
+    }
+
+    /**
+     * Whether the caller is to take this consumer off its topic's usage count: true for the first caller only, as
+     * the consumer's removal from its subscription and a failed subscribe can both happen.
+     */
+    public boolean releaseUsageCount() {
+        return usageCountReleased.compareAndSet(false, true);
     }
 
     /**
@@ -1243,15 +1248,20 @@ public class Consumer {
         return blockedConsumerOnUnackedMsgs;
     }
 
+    // A pending read and a cursor advance can both observe the end of the same subscription.
+    private static final AtomicIntegerFieldUpdater<Consumer> END_NOTIFIED =
+            AtomicIntegerFieldUpdater.newUpdater(Consumer.class, "endNotified");
+    private volatile int endNotified;
+
     public void reachedEndOfTopic() {
-        // An acknowledgment and the flow request of a joining consumer can find the backlog empty at the same time, so
-        // a Shared or Key_Shared consumer is only told once. A cursor reset disconnects these consumers. It keeps
-        // Failover standbys connected, which can be told again.
-        if ((subType == SubType.Shared || subType == SubType.Key_Shared)
-                && !END_OF_TOPIC_NOTIFIED_UPDATER.compareAndSet(this, 0, 1)) {
-            return;
+        if (END_NOTIFIED.compareAndSet(this, 0, 1)) {
+            try {
+                cnx.getCommandSender().sendReachedEndOfTopic(consumerId);
+            } catch (RuntimeException e) {
+                END_NOTIFIED.set(this, 0);
+                throw e;
+            }
         }
-        cnx.getCommandSender().sendReachedEndOfTopic(consumerId);
     }
 
     public void topicMigrated(Optional<ClusterUrl> clusterUrl) {

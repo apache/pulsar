@@ -358,7 +358,11 @@ class PositionRangeSet implements LongPairRangeSet<Position> {
         resetDirtyKeys();
 
         internalRange.forEach((ledgerId, ranges) -> {
-            rangeBitmapMap.put(ledgerId.longValue(), LongBitmaps.deserializeFromLongArray(ranges));
+            LongBitmap bitmap = LongBitmaps.deserializeFromLongArray(ranges);
+            // firstRange(), lastRange() and span() use the first and last keys as ledgers with ACKs.
+            if (!bitmap.isEmpty()) {
+                rangeBitmapMap.put(ledgerId.longValue(), bitmap);
+            }
         });
         invalidateCaches();
     }
