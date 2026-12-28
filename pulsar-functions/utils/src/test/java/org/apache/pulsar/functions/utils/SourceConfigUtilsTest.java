@@ -19,6 +19,7 @@
 package org.apache.pulsar.functions.utils;
 
 import static org.apache.pulsar.common.functions.FunctionConfig.ProcessingGuarantees.EFFECTIVELY_ONCE;
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertTrue;
@@ -546,5 +547,29 @@ public class SourceConfigUtilsTest {
             throw new RuntimeException("Something wrong with the test", e);
         }
         return sourceConfig;
+    }
+
+    @Test
+    public void testMergeBatchBuilder() {
+        SourceConfigUtils.ExtractedSourceDetails sourceDetails =
+                new SourceConfigUtils.ExtractedSourceDetails(null, null);
+        // An update starts from the config read back from the metadata.
+        SourceConfig existingConfig = SourceConfigUtils.convertFromDetails(
+                SourceConfigUtils.convert(createSourceConfig(), sourceDetails));
+        SourceConfig newConfig = new SourceConfig();
+        newConfig.setTenant(existingConfig.getTenant());
+        newConfig.setNamespace(existingConfig.getNamespace());
+        newConfig.setName(existingConfig.getName());
+
+        newConfig.setBatchBuilder("KEY_BASED");
+        SourceConfig mergedConfig = SourceConfigUtils.validateUpdate(existingConfig, newConfig);
+        assertThat(mergedConfig).isNotEqualTo(existingConfig);
+        Function.ProducerSpec producerSpec =
+                SourceConfigUtils.convert(mergedConfig, sourceDetails).getSink().getProducerSpec();
+        assertThat(producerSpec.getBatchBuilder()).isEqualTo("KEY_BASED");
+        assertThat(producerSpec.getMaxPendingMessages()).isEqualTo(100);
+
+        newConfig.setBatchBuilder("DEFAULT");
+        assertThat(SourceConfigUtils.validateUpdate(existingConfig, newConfig)).isEqualTo(existingConfig);
     }
 }

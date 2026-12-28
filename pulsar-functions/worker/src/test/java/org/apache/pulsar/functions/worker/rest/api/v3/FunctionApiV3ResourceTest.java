@@ -394,6 +394,19 @@ public class FunctionApiV3ResourceTest extends AbstractFunctionApiResourceTest {
         return metadata.getValue();
     }
 
+    @Test
+    public void testUpdateFunctionWithOnlyBatchBuilderChange() {
+        Function.FunctionDetails.Builder details = mockedFunctionMetadata.getFunctionDetails().toBuilder();
+        details.getSinkBuilder().getProducerSpecBuilder().setBatchBuilder("DEFAULT").setMaxPendingMessages(100);
+        setExistingMetadata(mockedFunctionMetadata.toBuilder().setFunctionDetails(details).build());
+        FunctionConfig update = new FunctionConfig();
+        update.setBatchBuilder("KEY_BASED");
+
+        Function.ProducerSpec producerSpec = updateAndGetDetails(update).getSink().getProducerSpec();
+        assertThat(producerSpec.getBatchBuilder()).isEqualTo("KEY_BASED");
+        assertThat(producerSpec.getMaxPendingMessages()).isEqualTo(100);
+    }
+
     @DataProvider
     public Object[][] updatedParallelism() {
         return new Object[][] {{null}, {PARALLELISM + 1}};

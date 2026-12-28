@@ -21,6 +21,7 @@ package org.apache.pulsar.functions.utils;
 import static org.apache.pulsar.common.functions.FunctionConfig.ProcessingGuarantees.EFFECTIVELY_ONCE;
 import static org.apache.pulsar.common.functions.FunctionConfig.Runtime.GO;
 import static org.apache.pulsar.common.functions.FunctionConfig.Runtime.PYTHON;
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNull;
@@ -55,6 +56,7 @@ import org.apache.pulsar.functions.api.WindowFunction;
 import org.apache.pulsar.functions.api.utils.IdentityFunction;
 import org.apache.pulsar.functions.proto.Function;
 import org.apache.pulsar.functions.proto.Function.FunctionDetails;
+import org.apache.pulsar.functions.proto.Function.ProducerSpec;
 import org.json.JSONException;
 import org.skyscreamer.jsonassert.JSONAssert;
 import org.skyscreamer.jsonassert.JSONCompareMode;
@@ -888,5 +890,37 @@ public class FunctionConfigUtilsTest {
                 FunctionConfigUtils.convert(FunctionConfigUtils.validateUpdate(existingConfig, update));
         assertEquals(functionDetails.getSource().getTypeClassName(), "new.Input");
         assertEquals(functionDetails.getSink().getTypeClassName(), "new.Output");
+    }
+
+    @Test
+    public void testMergeBatchBuilder() {
+        FunctionConfig functionConfig = createFunctionConfig();
+        functionConfig.setProducerConfig(ProducerConfig.builder().maxPendingMessages(100).build());
+        // An update starts from the config read back from the metadata.
+        FunctionConfig existingConfig =
+                FunctionConfigUtils.convertFromDetails(FunctionConfigUtils.convert(functionConfig));
+
+        FunctionConfig mergedConfig = FunctionConfigUtils.validateUpdate(existingConfig,
+                createUpdatedFunctionConfig("batchBuilder", "KEY_BASED"));
+        assertThat(mergedConfig).isNotEqualTo(existingConfig);
+        ProducerSpec producerSpec = FunctionConfigUtils.convert(mergedConfig).getSink().getProducerSpec();
+        assertThat(producerSpec.getBatchBuilder()).isEqualTo("KEY_BASED");
+        assertThat(producerSpec.getMaxPendingMessages()).isEqualTo(100);
+
+        mergedConfig = FunctionConfigUtils.validateUpdate(existingConfig,
+                createUpdatedFunctionConfig("batchBuilder", "DEFAULT"));
+        assertThat(mergedConfig).isEqualTo(existingConfig);
+    }
+
+    @Test
+    public void testMergeBatchBuilderTakesPrecedenceOverProducerConfig() {
+        FunctionConfig existingConfig =
+                FunctionConfigUtils.convertFromDetails(FunctionConfigUtils.convert(createFunctionConfig()));
+        FunctionConfig newConfig = createUpdatedFunctionConfig("batchBuilder", "KEY_BASED");
+        newConfig.setProducerConfig(ProducerConfig.builder().batchBuilder("DEFAULT").build());
+
+        FunctionConfig mergedConfig = FunctionConfigUtils.validateUpdate(existingConfig, newConfig);
+        assertThat(FunctionConfigUtils.convert(mergedConfig).getSink().getProducerSpec().getBatchBuilder())
+                .isEqualTo("KEY_BASED");
     }
 }
