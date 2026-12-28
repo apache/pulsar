@@ -194,9 +194,28 @@ final class ScalableQueueConsumer<T> implements QueueConsumerImpl<T>, DagWatchCl
             ClientSegmentLayout initialLayout,
             MessageSink<T> messageSink,
             DeadLetterPolicy dlqPolicy) {
+        return createAsyncImpl(client, v5Schema, consumerConf, dagWatch, initialLayout, messageSink, dlqPolicy,
+                __ -> { });
+    }
+
+    /**
+     * Like the other {@code createAsyncImpl}. {@code beforeDelivery} gets the consumer before it subscribes: the
+     * first message can be delivered, and acknowledged, while other segments are still being subscribed. The consumer
+     * is closed if one of them fails.
+     */
+    static <T> CompletableFuture<ScalableQueueConsumer<T>> createAsyncImpl(
+            PulsarClientV5 client,
+            Schema<T> v5Schema,
+            ConsumerConfigurationData<T> consumerConf,
+            DagWatchClient dagWatch,
+            ClientSegmentLayout initialLayout,
+            MessageSink<T> messageSink,
+            DeadLetterPolicy dlqPolicy,
+            java.util.function.Consumer<ScalableQueueConsumer<T>> beforeDelivery) {
         ScalableQueueConsumer<T> consumer = new ScalableQueueConsumer<>(
                 client, v5Schema, consumerConf, dagWatch, messageSink, dlqPolicy);
         client.registerConsumer(consumer);
+        beforeDelivery.accept(consumer);
         return consumer.subscribeSegments(initialLayout)
                 .thenApply(__ -> {
                     dagWatch.setListener(consumer);
@@ -254,6 +273,12 @@ final class ScalableQueueConsumer<T> implements QueueConsumerImpl<T>, DagWatchCl
         }
     }
 
+    /** Whether the segment of this message is subscribed, so that an ack is passed on by the calling thread. */
+    boolean isSubscribed(MessageId messageId) {
+        var future = segmentConsumers.get(((MessageIdV5) messageId).segmentId());
+        return future != null && future.isDone() && !future.isCompletedExceptionally();
+    }
+
     @Override
     public void negativeAcknowledge(MessageId messageId) {
         if (!(messageId instanceof MessageIdV5 id)) {
@@ -261,7 +286,13 @@ final class ScalableQueueConsumer<T> implements QueueConsumerImpl<T>, DagWatchCl
         }
         var future = segmentConsumers.get(id.segmentId());
         if (future != null) {
-            future.thenAccept(c -> c.negativeAcknowledge(id.v4MessageId()));
+            future.thenAccept(c -> {
+                // A negative ack given to a closing segment consumer can close its connection, which other producers
+                // and consumers share. Closing makes the broker redeliver the message anyway.
+                if (!closed) {
+                    c.negativeAcknowledge(id.v4MessageId());
+                }
+            });
         }
     }
 
