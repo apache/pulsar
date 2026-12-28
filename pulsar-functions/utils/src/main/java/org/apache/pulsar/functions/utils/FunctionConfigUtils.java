@@ -480,6 +480,9 @@ public class FunctionConfigUtils {
         functionConfig.setSubscriptionPosition(
                 convertFromFunctionDetailsSubscriptionPosition(functionDetails.getSource().getSubscriptionPosition()));
 
+        if (functionDetails.getSource().isSkipToLatest()) {
+            functionConfig.setSkipToLatest(true);
+        }
         if (!isEmpty(functionDetails.getSource().getTypeClassName())) {
             functionConfig.setInputTypeClassName(functionDetails.getSource().getTypeClassName());
         }
@@ -1185,6 +1188,11 @@ public class FunctionConfigUtils {
         }
         if (newConfig.getCleanupSubscription() != null) {
             mergedConfig.setCleanupSubscription(newConfig.getCleanupSubscription());
+        }
+        // convertFromDetails leaves skipToLatest unset when the stored value is false.
+        if (newConfig.getSkipToLatest() != null
+                && newConfig.getSkipToLatest() != Boolean.TRUE.equals(existingConfig.getSkipToLatest())) {
+            mergedConfig.setSkipToLatest(newConfig.getSkipToLatest());
         }
         if (!StringUtils.isEmpty(newConfig.getRuntimeFlags())) {
             mergedConfig.setRuntimeFlags(newConfig.getRuntimeFlags());
