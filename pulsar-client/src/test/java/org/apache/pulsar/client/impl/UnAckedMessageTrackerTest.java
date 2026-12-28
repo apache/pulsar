@@ -18,11 +18,13 @@
  */
 package org.apache.pulsar.client.impl;
 
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.any;
 import static org.mockito.Mockito.anyLong;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
@@ -41,6 +43,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import lombok.Cleanup;
 import org.apache.pulsar.client.api.MessageId;
+import org.apache.pulsar.client.api.Schema;
 import org.apache.pulsar.client.api.SubscriptionType;
 import org.apache.pulsar.client.impl.conf.ConsumerConfigurationData;
 import org.apache.pulsar.client.impl.metrics.InstrumentProvider;
@@ -50,6 +53,42 @@ import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 public class UnAckedMessageTrackerTest  {
+
+    @DataProvider
+    public Object[][] ackTimeoutPartitionOverflowCases() {
+        long timeoutMillis = TimeUnit.SECONDS.toMillis(Integer.MAX_VALUE);
+        return new Object[][] {
+                {timeoutMillis, false},
+                {timeoutMillis, true},
+                {timeoutMillis - 1, false},
+                {timeoutMillis - 1, true}
+        };
+    }
+
+    @Test(dataProvider = "ackTimeoutPartitionOverflowCases")
+    public void testRejectsAckTimeoutPartitionOverflow(long timeoutMillis, boolean withBackoff) {
+        PulsarClientImpl client = mock(PulsarClientImpl.class);
+        when(client.instrumentProvider()).thenReturn(InstrumentProvider.NOOP);
+        Timer timer = mock(Timer.class);
+        when(client.timer()).thenReturn(timer);
+        ConsumerBase<?> consumer = mock(ConsumerBase.class);
+        ConsumerBuilderImpl<byte[]> builder = new ConsumerBuilderImpl<>(client, Schema.BYTES);
+        builder.ackTimeout(timeoutMillis, TimeUnit.MILLISECONDS);
+        if (withBackoff) {
+            builder.ackTimeoutRedeliveryBackoff(count -> 1000L);
+        }
+        ConsumerConfigurationData<?> conf = builder.getConf();
+
+        assertThatThrownBy(() -> {
+            if (withBackoff) {
+                new UnAckedTopicMessageRedeliveryTracker(client, consumer, conf);
+            } else {
+                new UnAckedTopicMessageTracker(client, consumer, conf);
+            }
+        }).isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("too many time partitions");
+        verifyNoInteractions(timer);
+    }
 
     @Test
     @SuppressWarnings("unchecked")

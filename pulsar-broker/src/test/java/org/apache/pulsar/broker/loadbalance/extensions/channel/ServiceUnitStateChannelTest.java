@@ -1916,6 +1916,55 @@ public class ServiceUnitStateChannelTest extends MockedPulsarServiceBaseTest {
     }
 
     @Test(priority = 15)
+    public void testIsOwnedInLatestState() throws Exception {
+        channel1.publishAssignEventAsync(bundle, brokerId1);
+        waitUntilNewOwner(channel1, bundle, brokerId1);
+        Assertions.assertThat(channel1.isOwnedInLatestStateAsync(bundle))
+                .as("whether broker1 owns the bundle that it has got")
+                .succeedsWithin(10, TimeUnit.SECONDS).isEqualTo(true);
+
+        var tableView = getTableView(channel1);
+        var latest = new AtomicReference<CompletableFuture<ServiceUnitStateData>>();
+        // The view names broker1 until the end. Stubbed before the channel gets it: other threads call it.
+        var view = spy(tableView);
+        doReturn(new ServiceUnitStateData(Owned, brokerId1, 1)).when(view).get(bundle);
+        doAnswer(invocation -> {
+            if (latest.get() == null) {
+                throw new IllegalStateException("injected");
+            }
+            return latest.get();
+        }).when(view).getLatestAsync(eq(bundle), any());
+        try {
+            setTableView(channel1, view);
+            latest.set(CompletableFuture.completedFuture(new ServiceUnitStateData(Owned, brokerId1, 1)));
+            assertOwnedInLatestState(true, "with broker1 as the latest owner");
+            latest.set(CompletableFuture.completedFuture(new ServiceUnitStateData(Owned, brokerId2, brokerId1, 2)));
+            assertOwnedInLatestState(false, "with broker2 as the latest owner");
+            latest.set(CompletableFuture.completedFuture(null));
+            assertOwnedInLatestState(false, "without a latest state");
+            latest.set(CompletableFuture.failedFuture(new TimeoutException("injected")));
+            assertLatestStateUnknown("when the latest state can't be read");
+            // The view throws instead of returning a future
+            latest.set(null);
+            assertLatestStateUnknown("when the view fails");
+        } finally {
+            setTableView(channel1, tableView);
+        }
+    }
+
+    private void assertLatestStateUnknown(String when) {
+        Assertions.assertThat(channel1.isOwnedInLatestStateAsync(bundle)).as("the ownership check, %s", when)
+                .failsWithin(10, TimeUnit.SECONDS).withThrowableThat()
+                .withCauseInstanceOf(BrokerServiceException.ServiceUnitNotReadyException.class);
+    }
+
+    private void assertOwnedInLatestState(boolean owned, String when) {
+        Assertions.assertThat(channel1.isOwnedInLatestStateAsync(bundle))
+                .as("whether broker1 owns the bundle, %s", when)
+                .succeedsWithin(10, TimeUnit.SECONDS).isEqualTo(owned);
+    }
+
+    @Test(priority = 15)
     public void testIsOwnedInLocalViewWithViewFailingDuringClose() throws Exception {
         // A channel of its own, because the test closes it
         var channel = createChannel(pulsar);
