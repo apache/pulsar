@@ -4315,9 +4315,11 @@ public class PersistentTopicsBase extends AdminResource {
     }
 
     protected CompletableFuture<DispatchRateImpl> internalGetReplicatorDispatchRate(boolean applied, boolean isGlobal) {
-        return getRatePolicyAsync(applied, isGlobal, TopicPolicies::getReplicatorDispatchRate,
+        return getRatePolicyAsync(applied, isGlobal,
+                TopicPolicies::getReplicatorDispatchRate,
                 (namespacePolicies, clusterName) -> namespacePolicies.replicatorDispatchRate.get(clusterName),
-                DispatchRateImpl::normalize, this::replicatorDispatchRate);
+                this::replicatorDispatchRate,
+                DispatchRateImpl::normalize);
     }
 
     protected CompletableFuture<Void> internalSetReplicatorDispatchRate(DispatchRateImpl dispatchRateToSet,
@@ -5417,9 +5419,11 @@ public class PersistentTopicsBase extends AdminResource {
 
     // Subscription dispatch normalizes DispatchRateImpl (T) and returns DispatchRate (R).
     private <R, T extends R> CompletableFuture<R> getRatePolicyAsync(
-            boolean applied, boolean isGlobal, Function<TopicPolicies, T> topicRateGetter,
-            BiFunction<Policies, String, T> namespaceRateGetter, UnaryOperator<T> rateNormalizer,
-            Supplier<R> brokerDefaultRateSupplier) {
+            boolean applied, boolean isGlobal,
+            Function<TopicPolicies, T> topicRateGetter,
+            BiFunction<Policies, String, T> namespaceRateGetter,
+            Supplier<R> brokerDefaultRateSupplier,
+            UnaryOperator<T> rateNormalizer) {
         // Normalize each topic layer before selecting the first non-null rate, as AbstractTopic does.
         return getTopicPolicyValueAsyncWithRetry(topicName, applied, isGlobal,
                 applied ? topicRateGetter.andThen(rateNormalizer) : topicRateGetter)
@@ -5437,7 +5441,8 @@ public class PersistentTopicsBase extends AdminResource {
 
     @SuppressWarnings("deprecation")
     protected CompletableFuture<DispatchRateImpl> internalGetDispatchRate(boolean applied, boolean isGlobal) {
-        return getRatePolicyAsync(applied, isGlobal, TopicPolicies::getDispatchRate,
+        return getRatePolicyAsync(applied, isGlobal,
+                TopicPolicies::getDispatchRate,
                 (namespacePolicies, clusterName) -> {
                     if (pulsar().getBrokerService().isSystemTopic(topicName)) {
                         return null;
@@ -5447,7 +5452,9 @@ public class PersistentTopicsBase extends AdminResource {
                         return namespacePolicies.clusterDispatchRate.get(clusterName);
                     }
                     return dispatchRate;
-                }, DispatchRateImpl::normalize, this::dispatchRate);
+                },
+                this::dispatchRate,
+                DispatchRateImpl::normalize);
     }
 
     protected CompletableFuture<Void> internalSetDispatchRate(DispatchRateImpl dispatchRateToSet, boolean isGlobal) {
@@ -5466,9 +5473,11 @@ public class PersistentTopicsBase extends AdminResource {
     }
 
     protected CompletableFuture<DispatchRate> internalGetSubscriptionDispatchRate(boolean applied, boolean isGlobal) {
-        return getRatePolicyAsync(applied, isGlobal, TopicPolicies::getSubscriptionDispatchRate,
+        return getRatePolicyAsync(applied, isGlobal,
+                TopicPolicies::getSubscriptionDispatchRate,
                 (namespacePolicies, clusterName) -> namespacePolicies.subscriptionDispatchRate.get(clusterName),
-                DispatchRateImpl::normalize, this::subscriptionDispatchRate);
+                this::subscriptionDispatchRate,
+                DispatchRateImpl::normalize);
     }
 
     protected CompletableFuture<Void> internalSetSubscriptionDispatchRate
@@ -5636,9 +5645,11 @@ public class PersistentTopicsBase extends AdminResource {
     }
 
     protected CompletableFuture<SubscribeRate> internalGetSubscribeRate(boolean applied, boolean isGlobal) {
-        return getRatePolicyAsync(applied, isGlobal, TopicPolicies::getSubscribeRate,
+        return getRatePolicyAsync(applied, isGlobal,
+                TopicPolicies::getSubscribeRate,
                 (namespacePolicies, clusterName) -> namespacePolicies.clusterSubscribeRate.get(clusterName),
-                SubscribeRate::normalize, this::subscribeRate);
+                this::subscribeRate,
+                SubscribeRate::normalize);
     }
 
     protected CompletableFuture<Void> internalSetSubscribeRate(SubscribeRate subscribeRateToSet, boolean isGlobal) {
