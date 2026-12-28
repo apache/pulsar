@@ -19,25 +19,38 @@
 package org.apache.pulsar.metadata;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.SoftAssertions.assertSoftly;
 import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertTrue;
 import java.nio.charset.StandardCharsets;
 import java.util.EnumSet;
+import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import lombok.Cleanup;
 import lombok.extern.slf4j.Slf4j;
+import org.apache.bookkeeper.client.BKException;
 import org.apache.pulsar.common.migration.MigrationPhase;
 import org.apache.pulsar.common.migration.MigrationState;
 import org.apache.pulsar.common.util.ObjectMapperFactory;
 import org.apache.pulsar.metadata.api.GetResult;
+import org.apache.pulsar.metadata.api.MetadataCache;
 import org.apache.pulsar.metadata.api.MetadataStore;
 import org.apache.pulsar.metadata.api.MetadataStoreConfig;
 import org.apache.pulsar.metadata.api.MetadataStoreFactory;
+import org.apache.pulsar.metadata.api.coordination.CoordinationService;
 import org.apache.pulsar.metadata.api.extended.CreateOption;
 import org.apache.pulsar.metadata.api.extended.MetadataStoreExtended;
+import org.apache.pulsar.metadata.api.extended.SessionEvent;
+import org.apache.pulsar.metadata.bookkeeper.PulsarLedgerIdGenerator;
+import org.apache.pulsar.metadata.coordination.impl.CoordinationServiceImpl;
 import org.apache.pulsar.metadata.coordination.impl.MigrationCoordinator;
+import org.awaitility.Awaitility;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.DataProvider;
@@ -333,4 +346,134 @@ public class MigrationCoordinatorTest extends BaseMetadataStoreTest {
         assertThat(targetStore.get(key).join()).hasValueSatisfying(result ->
                 assertThat(result.getValue()).asString(StandardCharsets.UTF_8).isEqualTo("value"));
     }
+
+    /**
+     * Ledger IDs and counter values are numbers of sequential nodes. The ones that are generated after a migration
+     * have to follow those that were generated before it.
+     */
+    @Test(timeOut = 60_000)
+    public void testSequenceNumbersContinueAfterMigration() throws Exception {
+        @Cleanup
+        MetadataStoreExtended store = MetadataStoreExtended.create("zk:" + zks.getConnectionString(),
+                MetadataStoreConfig.builder().build());
+        String ledgers = newKey() + "/ledgers";
+        String longLedgers = newKey() + "/ledgers";
+        store.put(longLedgers + "/idgen-long", new byte[0], Optional.of(-1L)).join();
+        @Cleanup
+        PulsarLedgerIdGenerator generator = new PulsarLedgerIdGenerator(store, ledgers);
+        @Cleanup
+        PulsarLedgerIdGenerator longGenerator = new PulsarLedgerIdGenerator(store, longLedgers);
+        @Cleanup
+        CoordinationService coordination = new CoordinationServiceImpl(store);
+        String counter = newKey() + "/counter";
+
+        long ledgerId = 0;
+        long longLedgerId = 0;
+        long counterValue = 0;
+        // a different count for each, so that the numbers can't be mixed up
+        for (int i = 0; i < 3; i++) {
+            ledgerId = generate(generator);
+        }
+        for (int i = 0; i < 5; i++) {
+            longLedgerId = generate(longGenerator);
+        }
+        for (int i = 0; i < 2; i++) {
+            counterValue = coordination.getNextCounterValue(counter).join();
+        }
+
+        CountDownLatch switched = new CountDownLatch(1);
+        store.registerSessionListener(event -> {
+            if (event == SessionEvent.SessionReestablished) {
+                switched.countDown();
+            }
+        });
+        @Cleanup
+        MigrationCoordinator coordinator = new MigrationCoordinator(store, getOxiaServerConnectString());
+        coordinator.startMigration();
+        assertTrue(switched.await(10, TimeUnit.SECONDS));
+
+        // Oxia's first number is one above the number that ZooKeeper would have used next
+        long newLedgerId = generate(generator);
+        long newLongLedgerId = generate(longGenerator);
+        long newCounterValue = coordination.getNextCounterValue(counter).join();
+        long previousLedgerId = ledgerId;
+        long previousLongLedgerId = longLedgerId;
+        long previousCounterValue = counterValue;
+        assertSoftly(softly -> {
+            softly.assertThat(newLedgerId).as("ledger ID").isEqualTo(previousLedgerId + 2);
+            softly.assertThat(newLongLedgerId).as("long ledger ID").isEqualTo(previousLongLedgerId + 2);
+            softly.assertThat(newCounterValue).as("counter").isEqualTo(previousCounterValue + 2);
+        });
+    }
+
+    /**
+     * Oxia announces a node whose modification count the copy has raised as modified rather than created. A process
+     * that takes part in the migration reads from the target store only after the copy, so it can't be left with an
+     * earlier answer that the node is absent.
+     */
+    @Test(timeOut = 60_000)
+    public void testParticipantSeesCopiedParentNodeAfterMigration() throws Exception {
+        @Cleanup
+        MetadataStoreExtended store = MetadataStoreExtended.create("zk:" + zks.getConnectionString(),
+                MetadataStoreConfig.builder().build());
+        String grandParent = newKey();
+        String parent = grandParent + "/parent";
+        CountDownLatch switched = new CountDownLatch(1);
+        store.registerSessionListener(event -> {
+            if (event == SessionEvent.SessionReestablished) {
+                switched.countDown();
+            }
+        });
+        MetadataCache<String> cache = store.getMetadataCache(String.class);
+        // a store that reads the target directly gets the notifications of the copy
+        @Cleanup
+        MetadataStore targetStore = MetadataStoreFactory.create(getOxiaServerConnectString(),
+                MetadataStoreConfig.builder().build());
+        MetadataCache<String> targetCache = targetStore.getMetadataCache(String.class);
+        assertEquals(targetStore.getChildren(grandParent).join(), List.of());
+        assertEquals(targetCache.get(parent).join(), Optional.empty());
+        // the absence is looked up, and cached, before the node is created
+        assertFalse(store.exists(parent).join());
+        assertEquals(store.getChildren(grandParent).join(), List.of());
+        assertEquals(cache.get(parent).join(), Optional.empty());
+        cache.create(parent, "value").join();
+        store.put(parent + "/child", new byte[0], Optional.of(-1L)).join();
+        // the ephemeral node is created again in the target during the preparation, which creates its parent there
+        // before the copy does
+        String ephemeralParent = grandParent + "/ephemeral-parent";
+        store.put(ephemeralParent, "value".getBytes(StandardCharsets.UTF_8), Optional.of(-1L)).join();
+        store.put(ephemeralParent + "/ephemeral", new byte[0], Optional.of(-1L),
+                EnumSet.of(CreateOption.Ephemeral)).join();
+        assertTrue(store.exists(ephemeralParent).join());
+
+        @Cleanup
+        MigrationCoordinator coordinator = new MigrationCoordinator(store, getOxiaServerConnectString());
+        coordinator.startMigration();
+        assertTrue(switched.await(10, TimeUnit.SECONDS));
+
+        assertTrue(store.exists(parent).join());
+        assertEquals(store.getChildren(grandParent).join(), List.of("ephemeral-parent", "parent"));
+        assertEquals(cache.get(parent).join(), Optional.of("value"));
+        assertTrue(store.exists(ephemeralParent).join());
+        assertEquals(store.get(ephemeralParent).join().orElseThrow().getValue(),
+                "value".getBytes(StandardCharsets.UTF_8));
+        assertTrue(store.exists(ephemeralParent + "/ephemeral").join());
+        Awaitility.await().untilAsserted(() -> {
+            assertEquals(targetStore.getChildren(grandParent).join(), List.of("ephemeral-parent", "parent"));
+            assertEquals(targetCache.get(parent).join(), Optional.of("value"));
+        });
+    }
+
+    private static long generate(PulsarLedgerIdGenerator generator) {
+        CompletableFuture<Long> ledgerId = new CompletableFuture<>();
+        generator.generateLedgerId((rc, result) -> {
+            if (rc == BKException.Code.OK) {
+                ledgerId.complete(result);
+            } else {
+                ledgerId.completeExceptionally(BKException.create(rc));
+            }
+        });
+        return ledgerId.join();
+    }
 }
+

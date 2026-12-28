@@ -29,6 +29,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
@@ -44,6 +45,9 @@ import org.apache.pulsar.metadata.api.MetadataCache;
 import org.apache.pulsar.metadata.api.MetadataStore;
 import org.apache.pulsar.metadata.api.MetadataStoreException;
 import org.apache.pulsar.metadata.api.extended.CreateOption;
+import org.apache.pulsar.metadata.impl.DualMetadataStore;
+import org.apache.pulsar.metadata.impl.ZKMetadataStore;
+import org.apache.pulsar.metadata.impl.ZKMetadataStore.SequencedNode;
 import org.apache.pulsar.metadata.impl.oxia.OxiaMetadataStoreProvider;
 
 /**
@@ -242,23 +246,41 @@ public class MigrationCoordinator implements AutoCloseable {
     }
 
     private CompletableFuture<Void> copy(String path) {
-        return sourceStore.get(path)
-                .thenCompose(ogr -> {
-                    if (ogr.isPresent()) {
-                        var gr = ogr.get();
-                        if (gr.getStat().isEphemeral()) {
-                            // Ignore ephemeral at this point
-                            return CompletableFuture.completedFuture(null);
-                        } else {
-                            return oxiaClient.put(path, gr.getValue(),
-                                    Set.of(new OptionOverrideVersionId(gr.getStat().getVersion()),
-                                            new OptionOverrideModificationsCount(gr.getStat().getVersion())
-                                    )
-                            ).thenRun(() -> log.debug("--- Copied {}", path));
-                        }
-                    } else {
+        return readNode(path)
+                .thenCompose(optionalNode -> {
+                    // Ignore ephemeral at this point
+                    if (optionalNode.isEmpty() || optionalNode.get().node().getStat().isEphemeral()) {
                         return CompletableFuture.completedFuture(null);
                     }
-                }).thenApply(x -> null);
+                    var node = optionalNode.get();
+                    long version = node.node().getStat().getVersion();
+                    // Oxia numbers a sequential node from the modification count of its parent
+                    long modificationsCount = Math.max(version, node.nextSequenceNumber());
+                    return oxiaClient.put(path, node.node().getValue(),
+                            Set.of(new OptionOverrideVersionId(version),
+                                    new OptionOverrideModificationsCount(modificationsCount))
+                    ).thenAccept(result -> {
+                        var stored = result.version();
+                        if (stored.versionId() != version || stored.modificationsCount() != modificationsCount) {
+                            throw new CompletionException(new MetadataStoreException("Oxia didn't keep the version of "
+                                    + path + ": version ID " + stored.versionId() + " instead of " + version
+                                    + ", modification count " + stored.modificationsCount() + " instead of "
+                                    + modificationsCount + " (Oxia 0.15.3 or later is required)"));
+                        }
+                        if (log.isDebugEnabled()) {
+                            log.debug("--- Copied {}", path);
+                        }
+                    });
+                });
+    }
+
+    private CompletableFuture<Optional<SequencedNode>> readNode(String path) {
+        // ZooKeeper is the only store that a migration starts from, and the only one with sequence numbers to keep here
+        MetadataStore store = sourceStore instanceof DualMetadataStore dualStore
+                ? dualStore.getSourceStore() : sourceStore;
+        if (store instanceof ZKMetadataStore zkStore) {
+            return zkStore.getSequencedNode(path);
+        }
+        return sourceStore.get(path).thenApply(result -> result.map(node -> new SequencedNode(node, 0)));
     }
 }

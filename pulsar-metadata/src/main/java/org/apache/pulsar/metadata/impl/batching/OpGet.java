@@ -20,17 +20,17 @@ package org.apache.pulsar.metadata.impl.batching;
 
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
-import lombok.AllArgsConstructor;
 import lombok.Data;
 import org.apache.pulsar.metadata.api.GetResult;
 
 @Data
-@AllArgsConstructor
 public class OpGet implements MetadataOp {
 
     private final String path;
     public final long created = System.currentTimeMillis();
     private final CompletableFuture<Optional<GetResult>> future = new CompletableFuture<>();
+    // The number of the node's next sequential child, set by ZKMetadataStore before it completes the future
+    private int nextSequenceNumber;
 
     @Override
     public Type getType() {

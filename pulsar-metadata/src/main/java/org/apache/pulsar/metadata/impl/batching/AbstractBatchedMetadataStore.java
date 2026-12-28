@@ -128,7 +128,10 @@ public abstract class AbstractBatchedMetadataStore extends AbstractMetadataStore
 
     @Override
     public final CompletableFuture<Optional<GetResult>> storeGet(String path) {
-        OpGet op = new OpGet(path);
+        return enqueueGet(new OpGet(path));
+    }
+
+    protected final CompletableFuture<Optional<GetResult>> enqueueGet(OpGet op) {
         enqueue(readOps, op);
         return op.getFuture();
     }

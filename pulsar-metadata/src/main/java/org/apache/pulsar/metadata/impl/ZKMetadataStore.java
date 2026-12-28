@@ -399,8 +399,36 @@ public class ZKMetadataStore extends AbstractBatchedMetadataStore
             }
         } else {
             OpResult.GetDataResult gdr = (OpResult.GetDataResult) opr;
+            op.setNextSequenceNumber(
+                    nextSequenceNumber(gdr.getStat().getCversion(), gdr.getStat().getNumChildren()));
             op.getFuture().complete(Optional.of(new GetResult(gdr.getData(), getStat(op.getPath(), gdr.getStat()))));
         }
+    }
+
+    /**
+     * The number that ZooKeeper gives to the next sequential child of a node: the count of the children that have been
+     * created under it. {@code Stat.getCversion()} is twice that count minus the number of children. The int
+     * arithmetic overflows and recovers, so the result is right up to {@link Integer#MAX_VALUE}.
+     */
+    static int nextSequenceNumber(int cversion, int numChildren) {
+        return (cversion + numChildren) >>> 1;
+    }
+
+    /** A node, with the number of its next sequential child. */
+    public record SequencedNode(GetResult node, int nextSequenceNumber) {
+    }
+
+    /**
+     * Read a node along with the number of its next sequential child, which a migration to another store has to carry
+     * over. It's read in the same way as with {@link #get(String)}.
+     */
+    public CompletableFuture<Optional<SequencedNode>> getSequencedNode(String path) {
+        OpGet op = new OpGet(path);
+        return enqueueGet(op).thenApply(result -> result.map(node -> {
+            // the sizes of the records that have been read limit the size of the next read batches
+            nodeSizeStats.recordGetRes(path, node);
+            return new SequencedNode(node, op.getNextSequenceNumber());
+        }));
     }
 
     private void handleGetChildrenResult(OpGetChildren op, OpResult opr) {
