@@ -33,6 +33,7 @@ import io.netty.channel.nio.NioIoHandler;
 import io.netty.util.concurrent.DefaultThreadFactory;
 import io.netty.util.concurrent.Future;
 import io.netty.util.concurrent.GenericFutureListener;
+import io.netty.util.concurrent.ImmediateEventExecutor;
 import java.lang.management.ManagementFactory;
 import java.lang.management.ThreadInfo;
 import java.util.ArrayList;
@@ -120,6 +121,7 @@ public class BatchIndexAcknowledgmentRaceTest {
         List<BaseCommand> failedFrames = Collections.synchronizedList(new ArrayList<>());
         AtomicBoolean failNextWrite = new AtomicBoolean(failFirstWrite);
         ChannelHandlerContext context = mock(ChannelHandlerContext.class);
+        doReturn(ImmediateEventExecutor.INSTANCE).when(context).executor();
         doReturn(context).when(connection).ctx();
         ChannelFuture successfulWrite = completedWrite(true);
         ChannelFuture failedWrite = completedWrite(false);
@@ -265,6 +267,7 @@ public class BatchIndexAcknowledgmentRaceTest {
         doAnswer(__ -> subscribedConnection.get()).when(consumer).getClientCnx();
         doReturn(Commands.getCurrentProtocolVersion()).when(connection).getRemoteEndpointProtocolVersion();
         ChannelHandlerContext context = mock(ChannelHandlerContext.class);
+        doReturn(ImmediateEventExecutor.INSTANCE).when(context).executor();
         doReturn(context).when(connection).ctx();
         List<BaseCommand> frames = Collections.synchronizedList(new ArrayList<>());
         ChannelFuture successfulWrite = completedWrite(true);
@@ -399,7 +402,7 @@ public class BatchIndexAcknowledgmentRaceTest {
                 || (info.getThreadState() == Thread.State.WAITING && Arrays.stream(info.getStackTrace())
                         .anyMatch(frame -> frame.getClassName()
                                 .equals(PersistentAcknowledgmentsGroupingTracker.class.getName())
-                                && frame.getMethodName().equals("acquireWriteLock"))));
+                                && frame.getMethodName().equals("flush"))));
     }
 
     private static void captureFrame(ByteBuf buffer, List<BaseCommand> frames) {
