@@ -354,6 +354,7 @@ public class PatternMultiTopicsConsumerImpl<T> extends MultiTopicsConsumerImpl<T
                             unsubscribeFuture.completeExceptionally(ex);
                         } else {
                             consumers.remove(topicName.toString(), consumer);
+                            onInternalConsumerRemoved();
                             unsubscribeFuture.complete(null);
                         }
                     });
@@ -604,6 +605,7 @@ public class PatternMultiTopicsConsumerImpl<T> extends MultiTopicsConsumerImpl<T
                     closing.add(FutureUtil.supplySafely(() -> child.closeAsync(false)).handle((ignored, closeError) -> {
                         if (consumers.remove(child.getTopic(), child)) {
                             allTopicPartitionsNumber.decrementAndGet();
+                            onInternalConsumerRemoved();
                         }
                         if (closeError != null) {
                             log.warn().attr("topic", child.getTopic()).exception(closeError)
