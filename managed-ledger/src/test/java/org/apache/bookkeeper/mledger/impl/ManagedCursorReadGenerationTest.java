@@ -21,6 +21,12 @@ package org.apache.bookkeeper.mledger.impl;
 import static org.apache.bookkeeper.mledger.util.ManagedLedgerTestUtil.defaultConfig;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.isA;
+import static org.mockito.ArgumentMatchers.same;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.timeout;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoMoreInteractions;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
@@ -336,6 +342,30 @@ public class ManagedCursorReadGenerationTest extends MockedBookKeeperTestCase {
     private CompletableFuture<List<Position>> waitForEntries() {
         return ManagedLedgerUtils.readEntriesWithSkipOrWait(cursor, 1, ManagedLedgerUtils.NO_MAX_SIZE_LIMIT,
                 PositionFactory.LATEST, null).thenApply(ManagedCursorReadGenerationTest::positionsAndRelease);
+    }
+
+    @Test(timeOut = 30000)
+    public void testPlainReadCannotDisplaceRegisteredWait() throws Exception {
+        cursor.seek(fourth.getNext());
+        var waiting = waitForEntries();
+        assertThat(cursor.hasPendingReadRequest()).isTrue();
+
+        ReadEntriesCallback rejected = mock(ReadEntriesCallback.class);
+        Object ctx = new Object();
+        cursor.asyncReadEntries(1, rejected, ctx, PositionFactory.LATEST);
+        verify(rejected, timeout(5000)).readEntriesFailed(isA(ConcurrentWaitCallbackException.class), same(ctx));
+        assertThat(cursor.hasPendingReadRequest()).isTrue();
+        Position next = ledger.addEntry(new byte[] {5});
+        assertThat(waiting.get(5, TimeUnit.SECONDS)).containsExactly(next);
+        assertThat(cursor.hasPendingReadRequest()).isFalse();
+
+        var cancelled = waitForEntries();
+        assertThat(cursor.cancelPendingReadRequest()).isTrue();
+        Position last = ledger.addEntry(new byte[] {6});
+        assertThat(read(cursor, 1).get(5, TimeUnit.SECONDS)).containsExactly(last);
+        assertThat(cancelled).isNotDone();
+        assertThat(cursor.getPendingReadOpsCount()).isZero();
+        verifyNoMoreInteractions(rejected);
     }
 
     @Test(timeOut = 30000)
