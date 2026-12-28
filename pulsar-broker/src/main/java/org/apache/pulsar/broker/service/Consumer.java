@@ -37,6 +37,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicIntegerFieldUpdater;
 import java.util.concurrent.atomic.AtomicReferenceFieldUpdater;
 import java.util.concurrent.atomic.LongAdder;
@@ -104,6 +105,7 @@ public class Consumer {
     private final LongAdder messageAckCounter;
     private final Rate messageAckRate;
 
+    private final AtomicBoolean usageCountReleased = new AtomicBoolean();
     private volatile long firstMessagesSentTimestamp;
     private volatile long lastConsumedTimestamp;
     private volatile long lastAckedTimestamp;
@@ -544,6 +546,14 @@ public class Consumer {
     }
 
     /**
+     * Whether the caller is to take this consumer off its topic's usage count: true for the first caller only, as
+     * the consumer's removal from its subscription and a failed subscribe can both happen.
+     */
+    public boolean releaseUsageCount() {
+        return usageCountReleased.compareAndSet(false, true);
+    }
+
+    /**
      * Close the consumer if: a. the connection is dropped b. connection is open (graceful close) and there are no
      * pending message acks
      */
@@ -789,7 +799,7 @@ public class Consumer {
         if (hasTxn) {
             CompletableFuture<Void> txnFuture = transactionIndividualAcknowledge(
                     ack.getTxnidMostBits(), ack.getTxnidLeastBits(),
-                    txnPositions.stream().map(Pair::getRight).collect(Collectors.toList()));
+                    txnPositions.stream().map(Pair::getRight).collect(Collectors.toCollection(ArrayList::new)));
             if (Subscription.isIndividualAckMode(subType)) {
                 txnFuture.whenComplete((v, e) ->
                         txnPositions.forEach(positionPair -> {
@@ -1033,9 +1043,22 @@ public class Consumer {
             long txnidMostBits,
             long txnidLeastBits,
             List<MutablePair<Position, Integer>> positionList) {
-        if (subscription instanceof PersistentSubscription) {
+        if (subscription instanceof PersistentSubscription persistentSubscription) {
+            if (readCompacted) {
+                // A non-durable compacted cursor can still acknowledge entries from a trimmed ledger.
+                // Exclude only positions that the cursor has already deleted before logging the pending ack.
+                var cursor = persistentSubscription.getCursor();
+                Position first = cursor.getManagedLedger().getFirstPosition();
+                if (first != null) {
+                    positionList.removeIf(pair -> pair.left.getLedgerId() < first.getLedgerId()
+                            && cursor.isMessageDeleted(pair.left));
+                    if (positionList.isEmpty()) {
+                        return CompletableFuture.completedFuture(null);
+                    }
+                }
+            }
             TxnID txnID = new TxnID(txnidMostBits, txnidLeastBits);
-            return ((PersistentSubscription) subscription).transactionIndividualAcknowledge(txnID, positionList);
+            return persistentSubscription.transactionIndividualAcknowledge(txnID, positionList);
         } else {
             String error = "Transaction acknowledge only support the `PersistentSubscription`.";
             log.error(error);
