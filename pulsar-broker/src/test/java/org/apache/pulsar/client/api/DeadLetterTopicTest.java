@@ -77,6 +77,11 @@ public class DeadLetterTopicTest extends SharedPulsarBaseTest {
 
     private static final Logger log = LoggerFactory.getLogger(DeadLetterTopicTest.class);
 
+    private void waitForEmptyBacklog(String topic, String subscription) {
+        Awaitility.await().untilAsserted(() -> assertEquals(
+                admin.topics().getStats(topic, true).getSubscriptions().get(subscription).getMsgBacklog(), 0));
+    }
+
     private String createMessagePayload(int size) {
         StringBuilder str = new StringBuilder();
         Random rand = new Random();
@@ -547,7 +552,10 @@ public class DeadLetterTopicTest extends SharedPulsarBaseTest {
         assertTrue(messageContent.isEmpty());
 
         deadLetterConsumer.close();
-        consumer.close();
+        try (consumer) {
+            // DLQ delivery can precede the send callback that acknowledges the source message.
+            waitForEmptyBacklog(topic, "my-subscription");
+        }
 
         Consumer<byte[]> checkConsumer = this.pulsarClient.newConsumer(Schema.BYTES)
                 .topic(topic)
@@ -1047,7 +1055,12 @@ public class DeadLetterTopicTest extends SharedPulsarBaseTest {
         assertEquals(totalInDeadLetter, sendMessages);
         deadLetterConsumer0.close();
         deadLetterConsumer1.close();
-        consumer.close();
+        try (consumer) {
+            // Keep the source consumer open until the DLQ send callbacks acknowledge each partition.
+            for (int i = 0; i < partitionCount; i++) {
+                waitForEmptyBacklog(topic + "-partition-" + i, "my-subscription");
+            }
+        }
 
         Consumer<byte[]> checkConsumer = this.pulsarClient.newConsumer(Schema.BYTES)
                 .topic(topic)
