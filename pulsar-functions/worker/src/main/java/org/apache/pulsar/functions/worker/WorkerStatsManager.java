@@ -18,7 +18,6 @@
  */
 package org.apache.pulsar.functions.worker;
 
-import static org.apache.pulsar.common.stats.JvmMetrics.getJvmDirectMemoryUsed;
 import io.opentelemetry.api.OpenTelemetry;
 import io.opentelemetry.api.metrics.Meter;
 import io.prometheus.client.CollectorRegistry;
@@ -28,13 +27,17 @@ import io.prometheus.client.hotspot.DefaultExports;
 import java.io.IOException;
 import java.io.StringWriter;
 import java.util.List;
+import java.util.function.LongSupplier;
 import java.util.function.Supplier;
+import lombok.CustomLog;
 import lombok.Setter;
+import org.apache.pulsar.common.stats.JvmMetrics;
 import org.apache.pulsar.common.util.DirectMemoryUtils;
 import org.apache.pulsar.functions.instance.stats.PrometheusTextFormat;
 import org.apache.pulsar.functions.proto.FunctionMetaData;
 import org.apache.pulsar.opentelemetry.annotations.PulsarDeprecatedMetric;
 
+@CustomLog
 public class WorkerStatsManager implements AutoCloseable {
 
   static {
@@ -200,19 +203,26 @@ public class WorkerStatsManager implements AutoCloseable {
     drainTotalExecutionTimeChild = drainTotalExecutionTime.labels(metricsLabels);
 
     if (runAsStandalone) {
-      Gauge.build("jvm_memory_direct_bytes_used", "-").create().setChild(new Gauge.Child() {
-        @Override
-        public double get() {
-          return getJvmDirectMemoryUsed();
-        }
-      }).register(CollectorRegistry.defaultRegistry);
+      registerJvmGauge("jvm_memory_direct_bytes_used", JvmMetrics::getJvmDirectMemoryUsed);
+      registerJvmGauge("jvm_memory_direct_bytes_max", DirectMemoryUtils::jvmMaxDirectMemory);
+    }
+  }
 
-      Gauge.build("jvm_memory_direct_bytes_max", "-").create().setChild(new Gauge.Child() {
-        @Override
-        public double get() {
-          return DirectMemoryUtils.jvmMaxDirectMemory();
-        }
-      }).register(CollectorRegistry.defaultRegistry);
+  /**
+   * Registers a gauge in the JVM-wide default registry, unless another worker or broker in this JVM has done so.
+   * The value is the same for the whole JVM, so it doesn't matter which one registered the gauge.
+   */
+  private static void registerJvmGauge(String name, LongSupplier value) {
+    Gauge gauge = Gauge.build(name, "-").create().setChild(new Gauge.Child() {
+      @Override
+      public double get() {
+        return value.getAsLong();
+      }
+    });
+    try {
+      CollectorRegistry.defaultRegistry.register(gauge);
+    } catch (IllegalArgumentException e) {
+      log.debug().attr("gauge", name).exceptionMessage(e).log("Prometheus gauge is already registered");
     }
   }
 
