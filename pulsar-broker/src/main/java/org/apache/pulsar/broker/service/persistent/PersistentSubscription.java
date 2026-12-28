@@ -573,6 +573,9 @@ public class PersistentSubscription extends AbstractSubscription {
                     .attr("position", position)
                     .log("Cumulative ack on");
             AckCallback callback = new AckCallback(previousMarkDeletePosition, future);
+            if (dispatcher instanceof PersistentDispatcherSingleActiveConsumer singleConsumerDispatcher) {
+                singleConsumerDispatcher.recordCumulativeAck(position);
+            }
             if (dispatcher instanceof AbstractDispatcherSingleActiveConsumer singleConsumerDispatcher) {
                 // For compacted consumer, we should ignore the position that does not exist in the managed ledger,
                 // otherwise, the `asyncMarkDelete` call could jump the read position to the active ledger, which will
@@ -586,6 +589,11 @@ public class PersistentSubscription extends AbstractSubscription {
                     if (ml.getFirstPosition() == null || position.getLedgerId() > ml.getFirstPosition().getLedgerId()) {
                         log.warn("Received an ACK whose position is " + position + ", valid ledgers: "
                                 + ml.getLedgersInfo().keySet());
+                    }
+                    // The cursor doesn't move, but the acknowledgment still counts for the end of the topic
+                    if (singleConsumerDispatcher
+                            instanceof PersistentDispatcherSingleActiveConsumer persistentDispatcher) {
+                        persistentDispatcher.handleCompactedOutTail();
                     }
                     return CompletableFuture.completedFuture(null);
                 }
@@ -617,6 +625,9 @@ public class PersistentSubscription extends AbstractSubscription {
             if (dispatcher != null) {
                 checkAndApplyReachedEndOfTopicOrTopicMigration(topic, dispatcher.getConsumers());
             }
+        }
+        if (dispatcher instanceof PersistentDispatcherSingleActiveConsumer singleConsumerDispatcher) {
+            singleConsumerDispatcher.handleCompactedOutTail();
         }
 
         return future;
@@ -2008,6 +2019,8 @@ public class PersistentSubscription extends AbstractSubscription {
                 // Immediately notify the consumer that there are no more available messages
                 checkAndApplyReachedEndOfTopicOrTopicMigration(topic, dispatcher.getConsumers());
             }
+        } else if (dispatcher instanceof PersistentDispatcherSingleActiveConsumer singleConsumerDispatcher) {
+            singleConsumerDispatcher.handleCompactedOutTail();
         }
     }
 
