@@ -72,12 +72,13 @@ public class ResourceGroupNamespaceConfigListener implements Consumer<Notificati
     }
 
     private void enqueueNamespaceUpdate(NamespaceName nsName, Supplier<CompletableFuture<Void>> update) {
-        CompletableFuture<Void> next = pendingNamespaceUpdates.compute(nsName, (ns, previous) -> {
-            CompletableFuture<Void> start = previous == null ? CompletableFuture.completedFuture(null)
-                    : previous.handle((__, ex) -> null);
-            return start.thenCompose(__ -> update.get());
-        });
-        next.whenComplete((__, ex) -> {
+        // Publish the new tail before attaching any callbacks that may reenter the map.
+        CompletableFuture<Void> next = new CompletableFuture<>();
+        CompletableFuture<Void> previous = pendingNamespaceUpdates.put(nsName, next);
+        // Dispatch queued updates on the executor so synchronous completions cannot grow the call stack.
+        CompletableFuture<Void> start = previous == null ? CompletableFuture.completedFuture(null)
+                : previous.handleAsync((__, ex) -> null, pulsarService.getExecutor());
+        start.thenCompose(__ -> update.get()).whenComplete((__, ex) -> {
             if (ex != null) {
                 log.error()
                         .attr("namespace", nsName)
@@ -85,6 +86,11 @@ public class ResourceGroupNamespaceConfigListener implements Consumer<Notificati
                         .log("Exception when updating namespace resource group");
             }
             pendingNamespaceUpdates.remove(nsName, next);
+            if (ex == null) {
+                next.complete(null);
+            } else {
+                next.completeExceptionally(ex);
+            }
         });
     }
 

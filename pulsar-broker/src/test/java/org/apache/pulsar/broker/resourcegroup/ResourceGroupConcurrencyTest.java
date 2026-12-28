@@ -21,6 +21,8 @@ package org.apache.pulsar.broker.resourcegroup;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
@@ -155,6 +157,39 @@ public class ResourceGroupConcurrencyTest {
     }
 
     @Test(timeOut = 30000)
+    public void testNamespaceUpdateCanEnqueueAnotherUpdate() {
+        MetadataStore metadataStore = mock(MetadataStore.class);
+        when(metadataStore.registerCancellableListener(any())).thenReturn(() -> { });
+        PulsarResources pulsarResources = mockPulsarResources(metadataStore);
+        ScheduledExecutorService executor = Executors.newSingleThreadScheduledExecutor();
+        PulsarService pulsar = mockPulsarService(executor, pulsarResources);
+        ResourceGroupService rgService = mock(ResourceGroupService.class);
+        try (ResourceGroupNamespaceConfigListener listener = new ResourceGroupNamespaceConfigListener(
+                rgService, pulsar, mock(ResourceGroupConfigListener.class))) {
+            NamespaceName ns = NamespaceName.get("test-tenant/reentrant-namespace");
+            Notification notification = new Notification(NotificationType.Modified,
+                    "/admin/policies/test-tenant/reentrant-namespace");
+            CompletableFuture<Optional<Policies>> firstRead = new CompletableFuture<>();
+            AtomicInteger readCount = new AtomicInteger();
+            when(pulsarResources.getNamespaceResources().getPoliciesAsync(ns)).thenAnswer(invocation -> {
+                if (readCount.getAndIncrement() == 0) {
+                    listener.accept(notification);
+                    return firstRead;
+                }
+                return CompletableFuture.completedFuture(Optional.of(new Policies()));
+            });
+
+            listener.accept(notification);
+            assertEquals(readCount.get(), 1);
+            firstRead.complete(Optional.of(new Policies()));
+            Awaitility.await().atMost(5, TimeUnit.SECONDS)
+                    .untilAsserted(() -> verify(rgService, times(2)).getNamespaceResourceGroup(ns));
+        } finally {
+            executor.shutdownNow();
+        }
+    }
+
+    @Test(timeOut = 30000)
     public void testNamespaceUpdateContinuesAfterReadFailure() throws Exception {
         MetadataStore metadataStore = mock(MetadataStore.class);
         when(metadataStore.registerCancellableListener(any())).thenReturn(() -> { });
@@ -166,10 +201,11 @@ public class ResourceGroupConcurrencyTest {
             NamespaceName ns = NamespaceName.get("test-tenant/failure-namespace");
             Policies newPolicy = new Policies();
             newPolicy.resource_group_name = "rg-new";
+            CompletableFuture<Optional<Policies>> firstRead = new CompletableFuture<>();
             AtomicInteger readCount = new AtomicInteger();
             when(namespaceResources.getPoliciesAsync(ns)).thenAnswer(invocation ->
                     readCount.getAndIncrement() == 0
-                            ? CompletableFuture.failedFuture(new RuntimeException("read failed"))
+                            ? firstRead
                             : CompletableFuture.completedFuture(Optional.of(newPolicy)));
 
             ResourceGroupService rgService = mock(ResourceGroupService.class);
@@ -189,6 +225,8 @@ public class ResourceGroupConcurrencyTest {
                     "/admin/policies/test-tenant/failure-namespace");
             listener.accept(notification);
             listener.accept(notification);
+            assertEquals(readCount.get(), 1);
+            firstRead.completeExceptionally(new RuntimeException("read failed"));
 
             Awaitility.await().atMost(5, TimeUnit.SECONDS)
                     .until(() -> registrations.get(ns) != null);
