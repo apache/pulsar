@@ -39,7 +39,10 @@ import java.nio.charset.StandardCharsets;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import lombok.Cleanup;
 import org.apache.pulsar.client.impl.conf.ClientConfigurationData;
 import org.apache.pulsar.http.HttpRequest;
 import org.apache.pulsar.http.HttpResponse;
@@ -280,8 +283,11 @@ public class FrameworkHttpClientFactoryTest {
             }).when(transport).executeRequest(any(Request.class), any(AsyncHandler.class));
             HttpRequest request = HttpRequest.builder(
                     HttpRequest.Method.GET, URI.create(baseUrl + "/pending")).build();
+            // The submission blocks until it is released, so it doesn't run on the common pool
+            @Cleanup("shutdownNow")
+            ExecutorService submitter = Executors.newSingleThreadExecutor();
             CompletableFuture<HttpResponse> response = CompletableFuture
-                    .supplyAsync(() -> client.execute(request)).thenCompose(future -> future);
+                    .supplyAsync(() -> client.execute(request), submitter).thenCompose(future -> future);
             try {
                 requestReceived.get(10, TimeUnit.SECONDS);
                 // The transport has accepted the request, but execute() has not registered its future yet.

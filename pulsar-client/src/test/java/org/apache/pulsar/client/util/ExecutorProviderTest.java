@@ -24,6 +24,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import org.apache.pulsar.common.util.CleanupTask;
 import org.testng.annotations.Test;
 
 public class ExecutorProviderTest {
@@ -51,6 +52,28 @@ public class ExecutorProviderTest {
         executorProvider.shutdownNow();
 
         assertThat(taskRan).as("discarded task ran").isFalse();
+        assertThat(terminatedWhenCleanupRan.get()).as("executor terminated when the cleanup task ran").isTrue();
+    }
+
+    @Test
+    public void testShutdownNowRunsDiscardedCommonCleanupTasks() throws Exception {
+        final ExecutorProvider executorProvider = new ExecutorProvider(1, "executor-provider-common-cleanup-test");
+        final ExecutorService executor = executorProvider.getExecutor();
+        final CountDownLatch executorBusy = new CountDownLatch(1);
+        executor.execute(() -> {
+            executorBusy.countDown();
+            try {
+                new CountDownLatch(1).await();
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        });
+        assertThat(executorBusy.await(10, TimeUnit.SECONDS)).isTrue();
+        final AtomicReference<Boolean> terminatedWhenCleanupRan = new AtomicReference<>();
+        executor.execute((CleanupTask) () -> terminatedWhenCleanupRan.set(executor.isTerminated()));
+
+        executorProvider.shutdownNow();
+
         assertThat(terminatedWhenCleanupRan.get()).as("executor terminated when the cleanup task ran").isTrue();
     }
 }

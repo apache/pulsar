@@ -34,6 +34,7 @@ import com.google.common.collect.Multimap;
 import io.github.merlimat.slog.Logger;
 import io.netty.buffer.ByteBuf;
 import io.netty.util.concurrent.FastThreadLocal;
+import java.lang.ref.WeakReference;
 import java.time.Clock;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -62,6 +63,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.atomic.AtomicReferenceFieldUpdater;
 import java.util.function.BiConsumer;
 import java.util.function.BiFunction;
+import java.util.function.Function;
 import lombok.Getter;
 import lombok.Value;
 import org.apache.bookkeeper.client.BKException.BKNoSuchLedgerExistsException;
@@ -93,6 +95,8 @@ import org.apache.bookkeeper.mledger.ManagedLedgerFactory;
 import org.apache.bookkeeper.mledger.Position;
 import org.apache.bookkeeper.mledger.PositionBound;
 import org.apache.bookkeeper.mledger.PositionFactory;
+import org.apache.bookkeeper.mledger.PublishTrace;
+import org.apache.bookkeeper.mledger.PublishTrace.Stage;
 import org.apache.bookkeeper.mledger.impl.ManagedCursorContainer;
 import org.apache.bookkeeper.mledger.impl.ManagedCursorContainer.CursorInfo;
 import org.apache.bookkeeper.mledger.impl.ManagedLedgerBacklogSizeEstimator;
@@ -105,7 +109,7 @@ import org.apache.commons.lang3.mutable.MutableBoolean;
 import org.apache.commons.lang3.mutable.MutableInt;
 import org.apache.pulsar.broker.PulsarServerException;
 import org.apache.pulsar.broker.delayed.BucketDelayedDeliveryTrackerFactory;
-import org.apache.pulsar.broker.delayed.DelayedDeliveryTrackerFactory;
+import org.apache.pulsar.broker.delayed.bucket.BookkeeperBucketSnapshotStorage;
 import org.apache.pulsar.broker.loadbalance.extensions.ExtensibleLoadManagerImpl;
 import org.apache.pulsar.broker.loadbalance.extensions.channel.ServiceUnitStateDataConflictResolver;
 import org.apache.pulsar.broker.namespace.NamespaceService;
@@ -138,7 +142,10 @@ import org.apache.pulsar.broker.service.Dispatcher;
 import org.apache.pulsar.broker.service.GetStatsOptions;
 import org.apache.pulsar.broker.service.PersistentTopicAttributes;
 import org.apache.pulsar.broker.service.Producer;
+import org.apache.pulsar.broker.service.PublishTraceRule;
+import org.apache.pulsar.broker.service.PublishTraceRule.Scope;
 import org.apache.pulsar.broker.service.Replicator;
+import org.apache.pulsar.broker.service.ServerCnx;
 import org.apache.pulsar.broker.service.StreamingStats;
 import org.apache.pulsar.broker.service.Subscription;
 import org.apache.pulsar.broker.service.SubscriptionOption;
@@ -188,6 +195,7 @@ import org.apache.pulsar.common.policies.data.ManagedLedgerInternalStats.CursorS
 import org.apache.pulsar.common.policies.data.ManagedLedgerInternalStats.LedgerInfo;
 import org.apache.pulsar.common.policies.data.PersistentTopicInternalStats;
 import org.apache.pulsar.common.policies.data.Policies;
+import org.apache.pulsar.common.policies.data.PublishTraceResponse.Result;
 import org.apache.pulsar.common.policies.data.RetentionPolicies;
 import org.apache.pulsar.common.policies.data.SubscribeRate;
 import org.apache.pulsar.common.policies.data.TopicPolicies;
@@ -224,6 +232,11 @@ import org.jspecify.annotations.Nullable;
 
 
 public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCallback {
+
+    private PublishTraceRule lastBrokerTraceCheck;
+    private volatile PublishTraceRule publishTraceRule;
+    private static final AtomicReferenceFieldUpdater<PersistentTopic, PublishTraceRule> TRACE_RULE =
+            AtomicReferenceFieldUpdater.newUpdater(PersistentTopic.class, PublishTraceRule.class, "publishTraceRule");
 
     private static final Logger LOG = Logger.get(PersistentTopic.class);
     protected final Logger log;
@@ -299,6 +312,7 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
             };
 
     private final AtomicLong pendingWriteOps = new AtomicLong(0);
+    private final AtomicLong pendingNonMarkerWriteOps = new AtomicLong(0);
     private volatile double lastUpdatedAvgPublishRateInMsg = 0;
     private volatile double lastUpdatedAvgPublishRateInByte = 0;
 
@@ -328,6 +342,9 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
 
     // Once the ledger is deleted, failures can only retry cleanup; clients must never resume on this instance.
     private volatile boolean managedLedgerDeleted;
+    // Set when this instance starts to close its managed ledger, and never cleared: from then on, another instance can
+    // load the topic. The ledger's own state doesn't tell, since a ledger that is fenced stays Fenced when closed.
+    private volatile boolean managedLedgerClosed;
     // Guarded by lock.writeLock(). Each attempt includes partitioned-topic deletion-marker cleanup.
     private CompletableFuture<Void> deletionFuture;
     // Accessed only by serialized deletion attempts; successful steps must not require idempotent cleanup.
@@ -352,6 +369,13 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
             "oldestPositionInfo");
     private volatile Map<String, OldestPositionInfo> subscriptionOldestPositionInfos;
 
+    /** The deletion of a topic with a fenced managed ledger only closed the topic. */
+    private static class ClosedForDeletionException extends TopicFencedException {
+        ClosedForDeletionException() {
+            super("Topic is closed before its deletion, since its managed ledger is fenced");
+        }
+    }
+
     @Value
     private static class OldestPositionInfo {
         Position oldestCursorMarkDeletePosition;
@@ -368,6 +392,7 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
 
     // The last position that can be dispatched to consumers
     private volatile Position lastDispatchablePosition;
+    private final AtomicLong lastDispatchablePositionVersion = new AtomicLong();
 
     // Cache the latest publish timestamp for idle topics to avoid repeated storage reads.
     // This cache is only used when the ledger doesn't have the timestamp (ledgerLastAddTime <= 0),
@@ -585,6 +610,11 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
         return pendingWriteOps;
     }
 
+    @VisibleForTesting
+    public AtomicLong getPendingNonMarkerWriteOps() {
+        return pendingNonMarkerWriteOps;
+    }
+
     private void createPersistentSubscriptions() {
         for (ManagedCursor cursor : ledger.getCursors()) {
                 if (cursor.getName().equals(DEDUPLICATION_CURSOR_NAME)
@@ -697,15 +727,22 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
 
     @Override
     public void publishMessage(ByteBuf headersAndPayload, PublishContext publishContext) {
+        // Capture the marker flag once: the publish context is pooled and may be recycled (and re-obtained for a
+        // different message) as soon as completed() runs, so reading isMarkerMessage() again at decrement time can
+        // observe another message's flag and drive the non-marker counter negative.
+        boolean isMarkerMessage = publishContext.isMarkerMessage();
         pendingWriteOps.incrementAndGet();
+        if (!isMarkerMessage) {
+            pendingNonMarkerWriteOps.incrementAndGet();
+        }
         if (isFenced) {
             publishContext.completed(new TopicFencedException("fenced"), -1, -1);
-            decrementPendingWriteOpsAndCheck();
+            decrementPendingWriteOpsAndCheck(isMarkerMessage);
             return;
         }
         if (isExceedMaximumMessageSize(headersAndPayload.readableBytes(), publishContext)) {
             publishContext.completed(new NotAllowedException("Exceed maximum message size"), -1, -1);
-            decrementPendingWriteOpsAndCheck();
+            decrementPendingWriteOpsAndCheck(isMarkerMessage);
             return;
         }
         if (isExceedMaximumDeliveryDelay(headersAndPayload)) {
@@ -713,12 +750,17 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                     new NotAllowedException(
                             String.format("Exceeds max allowed delivery delay of %s milliseconds",
                                     getDelayedDeliveryMaxDelayInMillis())), -1, -1);
-            decrementPendingWriteOpsAndCheck();
+            decrementPendingWriteOpsAndCheck(isMarkerMessage);
             return;
         }
 
+        PublishTrace trace = publishContext.getPublishTrace();
+        long dedupStart = PublishTrace.now(trace);
         MessageDeduplication.MessageDupStatus status =
                 messageDeduplication.isDuplicate(publishContext, headersAndPayload);
+        if (trace != null) {
+            trace.dedup(dedupStart, status == MessageDeduplication.MessageDupStatus.Dup);
+        }
         switch (status) {
             case NotDup:
                 asyncAddEntry(headersAndPayload, publishContext);
@@ -726,13 +768,13 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
             case Dup:
                 // Immediately acknowledge duplicated message
                 publishContext.completed(null, -1, -1);
-                decrementPendingWriteOpsAndCheck();
+                decrementPendingWriteOpsAndCheck(isMarkerMessage);
                 break;
             default:
                 publishContext.completed(
                         new MessageDeduplication.MessageDupUnknownException(
                                 topic, publishContext.getProducerName()), -1, -1);
-                decrementPendingWriteOpsAndCheck();
+                decrementPendingWriteOpsAndCheck(isMarkerMessage);
 
         }
     }
@@ -781,8 +823,13 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
         return ledger.getNumberOfEntries();
     }
 
-    private void decrementPendingWriteOpsAndCheck() {
+    // Takes the marker flag captured at publish time: the publish context may already be recycled by the time this
+    // runs, so it must not be read here.
+    private void decrementPendingWriteOpsAndCheck(boolean isMarkerMessage) {
         long pending = pendingWriteOps.decrementAndGet();
+        if (!isMarkerMessage) {
+            pendingNonMarkerWriteOps.decrementAndGet();
+        }
         if (pending == 0 && isFenced && !isClosingOrDeleting) {
             synchronized (this) {
                 if (isFenced && !isClosingOrDeleting) {
@@ -827,18 +874,27 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
     @Override
     public void addComplete(Position pos, ByteBuf entryData, Object ctx) {
         PublishContext publishContext = (PublishContext) ctx;
+        PublishTrace trace = publishContext.getPublishTrace();
+        long topicStart = PublishTrace.now(trace);
+        // See publishMessage: capture the flag before completed() hands the (pooled) context back.
+        boolean isMarkerMessage = publishContext.isMarkerMessage();
         Position position = pos;
 
         // Message has been successfully persisted
         observeReplicationBacklog(position);
+        long persisted = PublishTrace.now(trace);
         messageDeduplication.recordMessagePersisted(publishContext, position);
+        PublishTrace.finish(trace, Stage.RECORD_PERSISTED_DEDUPLICATION, persisted);
+        long syncStart = PublishTrace.now(trace);
 
         // in order to sync the max position when cursor read entries
         transactionBuffer.syncMaxReadPositionForNormalPublish(ledger.getLastConfirmedEntry(),
-                publishContext.isMarkerMessage());
+                isMarkerMessage);
+        PublishTrace.finish(trace, Stage.SYNC_MAX_READ_POSITION, syncStart);
         publishContext.setMetadataFromEntryData(entryData);
+        PublishTrace.finish(trace, Stage.TOPIC_COMPLETE, topicStart);
         publishContext.completed(null, position.getLedgerId(), position.getEntryId());
-        decrementPendingWriteOpsAndCheck();
+        decrementPendingWriteOpsAndCheck(isMarkerMessage);
     }
 
     @Override
@@ -849,12 +905,15 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
          At the end of the transfer protocol, at Owned state, the source broker should close the topic properly.
          */
         PublishContext callback = (PublishContext) ctx;
+        // See publishMessage: capture the flag before completed() hands the (pooled) context back. The deferred
+        // decrement below runs after the producers are disconnected, long after completed() was invoked.
+        boolean isMarkerMessage = callback.isMarkerMessage();
         if (transferring) {
             log.debug()
                     .exception(exception)
                     .log("Failed to persist msg in store while transferring");
             callback.completed(new TopicClosedException(exception), -1, -1);
-            decrementPendingWriteOpsAndCheck();
+            decrementPendingWriteOpsAndCheck(isMarkerMessage);
             return;
         }
 
@@ -876,7 +935,7 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
             // If the managed ledger has been fenced, we cannot continue using it. We need to close and reopen
             close();
             callback.completed(new TopicFencedException(exception.getMessage()), -1, -1);
-            decrementPendingWriteOpsAndCheck();
+            decrementPendingWriteOpsAndCheck(isMarkerMessage);
         } else {
             // fence topic when failed to write a message to BK
             fence();
@@ -904,7 +963,7 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                 disconnectProducersFuture = CompletableFuture.completedFuture(null);
             }
             disconnectProducersFuture.handle((BiFunction<Void, Throwable, Void>) (aVoid, throwable) -> {
-                decrementPendingWriteOpsAndCheck();
+                decrementPendingWriteOpsAndCheck(isMarkerMessage);
                 return null;
             });
 
@@ -1001,7 +1060,7 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                 option.getInitialPosition(), option.getStartMessageRollbackDurationSec(),
                 option.getReplicatedSubscriptionStateArg(), option.getKeySharedMeta(),
                 option.getSubscriptionProperties().orElse(Collections.emptyMap()),
-                option.getConsumerEpoch(), option.getSchemaType());
+                option.getConsumerEpoch(), option.getSchemaType(), option.getConsumerInstanceId());
     }
 
     @SuppressWarnings("deprecation")
@@ -1016,7 +1075,7 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                                                           KeySharedMeta keySharedMeta,
                                                           Map<String, String> subscriptionProperties,
                                                           long consumerEpoch,
-                                                          SchemaType schemaType) {
+                                                          SchemaType schemaType, String consumerInstanceId) {
         if (readCompacted && !(subType == SubType.Failover || subType == SubType.Exclusive)) {
             return FutureUtil.failedFuture(new NotAllowedException(
                     "readCompacted only allowed on failover or exclusive subscriptions"));
@@ -1104,16 +1163,26 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                 lock.readLock().unlock();
             }
 
-            CompletableFuture<? extends Subscription> subscriptionFuture = isDurable
-                    ? getDurableSubscription(subscriptionName, initialPosition, startMessageRollbackDurationSec,
-                    replicatedSubscriptionState, subscriptionProperties, false)
-                    : getNonDurableSubscription(subscriptionName, startMessageId, initialPosition,
-                    startMessageRollbackDurationSec, readCompacted, subscriptionProperties);
+            CompletableFuture<? extends Subscription> opening;
+            try {
+                opening = isDurable
+                        ? getDurableSubscription(subscriptionName, initialPosition, startMessageRollbackDurationSec,
+                        replicatedSubscriptionState, subscriptionProperties, false)
+                        : getNonDurableSubscription(subscriptionName, startMessageId, initialPosition,
+                        startMessageRollbackDurationSec, readCompacted, subscriptionProperties);
+            } catch (RuntimeException e) {
+                // The failure handler below is what uncounts the consumer.
+                opening = FutureUtil.failedFuture(e);
+            }
+            CompletableFuture<? extends Subscription> subscriptionFuture = opening;
 
+            AtomicReference<Consumer> created = new AtomicReference<>();
             CompletableFuture<Consumer> future = subscriptionFuture.thenCompose(subscription -> {
                 Consumer consumer = new Consumer(subscription, subType, topic, consumerId, priorityLevel,
                         consumerName, isDurable, cnx, cnx.getAuthRole(), metadata,
-                        readCompacted, keySharedMeta, startMessageId, consumerEpoch, schemaType);
+                        readCompacted, keySharedMeta, startMessageId, consumerEpoch, schemaType,
+                        consumerInstanceId);
+                created.set(consumer);
 
                 return addConsumerToSubscription(subscription, consumer).thenCompose(v -> {
                     if (subscription instanceof PersistentSubscription persistentSubscription) {
@@ -1137,7 +1206,6 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                                         .log("");
                             }
 
-                            decrementUsageCount();
                             return FutureUtil.failedFuture(e);
                         }
                         log.debug()
@@ -1146,7 +1214,6 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                                 .attr("arg3", currentUsageCount())
                                 .log("Subscribe failed -- count");
 
-                        decrementUsageCount();
                         return FutureUtil.failedFuture(
                                 new BrokerServiceException.ConnectionClosedException(
                                         "Connection was closed while the opening the cursor "));
@@ -1162,7 +1229,10 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
             });
 
             future.exceptionally(ex -> {
-                decrementUsageCount();
+                // Its removal from the subscription may have uncounted the consumer already.
+                if (created.get() == null || created.get().releaseUsageCount()) {
+                    decrementUsageCount();
+                }
 
                 if (ex.getCause() instanceof ConsumerBusyException) {
                     log.warn()
@@ -1235,7 +1305,7 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                                                  KeySharedMeta keySharedMeta) {
         return internalSubscribe(cnx, subscriptionName, consumerId, subType, priorityLevel, consumerName,
                 isDurable, startMessageId, metadata, readCompacted, initialPosition, startMessageRollbackDurationSec,
-                replicatedSubscriptionStateArg, keySharedMeta, null, DEFAULT_CONSUMER_EPOCH, null);
+                replicatedSubscriptionStateArg, keySharedMeta, null, DEFAULT_CONSUMER_EPOCH, null, null);
     }
 
     private CompletableFuture<Subscription> getDurableSubscription(String subscriptionName,
@@ -1306,7 +1376,8 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                         .attr("subscription", subscriptionName)
                         .exceptionMessage(exception)
                         .log("Failed to create subscription for");
-                decrementUsageCount();
+                // The usage count isn't decremented here: only a subscribe counts a consumer, and it uncounts it
+                // itself when this fails.
                 if (exception instanceof ManagedLedgerFencedException) {
                     brokerService.requireFreshOwnershipBeforeTopicReadmission(PersistentTopic.this);
                 }
@@ -1474,117 +1545,146 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
      *
      * @param subscriptionName Subscription for which the cursor ledger is to be deleted
      * @return Completable future indicating completion of unsubscribe operation Completed exceptionally with:
+     *         TopicFencedException if this topic has closed its managed ledger
      *         ManagedLedgerException if cursor ledger delete fails
      */
     @Override
     public CompletableFuture<Void> unsubscribe(String subscriptionName) {
+        return unsubscribe(subscriptionName, subscriptions.get(subscriptionName));
+    }
+
+    @VisibleForTesting
+    public CompletableFuture<Void> unsubscribe(String subscriptionName, PersistentSubscription expectedSubscription) {
+        if (managedLedgerClosed) {
+            // The pending ack store and the delayed delivery snapshots are deleted by name and ledger ID, which would
+            // take them from the subscription of the topic that is loaded after this one.
+            return FutureUtil.failedFuture(new TopicFencedException("Topic is closed"));
+        }
         CompletableFuture<Void> unsubscribeFuture = new CompletableFuture<>();
 
         TopicName tn = TopicName.get(MLPendingAckStore
                 .getTransactionPendingAckStoreSuffix(topic, subscriptionName));
-        if (brokerService.pulsar().getConfiguration().isTransactionCoordinatorEnabled()) {
-            ManagedLedgerConfig topicConfig = ledger.getConfig();
-            // The pending ack store is a separate managed ledger that owns its ledgers. The config of a shadow
-            // topic carries its shadow source, so a config without topic properties is used in that case. The
-            // storage class and the offloader of the topic are kept, since new pending ack stores are created
-            // with the config of the topic.
-            CompletableFuture<ManagedLedgerConfig> pendingAckStoreConfigFuture = topicConfig.getShadowSource() == null
-                    ? CompletableFuture.completedFuture(topicConfig)
-                    : brokerService.getManagedLedgerConfig(tn).thenApply(pendingAckStoreConfig -> {
-                        pendingAckStoreConfig.setStorageClassName(topicConfig.getStorageClassName());
-                        pendingAckStoreConfig.setLedgerOffloader(topicConfig.getLedgerOffloader());
-                        return pendingAckStoreConfig;
-                    });
-            pendingAckStoreConfigFuture.thenAccept(managedLedgerConfig -> {
-                ManagedLedgerFactory managedLedgerFactory = getBrokerService()
-                        .getManagedLedgerFactoryForTopic(tn, managedLedgerConfig.getStorageClassName());
-                managedLedgerFactory.asyncDelete(tn.getPersistenceNamingEncoding(),
-                    CompletableFuture.completedFuture(managedLedgerConfig),
-                    new AsyncCallbacks.DeleteLedgerCallback() {
-                        @Override
-                        public void deleteLedgerComplete(Object ctx) {
-                            asyncDeleteCursorWithClearDelayedMessage(subscriptionName, unsubscribeFuture);
+        // The subscription may have a pending ack store from before transactions were disabled.
+        ManagedLedgerConfig topicConfig = ledger.getConfig();
+        // The pending ack store is a separate managed ledger that owns its ledgers. The config of a shadow
+        // topic carries its shadow source, so a config without topic properties is used in that case. The
+        // storage class and the offloader of the topic are kept, since new pending ack stores are created
+        // with the config of the topic.
+        CompletableFuture<ManagedLedgerConfig> pendingAckStoreConfigFuture = topicConfig.getShadowSource() == null
+                ? CompletableFuture.completedFuture(topicConfig)
+                : brokerService.getManagedLedgerConfig(tn).thenApply(pendingAckStoreConfig -> {
+                    pendingAckStoreConfig.setStorageClassName(topicConfig.getStorageClassName());
+                    pendingAckStoreConfig.setLedgerOffloader(topicConfig.getLedgerOffloader());
+                    return pendingAckStoreConfig;
+                });
+        pendingAckStoreConfigFuture.thenAccept(managedLedgerConfig -> {
+            ManagedLedgerFactory managedLedgerFactory = getBrokerService()
+                    .getManagedLedgerFactoryForTopic(tn, managedLedgerConfig.getStorageClassName());
+            managedLedgerFactory.asyncDelete(tn.getPersistenceNamingEncoding(),
+                CompletableFuture.completedFuture(managedLedgerConfig),
+                new AsyncCallbacks.DeleteLedgerCallback() {
+                    @Override
+                    public void deleteLedgerComplete(Object ctx) {
+                        asyncDeleteCursorWithClearDelayedMessage(subscriptionName, expectedSubscription,
+                                unsubscribeFuture);
+                    }
+
+                    @Override
+                    public void deleteLedgerFailed(ManagedLedgerException exception, Object ctx) {
+                        if (exception instanceof MetadataNotFoundException) {
+                            asyncDeleteCursorWithClearDelayedMessage(subscriptionName, expectedSubscription,
+                                    unsubscribeFuture);
+                            return;
                         }
 
-                        @Override
-                        public void deleteLedgerFailed(ManagedLedgerException exception, Object ctx) {
-                            if (exception instanceof MetadataNotFoundException) {
-                                asyncDeleteCursorWithClearDelayedMessage(subscriptionName, unsubscribeFuture);
-                                return;
-                            }
-
-                            unsubscribeFuture.completeExceptionally(exception);
-                            log.error()
-                                    .attr("subscription", subscriptionName)
-                                    .exception(exception)
-                                    .log("Error deleting subscription pending ack store");
-                        }
-                    }, null);
-            }).exceptionally(ex -> {
-                Throwable cause = FutureUtil.unwrapCompletionException(ex);
-                unsubscribeFuture.completeExceptionally(cause);
-                log.error()
-                        .attr("subscription", subscriptionName)
-                        .exception(cause)
-                        .log("Error deleting subscription pending ack store");
-                return null;
-            });
-        } else {
-            asyncDeleteCursorWithClearDelayedMessage(subscriptionName, unsubscribeFuture);
-        }
+                        unsubscribeFuture.completeExceptionally(exception);
+                        log.error()
+                                .attr("subscription", subscriptionName)
+                                .exception(exception)
+                                .log("Error deleting subscription pending ack store");
+                    }
+                }, null);
+        }).exceptionally(ex -> {
+            Throwable cause = FutureUtil.unwrapCompletionException(ex);
+            unsubscribeFuture.completeExceptionally(cause);
+            log.error()
+                    .attr("subscription", subscriptionName)
+                    .exception(cause)
+                    .log("Error deleting subscription pending ack store");
+            return null;
+        });
 
         return unsubscribeFuture;
     }
 
     private void asyncDeleteCursorWithClearDelayedMessage(String subscriptionName,
+                                                          PersistentSubscription expectedSubscription,
                                                           CompletableFuture<Void> unsubscribeFuture) {
         PersistentSubscription persistentSubscription = subscriptions.get(subscriptionName);
-        if (persistentSubscription == null) {
-            log.warn()
+        if (persistentSubscription == null || persistentSubscription != expectedSubscription) {
+            log.debug()
                     .attr("subscription", subscriptionName)
-                    .log("Can't find subscription, skip delete cursor");
+                    .log("Subscription is already removed or replaced, skip delete cursor");
             unsubscribeFuture.complete(null);
             return;
         }
 
-        if (!isDelayedDeliveryEnabled()
-                || !(brokerService.getDelayedDeliveryTrackerFactory() instanceof BucketDelayedDeliveryTrackerFactory)) {
-            asyncDeleteCursorWithCleanCompactionLedger(persistentSubscription, unsubscribeFuture);
+        if (!(brokerService.getDelayedDeliveryTrackerFactory()
+                instanceof BucketDelayedDeliveryTrackerFactory bucketDelayedDeliveryTrackerFactory)) {
+            // The subscription can still have bucket snapshots from the time when the broker was configured with the
+            // bucket tracker. Only the cursor properties reference them, so delete them before the cursor.
+            BookkeeperBucketSnapshotStorage.deleteBucketSnapshots(brokerService.getPulsar(), topic, subscriptionName,
+                    persistentSubscription.getCursor().getCursorProperties()).whenComplete((__, ex) -> {
+                        if (ex != null) {
+                            unsubscribeFuture.completeExceptionally(ex);
+                            return;
+                        }
+                        // The cursor is deleted by name. Another call can have deleted the subscription while this one
+                        // waited, and a subscription of the same name can have been created since: keep that one.
+                        PersistentSubscription current = subscriptions.get(subscriptionName);
+                        if (current == null || current.getCursor() != persistentSubscription.getCursor()) {
+                            unsubscribeFuture.complete(null);
+                        } else {
+                            asyncDeleteCursorWithCleanCompactionLedger(persistentSubscription, unsubscribeFuture);
+                        }
+                    });
             return;
         }
 
+        // Only the cursor properties reference the bucket snapshots, so delete the snapshots before the cursor. The
+        // current policy and dispatcher don't tell whether there are any: the snapshots can predate a policy change,
+        // and a dispatcher clears only the snapshots of its own tracker.
         Dispatcher dispatcher = persistentSubscription.getDispatcher();
-        if (dispatcher == null) {
-            DelayedDeliveryTrackerFactory delayedDeliveryTrackerFactory =
-                    brokerService.getDelayedDeliveryTrackerFactory();
-            if (delayedDeliveryTrackerFactory instanceof BucketDelayedDeliveryTrackerFactory
-                    bucketDelayedDeliveryTrackerFactory) {
-                ManagedCursor cursor = persistentSubscription.getCursor();
-                bucketDelayedDeliveryTrackerFactory.cleanResidualSnapshots(cursor).whenComplete((__, ex) -> {
+        CompletableFuture<Void> clearFuture = dispatcher == null
+                ? CompletableFuture.completedFuture(null) : dispatcher.clearDelayedMessages();
+        clearFuture
+                .thenCompose(__ -> bucketDelayedDeliveryTrackerFactory
+                        .cleanResidualSnapshots(persistentSubscription.getCursor()))
+                .whenComplete((__, ex) -> {
                     if (ex != null) {
                         unsubscribeFuture.completeExceptionally(ex);
                     } else {
                         asyncDeleteCursorWithCleanCompactionLedger(persistentSubscription, unsubscribeFuture);
                     }
                 });
-            }
-            return;
-        }
-
-        dispatcher.clearDelayedMessages().whenComplete((__, ex) -> {
-            if (ex != null) {
-                unsubscribeFuture.completeExceptionally(ex);
-            } else {
-                asyncDeleteCursorWithCleanCompactionLedger(persistentSubscription, unsubscribeFuture);
-            }
-        });
     }
 
     private void asyncDeleteCursorWithCleanCompactionLedger(PersistentSubscription subscription,
                                                             CompletableFuture<Void> unsubscribeFuture) {
         final String subscriptionName = subscription.getName();
+        if (!subscription.getCursor().isDurable()) {
+            removeNonDurableSubscription(subscriptionName, subscription).whenComplete((__, ex) -> {
+                if (ex != null) {
+                    unsubscribeFuture.completeExceptionally(ex);
+                } else {
+                    lastActive = System.nanoTime();
+                    unsubscribeFuture.complete(null);
+                }
+            });
+            return;
+        }
         if ((!isCompactionSubscription(subscriptionName)) || !(subscription instanceof PulsarCompactorSubscription)) {
-            asyncDeleteCursor(subscriptionName, unsubscribeFuture);
+            asyncDeleteCursor(subscriptionName, subscription, unsubscribeFuture);
             return;
         }
 
@@ -1616,7 +1716,7 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                     .log("Last compaction task failed, proceeding to delete the compaction cursor");
             return null;
         }).thenCompose(__ -> {
-            asyncDeleteCursor(subscriptionName, unsubscribeFuture);
+            asyncDeleteCursor(subscriptionName, subscription, unsubscribeFuture);
             return unsubscribeFuture;
         }).thenAccept(__ -> {
             try {
@@ -1648,14 +1748,15 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
         });
     }
 
-    private void asyncDeleteCursor(String subscriptionName, CompletableFuture<Void> unsubscribeFuture) {
+    private void asyncDeleteCursor(String subscriptionName, PersistentSubscription expectedSubscription,
+                                   CompletableFuture<Void> unsubscribeFuture) {
         ledger.asyncDeleteCursor(Codec.encode(subscriptionName), new DeleteCursorCallback() {
             @Override
             public void deleteCursorComplete(Object ctx) {
                 log.debug()
                         .attr("subscription", subscriptionName)
                         .log("Cursor deleted successfully");
-                removeSubscription(subscriptionName);
+                removeSubscription(subscriptionName, expectedSubscription);
                 unsubscribeFuture.complete(null);
                 lastActive = System.nanoTime();
             }
@@ -1668,7 +1769,7 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                         .log("Error deleting cursor for subscription");
                 if (exception instanceof ManagedLedgerException.ManagedLedgerNotFoundException
                         || exception instanceof ManagedLedgerException.CursorNotFoundException) {
-                    removeSubscription(subscriptionName);
+                    removeSubscription(subscriptionName, expectedSubscription);
                     unsubscribeFuture.complete(null);
                     lastActive = System.nanoTime();
                     return;
@@ -1743,7 +1844,9 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
     }
 
     /**
-     * Delete the managed ledger associated with this topic.
+     * Delete the managed ledger associated with this topic. If the managed ledger is fenced, this only closes the topic
+     * and fails with a {@link TopicFencedException}; use {@link BrokerService#deleteTopic(String, boolean)}, which then
+     * deletes the topic if this broker still owns it.
      *
      * @return Completable future indicating completion of delete operation Completed exceptionally with:
      *         IllegalStateException if topic is still active ManagedLedgerException if ledger delete operation fails
@@ -1786,7 +1889,25 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
     private CompletableFuture<Void> delete(boolean failIfHasSubscriptions,
                                            boolean failIfHasBacklogs,
                                            boolean closeIfClientsConnected) {
+        CompletableFuture<Void> deletion = deleteUnlessManagedLedgerFenced(failIfHasSubscriptions, failIfHasBacklogs,
+                closeIfClientsConnected);
+        if (deletion != null) {
+            return deletion;
+        }
+        // Another broker may own the topic by now, and use the cursors and ledgers that this deletion would remove by
+        // name. Only close the topic here. BrokerService#deleteTopic then checks the ownership and deletes the data.
+        log.warn("Managed ledger is fenced, closing the topic instead of deleting it");
+        brokerService.requireFreshOwnershipBeforeTopicReadmission(this);
+        close();
+        return FutureUtil.failedFuture(new ClosedForDeletionException());
+    }
 
+    /**
+     * @return the deletion, or null if the topic could be deleted, but its managed ledger is fenced
+     */
+    private CompletableFuture<Void> deleteUnlessManagedLedgerFenced(boolean failIfHasSubscriptions,
+                                                                    boolean failIfHasBacklogs,
+                                                                    boolean closeIfClientsConnected) {
         lock.writeLock().lock();
         try {
             if (managedLedgerDeleted) {
@@ -1795,6 +1916,11 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
             if (isClosingOrDeleting) {
                 log.warn("Topic is already being closed or deleted");
                 return FutureUtil.failedFuture(new TopicFencedException("Topic is already fenced"));
+            }
+            if (managedLedgerClosed) {
+                // A close failed after the managed ledger was closed. Refuse before the schema and the topic policies
+                // are deleted, since the subscriptions can't be deleted through this instance.
+                return FutureUtil.failedFuture(new TopicFencedException("Topic is closed"));
             }
             // We can proceed with the deletion if either:
             //  1. No one is connected and no subscriptions
@@ -1837,6 +1963,11 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                         .append(" ").append(replicatorCount).append(" replicators.");
                     return FutureUtil.failedFuture(new TopicBusyException(errorMsg.toString()));
                 }
+            }
+
+            // Not FencedForDeletion: a deletion that failed after setting that state can be repeated.
+            if (ledger instanceof ManagedLedgerImpl ml && ml.getState() == ManagedLedgerImpl.State.Fenced) {
+                return null;
             }
 
             fenceTopicToCloseOrDelete(); // Avoid clients reconnections while deleting
@@ -1903,7 +2034,7 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                                         deleteFuture.completeExceptionally(ex);
                                     } else {
                                         List<CompletableFuture<Void>> subsDeleteFutures = new ArrayList<>();
-                                        subscriptions.forEach((sub, p) -> subsDeleteFutures.add(unsubscribe(sub)));
+                                        subscriptions.forEach((sub, p) -> subsDeleteFutures.add(unsubscribe(sub, p)));
 
                                     FutureUtil.waitForAll(subsDeleteFutures).whenComplete((f, e) -> {
                                         if (e != null) {
@@ -2010,6 +2141,9 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                 unregisterTopicPolicyListener();
                 topicPolicyListenerUnregisteredOnDelete = true;
             }
+            // close() is idempotent, so a retried cleanup is safe.
+            replicatedSubscriptionsController.ifPresent(ReplicatedSubscriptionsController::close);
+            closeEntryFilters();
             // Retain the fenced instance until all cleanup succeeds so normal admin retries can still find it.
             return brokerService.removeTopicFromCache(PersistentTopic.this);
         }).thenRun(() -> log.info("Topic deleted"));
@@ -2112,24 +2246,7 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
             subscriptions.forEach((s, sub) -> futures.add(sub.close(false, Optional.empty())));
         }
 
-        //close entry filters
-        if (entryFilters != null) {
-            entryFilters.getRight().forEach((filter) -> {
-                try {
-                    filter.close();
-                } catch (Throwable e) {
-                    log.warn().attr("filter", filter).exception(e).log("Error shutting down entry filter");
-                }
-            });
-        }
-
-        if (topicCompactionService != null) {
-            try {
-                topicCompactionService.close();
-            } catch (Exception e) {
-                log.warn().exception(e).log("Error close topicCompactionService");
-            }
-        }
+        closeEntryFilters();
 
         CompletableFuture<Void> disconnectClientsInCurrentCall = null;
         // Note: "disconnectClientsToCache" is a non-able value, it is null when close type is transferring.
@@ -2175,7 +2292,12 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
             }
         }, null));
 
-        disconnectClientsInCurrentCall.thenRun(closeLedgerAfterCloseClients).exceptionally(exception -> {
+        // If disconnecting the clients fails, the topic resumes and still needs its compaction service.
+        disconnectClientsInCurrentCall.thenRun(() -> {
+            closeTopicCompactionService();
+            managedLedgerClosed = true;
+            closeLedgerAfterCloseClients.run();
+        }).exceptionally(exception -> {
             log.error().exception(exception).log("Error closing topic");
             unfenceTopicToResume();
             closeFuture.completeExceptionally(exception);
@@ -2222,6 +2344,10 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
         return futures == null ? CompletableFuture.completedFuture(null) : futures.transferring;
     }
 
+    boolean isManagedLedgerClosed() {
+        return managedLedgerClosed;
+    }
+
     @VisibleForTesting
     boolean isClosed() {
         if (closeFutures == null) {
@@ -2243,6 +2369,16 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
             return true;
         }
         return false;
+    }
+
+    private void closeTopicCompactionService() {
+        if (topicCompactionService != null) {
+            try {
+                topicCompactionService.close();
+            } catch (Exception e) {
+                log.warn().exception(e).log("Error close topicCompactionService");
+            }
+        }
     }
 
     private void disposeTopic(CompletableFuture<?> closeFuture) {
@@ -2549,6 +2685,8 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                     .whenComplete((__, ex) -> {
                         if (ex != null) {
                             scheduleClusterRemovalDeletionRetry();
+                            // Not part of the returned future, which the load of the topic waits for.
+                            loadAgainIfClosedForDeletion(ex);
                         }
                     });
         });
@@ -2626,11 +2764,11 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
     }
 
     private CompletableFuture<Void> checkShadowReplication() {
+        final var configuredShadowTopics = CollectionUtils.emptyIfNull(shadowTopics);
         if (!brokerService.pulsar().getConfiguration().isEnableShadowTopics()
-                || CollectionUtils.isEmpty(shadowTopics)) {
+                || (configuredShadowTopics.isEmpty() && shadowReplicators.isEmpty())) {
             return CompletableFuture.completedFuture(null);
         }
-        List<String> configuredShadowTopics = shadowTopics;
         int newMessageTTLInSeconds = topicPolicies.getMessageTTLInSeconds().get();
 
         log.debug()
@@ -3652,7 +3790,10 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
         CompletableFuture<PersistentTopicInternalStats> statFuture = new CompletableFuture<>();
 
         ledger.getManagedLedgerInternalStats(includeLedgerMetadata)
-            .thenCombine(getCompactedTopicContextAsync(), (ledgerInternalStats, compactedTopicContext) -> {
+            .thenCombine(getCompactedTopicContextAsync().exceptionally(ex -> {
+                log.warn().exception(ex).log("Skipping unavailable compacted ledger in internal stats");
+                return null;
+            }), (ledgerInternalStats, compactedTopicContext) -> {
                 PersistentTopicInternalStats stats = new PersistentTopicInternalStats();
                 stats.replicators = new TreeMap<>();
                 forEachConfiguredReplicationTarget(cluster -> stats.replicators.put(cluster, null));
@@ -4119,6 +4260,7 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                                     .log("Skip to delete partitioned topic");
                         } else {
                             log.warn().exception(e).log("Inactive topic deletion failed");
+                            loadAgainIfClosedForDeletion(e);
                         }
                         return null;
                     });
@@ -4151,6 +4293,26 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                 return topicPoliciesService.deleteTopicPoliciesAsync(pTopicName, false);
             });
         });
+    }
+
+    /**
+     * Loads the topic again if its deletion only closed it, for the deletions that only loaded topics get: the new
+     * instance is deleted by its own checks. Nothing else might load the topic, and its data would stay.
+     */
+    private void loadAgainIfClosedForDeletion(Throwable deletionError) {
+        if (!(FutureUtil.unwrapCompletionException(deletionError) instanceof ClosedForDeletionException)) {
+            return;
+        }
+        // After a failed close, this instance goes on serving the topic.
+        getCloseFuture().thenCompose(__ -> brokerService.getTopicIfExists(topic)
+                // The modular load manager refuses the first load after a fence, to check the ownership again.
+                .exceptionallyCompose(ex -> CompletableFuture.supplyAsync(() -> brokerService.getTopicIfExists(topic),
+                        CompletableFuture.delayedExecutor(1, SECONDS, brokerService.executor()))
+                        .thenCompose(Function.identity())))
+                .exceptionally(ex -> {
+                    log.warn().exception(ex).log("Failed to close the topic and load it again to delete it");
+                    return null;
+                });
     }
 
     private CompletableFuture<Void> tryToDeletePartitionedMetadata() {
@@ -5132,9 +5294,12 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
 
     @Override
     public CompletableFuture<Position> getLastDispatchablePosition() {
-        if (lastDispatchablePosition != null) {
-            return CompletableFuture.completedFuture(lastDispatchablePosition);
+        Position cachedPosition = lastDispatchablePosition;
+        if (cachedPosition != null) {
+            return CompletableFuture.completedFuture(cachedPosition);
         }
+        // Do not let a lookup started before an invalidation repopulate the cache with a stale value.
+        long positionVersion = lastDispatchablePositionVersion.get();
         Position lastPosition;
         if (transactionBuffer instanceof TransactionBufferDisable) {
             lastPosition = getLastPosition();
@@ -5156,8 +5321,8 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
             }
             return true;
         }, lastPosition).thenApply(position -> {
-            // Update lastDispatchablePosition to the given position
-            updateLastDispatchablePosition(position);
+            // Update lastDispatchablePosition to the given position if it was not invalidated meanwhile.
+            updateLastDispatchablePosition(position, positionVersion);
             return position;
         });
     }
@@ -5171,10 +5336,21 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
         // Update lastDispatchablePosition to null if the position is null, fallback to
         // ManagedLedgerImplUtils#asyncGetLastValidPosition
         if (position == null) {
+            lastDispatchablePositionVersion.incrementAndGet();
             lastDispatchablePosition = null;
             return;
         }
+        updateLastDispatchablePositionLocked(position);
+    }
 
+    private synchronized void updateLastDispatchablePosition(Position position, long expectedVersion) {
+        if (expectedVersion != lastDispatchablePositionVersion.get()) {
+            return;
+        }
+        updateLastDispatchablePositionLocked(position);
+    }
+
+    private void updateLastDispatchablePositionLocked(Position position) {
         // If the position is greater than the maxReadPosition, ignore
         if (position.compareTo(getMaxReadPosition()) > 0) {
             return;
@@ -5414,6 +5590,10 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
     }
 
     private synchronized void checkReplicatedSubscriptionControllerState(boolean shouldBeEnabled) {
+        if (shadowSourceTopic != null) {
+            // A shadow ledger only accepts entries with a source position. Local snapshot markers have none.
+            return;
+        }
         if (shouldBeEnabled && TopicName.get(topic).isSegment()) {
             // The segment DAG of a scalable topic is independent per cluster, so no remote cluster can answer a
             // snapshot request for a segment. Replicated subscriptions of scalable topics need a mechanism of their
@@ -5445,6 +5625,10 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
     }
 
     void receivedReplicatedSubscriptionMarker(Position position, int markerType, ByteBuf payload) {
+        if (shadowSourceTopic != null) {
+            // Markers read from the shared ledger belong to the source topic.
+            return;
+        }
         ReplicatedSubscriptionsController ctrl = replicatedSubscriptionsController.orElse(null);
         if (ctrl == null) {
             // Force to start the replication controller
@@ -5545,18 +5729,100 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
         });
     }
 
+    public PublishTraceRule activePublishTraceRule() {
+        while (true) {
+            PublishTraceRule current = publishTraceRule;
+            if (current == null) {
+                return null;
+            }
+            PublishTraceRule active = current.active(System.currentTimeMillis());
+            if (current == active) {
+                return current;
+            }
+            if (TRACE_RULE.compareAndSet(this, current, active)) {
+                refreshProducerTraceRules();
+                return active;
+            }
+        }
+    }
+
+    public synchronized void applyBrokerTraceOnce(PublishTraceRule rule) {
+        if (lastBrokerTraceCheck != rule && rule.active(System.currentTimeMillis()) != null) {
+            lastBrokerTraceCheck = rule;
+            startPublishTrace(rule);
+        }
+    }
+
+    public Result startPublishTrace(PublishTraceRule requested) {
+        if (getShadowSourceTopic().isPresent()) {
+            return PublishTraceRule.unsupportedShadowTopic(topic);
+        }
+        while (true) {
+            PublishTraceRule current = activePublishTraceRule();
+            if (requested.expiresAt() <= System.currentTimeMillis()) {
+                return Result.failed(topic, "The request deadline has passed", true);
+            }
+            if (current != null) {
+                if (requested.scope() == Scope.BROKER || current.scope() == Scope.BROKER) {
+                    return Result.failed(topic, "An active rule already covers this instance: " + current.scope(),
+                            true);
+                }
+                if (requested.scope() == Scope.LOGICAL || current.matches(requested)) {
+                    return current.result(topic, "retained");
+                }
+                if (current.scope() == Scope.EXACT) {
+                    return Result.failed(topic, "An exact rule with different parameters is active", true);
+                }
+            }
+            PublishTraceRule next = current == null ? requested : requested.overriding(current);
+            if (TRACE_RULE.compareAndSet(this, current, next)) {
+                refreshProducerTraceRules();
+                if (next.scope() == Scope.BROKER) {
+                    return next.result(topic, "started");
+                }
+                // A long-lived rule must not keep an unloaded topic alive.
+                WeakReference<PersistentTopic> reference = new WeakReference<>(this);
+                brokerService.pulsar().getExecutor().schedule(() -> {
+                    PersistentTopic instance = reference.get();
+                    if (instance != null && instance.publishTraceRule == next) {
+                        instance.activePublishTraceRule();
+                    }
+                }, Math.max(0, next.expiresAt() - System.currentTimeMillis()), TimeUnit.MILLISECONDS);
+                return next.result(topic, "started");
+            }
+        }
+    }
+
+    private void refreshProducerTraceRules() {
+        for (Producer producer : getProducers().values()) {
+            if (!(producer.getCnx() instanceof ServerCnx)) {
+                continue;
+            }
+            try {
+                producer.getCnx().execute(producer::refreshPublishTraceRule);
+            } catch (RejectedExecutionException closed) {
+                log.debug().exception(closed).log("Connection closed before publish trace rule refresh");
+            }
+        }
+    }
+
     @Override
     public void publishTxnMessage(TxnID txnID, ByteBuf headersAndPayload, PublishContext publishContext) {
+        // See publishMessage: capture the flag once, the (pooled) context may be recycled after completed() runs.
+        boolean isMarkerMessage = publishContext.isMarkerMessage();
         pendingWriteOps.incrementAndGet();
+        if (!isMarkerMessage) {
+            pendingNonMarkerWriteOps.incrementAndGet();
+        }
 
         if (isFenced) {
             publishContext.completed(new TopicFencedException("fenced"), -1, -1);
-            decrementPendingWriteOpsAndCheck();
+            decrementPendingWriteOpsAndCheck(isMarkerMessage);
             return;
         }
         if (isExceedMaximumMessageSize(headersAndPayload.readableBytes(), publishContext)) {
             publishContext.completed(new NotAllowedException("Exceed maximum message size"), -1, -1);
-            decrementPendingWriteOpsAndCheck();
+            decrementPendingWriteOpsAndCheck(isMarkerMessage);
             return;
         }
         if (isExceedMaximumDeliveryDelay(headersAndPayload)) {
@@ -5564,34 +5830,42 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                     new NotAllowedException(
                             String.format("Exceeds max allowed delivery delay of %s milliseconds",
                                     getDelayedDeliveryMaxDelayInMillis())), -1, -1);
-            decrementPendingWriteOpsAndCheck();
+            decrementPendingWriteOpsAndCheck(isMarkerMessage);
             return;
         }
 
+        PublishTrace trace = publishContext.getPublishTrace();
+        long dedupStart = PublishTrace.now(trace);
         MessageDeduplication.MessageDupStatus status =
                 messageDeduplication.isDuplicate(publishContext, headersAndPayload);
+        if (trace != null) {
+            trace.dedup(dedupStart, status == MessageDeduplication.MessageDupStatus.Dup);
+        }
         switch (status) {
             case NotDup:
                 // Handle success and failure in a single stage so that an exception thrown while handling the
                 // success can't complete the (recycled) publish context a second time as a failure.
-                transactionBuffer.appendBufferToTxn(txnID, publishContext.getSequenceId(), headersAndPayload)
+                transactionBuffer.appendBufferToTxn(txnID, publishContext.getSequenceId(),
+                                headersAndPayload, publishContext)
                         .handle((position, throwable) -> {
                             if (throwable != null) {
                                 throwable = FutureUtil.unwrapCompletionException(throwable);
                                 if (throwable instanceof NotAllowedException) {
                                     publishContext.completed((NotAllowedException) throwable, -1, -1);
-                                    decrementPendingWriteOpsAndCheck();
+                                    decrementPendingWriteOpsAndCheck(isMarkerMessage);
                                 } else {
                                     addFailed(ManagedLedgerException.getManagedLedgerException(throwable),
                                             publishContext);
                                 }
                                 return null;
                             }
+                            long topicStart = PublishTrace.now(trace);
                             // Message has been successfully persisted
                             observeReplicationBacklog(position);
                             try {
-                                messageDeduplication.recordMessagePersisted(publishContext,
-                                        position);
+                                long persisted = PublishTrace.now(trace);
+                                messageDeduplication.recordMessagePersisted(publishContext, position);
+                                PublishTrace.finish(trace, Stage.RECORD_PERSISTED_DEDUPLICATION, persisted);
                                 publishContext.setProperty("txn_id", txnID.toString());
                             } catch (Throwable t) {
                                 // The publish context hasn't been completed yet, so it can still be failed once
@@ -5599,10 +5873,11 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                                 return null;
                             }
                             try {
+                                PublishTrace.finish(trace, Stage.TOPIC_COMPLETE, topicStart);
                                 publishContext.completed(null, position.getLedgerId(),
                                         position.getEntryId());
                             } finally {
-                                decrementPendingWriteOpsAndCheck();
+                                decrementPendingWriteOpsAndCheck(isMarkerMessage);
                             }
                             return null;
                         })
@@ -5615,14 +5890,17 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                         });
                 break;
             case Dup:
+                if (trace != null) {
+                    trace.path(transactionBuffer.publishTracePath());
+                }
                 // Immediately acknowledge duplicated message
                 publishContext.completed(null, -1, -1);
-                decrementPendingWriteOpsAndCheck();
+                decrementPendingWriteOpsAndCheck(isMarkerMessage);
                 break;
             default:
                 publishContext.completed(new MessageDeduplication.MessageDupUnknownException(
                         topic, publishContext.getProducerName()), -1, -1);
-                decrementPendingWriteOpsAndCheck();
+                decrementPendingWriteOpsAndCheck(isMarkerMessage);
 
         }
 
@@ -5689,7 +5967,9 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
         // The component "EntryFilters" is update in the method "updateTopicPolicy(data)".
         //   see more detail: https://github.com/apache/pulsar/pull/19364.
         updateTopicPolicy(policies);
-        shadowTopics = policies.getShadowTopics();
+        if (!policies.isGlobalPolicies()) {
+            shadowTopics = policies.getShadowTopics();
+        }
         checkReplicatedSubscriptionControllerState();
 
         // Apply policies for components(not contains the specified policies which only defined in namespace policies).
@@ -5720,7 +6000,7 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
     }
 
     private boolean checkMaxSubscriptionsPerTopicExceed(String subscriptionName) {
-        if (isSystemTopic()) {
+        if (isSystemTopic() || isCompactionSubscription(subscriptionName)) {
             return false;
         }
         //Existing subscriptions are not affected
@@ -5731,7 +6011,8 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
         Integer maxSubsPerTopic  = topicPolicies.getMaxSubscriptionsPerTopic().get();
 
         if (maxSubsPerTopic != null && maxSubsPerTopic > 0) {
-            return subscriptions != null && subscriptions.size() >= maxSubsPerTopic;
+            int compactionSubscriptionCount = subscriptions.containsKey(COMPACTION_SUBSCRIPTION) ? 1 : 0;
+            return subscriptions.size() - compactionSubscriptionCount >= maxSubsPerTopic;
         }
 
         return false;

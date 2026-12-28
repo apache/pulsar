@@ -63,6 +63,7 @@ import org.apache.pulsar.client.impl.conf.ProducerConfigurationData;
 import org.apache.pulsar.client.impl.schema.AutoProduceBytesSchema;
 import org.apache.pulsar.client.impl.v5.SegmentRouter.ActiveSegment;
 import org.apache.pulsar.common.scalable.ScalableTopicConstants;
+import org.apache.pulsar.common.util.FutureUtil;
 
 /**
  * V5 Producer implementation for scalable topics.
@@ -94,8 +95,6 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
     private static final int SEND_RETRY_MAX_ATTEMPTS = 10;
     /** Cap on the per-attempt backoff while waiting for the new layout. */
     private static final long SEND_RETRY_MAX_BACKOFF_MS = 500L;
-    /** Failure of a send routed on a layout that changed before its segment producer was created. */
-    private static final String SEGMENT_NOT_ACTIVE = "not found in active segments";
 
     // Per-key ordering states of a send (PendingSend.state).
     /** Not tracked: a send that is done or being re-routed. */
@@ -180,6 +179,12 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
      * own lookup response, processed on the same IO thread).
      */
     private final ConcurrentHashMap<Long, SegmentProducerFuture<T>> segmentProducers = new ConcurrentHashMap<>();
+
+    /**
+     * The highest last sequence ID of the segment producers that are no longer in {@link #segmentProducers}, or that
+     * {@link #lastSequenceId()} has returned.
+     */
+    private final AtomicLong highestLastSequenceId = new AtomicLong(Long.MIN_VALUE);
 
     /**
      * Per-segment dispatch chain. Each head drains a removable ordered queue whose sole job
@@ -309,7 +314,9 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
         this.producerConf = producerConf;
         this.sendTimeoutNanos = TimeUnit.MILLISECONDS.toNanos(producerConf.getSendTimeoutMs());
         this.dagWatch = dagWatch;
-        this.router = new SegmentRouter();
+        // ProducerBuilderV5 sets Murmur3_32Hash unless the application opted in to JavaStringHash,
+        // which is the default of a plain ProducerConfigurationData
+        this.router = new SegmentRouter(producerConf.getHashingScheme());
         this.topicName = dagWatch.topicName().toString();
         this.log = LOG.with().attr("topic", topicName).build();
         this.memoryLimit = client.v4Client().getMemoryLimitController();
@@ -351,7 +358,14 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
                 max = Math.max(max, future.join().getLastSequenceId());
             }
         }
-        return max;
+        // After the map: the ID of a segment producer is added here before the producer is removed from the map.
+        return highestLastSequenceId.accumulateAndGet(max, Math::max);
+    }
+
+    private void keepLastSequenceId(SegmentProducerFuture<T> producer) {
+        if (producer.isDone() && !producer.isCompletedExceptionally()) {
+            highestLastSequenceId.accumulateAndGet(producer.join().getLastSequenceId(), Math::max);
+        }
     }
 
     @Override
@@ -682,32 +696,33 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
     }
 
     /**
-     * True if {@code t} (or one of its causes) signals that the target segment is gone —
-     * sealed by a split/merge or terminated by a regular-to-scalable migration — so the send
-     * should be retried once the new layout arrives. Handles both the v4 exceptions that fail an
-     * async send and the V5 exceptions, caused by them, that fail a blocking one.
+     * True if {@code failure} signals that the target segment is gone, sealed by a split/merge or terminated by a
+     * regular-to-scalable migration, so that the send should be retried once the new layout arrives.
+     *
+     * <p>Only the type counts, never the text: that can contain the names of the producer and the topic. The
+     * segment may have stored the message of any other failure, a timeout for example, and would have a duplicate in
+     * another segment. The broker reports a terminated topic with its own error code. The cause of an exception
+     * doesn't count either: a plain {@code PulsarClientException} can be a failure of its own, for example of a key
+     * reader that uses a closed client.
      */
-    private static boolean isSegmentGoneError(Throwable t) {
-        for (Throwable cause = t; cause != null; cause = cause.getCause()) {
-            if (cause instanceof org.apache.pulsar.client.api.PulsarClientException.TopicTerminatedException) {
-                return true;
-            }
-            if (cause instanceof org.apache.pulsar.client.api.PulsarClientException.AlreadyClosedException) {
-                return true;
-            }
-            // The per-segment producer-creation path can surface the broker's terminated /
-            // already-closed error as a plain (untyped) PulsarClientException whose message
-            // carries the server-side class name; match on that too. A send routed just before
-            // a layout change, whose segment is not in the layout by the time its producer is
-            // created, is gone the same way and lands on an active segment when re-routed.
-            String msg = cause.getMessage();
-            if (msg != null
-                    && (msg.contains("TopicTerminated") || msg.contains("already terminated")
-                        || msg.contains("AlreadyClosed") || msg.contains(SEGMENT_NOT_ACTIVE))) {
-                return true;
-            }
+    private static boolean isSegmentGoneError(Throwable failure) {
+        Throwable t = FutureUtil.unwrapCompletionException(failure);
+        return t instanceof org.apache.pulsar.client.api.PulsarClientException.TopicTerminatedException
+                || t instanceof org.apache.pulsar.client.api.PulsarClientException.AlreadyClosedException
+                || t instanceof SegmentNotActiveException;
+    }
+
+    /**
+     * Failure of a send routed on a layout that changed before its segment producer was created. The segment doesn't
+     * have the message. Not a {@link PulsarClientException}, so that {@link V5ExceptionMappings} gives a caller of
+     * the API a public type.
+     */
+    private static final class SegmentNotActiveException extends Exception {
+        private static final long serialVersionUID = 1L;
+
+        SegmentNotActiveException(long segmentId) {
+            super("Segment " + segmentId + " not found in active segments");
         }
-        return false;
     }
 
     /**
@@ -1553,6 +1568,21 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
         var dispatched = warmStart && creation.isDone()
                 ? creation.thenAccept(drain) : creation.thenAcceptAsync(drain, dispatchExecutor);
         dispatched.exceptionally(failure -> {
+            if (creation.isCompletedExceptionally()) {
+                // The creation failed: evict it before the failure reaches any send, so that a send
+                // issued from a failure callback creates the segment producer anew instead of
+                // finding the failed one cached. The eviction in getOrCreateSegmentProducerAsync
+                // may still be pending, since dependents of a future run most recent first.
+                segmentProducers.remove(segmentId, creation);
+                // Let the next send start a new chain instead of keeping this chain failed.
+                // The failed head stays tracked until it completes, as for a dropped chain.
+                synchronized (dispatchLock) {
+                    if (dispatchChains.remove(segmentId, pending.head)) {
+                        droppedChainTails.add(pending.head);
+                        pending.head.whenComplete((__, ___) -> droppedChainTails.remove(pending.head));
+                    }
+                }
+            }
             pending.head.completeExceptionally(failure);
             return null;
         });
@@ -1707,6 +1737,7 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
         }
         CompletableFuture.allOf(futures.toArray(CompletableFuture[]::new))
                 .whenComplete((__, ___) -> {
+                    segmentProducers.values().forEach(this::keepLastSequenceId);
                     segmentProducers.clear();
                     dispatchChains.clear();
                     client.deregisterProducer(this);
@@ -1787,6 +1818,8 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
                 producerFuture
                         .thenCompose(producerFuture::closeProducer)
                         .whenComplete((__, ex) -> {
+                            // Acknowledgements could still arrive until now.
+                            keepLastSequenceId(producerFuture);
                             // A producer whose creation failed, the segment having been sealed
                             // before it attached, has nothing to close.
                             if (ex != null && !producerFuture.isCompletedExceptionally()) {
@@ -1794,6 +1827,8 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
                                         .exceptionMessage(ex).log("Error closing producer for segment");
                             }
                         });
+                // Before the removal, so that lastSequenceId() finds it in one of the two places.
+                keepLastSequenceId(producerFuture);
                 segmentProducers.remove(entry.getKey());
                 dropDispatchChain(entry.getKey());
             }
@@ -1851,7 +1886,9 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
      */
     private CompletableFuture<org.apache.pulsar.client.api.Producer<T>> getOrCreateSegmentProducerAsync(
             long segmentId) {
+        boolean[] creating = new boolean[1];
         SegmentProducerFuture<T> future = segmentProducers.computeIfAbsent(segmentId, id -> {
+            creating[0] = true;
             SegmentProducerFuture<T> created = new SegmentProducerFuture<>();
             // Find the segment and the URI to attach the per-segment v4 producer to.
             // Regular segments use the computed segment:// URI; legacy segments (synthetic
@@ -1864,8 +1901,7 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
                 }
             }
             if (segment == null) {
-                created.completeExceptionally(
-                        new PulsarClientException("Segment " + id + " " + SEGMENT_NOT_ACTIVE));
+                created.completeExceptionally(new SegmentNotActiveException(id));
                 return created;
             }
 
@@ -1909,6 +1945,16 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
             });
             return created;
         });
+        if (creating[0]) {
+            // Do not cache a failed creation: evict it, so that the next attempt creates the segment
+            // producer anew. This cannot run inside the mapping function above, where the creation
+            // may already have failed, before the entry is inserted.
+            future.whenComplete((__, failure) -> {
+                if (failure != null) {
+                    segmentProducers.remove(segmentId, future);
+                }
+            });
+        }
         // Creation may complete inside computeIfAbsent, before map insertion. Either close sees
         // the inserted owner, or this post-insertion check closes it if close already took its snapshot.
         if (isShuttingDown()) {

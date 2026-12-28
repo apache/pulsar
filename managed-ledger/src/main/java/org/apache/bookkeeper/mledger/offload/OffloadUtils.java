@@ -41,6 +41,7 @@ import org.apache.bookkeeper.mledger.proto.OffloadContext;
 import org.apache.bookkeeper.mledger.proto.OffloadDriverMetadata;
 import org.apache.bookkeeper.net.BookieId;
 import org.apache.bookkeeper.proto.LedgerMetadataFormat;
+import org.apache.pulsar.common.util.FutureUtil;
 
 @CustomLog
 public final class OffloadUtils {
@@ -199,12 +200,17 @@ public final class OffloadUtils {
 
         return Retries.run(Backoff.exponentialJittered(TimeUnit.SECONDS.toMillis(1),
                         TimeUnit.HOURS.toMillis(1)).limit(10),
-                Retries.NonFatalPredicate,
+                // offloaders may return a whenComplete stage, which wraps the failure in a CompletionException,
+                // and the jcloud offloader reports storage failures as RuntimeExceptions, so retry everything
+                // except an offloader that does not support deletion
+                throwable -> !(FutureUtil.unwrapCompletionException(throwable)
+                        instanceof UnsupportedOperationException),
                 () -> mlConfig.getLedgerOffloader().deleteOffloaded(ledgerId, uuid, metadataMap),
                 executor, name).whenComplete((ignored, exception) -> {
             if (exception != null) {
                 log.warn().attr("name", name)
                         .attr("ledgerId", ledgerId)
+                        .attr("uuid", uuid.toString())
                         .attr("cleanupReason", cleanupReason)
                         .exception(exception)
                         .log("Error cleaning up offload");

@@ -108,7 +108,9 @@ public final class OffloadReadHandle implements ReadHandle {
                 try {
                     long bytesRead = 0;
                     for (LedgerEntry entry : entries) {
-                        bytesRead += entry.getLength();
+                        // Not LedgerEntry#getLength(): for an entry that the BookKeeper client read, it is the
+                        // length of the ledger up to that entry
+                        bytesRead += entry.getEntryBuffer().readableBytes();
                     }
                     tokenBucket.consumeTokens(bytesRead);
                 } catch (Throwable t) {

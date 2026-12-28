@@ -55,6 +55,8 @@ import org.apache.bookkeeper.mledger.PositionFactory;
 import org.apache.bookkeeper.mledger.impl.ManagedLedgerImpl;
 import org.apache.pulsar.broker.PulsarService;
 import org.apache.pulsar.broker.ServiceConfiguration;
+import org.apache.pulsar.broker.resources.PulsarResources;
+import org.apache.pulsar.broker.resources.TopicResources;
 import org.apache.pulsar.broker.service.BrokerService;
 import org.apache.pulsar.broker.service.BrokerServiceException;
 import org.apache.pulsar.broker.service.SystemTopicTxnBufferSnapshotService;
@@ -1054,6 +1056,14 @@ public class TopicTransactionBufferAbortQueueTest {
         @SuppressWarnings("unchecked")
         private AbortedTxnProcessor singleSnapshotProcessor(PulsarService pulsar,
                                                            CompletableFuture<MessageId> snapshotWrite) {
+            PulsarResources resources = mock(PulsarResources.class);
+            TopicResources topicResources = mock(TopicResources.class);
+            when(pulsar.getPulsarResources()).thenReturn(resources);
+            when(resources.getTopicResources()).thenReturn(topicResources);
+            when(topicResources.persistentTopicExists(any())).thenReturn(CompletableFuture.completedFuture(false));
+            ServiceConfiguration configuration = pulsar.getConfiguration();
+            when(pulsar.getConfig()).thenReturn(configuration);
+            when(configuration.getMetadataStoreOperationTimeoutSeconds()).thenReturn(5);
             TransactionBufferSnapshotServiceFactory factory = mock(TransactionBufferSnapshotServiceFactory.class);
             SystemTopicTxnBufferSnapshotService<TransactionBufferSnapshot> service =
                     mock(SystemTopicTxnBufferSnapshotService.class);

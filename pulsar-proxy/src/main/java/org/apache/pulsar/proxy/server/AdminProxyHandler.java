@@ -363,7 +363,7 @@ class AdminProxyHandler extends ProxyServlet {
             url.append("?").append(query);
         }
 
-        URI rewrittenUrl = URI.create(url.toString()).normalize();
+        URI rewrittenUrl = URI.create(url.toString());
 
         if (!validateDestination(rewrittenUrl.getHost(), rewrittenUrl.getPort())) {
             return null;

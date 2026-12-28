@@ -27,6 +27,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
+import io.netty.buffer.Unpooled;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
@@ -97,6 +98,19 @@ public class OffloadReadHandleTest {
         Assert.assertSame(readFuture.join(), entries);
         Assert.assertEquals(tokenBucket.getTokens(), 900);
         verify(entries, never()).close();
+    }
+
+    @Test
+    public void testReadAsyncConsumesPayloadBytesWhenEntryLengthIsLedgerLength() {
+        AsyncTokenBucket tokenBucket = newTokenBucket(100, 1_000, 1);
+        // The entries report the lengths 30, 100 and 200, which add up to 330
+        LedgerEntries entries = entries(30, 70, 100);
+        ReadHandle handle = create(delegateReturning(entries), tokenBucket);
+
+        CompletableFuture<LedgerEntries> readFuture = handle.readAsync(0, 2);
+
+        Assert.assertSame(readFuture.join(), entries);
+        Assert.assertEquals(tokenBucket.getTokens(), 800);
     }
 
     @Test
@@ -288,11 +302,16 @@ public class OffloadReadHandleTest {
         return delegate;
     }
 
-    private static LedgerEntries entries(long... lengths) {
+    // As for an entry that the BookKeeper client read, LedgerEntry#getLength() is the length of the ledger up to the
+    // entry, and not the size of its payload
+    private static LedgerEntries entries(int... payloadSizes) {
         List<LedgerEntry> entryList = new ArrayList<>();
-        for (int i = 0; i < lengths.length; i++) {
+        long ledgerLength = 0;
+        for (int payloadSize : payloadSizes) {
+            ledgerLength += payloadSize;
             LedgerEntry entry = mock(LedgerEntry.class);
-            when(entry.getLength()).thenReturn(lengths[i]);
+            when(entry.getLength()).thenReturn(ledgerLength);
+            when(entry.getEntryBuffer()).thenReturn(Unpooled.wrappedBuffer(new byte[payloadSize]));
             entryList.add(entry);
         }
         LedgerEntries entries = mock(LedgerEntries.class);

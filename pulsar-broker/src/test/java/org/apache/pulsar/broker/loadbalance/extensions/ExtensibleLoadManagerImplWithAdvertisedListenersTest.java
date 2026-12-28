@@ -32,7 +32,7 @@ import org.testng.annotations.Test;
  * Unit test for {@link ExtensibleLoadManagerImpl with AdvertisedListeners broker configs}.
  */
 @CustomLog
-@Test(groups = "flaky")
+@Test(groups = "broker")
 @SuppressWarnings("unchecked")
 public class ExtensibleLoadManagerImplWithAdvertisedListenersTest extends ExtensibleLoadManagerImplBaseTest {
 

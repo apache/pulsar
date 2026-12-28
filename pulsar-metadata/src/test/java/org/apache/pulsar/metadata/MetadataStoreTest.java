@@ -21,13 +21,16 @@ package org.apache.pulsar.metadata;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.CALLS_REAL_METHODS;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNotNull;
+import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.fail;
 import io.oxia.client.ClientConfig;
@@ -40,6 +43,7 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CompletableFuture;
@@ -48,6 +52,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.LinkedBlockingDeque;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -89,6 +94,19 @@ import org.testng.annotations.Test;
 
 @CustomLog
 public class MetadataStoreTest extends BaseMetadataStoreTest {
+
+    @Test
+    public void testDeleteIfExistsPreservesWrappedFailure() throws Exception {
+        MetadataStore store = mock(MetadataStore.class, CALLS_REAL_METHODS);
+        String path = newKey();
+        // Rewrapping the same cause would lose the stack trace from delete().
+        var failure = new CompletionException(new MetadataStoreException("delete failed"));
+        doReturn(CompletableFuture.failedFuture(failure)).when(store).delete(path, Optional.empty(), Set.of());
+
+        Throwable error = store.deleteIfExists(path, Optional.empty())
+                .handle((ignored, ex) -> ex).get(5, TimeUnit.SECONDS);
+        assertThat(error).isSameAs(failure);
+    }
 
     @Test(dataProvider = "impl")
     public void testDeleteIfExistsPreservesVersionConflict(String provider, Supplier<String> urlSupplier)
@@ -253,6 +271,23 @@ public class MetadataStoreTest extends BaseMetadataStoreTest {
         }
 
         assertEquals(store.getChildren(key).join(), Collections.emptyList());
+    }
+
+    @Test(dataProvider = "impl")
+    public void getChildrenOfPathWithRegexMetacharactersTest(String provider, Supplier<String> urlSupplier)
+            throws Exception {
+        @Cleanup
+        MetadataStore store = MetadataStoreFactory.create(urlSupplier.get(),
+                MetadataStoreConfig.builder().fsyncEnable(false).build());
+
+        String key = newKey();
+        for (String parent : List.of("a+b", "x(1)", "p$q", "s*t", "[r]", "d.e", "u\\v")) {
+            String parentPath = key + "/" + parent;
+            store.put(parentPath + "/c-0", new byte[0], Optional.empty()).join();
+            store.put(parentPath + "/c-1/cc-0", new byte[0], Optional.empty()).join();
+
+            assertEquals(store.getChildren(parentPath).join(), List.of("c-0", "c-1"), parent);
+        }
     }
 
     @Test(dataProvider = "impl")
@@ -543,50 +578,59 @@ public class MetadataStoreTest extends BaseMetadataStoreTest {
         ZooKeeper zkClient = ((ZKMetadataStore) sourceStore).getZkClient();
         assertTrue(zkClient.getClientConfig().isSaslClientEnabled());
         ExecutorService executor = sourceStore.getEventExecutor();
-        final Runnable verify = () -> {
-            String currentThreadName = Thread.currentThread().getName();
-            String errorMessage = String.format("Expect to switch to thread %s, but currently it is thread %s",
-                    metadataStoreName, currentThreadName);
-            assertTrue(Thread.currentThread().getName().startsWith(metadataStoreName), errorMessage);
-        };
-
-        // Use thenApplyAsync to ensure the callback is scheduled on the store's executor.
-        // thenApply on an already-completed future runs synchronously on the calling thread,
-        // which would cause a false failure.
+        String threadName = CompletableFuture.supplyAsync(() -> Thread.currentThread().getName(), executor).get();
+        assertThat(threadName).startsWith(metadataStoreName);
 
         // put with node which has parent(but the parent node is not exists).
-        store.put(prefix + "/a1/b1/c1", "value".getBytes(), Optional.of(-1L)).thenApplyAsync((ignore) -> {
-            verify.run();
-            return null;
-        }, executor).join();
+        assertNull(completeOnEventThread(executor,
+                () -> store.put(prefix + "/a1/b1/c1", "value".getBytes(), Optional.of(-1L))));
         // put.
-        store.put(prefix + "/b1", "value".getBytes(), Optional.of(-1L)).thenApplyAsync((ignore) -> {
-            verify.run();
-            return null;
-        }, executor).join();
+        assertNull(completeOnEventThread(executor,
+                () -> store.put(prefix + "/b1", "value".getBytes(), Optional.of(-1L))));
         // get.
-        store.get(prefix + "/b1").thenApplyAsync((ignore) -> {
-            verify.run();
-            return null;
-        }, executor).join();
+        assertNull(completeOnEventThread(executor, () -> store.get(prefix + "/b1")));
         // get the node which is not exists.
-        store.get(prefix + "/non").thenApplyAsync((ignore) -> {
-            verify.run();
-            return null;
-        }, executor).join();
+        assertNull(completeOnEventThread(executor, () -> store.get(prefix + "/non")));
         // delete.
-        store.delete(prefix + "/b1", Optional.empty()).thenApplyAsync((ignore) -> {
-            verify.run();
-            return null;
-        }, executor).join();
+        assertNull(completeOnEventThread(executor,
+                () -> store.delete(prefix + "/b1", Optional.empty())));
         // delete the node which is not exists.
-        store.delete(prefix + "/non", Optional.empty()).thenApplyAsync((ignore) -> {
-            verify.run();
-            return null;
-        }, executor).exceptionally(ex -> {
-            verify.run();
-            return null;
-        }).join();
+        Throwable failure = completeOnEventThread(executor,
+                () -> store.delete(prefix + "/non", Optional.empty()));
+        assertTrue(FutureUtil.unwrapCompletionException(failure) instanceof NotFoundException);
+    }
+
+    /**
+     * Runs the operation and checks that the store completes it on the thread of its event executor. A callback runs on
+     * the thread that completes the future only if it was added before. So the executor's only thread is held until
+     * then: a callback on another thread means that the store didn't switch to it.
+     *
+     * @return the operation's failure, or null
+     */
+    private static Throwable completeOnEventThread(ExecutorService eventExecutor,
+                                                   Supplier<CompletableFuture<?>> operation) throws Exception {
+        CountDownLatch callbackAdded = new CountDownLatch(1);
+        CompletableFuture<Thread> eventThread = new CompletableFuture<>();
+        eventExecutor.execute(() -> {
+            eventThread.complete(Thread.currentThread());
+            try {
+                callbackAdded.await();
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        });
+        CompletableFuture<Thread> completedOn = new CompletableFuture<>();
+        AtomicReference<Throwable> failure = new AtomicReference<>();
+        try {
+            operation.get().whenComplete((ignore, ex) -> {
+                failure.set(ex);
+                completedOn.complete(Thread.currentThread());
+            });
+        } finally {
+            callbackAdded.countDown();
+        }
+        assertThat(completedOn.get(30, TimeUnit.SECONDS)).isSameAs(eventThread.get());
+        return failure.get();
     }
 
     @Test
@@ -734,8 +778,11 @@ public class MetadataStoreTest extends BaseMetadataStoreTest {
                 }
             }
         };
-        CompletableFuture<Void> t1 = CompletableFuture.completedFuture(null).thenRunAsync(task);
-        CompletableFuture<Void> t2 = CompletableFuture.completedFuture(null).thenRunAsync(task);
+        // The tasks block, so they run on threads of their own, and not on the common pool
+        @Cleanup("shutdownNow")
+        ExecutorService executor = Executors.newFixedThreadPool(2);
+        CompletableFuture<Void> t1 = CompletableFuture.runAsync(task, executor);
+        CompletableFuture<Void> t2 = CompletableFuture.runAsync(task, executor);
         task.run();
         t1.join();
         t2.join();
@@ -753,10 +800,12 @@ public class MetadataStoreTest extends BaseMetadataStoreTest {
                 MetadataStoreConfig.builder().fsyncEnable(false).build());
 
         String k = newKey();
+        @Cleanup("shutdownNow")
+        ExecutorService executor = Executors.newFixedThreadPool(2);
         CompletableFuture<Void> f1 =
-                CompletableFuture.runAsync(() -> store.put(k, new byte[0], Optional.of(-1L)).join());
+                CompletableFuture.runAsync(() -> store.put(k, new byte[0], Optional.of(-1L)).join(), executor);
         CompletableFuture<Void> f2 =
-                CompletableFuture.runAsync(() -> store.put(k, new byte[0], Optional.of(-1L)).join());
+                CompletableFuture.runAsync(() -> store.put(k, new byte[0], Optional.of(-1L)).join(), executor);
         Awaitility.await().until(() -> f1.isDone() && f2.isDone());
         assertTrue(f1.isCompletedExceptionally() && !f2.isCompletedExceptionally()
                 || !f1.isCompletedExceptionally() && f2.isCompletedExceptionally());
@@ -770,10 +819,12 @@ public class MetadataStoreTest extends BaseMetadataStoreTest {
 
         String k = newKey();
         store.put(k, new byte[0], Optional.of(-1L)).join();
+        @Cleanup("shutdownNow")
+        ExecutorService executor = Executors.newFixedThreadPool(2);
         CompletableFuture<Void> f1 =
-                CompletableFuture.runAsync(() -> store.delete(k, Optional.empty()).join());
+                CompletableFuture.runAsync(() -> store.delete(k, Optional.empty()).join(), executor);
         CompletableFuture<Void> f2 =
-                CompletableFuture.runAsync(() -> store.delete(k, Optional.empty()).join());
+                CompletableFuture.runAsync(() -> store.delete(k, Optional.empty()).join(), executor);
         Awaitility.await().until(() -> f1.isDone() && f2.isDone());
         assertTrue(f1.isCompletedExceptionally() && !f2.isCompletedExceptionally()
                 || !f1.isCompletedExceptionally() && f2.isCompletedExceptionally());

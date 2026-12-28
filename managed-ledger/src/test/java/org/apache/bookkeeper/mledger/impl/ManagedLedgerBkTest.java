@@ -1555,13 +1555,20 @@ public class ManagedLedgerBkTest extends BookKeeperClusterTestCase {
         assertEquals(readCallbackThread(cursor.cursorLedger, cursor.cursorLedger.getLastAddConfirmed()), mlThread);
     }
 
-    @Test
-    public void testInlineAddCompletionsKeepOrder() throws Exception {
+    @DataProvider
+    public Object[][] entriesPerLedger() {
+        return new Object[][]{{20}, {1000}};
+    }
+
+    @Test(dataProvider = "entriesPerLedger")
+    public void testAddCompletionsKeepOrder(int entriesPerLedger) throws Exception {
         @Cleanup("shutdown")
         ManagedLedgerFactoryImpl factory = new ManagedLedgerFactoryImpl(metadataStore, bkc);
         ManagedLedgerConfig config = new ManagedLedgerConfig()
-                .setEnsembleSize(2).setWriteQuorumSize(2).setAckQuorumSize(2);
-        ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open("inline-add-order-" + UUID.randomUUID(), config);
+                .setEnsembleSize(2).setWriteQuorumSize(2).setAckQuorumSize(2)
+                .setMaxEntriesPerLedger(entriesPerLedger);
+        config.setMinimumRolloverTime(0, TimeUnit.MILLISECONDS);
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open("add-order-" + UUID.randomUUID(), config);
 
         int entries = 200;
         List<Position> completed = new CopyOnWriteArrayList<>();
@@ -1580,8 +1587,7 @@ public class ManagedLedgerBkTest extends BookKeeperClusterTestCase {
                 latch.countDown();
             }
         };
-        // Submit from the managed ledger thread, so the BookKeeper completions and their processing all run
-        // inline on that thread, and check they still complete the adds in submission order
+        // Submit from the ledger thread to exercise inline add completion and asynchronous ledger close.
         ledger.getExecutor().execute(() -> {
             for (int i = 0; i < entries; i++) {
                 ledger.asyncAddEntry(("entry-" + i).getBytes(StandardCharsets.UTF_8), callback, null);
@@ -1590,6 +1596,8 @@ public class ManagedLedgerBkTest extends BookKeeperClusterTestCase {
         assertTrue(latch.await(30, TimeUnit.SECONDS));
         assertNull(failure.get());
         assertEquals(completed.size(), entries);
+        assertEquals(completed.stream().mapToLong(Position::getLedgerId).distinct().count(),
+                Math.ceilDiv(entries, entriesPerLedger));
         for (int i = 1; i < entries; i++) {
             assertTrue(completed.get(i - 1).compareTo(completed.get(i)) < 0, "completed out of order at " + i);
         }

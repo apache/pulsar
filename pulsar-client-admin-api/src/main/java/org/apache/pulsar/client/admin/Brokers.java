@@ -27,11 +27,21 @@ import org.apache.pulsar.client.admin.PulsarAdminException.NotFoundException;
 import org.apache.pulsar.common.conf.InternalConfigurationData;
 import org.apache.pulsar.common.policies.data.BrokerInfo;
 import org.apache.pulsar.common.policies.data.NamespaceOwnershipStatus;
+import org.apache.pulsar.common.policies.data.PublishTraceRequest;
+import org.apache.pulsar.common.policies.data.PublishTraceResponse;
 
 /**
  * Admin interface for brokers management.
  */
 public interface Brokers {
+
+    /**
+     * Start temporary publish tracing. Retry transient failures up to three times, returning the first
+     * confirmed success for each target and the outstanding failures in first-seen target order.
+     */
+    default CompletableFuture<PublishTraceResponse> startPublishTraceAsync(PublishTraceRequest request) {
+        return CompletableFuture.failedFuture(new UnsupportedOperationException("Publish tracing is unsupported"));
+    }
     /**
      * Get the list of active brokers in the local cluster.
      * <p/>

@@ -278,7 +278,7 @@ public class BacklogQuotaManager {
                         if (shouldStopEvictionOnTopicClose(persistentTopic)) {
                             return cursorAdvanced;
                         }
-                        slowestConsumer.markDelete(nextPosition);
+                        slowestConsumer.markDelete(nextPosition, null);
                         cursorAdvanced = true;
                         markDeletePositionMoveForward(persistentTopic, slowestConsumer);
                         continue;
@@ -294,7 +294,7 @@ public class BacklogQuotaManager {
                             if (shouldStopEvictionOnTopicClose(persistentTopic)) {
                                 return cursorAdvanced;
                             }
-                            slowestConsumer.markDelete(nextPosition);
+                            slowestConsumer.markDelete(nextPosition, null);
                             cursorAdvanced = true;
                             markDeletePositionMoveForward(persistentTopic, slowestConsumer);
                             continue;
@@ -381,6 +381,9 @@ public class BacklogQuotaManager {
                 persistentTopic.getSubscriptions().get(Codec.decode(cursor.getName()));
         if (subscription != null && subscription.getDispatcher() != null) {
             subscription.getDispatcher().markDeletePositionMoveForward();
+            if (subscription.getCursor() == cursor) {
+                subscription.checkEndOfTopic();
+            }
         }
     }
 

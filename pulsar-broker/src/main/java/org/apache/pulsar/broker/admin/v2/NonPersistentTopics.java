@@ -47,6 +47,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
@@ -113,7 +114,7 @@ public class NonPersistentTopics extends PersistentTopics {
         validateTopicOwnershipAsync(topicName, authoritative).whenComplete((__, ex) -> {
             if (ex != null) {
                 Throwable actEx = FutureUtil.unwrapCompletionException(ex);
-                if (isNot307And404Exception(actEx)) {
+                if (isNot307And4xxException(actEx)) {
                     log.error()
                             .attr("topic", topicName)
                             .exception(ex)
@@ -164,7 +165,7 @@ public class NonPersistentTopics extends PersistentTopics {
                 })
                 .thenAccept(asyncResponse::resume)
                 .exceptionally(ex -> {
-                    if (isNot307And404Exception(ex)) {
+                    if (isNot307And4xxException(ex)) {
                         log.error()
                                 .attr("topic", topicName)
                                 .exception(ex)
@@ -229,10 +230,12 @@ public class NonPersistentTopics extends PersistentTopics {
             validateCreateTopic(topicName);
             internalCreatePartitionedTopic(asyncResponse, numPartitions, createLocalTopicOnly, properties);
         } catch (Exception e) {
-            log.error()
-                    .attr("topic", topicName)
-                    .exception(e)
-                    .log("Failed to create partitioned topic");
+            if (isNot307And4xxException(e)) {
+                log.error()
+                        .attr("topic", topicName)
+                        .exception(e)
+                        .log("Failed to create partitioned topic");
+            }
             resumeAsyncResponseExceptionally(asyncResponse, e);
         }
     }
@@ -317,6 +320,15 @@ public class NonPersistentTopics extends PersistentTopics {
                 }
 
                 FutureUtil.waitForAll(topicStatsFutureList).handle((result, exception) -> {
+                    Optional<Throwable> failure = getFailureOfAllPartitionStats(topicStatsFutureList);
+                    if (failure.isPresent()) {
+                        log.error()
+                                .attr("topic", topicName)
+                                .exception(failure.get())
+                                .log("Failed to get partitioned stats");
+                        resumeAsyncResponseExceptionally(asyncResponse, failure.get());
+                        return null;
+                    }
                     CompletableFuture<TopicStats> statFuture = null;
                     for (int i = 0; i < topicStatsFutureList.size(); i++) {
                         statFuture = topicStatsFutureList.get(i);
@@ -354,7 +366,7 @@ public class NonPersistentTopics extends PersistentTopics {
                     return null;
                 });
             }).exceptionally(ex -> {
-                if (isNot307And404Exception(ex)) {
+                if (isNot307And4xxException(ex)) {
                     log.error()
                             .attr("topic", topicName)
                             .exception(ex)
@@ -545,7 +557,7 @@ public class NonPersistentTopics extends PersistentTopics {
                                 () -> CompletableFuture.completedFuture(getNonPersistentTopicsOfBundle(nsBundle))))
                         .thenAccept(asyncResponse::resume)
                         .exceptionally(ex -> {
-                            if (isNot307And404Exception(ex) && !isTopicListLimitRejection(ex)) {
+                            if (isNot307And4xxException(ex) && !isTopicListLimitRejection(ex)) {
                                 log.error()
                                         .attr("namespace", namespaceName)
                                         .attr("bundleRange", bundleRange)
@@ -557,7 +569,7 @@ public class NonPersistentTopics extends PersistentTopics {
                         });
             }
         }).exceptionally(ex -> {
-            if (isNot307And404Exception(ex)) {
+            if (isNot307And4xxException(ex)) {
                 log.error()
                         .attr("namespace", namespaceName)
                         .attr("bundleRange", bundleRange)

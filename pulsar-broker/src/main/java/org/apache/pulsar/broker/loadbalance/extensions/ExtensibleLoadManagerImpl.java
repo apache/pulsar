@@ -340,7 +340,7 @@ public class ExtensibleLoadManagerImpl implements ExtensibleLoadManager, BrokerS
         if (ExtensibleLoadManagerImpl.isLoadManagerExtensionEnabled(pulsar)
                 && config.isLoadBalancerMultiPhaseBundleUnload()) {
             var topicName = TopicName.get(topic);
-            try {
+            return FutureUtil.supplySafely(() -> {
                 return pulsar.getNamespaceService().getBundleAsync(topicName)
                         .thenCompose(bundle -> {
                                     var loadManager = ExtensibleLoadManagerImpl.get(pulsar);
@@ -353,10 +353,10 @@ public class ExtensibleLoadManagerImpl implements ExtensibleLoadManager, BrokerS
                                     }
                                 }
                         );
-            } catch (Throwable e) {
+            }).exceptionally(e -> {
                 log.error().attr("topic", topic).exception(e).log("Failed to lookup destination broker for topic");
-                return CompletableFuture.completedFuture(Optional.empty());
-            }
+                return Optional.empty();
+            });
         }
         return CompletableFuture.completedFuture(Optional.empty());
     }
@@ -717,6 +717,29 @@ public class ExtensibleLoadManagerImpl implements ExtensibleLoadManager, BrokerS
                 return CompletableFuture.completedFuture(Optional.of(candidateBroker));
             }
             return serviceUnitStateChannel.getOwnerAsync(bundle);
+        });
+    }
+
+    /**
+     * Checks if this broker owns the bundle, for a caller that is about to delete a topic's metadata.
+     * {@link #checkOwnershipAsync} answers like a lookup: for an ordinary bundle it shares the result of an owner
+     * lookup that is in flight and waits for an ownership change in progress, so it can answer with the owner from
+     * before a transfer. For an ordinary bundle this check reads the state in the service unit state channel instead,
+     * after catching up with it, see {@link ServiceUnitStateChannel#isOwnedInLatestStateAsync(String)}.
+     *
+     * <p>The load manager's internal topics and the heartbeat and SLA monitor namespaces get the answer that
+     * {@link #checkOwnershipAsync} gives: they belong to the channel owner, and to the broker that the namespace is
+     * named after. An SLA monitor namespace whose broker is not active is checked like an ordinary bundle.
+     */
+    public CompletableFuture<Boolean> checkOwnershipForDeletionAsync(ServiceUnitId topic, ServiceUnitId bundleUnit) {
+        return FutureUtil.supplySafely(() -> {
+            if (isInternalTopic(topic.toString())) {
+                return serviceUnitStateChannel.getChannelOwnerAsync()
+                        .thenApply(owner -> brokerRegistry.getBrokerId().equals(owner.orElse(null)));
+            }
+            return getHeartbeatOrSLAMonitorBrokerId(bundleUnit).thenCompose(candidateBroker -> candidateBroker != null
+                    ? CompletableFuture.completedFuture(candidateBroker.equals(brokerRegistry.getBrokerId()))
+                    : serviceUnitStateChannel.isOwnedInLatestStateAsync(bundleUnit.toString()));
         });
     }
 

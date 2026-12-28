@@ -36,7 +36,11 @@ import jakarta.ws.rs.client.WebTarget;
 import jakarta.ws.rs.core.MediaType;
 import jakarta.ws.rs.core.Response;
 import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
@@ -177,6 +181,7 @@ public class ProxyPublishConsumeTest extends SharedPulsarBaseTest {
                 assertEquals(produceSocket.getBuffer(), consumeSocket2.getBuffer());
             }
             assertEquals(produceSocket.getBuffer(), readSocket.getBuffer());
+            assertFalse(readSocket.getMessages().get(0).has("encryptionContext"));
         } finally {
             stopWebSocketClient(consumeClient1, consumeClient2, readClient, produceClient);
         }
@@ -584,6 +589,24 @@ public class ProxyPublishConsumeTest extends SharedPulsarBaseTest {
         }
     }
 
+    @Test
+    public void testRequestPathWithDotSegmentsIsRejected() throws Exception {
+        String baseUrl = "http://localhost:" + proxyServer.getListenPortHTTP().get();
+        @Cleanup
+        HttpClient httpClient = HttpClient.newHttpClient();
+        assertEquals(getStatus(httpClient, baseUrl + "/admin/v2/proxy-stats/metrics"), 200);
+        // dot segments, literal or percent-encoded, are rejected before the request is routed
+        assertEquals(getStatus(httpClient, baseUrl + "/admin/v2/proxy-stats/other/../metrics"), 400);
+        assertEquals(getStatus(httpClient, baseUrl + "/admin/v2/proxy-stats/./metrics"), 400);
+        assertEquals(getStatus(httpClient, baseUrl + "/admin/v2/proxy-stats/other/%2e%2e/metrics"), 400);
+    }
+
+    private static int getStatus(HttpClient httpClient, String url) throws Exception {
+        // java.net.http.HttpClient sends the path as given, without removing dot segments
+        HttpRequest request = HttpRequest.newBuilder(URI.create(url)).timeout(Duration.ofSeconds(30)).GET().build();
+        return httpClient.send(request, HttpResponse.BodyHandlers.discarding()).statusCode();
+    }
+
     @Test(timeOut = 10000)
     public void consumeMessagesInPartitionedTopicTest() throws Exception {
         final String namespace = getNamespace();
@@ -859,10 +882,13 @@ public class ProxyPublishConsumeTest extends SharedPulsarBaseTest {
         final String topic = getNamespace() + "/encrypted" + UUID.randomUUID();
         final String consumerUri = "ws://localhost:" + proxyServer.getListenPortHTTP().get()
                 + "/ws/v2/consumer/persistent/" + topic + "/" + subscription + "?cryptoFailureAction=CONSUME";
+        final String readerUri = "ws://localhost:" + proxyServer.getListenPortHTTP().get()
+                + "/ws/v2/reader/persistent/" + topic + "?cryptoFailureAction=CONSUME";
         final int messages = 10;
 
         WebSocketClient consumerClient = new WebSocketClient();
         SimpleConsumerSocket consumeSocket = new SimpleConsumerSocket();
+        SimpleConsumerSocket readSocket = new SimpleConsumerSocket();
 
 
         final String rsaPublicKeyData = "data:application/x-pem-file;base64,LS0tLS1CRUdJTiBQVUJMSUMgS0VZLS0tLS0KTUlJQ"
@@ -910,6 +936,8 @@ public class ProxyPublishConsumeTest extends SharedPulsarBaseTest {
             consumerClient.start();
             ClientUpgradeRequest consumerRequest = new ClientUpgradeRequest(URI.create(consumerUri));
             Future<Session> consumerFuture = consumerClient.connect(consumeSocket, consumerRequest);
+            ClientUpgradeRequest readerRequest = new ClientUpgradeRequest(URI.create(readerUri));
+            assertTrue(consumerClient.connect(readSocket, readerRequest).get().isOpen());
 
             assertTrue(consumerFuture.get().isOpen());
             assertEquals(consumeSocket.getReceivedMessagesCount(), 0);
@@ -920,12 +948,16 @@ public class ProxyPublishConsumeTest extends SharedPulsarBaseTest {
 
             producer.flush();
             consumeSocket.sendPermits(messages);
-            Awaitility.await().untilAsserted(() ->
-                    assertEquals(consumeSocket.getReceivedMessagesCount(), messages));
+            Awaitility.await().untilAsserted(() -> {
+                assertEquals(consumeSocket.getMessages().size(), messages);
+                assertEquals(readSocket.getMessages().size(), messages);
+            });
 
-            for (JsonObject msg : consumeSocket.getMessages()) {
+            for (int i = 0; i < messages; i++) {
+                JsonObject msg = consumeSocket.getMessages().get(i);
                 assertTrue(msg.has("encryptionContext"));
                 JsonObject encryptionCtx = msg.getAsJsonObject("encryptionContext");
+                assertEquals(readSocket.getMessages().get(i).get("encryptionContext"), encryptionCtx);
                 JsonObject keys = encryptionCtx.getAsJsonObject("keys");
                 assertTrue(keys.has("ws-consumer-a"));
 

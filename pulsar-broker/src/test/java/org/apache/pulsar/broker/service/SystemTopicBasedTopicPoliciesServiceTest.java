@@ -533,6 +533,10 @@ public class SystemTopicBasedTopicPoliciesServiceTest extends MockedPulsarServic
 
         final int unloads = 10;
         final AtomicBoolean unloading = new AtomicBoolean(true);
+        // The unloads block, so they don't run on the common pool, which can have a single worker and which the
+        // broker also uses
+        @Cleanup("shutdownNow")
+        final ExecutorService unloadExecutor = Executors.newSingleThreadExecutor();
         final CompletableFuture<Void> unloader = CompletableFuture.runAsync(() -> {
             try {
                 for (int i = 0; i < unloads; i++) {
@@ -543,7 +547,7 @@ public class SystemTopicBasedTopicPoliciesServiceTest extends MockedPulsarServic
             } finally {
                 unloading.set(false);
             }
-        });
+        }, unloadExecutor);
         final List<String> wrongAnswers = new ArrayList<>();
         final List<String> errors = new ArrayList<>();
         int answered = 0;

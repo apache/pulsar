@@ -18,19 +18,30 @@
  */
 package org.apache.pulsar.functions.instance.state;
 
+import static com.google.common.base.Preconditions.checkArgument;
 import static org.apache.bookkeeper.common.concurrent.FutureUtils.result;
 import static org.apache.bookkeeper.stream.protocol.ProtocolConstants.DEFAULT_STREAM_CONF;
+import static org.apache.bookkeeper.stream.protocol.ProtocolConstants.ROOT_STORAGE_CONTAINER_ID;
+import static org.apache.bookkeeper.stream.protocol.util.ProtoUtils.validateNamespaceName;
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Stopwatch;
+import io.grpc.CallOptions;
+import io.grpc.Channel;
+import io.grpc.ClientCall;
+import io.grpc.ClientInterceptor;
+import io.grpc.ManagedChannel;
+import io.grpc.MethodDescriptor;
 import io.netty.buffer.ByteBuf;
 import java.io.IOException;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.function.Supplier;
 import lombok.CustomLog;
 import org.apache.bookkeeper.api.StorageClient;
 import org.apache.bookkeeper.api.kv.Table;
-import org.apache.bookkeeper.clients.StorageClientBuilder;
+import org.apache.bookkeeper.clients.SimpleStorageClientImpl;
 import org.apache.bookkeeper.clients.admin.SimpleStorageAdminClientImpl;
 import org.apache.bookkeeper.clients.admin.StorageAdminClient;
 import org.apache.bookkeeper.clients.config.StorageClientSettings;
@@ -38,12 +49,15 @@ import org.apache.bookkeeper.clients.exceptions.ClientException;
 import org.apache.bookkeeper.clients.exceptions.InternalServerException;
 import org.apache.bookkeeper.clients.exceptions.NamespaceNotFoundException;
 import org.apache.bookkeeper.clients.exceptions.StreamNotFoundException;
+import org.apache.bookkeeper.clients.impl.container.StorageContainerClientInterceptor;
 import org.apache.bookkeeper.clients.utils.ClientResources;
+import org.apache.bookkeeper.clients.utils.GrpcChannels;
 import org.apache.bookkeeper.common.util.Backoff.Jitter;
 import org.apache.bookkeeper.common.util.Backoff.Jitter.Type;
 import org.apache.bookkeeper.stream.proto.NamespaceConfiguration;
 import org.apache.bookkeeper.stream.proto.StorageType;
 import org.apache.bookkeeper.stream.proto.StreamConfiguration;
+import org.apache.bookkeeper.stream.proto.storage.RootRangeServiceGrpc;
 import org.apache.pulsar.functions.api.StateStore;
 import org.apache.pulsar.functions.utils.FunctionCommon;
 
@@ -53,16 +67,70 @@ import org.apache.pulsar.functions.utils.FunctionCommon;
 @CustomLog
 public class BKStateStoreProviderImpl implements StateStoreProvider {
 
+    /**
+     * How long a connection to the table service may receive nothing while a request is waiting
+     * on it, before the client sends a keepalive ping.
+     *
+     * <p>With {@link #DEFAULT_KEEPALIVE_TIMEOUT_MS} added, it is shorter than
+     * {@link BKStateStoreImpl#DEFAULT_OPERATION_TIMEOUT_MS}, so that a dead connection is closed and
+     * the requests waiting on it are retried before the blocking call gives up. A request whose call
+     * gave up is still retried when its connection is closed, which could apply it twice if its
+     * message is redelivered in the meantime.
+     *
+     * <p>This is shorter than the 5 minutes between pings that the bookies' gRPC server allows by
+     * default. A bookie that answers the pings, but sends nothing else for several minutes while a
+     * request is open, closes the connection with a {@code too_many_pings} error. On that error, gRPC
+     * doubles the keepalive time of the channel.
+     */
+    static final long DEFAULT_KEEPALIVE_TIME_MS = TimeUnit.MINUTES.toMillis(2);
+    /**
+     * How long to wait for the answer to a keepalive ping before closing the connection.
+     *
+     * <p>On Linux, gRPC also sets it as the {@code TCP_USER_TIMEOUT} of the connection, which closes a
+     * connection whose sent data has not been acknowledged for this long, without waiting for a ping.
+     */
+    static final long DEFAULT_KEEPALIVE_TIMEOUT_MS = TimeUnit.SECONDS.toMillis(20);
+
+    /**
+     * Adds the root storage container id to the root range requests. The bookie routes a request by its
+     * headers, and answers a root range request without this one with {@code NOT_FOUND}.
+     *
+     * <p>{@link SimpleStorageClientImpl} adds it only when it builds the channel itself. The table
+     * requests must not have it, because they would be routed to the root container instead of the one
+     * that has their key. They carry their own routing headers.
+     */
+    private static final ClientInterceptor ROOT_RANGE_REQUEST_INTERCEPTOR = new ClientInterceptor() {
+        private final ClientInterceptor rootContainerInterceptor =
+            new StorageContainerClientInterceptor(ROOT_STORAGE_CONTAINER_ID);
+
+        @Override
+        public <ReqT, RespT> ClientCall<ReqT, RespT> interceptCall(MethodDescriptor<ReqT, RespT> method,
+                                                                   CallOptions callOptions,
+                                                                   Channel next) {
+            if (method.getFullMethodName().startsWith(RootRangeServiceGrpc.SERVICE_NAME + "/")) {
+                return rootContainerInterceptor.interceptCall(method, callOptions, next);
+            }
+            return next.newCall(method, callOptions);
+        }
+    };
+
     private String stateStorageServiceUrl;
     private Map<String, StorageClient> clients;
+    private Map<String, ManagedChannel> channels;
+    @VisibleForTesting
+    long keepAliveTimeMs = DEFAULT_KEEPALIVE_TIME_MS;
+    @VisibleForTesting
+    long keepAliveTimeoutMs = DEFAULT_KEEPALIVE_TIMEOUT_MS;
 
     @Override
     public void init(Map<String, Object> config) throws Exception {
         stateStorageServiceUrl = (String) config.get(STATE_STORAGE_SERVICE_URL);
         clients = new HashMap<>();
+        channels = new HashMap<>();
     }
 
-    private StorageClient getStorageClient(String tenant, String namespace) {
+    @VisibleForTesting
+    StorageClient getStorageClient(String tenant, String namespace) {
         final String tableNs = FunctionCommon.getStateNamespace(tenant, namespace);
 
         StorageClient client = clients.get(tableNs);
@@ -83,12 +151,20 @@ public class BKStateStoreProviderImpl implements StateStoreProvider {
             ))
             .build();
 
-        StorageClient storageClient = StorageClientBuilder.newBuilder()
-                .withSettings(settings)
-                .withNamespace(tableNs)
-                .build();
+        checkArgument(validateNamespaceName(tableNs), "Namespace name '%s' is invalid", tableNs);
+        // The table client builds its channel without keepalive, so a connection to a bookie that
+        // stopped responding without closing it would stay in use. Build the channel here with
+        // keepalive, so that such a connection is closed and the client's retry opens a new one.
+        ManagedChannel channel = GrpcChannels.createChannelBuilder(stateStorageServiceUrl, settings)
+            .keepAliveTime(keepAliveTimeMs, TimeUnit.MILLISECONDS)
+            .keepAliveTimeout(keepAliveTimeoutMs, TimeUnit.MILLISECONDS)
+            .intercept(ROOT_RANGE_REQUEST_INTERCEPTOR)
+            .build();
+        StorageClient storageClient = new SimpleStorageClientImpl(
+            tableNs, settings, ClientResources.create().scheduler(), channel);
 
         clients.put(tableNs, storageClient);
+        channels.put(tableNs, channel);
         return storageClient;
     }
 
@@ -96,11 +172,21 @@ public class BKStateStoreProviderImpl implements StateStoreProvider {
                                   String tenant,
                                   String namespace,
                                   String name) throws Exception {
+        createStateTable(() -> new SimpleStorageAdminClientImpl(
+                StorageClientSettings.newBuilder().serviceUri(stateStorageServiceUrl).build(),
+                ClientResources.create().scheduler()),
+                tenant, namespace, name, TimeUnit.MINUTES.toMillis(1));
+    }
+
+    @VisibleForTesting
+    void createStateTable(Supplier<StorageAdminClient> storageAdminClientSupplier,
+                          String tenant,
+                          String namespace,
+                          String name,
+                          long timeoutMs) throws Exception {
         final String tableNs = FunctionCommon.getStateNamespace(tenant, namespace);
         final String tableName = name;
-        try (StorageAdminClient storageAdminClient = new SimpleStorageAdminClientImpl(
-             StorageClientSettings.newBuilder().serviceUri(stateStorageServiceUrl).build(),
-             ClientResources.create().scheduler())){
+        try (StorageAdminClient storageAdminClient = storageAdminClientSupplier.get()) {
             StreamConfiguration streamConf = new StreamConfiguration().copyFrom(DEFAULT_STREAM_CONF)
                 .setInitialNumRanges(4)
                 .setMinNumRanges(4)
@@ -108,15 +194,22 @@ public class BKStateStoreProviderImpl implements StateStoreProvider {
             Stopwatch elapsedWatch = Stopwatch.createStarted();
 
             Exception lastException = null;
-            while (elapsedWatch.elapsed(TimeUnit.MINUTES) < 1) {
+            while (elapsedWatch.elapsed(TimeUnit.MILLISECONDS) < timeoutMs) {
                 try {
-                    result(storageAdminClient.getStream(tableNs, tableName));
+                    // each call waits only for the time left of timeoutMs, so that a request that never
+                    // completes can't block the instance from starting forever
+                    result(storageAdminClient.getStream(tableNs, tableName),
+                            remainingMs(elapsedWatch, timeoutMs), TimeUnit.MILLISECONDS);
                     return;
+                } catch (TimeoutException te) {
+                    lastException = te;
+                    break;
                 } catch (NamespaceNotFoundException nnfe) {
                     try {
                         NamespaceConfiguration nsConf = new NamespaceConfiguration();
                         nsConf.setDefaultStreamConf().copyFrom(streamConf);
-                        result(storageAdminClient.createNamespace(tableNs, nsConf));
+                        result(storageAdminClient.createNamespace(tableNs, nsConf),
+                                remainingMs(elapsedWatch, timeoutMs), TimeUnit.MILLISECONDS);
                     } catch (Exception e) {
                         // there might be two clients conflicting at creating table, so let's retrieve the table again
                         // to make sure the table is created.
@@ -127,7 +220,8 @@ public class BKStateStoreProviderImpl implements StateStoreProvider {
                                 .log("Encountered exception when creating namespace for state table");
                     }
                     try {
-                        result(storageAdminClient.createStream(tableNs, tableName, streamConf));
+                        result(storageAdminClient.createStream(tableNs, tableName, streamConf),
+                                remainingMs(elapsedWatch, timeoutMs), TimeUnit.MILLISECONDS);
                     } catch (Exception e) {
                         // there might be two clients conflicting at creating table, so let's retrieve the table again
                         // to make sure the table is created.
@@ -140,7 +234,8 @@ public class BKStateStoreProviderImpl implements StateStoreProvider {
                     }
                 } catch (StreamNotFoundException snfe) {
                     try {
-                        result(storageAdminClient.createStream(tableNs, tableName, streamConf));
+                        result(storageAdminClient.createStream(tableNs, tableName, streamConf),
+                                remainingMs(elapsedWatch, timeoutMs), TimeUnit.MILLISECONDS);
                     } catch (Exception e) {
                         // there might be two client conflicting at creating table, so let's retrieve it to make
                         // sure the table is created.
@@ -161,8 +256,12 @@ public class BKStateStoreProviderImpl implements StateStoreProvider {
             }
             throw new IOException(
                     String.format("Failed to setup / verify state table for function %s/%s/%s within timeout", tenant,
-                            name, name), lastException);
+                            namespace, name), lastException);
         }
+    }
+
+    private static long remainingMs(Stopwatch elapsedWatch, long timeoutMs) {
+        return timeoutMs - elapsedWatch.elapsed(TimeUnit.MILLISECONDS);
     }
 
     private Table<ByteBuf, ByteBuf> openStateTable(String tenant,
@@ -243,12 +342,17 @@ public class BKStateStoreProviderImpl implements StateStoreProvider {
 
     @Override
     public void close() {
-        clients.forEach((name, client) -> client.closeAsync()
-            .exceptionally(cause -> {
-                log.warn().exception(cause).log("Failed to close state storage client");
-                return null;
-            })
-        );
+        clients.forEach((name, client) -> {
+            ManagedChannel channel = channels.get(name);
+            client.closeAsync()
+                .exceptionally(cause -> {
+                    log.warn().exception(cause).log("Failed to close state storage client");
+                    return null;
+                })
+                // the client doesn't shut down a channel it was given
+                .thenRun(channel::shutdown);
+        });
         clients.clear();
+        channels.clear();
     }
 }

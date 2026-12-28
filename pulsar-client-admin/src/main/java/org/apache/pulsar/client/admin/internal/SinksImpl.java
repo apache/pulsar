@@ -138,8 +138,8 @@ public class SinksImpl extends ComponentResource implements Sinks, Sink {
         }
         try {
             RequestBuilder builder =
-                    post(sink.path(sinkConfig.getTenant())
-                            .path(sinkConfig.getNamespace()).path(sinkConfig.getName()).getUri().toASCIIString())
+                    post(requestUrl(sink.path(sinkConfig.getTenant())
+                            .path(sinkConfig.getNamespace()).path(sinkConfig.getName())))
                     .addBodyPart(new StringPart("sinkConfig", objectWriter()
                             .writeValueAsString(sinkConfig), MediaType.APPLICATION_JSON));
 
@@ -220,8 +220,8 @@ public class SinksImpl extends ComponentResource implements Sinks, Sink {
         }
         try {
             RequestBuilder builder =
-                    put(sink.path(sinkConfig.getTenant()).path(sinkConfig.getNamespace())
-                            .path(sinkConfig.getName()).getUri().toASCIIString())
+                    put(requestUrl(sink.path(sinkConfig.getTenant()).path(sinkConfig.getNamespace())
+                            .path(sinkConfig.getName())))
                     .addBodyPart(new StringPart("sinkConfig", objectWriter()
                             .writeValueAsString(sinkConfig), MediaType.APPLICATION_JSON));
 

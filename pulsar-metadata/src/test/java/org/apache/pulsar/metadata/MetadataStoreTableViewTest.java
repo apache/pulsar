@@ -18,6 +18,11 @@
  */
 package org.apache.pulsar.metadata;
 
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.spy;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNull;
@@ -32,6 +37,9 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.LinkedBlockingDeque;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -160,6 +168,24 @@ public class MetadataStoreTableViewTest extends BaseMetadataStoreTest {
         FutureUtil.waitForAll(futureList).join();
 
         assertGet(tv, path, data);
+    }
+
+    @Test
+    public void putOnlyTranslatesVersionConflicts() throws Exception {
+        String prefix = newKey();
+        try (var store = spy(MetadataStoreFactoryImpl.create("memory:local", MetadataStoreConfig.builder().build()))) {
+            @Cleanup var tv = createTestTableView(store, prefix, () -> "memory:local");
+            // The cache propagates the store's execution failure through a completion stage.
+            var conflict = new ExecutionException(new MetadataStoreException.BadVersionException("stale version"));
+            // A non-conflict must keep the original wrapper, including its stack trace.
+            var failure = new CompletionException(new MetadataStoreException("write failed"));
+            doReturn(CompletableFuture.failedFuture(conflict), CompletableFuture.failedFuture(failure))
+                    .when(store).put(eq(prefix + "/my"), any(), eq(Optional.of(-1L)));
+
+            Throwable error = tv.put("my", 1).handle((ignored, ex) -> ex).get(5, TimeUnit.SECONDS);
+            assertThat(error).hasCauseInstanceOf(MetadataStoreTableViewImpl.ConflictException.class);
+            assertThat(tv.put("my", 1).handle((ignored, ex) -> ex).get(5, TimeUnit.SECONDS)).isSameAs(failure);
+        }
     }
 
     @Test(dataProvider = "impl")
@@ -352,8 +378,11 @@ public class MetadataStoreTableViewTest extends BaseMetadataStoreTest {
                 }
             }
         };
-        CompletableFuture<Void> t1 = CompletableFuture.completedFuture(null).thenRunAsync(task);
-        CompletableFuture<Void> t2 = CompletableFuture.completedFuture(null).thenRunAsync(task);
+        // The tasks block, so they run on threads of their own, and not on the common pool
+        @Cleanup("shutdownNow")
+        ExecutorService executor = Executors.newFixedThreadPool(2);
+        CompletableFuture<Void> t1 = CompletableFuture.runAsync(task, executor);
+        CompletableFuture<Void> t2 = CompletableFuture.runAsync(task, executor);
         task.run();
         t1.join();
         t2.join();
@@ -373,10 +402,12 @@ public class MetadataStoreTableViewTest extends BaseMetadataStoreTest {
 
         String k = "my";
         int v = 0;
+        @Cleanup("shutdownNow")
+        ExecutorService executor = Executors.newFixedThreadPool(2);
         CompletableFuture<Void> f1 =
-                CompletableFuture.runAsync(() -> tv.put(k, v).join());
+                CompletableFuture.runAsync(() -> tv.put(k, v).join(), executor);
         CompletableFuture<Void> f2 =
-                CompletableFuture.runAsync(() -> tv.put(k, v).join());
+                CompletableFuture.runAsync(() -> tv.put(k, v).join(), executor);
         Awaitility.await().until(() -> f1.isDone() && f2.isDone());
         assertTrue(f1.isCompletedExceptionally() && !f2.isCompletedExceptionally()
                 || !f1.isCompletedExceptionally() && f2.isCompletedExceptionally());
@@ -391,10 +422,12 @@ public class MetadataStoreTableViewTest extends BaseMetadataStoreTest {
 
         String k = "my";
         tv.put(k, 0).join();
+        @Cleanup("shutdownNow")
+        ExecutorService executor = Executors.newFixedThreadPool(2);
         CompletableFuture<Void> f1 =
-                CompletableFuture.runAsync(() -> tv.delete(k).join());
+                CompletableFuture.runAsync(() -> tv.delete(k).join(), executor);
         CompletableFuture<Void> f2 =
-                CompletableFuture.runAsync(() -> tv.delete(k).join());
+                CompletableFuture.runAsync(() -> tv.delete(k).join(), executor);
         Awaitility.await().until(() -> f1.isDone() && f2.isDone());
         assertTrue(f1.isCompletedExceptionally() && !f2.isCompletedExceptionally()
                 || !f1.isCompletedExceptionally() && f2.isCompletedExceptionally());

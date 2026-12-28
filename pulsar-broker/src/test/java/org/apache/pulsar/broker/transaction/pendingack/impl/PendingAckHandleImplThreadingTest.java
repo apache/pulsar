@@ -18,6 +18,8 @@
  */
 package org.apache.pulsar.broker.transaction.pendingack.impl;
 
+import static org.apache.bookkeeper.mledger.impl.AckSetStateUtil.createPositionWithAckSet;
+import static org.apache.bookkeeper.mledger.impl.AckSetStateUtil.getAckSetArrayOrNull;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyList;
@@ -25,10 +27,15 @@ import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.RETURNS_DEEP_STUBS;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.timeout;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import io.netty.util.concurrent.DefaultThreadFactory;
+import java.lang.management.ManagementFactory;
+import java.lang.management.ThreadInfo;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
@@ -36,16 +43,23 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import org.apache.bookkeeper.mledger.ManagedLedgerException;
+import org.apache.bookkeeper.mledger.ManagedLedgerException.CursorResetInProgressException;
 import org.apache.bookkeeper.mledger.Position;
 import org.apache.bookkeeper.mledger.PositionFactory;
+import org.apache.bookkeeper.mledger.impl.AckSetState;
 import org.apache.commons.lang3.tuple.MutablePair;
+import org.apache.pulsar.broker.service.BrokerServiceException.ServiceUnitNotReadyException;
 import org.apache.pulsar.broker.service.persistent.PersistentSubscription;
 import org.apache.pulsar.broker.transaction.pendingack.PendingAckStore;
 import org.apache.pulsar.broker.transaction.pendingack.TransactionPendingAckStoreProvider;
+import org.apache.pulsar.broker.transaction.pendingack.proto.PendingAckOp;
 import org.apache.pulsar.client.api.transaction.TxnID;
 import org.apache.pulsar.common.api.proto.CommandAck.AckType;
+import org.awaitility.Awaitility;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 /**
@@ -66,6 +80,7 @@ public class PendingAckHandleImplThreadingTest {
         subscription = mock(PersistentSubscription.class, RETURNS_DEEP_STUBS);
         when(subscription.getTopicName()).thenReturn("persistent://public/default/pending-ack-threading");
         when(subscription.getName()).thenReturn("sub");
+        when(subscription.getLastCursorResetFuture()).thenReturn(null);
         var pulsar = subscription.getTopic().getBrokerService().getPulsar();
         when(pulsar.getTransactionExecutorProvider().getExecutor(any(PendingAckHandleImpl.class)))
                 .thenReturn(pinnedExecutor);
@@ -141,6 +156,138 @@ public class PendingAckHandleImplThreadingTest {
         }
         commitFuture.get(10, TimeUnit.SECONDS);
         assertThat(handle.getStats(false).ongoingTxnSize).isEqualTo(0);
+    }
+
+    @Test
+    public void testResetStartsDuringCommitAdmissionAndFails() throws Exception {
+        when(store.appendIndividualAck(any(), anyList())).thenReturn(CompletableFuture.completedFuture(null));
+        TxnID txnID = new TxnID(1, 3);
+        handle.individualAcknowledgeMessage(txnID, positions(5, 3)).get(10, TimeUnit.SECONDS);
+        // No reset at the first check, but the cursor rejects the ACK before changing state.
+        CompletableFuture<Void> reset = new CompletableFuture<>();
+        when(subscription.getLastCursorResetFuture()).thenReturn(null).thenReturn(reset);
+        when(subscription.acknowledgeMessageAsync(anyList(), eq(AckType.Individual), any()))
+                .thenReturn(CompletableFuture.failedFuture(new CursorResetInProgressException()))
+                .thenReturn(CompletableFuture.completedFuture(null));
+        var commit = handle.commitTxn(txnID, Map.of(), 0L);
+        verify(subscription, timeout(10000).times(2)).getLastCursorResetFuture();
+        assertThat(commit).isNotDone();
+        assertThat(handle.getStats(false).ongoingTxnSize).isOne();
+
+        reset.completeExceptionally(new ManagedLedgerException("reset failed"));
+        commit.get(10, TimeUnit.SECONDS);
+        verify(store).appendCommitMark(txnID, AckType.Individual);
+        verify(subscription, times(2)).acknowledgeMessageAsync(anyList(), eq(AckType.Individual), any());
+        assertThat(handle.getStats(false).ongoingTxnSize).isZero();
+    }
+
+    @Test
+    public void testResetDoesNotMaskCommitPersistenceFailure() throws Exception {
+        when(store.appendIndividualAck(any(), anyList())).thenReturn(CompletableFuture.completedFuture(null));
+        TxnID txnID = new TxnID(1, 4);
+        handle.individualAcknowledgeMessage(txnID, positions(5, 4)).get(10, TimeUnit.SECONDS);
+        when(subscription.getLastCursorResetFuture()).thenReturn(null)
+                .thenReturn(CompletableFuture.completedFuture(null));
+        var failure = new ManagedLedgerException("cursor write failed");
+        when(subscription.acknowledgeMessageAsync(anyList(), eq(AckType.Individual), any()))
+                .thenReturn(CompletableFuture.failedFuture(failure))
+                .thenReturn(CompletableFuture.completedFuture(null));
+
+        var commit = handle.commitTxn(txnID, Map.of(), 0L);
+        assertThat(commit).failsWithin(10, TimeUnit.SECONDS).withThrowableThat().withCause(failure);
+        verify(subscription).acknowledgeMessageAsync(anyList(), eq(AckType.Individual), any());
+        assertThat(handle.getStats(false).ongoingTxnSize).isOne();
+    }
+
+    @Test
+    public void testCloseWhileCommitWaitsForReset() throws Exception {
+        when(store.appendIndividualAck(any(), anyList())).thenReturn(CompletableFuture.completedFuture(null));
+        TxnID txnID = new TxnID(1, 5);
+        handle.individualAcknowledgeMessage(txnID, positions(5, 5)).get(10, TimeUnit.SECONDS);
+        var reset = new CompletableFuture<Void>();
+        when(subscription.getLastCursorResetFuture()).thenReturn(reset);
+        var commit = handle.commitTxn(txnID, Map.of(), 0L);
+        verify(subscription, timeout(10000)).getLastCursorResetFuture();
+        assertThat(commit).isNotDone();
+
+        handle.closeAsync().get(10, TimeUnit.SECONDS);
+        handle = null;
+        reset.complete(null);
+        assertThat(commit).failsWithin(10, TimeUnit.SECONDS).withThrowableThat()
+                .withCauseInstanceOf(ServiceUnitNotReadyException.class);
+        verify(subscription, never()).acknowledgeMessageAsync(anyList(), any(), any());
+    }
+
+    @Test
+    public void testResetCoversReplayedCommitBeforeCursorCallback() throws Exception {
+        TxnID committed = new TxnID(1, 1);
+        TxnID open = new TxnID(1, 2);
+        var reset = new CompletableFuture<Void>();
+        var cursorAck = new CompletableFuture<Void>();
+        when(subscription.getLastCursorResetFuture()).thenReturn(reset);
+        when(subscription.acknowledgeMessageAsync(anyList(), eq(AckType.Individual), any())).thenReturn(cursorAck);
+        pinnedExecutor.submit(() -> {
+            handle.handleIndividualAckRecover(committed, positions(5, 1));
+            handle.handleIndividualAckRecover(open, positions(5, 2));
+            handle.handleCommit(committed, AckType.Individual, Map.of());
+        }).get(10, TimeUnit.SECONDS);
+        verify(subscription).acknowledgeMessageAsync(List.of(PositionFactory.create(5, 1)), AckType.Individual, null);
+
+        handle.rebuildIndividualAckPositionsAfterReset();
+        reset.complete(null);
+        assertThat(handle.getIndividualAckPositions()).containsOnlyKeys(PositionFactory.create(5, 2));
+        assertThat(handle.getStats(false).ongoingTxnSize).isOne();
+
+        cursorAck.complete(null);
+        pinnedExecutor.submit(() -> { }).get(10, TimeUnit.SECONDS);
+        assertThat(handle.getIndividualAckPositions()).containsOnlyKeys(PositionFactory.create(5, 2));
+        verify(subscription).acknowledgeMessageAsync(anyList(), any(), any());
+    }
+
+    @DataProvider
+    public Object[][] replayMutations() {
+        return new Object[][]{{PendingAckOp.ACK}, {PendingAckOp.ABORT}};
+    }
+
+    @Test(dataProvider = "replayMutations")
+    public void testResetWhileReplayingIndividualAcks(PendingAckOp op) throws Exception {
+        Position first = spy(createPositionWithAckSet(5, 1, new long[]{0b10}));
+        TxnID secondTxn = new TxnID(1, 2);
+        Thread replayThread = pinnedExecutor.submit(() -> {
+            handle.handleIndividualAckRecover(new TxnID(1, 1), List.of(MutablePair.of(first, 2)));
+            handle.handleIndividualAckRecover(secondTxn, positions(5, 2));
+            return Thread.currentThread();
+        }).get(10, TimeUnit.SECONDS);
+
+        CompletableFuture<Void> resumeReplay = new CompletableFuture<>();
+        CompletableFuture<Void> replay = resumeReplay.thenRunAsync(() -> {
+            if (op == PendingAckOp.ABORT) {
+                handle.handleAbort(secondTxn, AckType.Individual);
+            } else {
+                handle.handleIndividualAckRecover(new TxnID(1, 3), positions(5, 3));
+            }
+        }, pinnedExecutor);
+
+        // Resume replay while the reset is copying the first transaction, before it visits the second.
+        long resetThreadId = Thread.currentThread().threadId();
+        doAnswer(invocation -> {
+            resumeReplay.complete(null);
+            Awaitility.await().atMost(10, TimeUnit.SECONDS).until(() -> {
+                ThreadInfo info = ManagementFactory.getThreadMXBean().getThreadInfo(replayThread.threadId());
+                return replay.isDone() || (info != null && info.getLockOwnerId() == resetThreadId);
+            });
+            return invocation.callRealMethod();
+        }).when(first).getExtension(AckSetState.class);
+
+        handle.rebuildIndividualAckPositionsAfterReset();
+        replay.get(10, TimeUnit.SECONDS);
+        assertThat(getAckSetArrayOrNull(handle.getPositionInPendingAck(first))).containsExactly(0b10L);
+        if (op == PendingAckOp.ABORT) {
+            assertThat(handle.getIndividualAckPositions()).containsOnlyKeys(PositionFactory.create(5, 1));
+        } else {
+            assertThat(handle.getIndividualAckPositions()).containsOnlyKeys(
+                    PositionFactory.create(5, 1), PositionFactory.create(5, 2), PositionFactory.create(5, 3));
+        }
     }
 
     private static List<MutablePair<Position, Integer>> positions(long ledgerId, long entryId) {

@@ -81,4 +81,16 @@ public interface PendingAckStore {
      * @return a future represents the result of this operation
      */
     CompletableFuture<Void> appendAbortMark(TxnID txnID, AckType ackType);
+
+    /**
+     * Apply the outcome of the transaction to the pending ack handle if the transaction is already committed or
+     * aborted but the store has not applied that yet. This is for stores that learn the outcome asynchronously,
+     * after the end-txn response was sent to the client.
+     *
+     * @param txnID {@link TxnID} the transaction id.
+     * @return a future that completes once the outcome, if it is already decided, has been applied
+     */
+    default CompletableFuture<Void> applyIfTerminal(TxnID txnID) {
+        return CompletableFuture.completedFuture(null);
+    }
 }

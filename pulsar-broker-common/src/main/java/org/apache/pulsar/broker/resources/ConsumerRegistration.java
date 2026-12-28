@@ -24,7 +24,8 @@ package org.apache.pulsar.broker.resources;
  * <p>The znode <em>existence</em> is the durable session — it survives TCP disconnects,
  * client restarts, and controller leader failovers. The consumer name lives in the znode
  * path
- * ({@code /topics/{tenant}/{namespace}/{topic}/subscriptions/{subscription}/consumers/{consumerName}})
+ * ({@code /topics/{tenant}/{namespace}/{encodedTopicName}/subscriptions/{encodedSubscription}
+ * /consumers/{encodedConsumerName}})
  * so no fields are stored in the value.
  *
  * <p>Keep-alive state (connected/disconnected, grace-period timer) is <em>not</em>

@@ -24,6 +24,7 @@ import static org.mockito.Mockito.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertFalse;
 import com.fasterxml.jackson.core.JsonProcessingException;
@@ -538,6 +539,32 @@ public class TestCmdSinks {
         testCmdSinkConfigFile(testSinkConfig, null);
     }
 
+    @Test
+    public void testSinkConfigFileMaxMessageRetriesNotOverwrittenByMissingOption() throws Exception {
+        // A sink config file that sets maxMessageRetries (the retry / dead-letter setting).
+        SinkConfig fileConfig = getSinkConfig();
+        fileConfig.setMaxMessageRetries(3);
+
+        File file = Files.createTempFile("", "").toFile();
+        new YAMLMapper().writeValue(file, fileConfig);
+
+        // Sanity check: the file really carries the value, so a later failure is the bug, not serialization.
+        Assert.assertEquals(CmdUtils.loadConfig(file.getAbsolutePath(), SinkConfig.class).getMaxMessageRetries(),
+                Integer.valueOf(3));
+
+        // `sinks create --sink-config-file <file>` without --max-redeliver-count:
+        // the CLI option maxMessageRetries stays null.
+        createSink.sinkConfigFile = file.getAbsolutePath();
+        createSink.maxMessageRetries = null;
+
+        createSink.processArguments();
+
+        // The maxMessageRetries read from the config file must survive; it must not be overwritten
+        // by the null CLI option (as CmdFunctions guards with `if (null != maxMessageRetries)`).
+        Assert.assertEquals(createSink.sinkConfig.getMaxMessageRetries(), Integer.valueOf(3),
+                "maxMessageRetries from --sink-config-file must be preserved when --max-redeliver-count is not given");
+    }
+
     private void testCmdSinkConfigFile(SinkConfig testSinkConfig, SinkConfig expectedSinkConfig) throws Exception {
 
         File file = Files.createTempFile("", "").toFile();
@@ -807,6 +834,22 @@ public class TestCmdSinks {
     }
 
     @Test
+    public void testUpdateSendsOnlyTheGivenResources() throws Exception {
+        updateSink.name = "my-sink";
+        updateSink.ram = RAM;
+
+        updateSink.processArguments();
+        updateSink.runCmd();
+
+        verify(sink).updateSink(eq(SinkConfig.builder()
+                .tenant(PUBLIC_TENANT)
+                .namespace(DEFAULT_NAMESPACE)
+                .name(updateSink.name)
+                .resources(new Resources(null, RAM, null))
+                .build()), eq(null), eq(new UpdateOptionsImpl()));
+    }
+
+    @Test
     public void testParseConfigs() throws Exception {
         SinkConfig testSinkConfig = getSinkConfig();
         Map<String, Object> config = testSinkConfig.getConfigs();
@@ -825,5 +868,26 @@ public class TestCmdSinks {
         localSinkRunner.deprecatedBrokerServiceUrl = "pulsar://localhost:6650";
         List<String> localRunArgs = localSinkRunner.getLocalRunArgs();
         assertFalse(String.join(",", localRunArgs).contains("--deprecated"));
+    }
+
+    @Test
+    public void testRestartSinkWithInvalidInstanceId() throws Exception {
+        assertFalse(cmdSinks.run(new String[] {"restart", "--name", "test", "--instance-id", "abc"}));
+
+        verifyNoInteractions(sink);
+    }
+
+    @Test
+    public void testStopSinkWithInvalidInstanceId() throws Exception {
+        assertFalse(cmdSinks.run(new String[] {"stop", "--name", "test", "--instance-id", "abc"}));
+
+        verifyNoInteractions(sink);
+    }
+
+    @Test
+    public void testStartSinkWithInvalidInstanceId() throws Exception {
+        assertFalse(cmdSinks.run(new String[] {"start", "--name", "test", "--instance-id", "abc"}));
+
+        verifyNoInteractions(sink);
     }
 }

@@ -25,6 +25,7 @@ import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.Mockito.RETURNS_DEEP_STUBS;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -63,6 +64,7 @@ import org.apache.pulsar.common.api.proto.MessageMetadata;
 import org.apache.pulsar.common.policies.data.ClusterPolicies.ClusterUrl;
 import org.apache.pulsar.common.protocol.Commands;
 import org.apache.pulsar.common.protocol.Markers;
+import org.mockito.ArgumentCaptor;
 import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
@@ -88,7 +90,7 @@ public class AbstractBaseDispatcherTest {
 
     @Test(dataProvider = "consumerNotificationFailures")
     public void testTopicMigrationContinuesAfterConsumerFailure(Throwable failure) {
-        PersistentTopic topic = mock(PersistentTopic.class);
+        PersistentTopic topic = mock(PersistentTopic.class, RETURNS_DEEP_STUBS);
         when(topic.isMigrated()).thenReturn(true);
         CompletableFuture<Optional<ClusterUrl>> lookup = new CompletableFuture<>();
         when(topic.getMigratedClusterUrlAsync()).thenReturn(lookup);
@@ -113,6 +115,7 @@ public class AbstractBaseDispatcherTest {
         AbstractBaseDispatcher.checkAndApplyReachedEndOfTopicOrTopicMigration(topic, List.of(a, b, c));
         assertThat(attempts).as("Notifications wait for the migration URL").isEmpty();
         lookup.complete(url);
+        runMigrationNotification(topic);
 
         assertThat(attempts).as("A failed consumer must not prevent later notifications")
                 .containsExactly(a, b, c);
@@ -158,7 +161,7 @@ public class AbstractBaseDispatcherTest {
 
     @Test
     public void testMigrationUrlFailureDoesNotNotifyConsumers() {
-        PersistentTopic topic = mock(PersistentTopic.class);
+        PersistentTopic topic = mock(PersistentTopic.class, RETURNS_DEEP_STUBS);
         when(topic.isMigrated()).thenReturn(true);
         CompletableFuture<Optional<ClusterUrl>> lookup = new CompletableFuture<>();
         when(topic.getMigratedClusterUrlAsync()).thenReturn(lookup);
@@ -169,6 +172,7 @@ public class AbstractBaseDispatcherTest {
         AbstractBaseDispatcher.checkAndApplyReachedEndOfTopicOrTopicMigration(topic, List.of(a, b, c));
         lookup.completeExceptionally(new CompletionException(new IllegalStateException("URL lookup failed")));
 
+        verify(topic.getBrokerService().getPulsar().getExecutor(), never()).execute(any());
         verifyNoInteractions(a, b, c);
     }
 
@@ -183,12 +187,19 @@ public class AbstractBaseDispatcherTest {
 
     @Test(dataProvider = "successfulConsumerNotifications")
     public void testSuccessfulConsumerNotifications(boolean migrated, Optional<ClusterUrl> url) {
-        PersistentTopic topic = mock(PersistentTopic.class);
+        PersistentTopic topic = mock(PersistentTopic.class, RETURNS_DEEP_STUBS);
         when(topic.isMigrated()).thenReturn(migrated);
         when(topic.getMigratedClusterUrlAsync()).thenReturn(CompletableFuture.completedFuture(url));
+        when(subscriptionMock.getTopic()).thenReturn(topic);
         List<Consumer> consumers = List.of(mock(Consumer.class), mock(Consumer.class), mock(Consumer.class));
 
-        AbstractBaseDispatcher.checkAndApplyReachedEndOfTopicOrTopicMigration(topic, consumers);
+        synchronized (helper) {
+            helper.checkAndApplyReachedEndOfTopicOrTopicMigration(consumers);
+        }
+        if (migrated) {
+            verifyNoInteractions(consumers.toArray());
+            runMigrationNotification(topic);
+        }
 
         for (Consumer consumer : consumers) {
             if (migrated) {
@@ -198,6 +209,12 @@ public class AbstractBaseDispatcherTest {
             }
             verifyNoMoreInteractions(consumer);
         }
+    }
+
+    private static void runMigrationNotification(PersistentTopic topic) {
+        ArgumentCaptor<Runnable> notification = ArgumentCaptor.forClass(Runnable.class);
+        verify(topic.getBrokerService().getPulsar().getExecutor()).execute(notification.capture());
+        notification.getValue().run();
     }
 
     @Test
@@ -380,6 +397,35 @@ public class AbstractBaseDispatcherTest {
         org.apache.commons.lang3.tuple.Pair<Integer, Long> limitsWithActive =
                 singleActiveDispatcher.applyRateLimitsToMessagesAndBytesToRead(100, 1000L);
         assertEquals(limitsWithActive.getLeft().intValue(), 5);
+    }
+
+    @Test
+    public void testDynamicUpdateOfDispatchThrottlingOnBatchMessageEnabledAppliesToRunningDispatcher() {
+        // The broker starts with the default (false) and the dispatcher is created while the setting is false.
+        ServiceConfiguration config = new ServiceConfiguration();
+        config.setDispatchThrottlingOnBatchMessageEnabled(false);
+
+        DispatchRateLimiter topicRateLimiter = mock(DispatchRateLimiter.class);
+        Topic topicMock = mock(Topic.class);
+        when(topicMock.getBrokerDispatchRateLimiter()).thenReturn(Optional.empty());
+        when(topicMock.getDispatchRateLimiter()).thenReturn(Optional.of(topicRateLimiter));
+
+        // The subscription is consuming the backlog, so delivered entries are subject to dispatch throttling.
+        ManagedCursor cursor = mock(ManagedCursor.class);
+        when(cursor.isActive()).thenReturn(false);
+
+        AbstractBaseDispatcherTestHelper dispatcher =
+                new AbstractBaseDispatcherTestHelper(this.subscriptionMock, config, null);
+
+        // Dynamic update on a running broker: the setting flips to true.
+        config.setDispatchThrottlingOnBatchMessageEnabled(true);
+
+        // Deliver 2 batched entries that hold 20 messages in total.
+        dispatcher.acquirePermitsForDeliveredMessages(topicMock, cursor, 2, 20, 1000L);
+
+        // Expected: the running dispatcher starts charging the dispatch rate limiter per entry (batch)
+        // instead of per message inside batches right away.
+        verify(topicRateLimiter).consumeDispatchQuota(2, 1000L);
     }
 
     @Test

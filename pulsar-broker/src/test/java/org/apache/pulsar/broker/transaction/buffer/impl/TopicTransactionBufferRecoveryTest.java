@@ -173,6 +173,7 @@ public class TopicTransactionBufferRecoveryTest extends ProducerConsumerBase {
     @Test(timeOut = 30_000)
     public void testFirstSnapshotFailureClosesTopicAfterDeletionRollsBack() throws Exception {
         String topicName = BrokerTestUtil.newUniqueName("persistent://public/default/tb-first-snapshot-delete-failure");
+        admin.lookups().lookupTopic(topicName);
         TopicName parsedTopicName = TopicName.get(topicName);
         CompletableFuture<Void> firstSnapshot = new CompletableFuture<>();
         CompletableFuture<SchemaVersion> schemaDeleteFuture = new CompletableFuture<>();

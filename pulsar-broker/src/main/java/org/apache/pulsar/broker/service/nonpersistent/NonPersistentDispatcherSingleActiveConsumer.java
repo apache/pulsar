@@ -54,13 +54,24 @@ public final class NonPersistentDispatcherSingleActiveConsumer extends AbstractD
         this.redeliveryTracker = RedeliveryTrackerDisabled.REDELIVERY_TRACKER_DISABLED;
     }
 
+    /**
+     * By equality, unlike on persistent topics: a failed subscribe of a non-persistent topic uncounts a consumer
+     * that it cannot close, also when its removal has uncounted it already.
+     */
+    @Override
+    protected boolean removeFromConsumers(Consumer consumer) {
+        return consumers.remove(consumer);
+    }
+
     @Override
     public synchronized void sendMessages(List<Entry> entries) {
         Consumer currentConsumer = getActiveConsumer();
         if (currentConsumer != null && currentConsumer.getAvailablePermits() > 0 && currentConsumer.isWritable()) {
             SendMessageInfo sendMessageInfo = SendMessageInfo.getThreadLocal();
             EntryBatchSizes batchSizes = EntryBatchSizes.get(entries.size());
-            filterEntriesForConsumer(entries, batchSizes, sendMessageInfo, null, null, false, currentConsumer);
+            if (!tryFilterEntriesForConsumer(entries, batchSizes, sendMessageInfo, currentConsumer, msgDrop)) {
+                return;
+            }
             currentConsumer.sendMessages(entries, batchSizes, null, sendMessageInfo.getTotalMessages(),
                     sendMessageInfo.getTotalBytes(), sendMessageInfo.getTotalChunkedMessages(), getRedeliveryTracker());
         } else {

@@ -80,9 +80,9 @@ import org.apache.pulsar.common.policies.data.TopicStats;
 import org.apache.pulsar.common.scalable.ScalableTopicConstants;
 import org.apache.pulsar.common.scalable.SegmentInfo;
 import org.apache.pulsar.common.scalable.SegmentTopicName;
-import org.apache.pulsar.common.util.Codec;
 import org.apache.pulsar.common.util.FutureUtil;
 import org.apache.pulsar.metadata.api.MetadataStoreException;
+import org.glassfish.jersey.uri.UriComponent;
 
 /**
  * Admin REST API for scalable topics (topic:// domain).
@@ -98,6 +98,10 @@ public class ScalableTopics extends AdminResource {
 
     private ScalableTopicResources resources() {
         return pulsar().getPulsarResources().getScalableTopicResources();
+    }
+
+    private static String decodeTopic(String encodedTopic) {
+        return UriComponent.decode(encodedTopic, UriComponent.Type.PATH_SEGMENT);
     }
 
     // --- List ---
@@ -134,7 +138,7 @@ public class ScalableTopics extends AdminResource {
                                         namespaceName, propertyFilters)))
                 .thenAccept(asyncResponse::resume)
                 .exceptionally(ex -> {
-                    if (!isTopicListLimitRejection(ex)) {
+                    if (!isTopicListLimitRejection(ex) && isNot307And4xxException(ex)) {
                         log.error().attr("clientAppId", clientAppId()).attr("namespace", namespaceName)
                                 .exception(ex).log("Failed to list scalable topics");
                     }
@@ -177,6 +181,7 @@ public class ScalableTopics extends AdminResource {
             @ApiResponse(responseCode = "401",
                     description = "Don't have permission to administrate resources on this tenant"),
             @ApiResponse(responseCode = "403", description = "Don't have admin permission on the namespace"),
+            @ApiResponse(responseCode = "404", description = "Namespace does not exist"),
             @ApiResponse(responseCode = "409", description = "Scalable topic already exists, or is being created "
                     + "or migrated to"),
             @ApiResponse(responseCode = "412", description = "Invalid configuration, or a topic name ending with "
@@ -195,8 +200,8 @@ public class ScalableTopics extends AdminResource {
             @RequestBody(description = "Key value pair properties for the topic metadata")
             Map<String, String> properties) {
         validateNamespaceName(tenant, namespace);
-        String decodedTopic = Codec.decode(encodedTopic);
-        TopicName tn = TopicName.get(TopicDomain.topic.value(), namespaceName, decodedTopic);
+        String decodedTopic = decodeTopic(encodedTopic);
+        TopicName tn = parseTopicName(TopicDomain.topic.value(), namespaceName, decodedTopic);
         validateCreateTopic(tn);
         try {
             ScalableTopicService.validateScalableTopicName(tn);
@@ -209,6 +214,12 @@ public class ScalableTopics extends AdminResource {
                     if (numInitialSegments < 1) {
                         throw new RestException(Response.Status.fromStatusCode(412),
                                 "numInitialSegments must be >= 1");
+                    }
+                    return namespaceResources().refreshAndGetPoliciesAsync(namespaceName);
+                })
+                .thenCompose(policies -> {
+                    if (policies.isEmpty() || policies.get().deleted) {
+                        throw new RestException(Response.Status.NOT_FOUND, "Namespace does not exist");
                     }
                     Map<String, String> props = properties != null ? properties : Map.of();
                     ScalableTopicMetadata metadata = ScalableTopicController.createInitialMetadata(
@@ -237,8 +248,10 @@ public class ScalableTopics extends AdminResource {
                         asyncResponse.resume(new RestException(Response.Status.CONFLICT,
                                 "A migration or another creation of the scalable topic is in progress: " + tn));
                     } else {
-                        log.error().attr("clientAppId", clientAppId()).attr("topic", tn)
-                                .exception(ex).log("Failed to create scalable topic");
+                        if (isNot307And4xxException(ex)) {
+                            log.error().attr("clientAppId", clientAppId()).attr("topic", tn)
+                                    .exception(ex).log("Failed to create scalable topic");
+                        }
                         resumeAsyncResponseExceptionally(asyncResponse, ex);
                     }
                     return null;
@@ -300,14 +313,15 @@ public class ScalableTopics extends AdminResource {
             @Parameter(description = "Migrate even if legacy v4 clients are still connected to the topic")
             @QueryParam("force") @DefaultValue("false") boolean force) {
         validateNamespaceName(tenant, namespace);
-        String decodedTopic = Codec.decode(encodedTopic);
+        String decodedTopic = decodeTopic(encodedTopic);
         // The scalable topic's canonical identity uses the topic:// domain; the migration
         // source is the same name in the persistent:// domain.
-        TopicName scalableName = TopicName.get(TopicDomain.topic.value(), namespaceName, decodedTopic);
+        TopicName scalableName = parseTopicName(TopicDomain.topic.value(), namespaceName, decodedTopic);
         TopicName persistentBase =
-                TopicName.get(TopicDomain.persistent.value(), namespaceName, decodedTopic);
+                parseTopicName(TopicDomain.persistent.value(), namespaceName, decodedTopic);
 
         validateTopicOperationAsync(persistentBase, TopicOperation.MIGRATE_TO_SCALABLE)
+                .thenCompose(__ -> validatePoliciesReadOnlyAccessAsync())
                 .thenCompose(__ -> doMigrateToScalableAsync(scalableName, persistentBase, force))
                 .thenAccept(__ -> {
                     log.info().attr("clientAppId", clientAppId()).attr("topic", scalableName)
@@ -324,8 +338,10 @@ public class ScalableTopics extends AdminResource {
                                 "A creation of the scalable topic, or another migration, is in progress: "
                                         + scalableName));
                     } else {
-                        log.error().attr("clientAppId", clientAppId()).attr("topic", scalableName)
-                                .exception(ex).log("Failed to migrate topic to scalable");
+                        if (isNot307And4xxException(ex)) {
+                            log.error().attr("clientAppId", clientAppId()).attr("topic", scalableName)
+                                    .exception(ex).log("Failed to migrate topic to scalable");
+                        }
                         resumeAsyncResponseExceptionally(asyncResponse, ex);
                     }
                     return null;
@@ -531,7 +547,7 @@ public class ScalableTopics extends AdminResource {
             @Parameter(description = "Specify topic name", required = true)
             @PathParam("topic") @Encoded String encodedTopic) {
         validateNamespaceName(tenant, namespace);
-        TopicName tn = TopicName.get(TopicDomain.topic.value(), namespaceName, encodedTopic);
+        TopicName tn = parseTopicName(TopicDomain.topic.value(), namespaceName, decodeTopic(encodedTopic));
 
         validateTopicOperationAsync(tn, TopicOperation.GET_METADATA)
                 .thenCompose(__ -> resources().getScalableTopicMetadataAsync(tn))
@@ -544,8 +560,10 @@ public class ScalableTopics extends AdminResource {
                     }
                 })
                 .exceptionally(ex -> {
-                    log.error().attr("clientAppId", clientAppId()).attr("topic", tn)
-                            .exception(ex).log("Failed to get metadata for scalable topic");
+                    if (isNot307And4xxException(ex)) {
+                        log.error().attr("clientAppId", clientAppId()).attr("topic", tn)
+                                .exception(ex).log("Failed to get metadata for scalable topic");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
@@ -574,7 +592,7 @@ public class ScalableTopics extends AdminResource {
             @Parameter(description = "Specify topic name", required = true)
             @PathParam("topic") @Encoded String encodedTopic) {
         validateNamespaceName(tenant, namespace);
-        TopicName tn = TopicName.get(TopicDomain.topic.value(), namespaceName, encodedTopic);
+        TopicName tn = parseTopicName(TopicDomain.topic.value(), namespaceName, decodeTopic(encodedTopic));
 
         validateTopicPolicyOperationAsync(tn, PolicyName.SCALABLE_TOPIC_AUTO_SCALE, PolicyOperation.READ)
                 .thenCompose(__ -> resources().getScalableTopicMetadataAsync(tn))
@@ -587,8 +605,10 @@ public class ScalableTopics extends AdminResource {
                     }
                 })
                 .exceptionally(ex -> {
-                    log.error().attr("clientAppId", clientAppId()).attr("topic", tn)
-                            .exception(ex).log("Failed to get autoScalePolicy for scalable topic");
+                    if (isNot307And4xxException(ex)) {
+                        log.error().attr("clientAppId", clientAppId()).attr("topic", tn)
+                                .exception(ex).log("Failed to get autoScalePolicy for scalable topic");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
@@ -617,7 +637,7 @@ public class ScalableTopics extends AdminResource {
             @RequestBody(description = "Auto split/merge policy override", required = true)
             AutoScalePolicyOverride override) {
         validateNamespaceName(tenant, namespace);
-        TopicName tn = TopicName.get(TopicDomain.topic.value(), namespaceName, encodedTopic);
+        TopicName tn = parseTopicName(TopicDomain.topic.value(), namespaceName, decodeTopic(encodedTopic));
         internalSetAutoScalePolicy(asyncResponse, tn, override);
     }
 
@@ -640,7 +660,7 @@ public class ScalableTopics extends AdminResource {
             @Parameter(description = "Specify topic name", required = true)
             @PathParam("topic") @Encoded String encodedTopic) {
         validateNamespaceName(tenant, namespace);
-        TopicName tn = TopicName.get(TopicDomain.topic.value(), namespaceName, encodedTopic);
+        TopicName tn = parseTopicName(TopicDomain.topic.value(), namespaceName, decodeTopic(encodedTopic));
         internalSetAutoScalePolicy(asyncResponse, tn, null);
     }
 
@@ -691,8 +711,10 @@ public class ScalableTopics extends AdminResource {
                                 "Scalable topic not found: " + tn));
                         return null;
                     }
-                    log.error().attr("clientAppId", clientAppId()).attr("topic", tn)
-                            .exception(ex).log("Failed to update autoScalePolicy for scalable topic");
+                    if (isNot307And4xxException(ex)) {
+                        log.error().attr("clientAppId", clientAppId()).attr("topic", tn)
+                                .exception(ex).log("Failed to update autoScalePolicy for scalable topic");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
@@ -728,14 +750,14 @@ public class ScalableTopics extends AdminResource {
             @Parameter(description = "Specify topic name", required = true)
             @PathParam("topic") @Encoded String encodedTopic) {
         validateNamespaceName(tenant, namespace);
-        TopicName tn = TopicName.get(TopicDomain.topic.value(), namespaceName, Codec.decode(encodedTopic));
+        TopicName tn = parseTopicName(TopicDomain.topic.value(), namespaceName, decodeTopic(encodedTopic));
 
         validateAdminAccessForTenantAsync(tenant)
                 .thenCompose(__ -> checkTopicExistsForPermissionsAsync(tn))
                 .thenCompose(__ -> getAuthorizationService().getPermissionsAsync(tn))
                 .thenAccept(asyncResponse::resume)
                 .exceptionally(ex -> {
-                    if (isNot307And404Exception(ex)) {
+                    if (isNot307And4xxException(ex)) {
                         log.error().attr("clientAppId", clientAppId()).attr("topic", tn)
                                 .exception(ex).log("Failed to get permissions on scalable topic");
                     }
@@ -770,7 +792,7 @@ public class ScalableTopics extends AdminResource {
                     content = @Content(schema = @Schema(allowableValues = {"produce", "functions", "consume"})))
                     Set<AuthAction> actions) {
         validateNamespaceName(tenant, namespace);
-        TopicName tn = TopicName.get(TopicDomain.topic.value(), namespaceName, Codec.decode(encodedTopic));
+        TopicName tn = parseTopicName(TopicDomain.topic.value(), namespaceName, decodeTopic(encodedTopic));
 
         validateAdminAccessForTenantAsync(tenant)
                 .thenCompose(__ -> validatePoliciesReadOnlyAccessAsync())
@@ -778,7 +800,7 @@ public class ScalableTopics extends AdminResource {
                 .thenCompose(__ -> getAuthorizationService().grantPermissionAsync(tn, actions, role, null))
                 .thenAccept(__ -> asyncResponse.resume(Response.noContent().build()))
                 .exceptionally(ex -> {
-                    if (isNot307And404Exception(ex)) {
+                    if (isNot307And4xxException(ex)) {
                         log.error().attr("clientAppId", clientAppId()).attr("topic", tn).attr("role", role)
                                 .exception(ex).log("Failed to grant permissions on scalable topic");
                     }
@@ -811,7 +833,7 @@ public class ScalableTopics extends AdminResource {
             @Parameter(description = "Client role to which revoke permissions", required = true)
             @PathParam("role") String role) {
         validateNamespaceName(tenant, namespace);
-        TopicName tn = TopicName.get(TopicDomain.topic.value(), namespaceName, Codec.decode(encodedTopic));
+        TopicName tn = parseTopicName(TopicDomain.topic.value(), namespaceName, decodeTopic(encodedTopic));
 
         validateAdminAccessForTenantAsync(tenant)
                 .thenCompose(__ -> validatePoliciesReadOnlyAccessAsync())
@@ -819,7 +841,7 @@ public class ScalableTopics extends AdminResource {
                 .thenCompose(__ -> getAuthorizationService().revokePermissionAsync(tn, role))
                 .thenAccept(__ -> asyncResponse.resume(Response.noContent().build()))
                 .exceptionally(ex -> {
-                    if (isNot307And404Exception(ex)) {
+                    if (isNot307And4xxException(ex)) {
                         log.error().attr("clientAppId", clientAppId()).attr("topic", tn).attr("role", role)
                                 .exception(ex).log("Failed to revoke permissions on scalable topic");
                     }
@@ -870,11 +892,12 @@ public class ScalableTopics extends AdminResource {
             @Parameter(description = "Force deletion even if topic has active subscriptions")
             @QueryParam("force") @DefaultValue("false") boolean force) {
         validateNamespaceName(tenant, namespace);
-        TopicName tn = TopicName.get(TopicDomain.topic.value(), namespaceName, encodedTopic);
+        TopicName tn = parseTopicName(TopicDomain.topic.value(), namespaceName, decodeTopic(encodedTopic));
 
         // Served by the controller leader, so the broker holding the elected controller is the
         // one that stops it below.
         validateNamespaceOperationAsync(namespaceName, NamespaceOperation.DELETE_TOPIC)
+                .thenCompose(__ -> validatePoliciesReadOnlyAccessAsync())
                 .thenCompose(__ -> redirectToControllerLeaderIfNeeded(tn))
                 .thenCompose(__ -> resources().getScalableTopicMetadataAsync(tn))
                 .thenCompose(optMd -> {
@@ -937,7 +960,7 @@ public class ScalableTopics extends AdminResource {
                                 "A migration or a creation of the scalable topic is in progress: " + tn));
                         return null;
                     }
-                    if (!isRedirectException(ex)) {
+                    if (isNot307And4xxException(ex)) {
                         log.error().attr("clientAppId", clientAppId()).attr("topic", tn)
                                 .exception(ex).log("Failed to delete scalable topic");
                     }
@@ -971,15 +994,16 @@ public class ScalableTopics extends AdminResource {
             @Parameter(description = "Specify topic name", required = true)
             @PathParam("topic") @Encoded String encodedTopic) {
         validateNamespaceName(tenant, namespace);
-        TopicName tn = TopicName.get(TopicDomain.topic.value(), namespaceName, encodedTopic);
+        TopicName tn = parseTopicName(TopicDomain.topic.value(), namespaceName, decodeTopic(encodedTopic));
 
         // Served by the controller leader: the STREAM consumer sessions (connected state,
         // segment assignment) only exist in the leader's memory.
         validateTopicOperationAsync(tn, TopicOperation.GET_STATS)
+                .thenCompose(__ -> checkScalableTopicExistsAsync(tn))
                 .thenCompose(__ -> onControllerLeader(tn, svc -> svc.getStats(tn)))
                 .thenAccept(asyncResponse::resume)
                 .exceptionally(ex -> {
-                    if (!isRedirectException(ex)) {
+                    if (isNot307And4xxException(ex)) {
                         log.error().attr("clientAppId", clientAppId()).attr("topic", tn)
                                 .exception(ex).log("Failed to get stats for scalable topic");
                     }
@@ -1015,7 +1039,7 @@ public class ScalableTopics extends AdminResource {
             @Parameter(description = "Whether leader broker redirected this call to this broker. For internal use.")
             @QueryParam("authoritative") @DefaultValue("false") boolean authoritative) {
         validateNamespaceName(tenant, namespace);
-        TopicName tn = TopicName.get(TopicDomain.topic.value(), namespaceName, encodedTopic);
+        TopicName tn = parseTopicName(TopicDomain.topic.value(), namespaceName, decodeTopic(encodedTopic));
 
         validateTopicOperationAsync(tn, TopicOperation.GET_STATS)
                 .thenCompose(__ -> resources().getScalableTopicMetadataAsync(tn))
@@ -1047,7 +1071,7 @@ public class ScalableTopics extends AdminResource {
                 })
                 .thenAccept(asyncResponse::resume)
                 .exceptionally(ex -> {
-                    if (isNot307And404Exception(ex)) {
+                    if (isNot307And4xxException(ex)) {
                         log.error().attr("clientAppId", clientAppId()).attr("topic", tn)
                                 .attr("segmentId", segmentId)
                                 .exception(ex).log("Failed to get segment stats for scalable topic");
@@ -1084,9 +1108,10 @@ public class ScalableTopics extends AdminResource {
             @QueryParam("type") @DefaultValue("STREAM")
                     org.apache.pulsar.broker.resources.SubscriptionType type) {
         validateNamespaceName(tenant, namespace);
-        TopicName tn = TopicName.get(TopicDomain.topic.value(), namespaceName, encodedTopic);
+        TopicName tn = parseTopicName(TopicDomain.topic.value(), namespaceName, decodeTopic(encodedTopic));
 
         validateTopicOperationAsync(tn, TopicOperation.SUBSCRIBE, subscription)
+                .thenCompose(__ -> checkScalableTopicExistsAsync(tn))
                 .thenCompose(__ -> onControllerLeader(tn,
                         svc -> svc.createSubscription(tn, subscription, type)))
                 .thenAccept(__ -> {
@@ -1096,9 +1121,11 @@ public class ScalableTopics extends AdminResource {
                     asyncResponse.resume(Response.noContent().build());
                 })
                 .exceptionally(ex -> {
-                    log.error().attr("clientAppId", clientAppId())
-                            .attr("subscription", subscription).attr("topic", tn)
-                            .exception(ex).log("Failed to create subscription");
+                    if (isNot307And4xxException(ex)) {
+                        log.error().attr("clientAppId", clientAppId())
+                                .attr("subscription", subscription).attr("topic", tn)
+                                .exception(ex).log("Failed to create subscription");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
@@ -1125,9 +1152,10 @@ public class ScalableTopics extends AdminResource {
             @Parameter(description = "Subscription name", required = true)
             @PathParam("subscription") String subscription) {
         validateNamespaceName(tenant, namespace);
-        TopicName tn = TopicName.get(TopicDomain.topic.value(), namespaceName, encodedTopic);
+        TopicName tn = parseTopicName(TopicDomain.topic.value(), namespaceName, decodeTopic(encodedTopic));
 
         validateTopicOperationAsync(tn, TopicOperation.UNSUBSCRIBE, subscription)
+                .thenCompose(__ -> checkScalableTopicExistsAsync(tn))
                 .thenCompose(__ -> onControllerLeader(tn,
                         svc -> svc.deleteSubscription(tn, subscription)))
                 .thenAccept(__ -> {
@@ -1137,9 +1165,11 @@ public class ScalableTopics extends AdminResource {
                     asyncResponse.resume(Response.noContent().build());
                 })
                 .exceptionally(ex -> {
-                    log.error().attr("clientAppId", clientAppId())
-                            .attr("subscription", subscription).attr("topic", tn)
-                            .exception(ex).log("Failed to delete subscription");
+                    if (isNot307And4xxException(ex)) {
+                        log.error().attr("clientAppId", clientAppId())
+                                .attr("subscription", subscription).attr("topic", tn)
+                                .exception(ex).log("Failed to delete subscription");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
@@ -1170,10 +1200,10 @@ public class ScalableTopics extends AdminResource {
             @Parameter(description = "Wall-clock millis since the unix epoch", required = true)
             @QueryParam("timestamp") long timestampMs) {
         validateNamespaceName(tenant, namespace);
-        TopicName tn = TopicName.get(TopicDomain.topic.value(), namespaceName, encodedTopic);
+        TopicName tn = parseTopicName(TopicDomain.topic.value(), namespaceName, decodeTopic(encodedTopic));
 
         validateTopicOperationAsync(tn, TopicOperation.RESET_CURSOR, subscription)
-                .thenCompose(__ -> onControllerLeader(tn,
+                .thenCompose(__ -> onExistingTopicControllerLeader(tn,
                         svc -> svc.seekSubscription(tn, subscription, timestampMs)))
                 .thenAccept(__ -> {
                     log.info().attr("clientAppId", clientAppId())
@@ -1183,9 +1213,11 @@ public class ScalableTopics extends AdminResource {
                     asyncResponse.resume(Response.noContent().build());
                 })
                 .exceptionally(ex -> {
-                    log.error().attr("clientAppId", clientAppId())
-                            .attr("subscription", subscription).attr("topic", tn)
-                            .exception(ex).log("Failed to seek subscription");
+                    if (isNot307And4xxException(ex)) {
+                        log.error().attr("clientAppId", clientAppId())
+                                .attr("subscription", subscription).attr("topic", tn)
+                                .exception(ex).log("Failed to seek subscription");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
@@ -1213,10 +1245,10 @@ public class ScalableTopics extends AdminResource {
             @Parameter(description = "Subscription name", required = true)
             @PathParam("subscription") String subscription) {
         validateNamespaceName(tenant, namespace);
-        TopicName tn = TopicName.get(TopicDomain.topic.value(), namespaceName, encodedTopic);
+        TopicName tn = parseTopicName(TopicDomain.topic.value(), namespaceName, decodeTopic(encodedTopic));
 
         validateTopicOperationAsync(tn, TopicOperation.SKIP, subscription)
-                .thenCompose(__ -> onControllerLeader(tn,
+                .thenCompose(__ -> onExistingTopicControllerLeader(tn,
                         svc -> svc.clearBacklog(tn, subscription)))
                 .thenAccept(__ -> {
                     log.info().attr("clientAppId", clientAppId())
@@ -1225,9 +1257,11 @@ public class ScalableTopics extends AdminResource {
                     asyncResponse.resume(Response.noContent().build());
                 })
                 .exceptionally(ex -> {
-                    log.error().attr("clientAppId", clientAppId())
-                            .attr("subscription", subscription).attr("topic", tn)
-                            .exception(ex).log("Failed to clear subscription backlog");
+                    if (isNot307And4xxException(ex)) {
+                        log.error().attr("clientAppId", clientAppId())
+                                .attr("subscription", subscription).attr("topic", tn)
+                                .exception(ex).log("Failed to clear subscription backlog");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
@@ -1257,10 +1291,10 @@ public class ScalableTopics extends AdminResource {
             @Parameter(description = "Segment ID to split", required = true)
             @PathParam("segmentId") long segmentId) {
         validateNamespaceName(tenant, namespace);
-        TopicName tn = TopicName.get(TopicDomain.topic.value(), namespaceName, encodedTopic);
+        TopicName tn = parseTopicName(TopicDomain.topic.value(), namespaceName, decodeTopic(encodedTopic));
 
         validateSegmentLayoutOperationAsync(tn)
-                .thenCompose(__ -> onControllerLeader(tn, svc -> svc.splitSegment(tn, segmentId)))
+                .thenCompose(__ -> onExistingTopicControllerLeader(tn, svc -> svc.splitSegment(tn, segmentId)))
                 .thenAccept(__ -> {
                     log.info().attr("clientAppId", clientAppId())
                             .attr("segmentId", segmentId).attr("topic", tn)
@@ -1268,9 +1302,11 @@ public class ScalableTopics extends AdminResource {
                     asyncResponse.resume(Response.noContent().build());
                 })
                 .exceptionally(ex -> {
-                    log.error().attr("clientAppId", clientAppId())
-                            .attr("segmentId", segmentId).attr("topic", tn)
-                            .exception(ex).log("Failed to split segment");
+                    if (isNot307And4xxException(ex)) {
+                        log.error().attr("clientAppId", clientAppId())
+                                .attr("segmentId", segmentId).attr("topic", tn)
+                                .exception(ex).log("Failed to split segment");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
@@ -1302,10 +1338,10 @@ public class ScalableTopics extends AdminResource {
             @Parameter(description = "Entry-bucket count for the successor segment", required = true)
             @QueryParam("bucketCount") int bucketCount) {
         validateNamespaceName(tenant, namespace);
-        TopicName tn = TopicName.get(TopicDomain.topic.value(), namespaceName, encodedTopic);
+        TopicName tn = parseTopicName(TopicDomain.topic.value(), namespaceName, decodeTopic(encodedTopic));
 
         validateSegmentLayoutOperationAsync(tn)
-                .thenCompose(__ -> onControllerLeader(tn,
+                .thenCompose(__ -> onExistingTopicControllerLeader(tn,
                         svc -> svc.rebucketSegment(tn, segmentId, bucketCount)))
                 .thenAccept(__ -> {
                     log.info().attr("clientAppId", clientAppId())
@@ -1326,9 +1362,11 @@ public class ScalableTopics extends AdminResource {
                                 Response.Status.PRECONDITION_FAILED, cause.getMessage()));
                         return null;
                     }
-                    log.error().attr("clientAppId", clientAppId())
-                            .attr("segmentId", segmentId).attr("topic", tn)
-                            .exception(ex).log("Failed to rebucket segment");
+                    if (isNot307And4xxException(ex)) {
+                        log.error().attr("clientAppId", clientAppId())
+                                .attr("segmentId", segmentId).attr("topic", tn)
+                                .exception(ex).log("Failed to rebucket segment");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
@@ -1358,10 +1396,10 @@ public class ScalableTopics extends AdminResource {
             @Parameter(description = "Second segment ID to merge", required = true)
             @PathParam("segmentId2") long segmentId2) {
         validateNamespaceName(tenant, namespace);
-        TopicName tn = TopicName.get(TopicDomain.topic.value(), namespaceName, encodedTopic);
+        TopicName tn = parseTopicName(TopicDomain.topic.value(), namespaceName, decodeTopic(encodedTopic));
 
         validateSegmentLayoutOperationAsync(tn)
-                .thenCompose(__ -> onControllerLeader(tn,
+                .thenCompose(__ -> onExistingTopicControllerLeader(tn,
                         svc -> svc.mergeSegments(tn, segmentId1, segmentId2)))
                 .thenAccept(__ -> {
                     log.info().attr("clientAppId", clientAppId())
@@ -1370,16 +1408,32 @@ public class ScalableTopics extends AdminResource {
                     asyncResponse.resume(Response.noContent().build());
                 })
                 .exceptionally(ex -> {
-                    log.error().attr("clientAppId", clientAppId())
-                            .attr("segmentId1", segmentId1).attr("segmentId2", segmentId2)
-                            .attr("topic", tn).exception(ex)
-                            .log("Failed to merge segments");
+                    if (isNot307And4xxException(ex)) {
+                        log.error().attr("clientAppId", clientAppId())
+                                .attr("segmentId1", segmentId1).attr("segmentId2", segmentId2)
+                                .attr("topic", tn).exception(ex)
+                                .log("Failed to merge segments");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
     }
 
     // --- Internal helpers ---
+
+    private CompletableFuture<Void> checkScalableTopicExistsAsync(TopicName tn) {
+        var topicResources = resources();
+        // Another broker may have created the topic before the local cache received the notification.
+        return topicResources.getScalableTopicMetadataAsync(tn)
+                .thenCompose(record -> record.isEmpty()
+                        ? topicResources.getScalableTopicMetadataAsync(tn, true)
+                        : CompletableFuture.completedFuture(record))
+                .thenAccept(record -> {
+                    if (record.isEmpty()) {
+                        throw new RestException(Response.Status.NOT_FOUND, "Scalable topic not found: " + tn);
+                    }
+                });
+    }
 
     /**
      * Authorize a manual change of the segment layout (split, merge, rebucket) as the equivalent operation on a
@@ -1415,6 +1469,21 @@ public class ScalableTopics extends AdminResource {
             Function<ScalableTopicService, CompletableFuture<T>> op) {
         return withScalableTopicService(svc -> redirectToControllerLeaderIfNeeded(tn)
                 .thenCompose(__ -> op.apply(svc)));
+    }
+
+    private <T> CompletableFuture<T> onExistingTopicControllerLeader(TopicName tn,
+            Function<ScalableTopicService, CompletableFuture<T>> op) {
+        return onControllerLeader(tn, svc -> resources().getScalableTopicMetadataAsync(tn)
+                // A topic may have just been created through another broker.
+                .thenCompose(metadata -> metadata.isPresent() ? CompletableFuture.completedFuture(metadata)
+                        : resources().getScalableTopicMetadataAsync(tn, true))
+                .thenCompose(metadata -> {
+                    if (metadata.isEmpty()) {
+                        return FutureUtil.failedFuture(new RestException(Response.Status.NOT_FOUND,
+                                "Scalable topic not found: " + tn));
+                    }
+                    return op.apply(svc);
+                }));
     }
 
     /**
@@ -1455,6 +1524,10 @@ public class ScalableTopics extends AdminResource {
                                         ? lookupResult.getLookupData().getHttpUrlTls()
                                         : lookupResult.getLookupData().getHttpUrl();
                                 if (redirectUrl == null) {
+                                    log.warn().attr("topic", tn).attr("leaderBrokerId", leaderBrokerId)
+                                            .attr("https", isRequestHttps())
+                                            .log("Cannot redirect scalable-topic admin request: controller"
+                                                    + " leader broker has no web service URL configured");
                                     return FutureUtil.failedFuture(new RestException(
                                             Response.Status.PRECONDITION_FAILED,
                                             "Controller leader broker " + leaderBrokerId
@@ -1485,7 +1558,7 @@ public class ScalableTopics extends AdminResource {
      * via Jackson), so the raw bytes include the JSON quotes. Decode it back to a plain
      * string.
      */
-    private static String deserializeLeaderBrokerId(byte[] bytes) {
+    static String deserializeLeaderBrokerId(byte[] bytes) {
         try {
             return org.apache.pulsar.common.util.ObjectMapperFactory.getMapper()
                     .reader().readValue(bytes, String.class);

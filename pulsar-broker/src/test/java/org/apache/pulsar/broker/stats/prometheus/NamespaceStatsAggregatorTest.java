@@ -126,7 +126,7 @@ public class NamespaceStatsAggregatorTest {
         topicStats.bucketDelayedIndexStats.put("bucket", new TopicMetricBean(
                 "pulsar_test_delayed_bucket", 2.5, new String[]{"bucket", "bucket-a"}));
         GetStatsOptions statsOptions = GetStatsOptions.builder().excludeLastPublishTime(true)
-                .skipDrainingHashStats(true).build();
+                .skipKeySharedConsumerDetails(true).build();
         when(topic.getStats(statsOptions)).thenReturn(topicStats);
         when(topic.getBrokerService()).thenReturn(broker);
         when(topic.getSubscriptions()).thenReturn(subscriptionsMaps);

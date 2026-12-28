@@ -91,6 +91,10 @@ public class TopicResources {
     }
 
     public CompletableFuture<List<String>> getExistingPartitions(NamespaceName ns, TopicDomain domain) {
+        if (domain == TopicDomain.segment) {
+            // The children of the segment domain node are parent topics, not topics: a segment is nested below them.
+            return listSegmentTopicsAsync(ns);
+        }
         String topicPartitionPath = MANAGED_LEDGER_PATH + "/" + ns + "/" + domain;
         return store.getChildren(topicPartitionPath).thenApply(topics ->
                 topics.stream()
