@@ -117,6 +117,8 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
 
     private final MessageIdAdv startMessageId;
     private volatile boolean duringSeek = false;
+    // The consumers whose receive loop stopped for a seek, which afterSeek() restarts
+    private final Set<ConsumerImpl<T>> consumersPausedForSeek = ConcurrentHashMap.newKeySet();
     private final long startMessageRollbackDurationInSec;
     private final ConsumerInterceptors<T> internalConsumerInterceptors;
     MultiTopicsConsumerImpl(PulsarClientImpl client, ConsumerConfigurationData<T> conf,
@@ -256,19 +258,40 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
                 if (refillAfterSeek) {
                     consumer.increaseAvailablePermits(consumer.getConnectionHandler().cnx(),
                             consumer.getCurrentReceiverQueueSize());
-                } else {
-                    consumer.initializeReceiverQueuePermits();
+                    // Restart only the receive loops that stopped for the seek. A loop that still waits for a receive
+                    // goes on when the receive completes.
+                    if (consumersPausedForSeek.remove(consumer)) {
+                        internalPinnedExecutor.execute(() -> receiveMessageFromConsumer(consumer, true));
+                    }
+                    return;
                 }
-                internalPinnedExecutor.execute(() -> receiveMessageFromConsumer(consumer, true));
+                consumer.initializeReceiverQueuePermits();
+                // Can be called again for a consumer that is being received from already, when a pattern consumer
+                // subscribes to another partition of its topic. One that isn't subscribed yet is started after that.
+                CompletableFuture<Consumer<T>> subscribed = consumer.subscribeFuture();
+                if (subscribed.isDone() && !subscribed.isCompletedExceptionally()) {
+                    internalPinnedExecutor.execute(() -> {
+                        if (consumer.markParentReceiveLoopStarted()) {
+                            receiveMessageFromConsumer(consumer, true);
+                        }
+                    });
+                }
             });
+            // A batch receive can have emptied the queue without resuming the consumers that were paused
+            internalPinnedExecutor.execute(this::resumeReceivingFromPausedConsumersIfNeeded);
         }
     }
 
     @VisibleForTesting
     void receiveMessageFromConsumer(ConsumerImpl<T> consumer, boolean batchReceive) {
         if (duringSeek) {
-            log.info("[{}] Pause receiving messages for topic {} due to seek", subscription, consumer.getTopic());
-            return;
+            consumersPausedForSeek.add(consumer);
+            // If the seek completed before the consumer was added, afterSeek() may have missed it. Whichever of the
+            // two removes the consumer continues its loop.
+            if (duringSeek || !consumersPausedForSeek.remove(consumer)) {
+                log.info("[{}] Pause receiving messages for topic {} due to seek", subscription, consumer.getTopic());
+                return;
+            }
         }
         CompletableFuture<List<Message<T>>> messagesFuture;
         if (batchReceive) {
@@ -332,6 +355,7 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
             if (ex instanceof PulsarClientException.AlreadyClosedException
                     || ex.getCause() instanceof PulsarClientException.AlreadyClosedException) {
                 // ignore the exception that happens when the consumer is closed
+                consumer.markParentReceiveLoopEnded();
                 return null;
             }
             log.error("Receive operation failed on consumer {} - Retrying later", consumer, ex);
@@ -979,6 +1003,8 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
 
     private void afterSeek(CompletableFuture<Void> seekFuture, @Nullable Throwable throwable) {
         duringSeek = false;
+        // Forget the consumers that were removed during the seek
+        consumersPausedForSeek.retainAll(consumers.values());
         log.info("[{}] Resume receiving messages for {} since seek is done", subscription, consumers.keySet());
         startReceivingMessages(new ArrayList<>(consumers.values()), true);
         if (throwable == null) {

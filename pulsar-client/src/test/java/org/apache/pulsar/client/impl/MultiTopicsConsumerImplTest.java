@@ -894,6 +894,49 @@ public class MultiTopicsConsumerImplTest {
         assertEquals(consumer.unAckedChunkedMessageIdSequenceMap.keySet(), Set.of(deliveredId));
     }
 
+    @Test(timeOut = 10000)
+    @SuppressWarnings("unchecked")
+    public void testSeekRestartsOnlyReceiveLoopsThatStoppedForIt() throws Exception {
+        String stoppedTopic = "persistent://public/default/topic-partition-0";
+        String waitingTopic = "persistent://public/default/topic-partition-1";
+        MultiTopicsConsumerImpl<byte[]> impl = createMultiTopicsConsumer();
+        ConsumerImpl<byte[]> stopped = addPartitionConsumer(impl, stoppedTopic, null, 10);
+        ConsumerImpl<byte[]> waiting = addPartitionConsumer(impl, waitingTopic, null, 10);
+        CompletableFuture<Void> consumerSeek = new CompletableFuture<>();
+        when(stopped.seekAsync(any(MessageId.class))).thenReturn(consumerSeek);
+        when(waiting.seekAsync(any(MessageId.class))).thenReturn(consumerSeek);
+        CompletableFuture<Messages<byte[]>> duringSeek = new CompletableFuture<>();
+        CompletableFuture<Messages<byte[]>> stoppedAfterSeek = new CompletableFuture<>();
+        CompletableFuture<Messages<byte[]>> waitingAfterSeek = new CompletableFuture<>();
+        when(stopped.batchReceiveAsync()).thenReturn(duringSeek, stoppedAfterSeek, new CompletableFuture<>());
+        when(waiting.batchReceiveAsync()).thenReturn(waitingAfterSeek, new CompletableFuture<>());
+        impl.receiveMessageFromConsumer(stopped, true);
+        impl.receiveMessageFromConsumer(waiting, true);
+
+        // A message that arrives during the seek stops the loop of the first partition
+        CompletableFuture<Void> seek = impl.seekAsync(MessageId.earliest);
+        duringSeek.complete(messagesOf(newMessage(stoppedTopic, 1, 0, 0)));
+        impl.internalPinnedExecutor.submit(() -> { }).get();
+        verify(stopped, times(1)).batchReceiveAsync();
+        consumerSeek.complete(null);
+        seek.get();
+        impl.internalPinnedExecutor.submit(() -> { }).get();
+
+        // A second loop for the partition that still waits could change the order of its messages
+        verify(stopped, times(2)).batchReceiveAsync();
+        verify(waiting, times(1)).batchReceiveAsync();
+        stoppedAfterSeek.complete(messagesOf(newMessage(stoppedTopic, 1, 0, 0)));
+        waitingAfterSeek.complete(messagesOf(newMessage(waitingTopic, 1, 0, 0)));
+        impl.internalPinnedExecutor.submit(() -> { }).get();
+        assertEquals(impl.getTotalIncomingMessages(), 2);
+    }
+
+    private static MessagesImpl<byte[]> messagesOf(Message<byte[]> message) {
+        MessagesImpl<byte[]> messages = new MessagesImpl<>(-1, -1);
+        messages.add(message);
+        return messages;
+    }
+
     @DataProvider
     @SuppressWarnings("deprecation")
     public static Object[][] invalidSeekPositions() {

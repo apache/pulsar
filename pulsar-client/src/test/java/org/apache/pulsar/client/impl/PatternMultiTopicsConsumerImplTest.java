@@ -919,6 +919,49 @@ public class PatternMultiTopicsConsumerImplTest {
         }
     }
 
+    @Test
+    public void testPartitionThatIsStillSubscribingIsStartedAfterwards() throws Exception {
+        String base = "persistent://tenant/namespace/partition-pending";
+        String pendingPartition = base + "-partition-0";
+        String otherPartition = base + "-partition-1";
+        TopicsPattern pattern = TopicsPatternFactory.create("persistent://tenant/namespace/.*",
+                TopicsPattern.RegexImplementation.JDK);
+        ConsumerConfigurationData<byte[]> conf = createConsumerConfigurationData();
+        conf.setAutoUpdatePartitions(false);
+        PatternMultiTopicsConsumerImpl<byte[]> consumer = createPatternMultiTopicsConsumer(conf, pattern);
+        consumer.partitionedTopics.put(base, 2);
+        CompletableFuture<ProducerResponse> firstSubscribe = new CompletableFuture<>();
+        AtomicBoolean firstRequest = new AtomicBoolean(true);
+        doAnswer(invocation -> {
+            invocation.<ByteBuf>getArgument(0).release();
+            return firstRequest.compareAndSet(true, false)
+                    ? firstSubscribe : CompletableFuture.completedFuture(mock(ProducerResponse.class));
+        }).when(cnx).sendRequestWithId(any(), anyLong());
+        clientMock.getConfiguration().setOperationTimeoutMs(0);
+        try {
+            CompletableFuture<Void> adding = consumer.topicsChangeListener.onTopicsAdded(List.of(pendingPartition));
+            Awaitility.await().untilAsserted(() -> assertThat(firstRequest).isFalse());
+            consumer.topicsChangeListener.onTopicsAdded(List.of(otherPartition)).get(5, TimeUnit.SECONDS);
+            ConsumerImpl<byte[]> pendingChild = consumer.consumers.get(pendingPartition);
+            ConsumerImpl<byte[]> otherChild = consumer.consumers.get(otherPartition);
+            Awaitility.await().untilAsserted(() -> assertThat(otherChild.pendingReceives).hasSize(1));
+            assertThat(pendingChild.subscribeFuture()).isNotDone();
+
+            firstSubscribe.complete(mock(ProducerResponse.class));
+            adding.get(5, TimeUnit.SECONDS);
+
+            // A loop that was started too early would have failed, and no receive would be waiting
+            Awaitility.await().atMost(Duration.ofSeconds(5)).during(Duration.ofSeconds(1)).untilAsserted(() ->
+                    assertThat(List.of(pendingChild, otherChild)).allSatisfy(child -> {
+                        assertThat(child.pendingBatchReceives).isEmpty();
+                        assertThat(child.pendingReceives).hasSize(1);
+                    }));
+        } finally {
+            firstSubscribe.complete(mock(ProducerResponse.class));
+            consumer.closeAsync().get(5, TimeUnit.SECONDS);
+        }
+    }
+
     @DataProvider
     public Object[][] listenerThreadCounts() {
         return new Object[][] {{1}, {3}};

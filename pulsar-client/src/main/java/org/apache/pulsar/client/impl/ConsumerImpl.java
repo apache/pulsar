@@ -165,6 +165,8 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
     @SuppressWarnings("unused")
     private volatile int availablePermits = 0;
 
+    private final AtomicBoolean parentReceiveLoopStarted = new AtomicBoolean();
+
     // Never acquire this or incomingQueueLock while holding receiverQueuePermitLock: memory-triggered resizes
     // can run while incomingQueueLock is held, whereas redelivery acquires this before incomingQueueLock.
     private final Object receiverQueuePermitLock = new Object();
@@ -1237,6 +1239,22 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                 cnx.channel().remoteAddress(), consumerId);
 
         AVAILABLE_PERMITS_UPDATER.set(this, 0);
+    }
+
+    /**
+     * Whether the caller is the first to start the receive loop of a multi-topics consumer for this consumer. A second
+     * loop could overtake the first one and change the order of the messages.
+     */
+    boolean markParentReceiveLoopStarted() {
+        return parentReceiveLoopStarted.compareAndSet(false, true);
+    }
+
+    /**
+     * Allows a later start of the receive loop, after it has ended because this consumer was closing. The consumer is
+     * ready again when the broker has rejected its unsubscribe.
+     */
+    void markParentReceiveLoopEnded() {
+        parentReceiveLoopStarted.set(false);
     }
 
     void initializeReceiverQueuePermits() {

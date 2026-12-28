@@ -18,6 +18,7 @@
  */
 package org.apache.pulsar.client.impl;
 
+import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertNotNull;
@@ -31,14 +32,19 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.regex.Pattern;
 import java.util.stream.IntStream;
+import lombok.Cleanup;
 import org.apache.pulsar.broker.BrokerTestUtil;
+import org.apache.pulsar.client.api.BatchReceivePolicy;
 import org.apache.pulsar.client.api.Consumer;
 import org.apache.pulsar.client.api.InjectedClientCnxClientBuilder;
 import org.apache.pulsar.client.api.Message;
+import org.apache.pulsar.client.api.MessageId;
 import org.apache.pulsar.client.api.MessageRoutingMode;
+import org.apache.pulsar.client.api.Messages;
 import org.apache.pulsar.client.api.Producer;
 import org.apache.pulsar.client.api.ProducerConsumerBase;
 import org.apache.pulsar.client.api.PulsarClient;
@@ -66,6 +72,7 @@ public class PatternTopicsConsumerImplTest extends ProducerConsumerBase {
     private static final long testTimeout = 90000; // 1.5 min
     private static final Logger log = LoggerFactory.getLogger(PatternTopicsConsumerImplTest.class);
     private final long ackTimeOutMillis = TimeUnit.SECONDS.toMillis(2);
+    private PulsarClient client;
 
     @Override
     @BeforeMethod
@@ -77,12 +84,17 @@ public class PatternTopicsConsumerImplTest extends ProducerConsumerBase {
         conf.setSubscriptionPatternMaxLength(10000);
         super.internalSetup();
         super.producerBaseSetup();
+        client = pulsarClient;
     }
 
     @Override
     @AfterMethod(alwaysRun = true)
     public void cleanup() throws Exception {
         super.internalCleanup();
+    }
+
+    private void disableBrokerSidePatternEvaluation() {
+        pulsar.getConfiguration().setEnableBrokerSideSubscriptionPatternEvaluation(false);
     }
 
     @Test(timeOut = testTimeout)
@@ -1081,6 +1093,43 @@ public class PatternTopicsConsumerImplTest extends ProducerConsumerBase {
     }
 
     @Test(timeOut = testTimeout)
+    public void testSeekKeepsOneReceiveLoopPerPartition() throws Exception {
+        disableBrokerSidePatternEvaluation();
+        String topic = newTopicName();
+        List<String> partitions = IntStream.range(0, 2).mapToObj(i -> topic + "-partition-" + i).toList();
+        @Cleanup
+        Consumer<byte[]> consumer = client.newConsumer().topicsPattern(Pattern.compile(topic + ".*"))
+                .patternAutoDiscoveryPeriod(1, TimeUnit.HOURS).subscriptionName("sub").subscribe();
+        PatternMultiTopicsConsumerImpl<byte[]> patternConsumer = (PatternMultiTopicsConsumerImpl<byte[]>) consumer;
+        Awaitility.await().until(() -> patternConsumer.topicsChangeListener != null);
+        admin.topics().createPartitionedTopic(topic, 2);
+        patternConsumer.topicsChangeListener.onTopicsAdded(partitions).get();
+        assertOneReceiveLoopPerPartition(patternConsumer, 2);
+
+        @Cleanup
+        Producer<byte[]> producer0 = client.newProducer().topic(partitions.get(0)).create();
+        @Cleanup
+        Producer<byte[]> producer1 = client.newProducer().topic(partitions.get(1)).create();
+        producer0.send("0".getBytes(UTF_8));
+        producer1.send("1".getBytes(UTF_8));
+        for (int i = 0; i < 2; i++) {
+            assertThat(consumer.receive(10, TimeUnit.SECONDS)).isNotNull();
+        }
+        assertOneReceiveLoopPerPartition(patternConsumer, 2);
+
+        consumer.seekAsync(MessageId.earliest).get(30, TimeUnit.SECONDS);
+
+        List<String> received = new ArrayList<>();
+        for (int i = 0; i < 2; i++) {
+            Message<byte[]> message = consumer.receive(10, TimeUnit.SECONDS);
+            assertThat(message).as("messages received after the seek: " + received).isNotNull();
+            received.add(new String(message.getData(), UTF_8));
+        }
+        assertThat(received).containsExactlyInAnyOrder("0", "1");
+        assertOneReceiveLoopPerPartition(patternConsumer, 2);
+    }
+
+    @Test(timeOut = testTimeout)
     public void testAutoUnsubscribePatternConsumer() throws Exception {
         String key = "AutoUnsubscribePatternConsumer";
         String subscriptionName = "my-ex-subscription-" + key;
@@ -1296,5 +1345,152 @@ public class PatternTopicsConsumerImplTest extends ProducerConsumerBase {
         } else {
             admin.topics().delete(topicName, false);
         }
+    }
+
+    enum PartitionChange {
+        ADDED("added"),
+        ADDED_TOGETHER("added together"),
+        REMOVED_AND_ADDED_AGAIN("removed and added again"),
+        ADDED_AFTER_FAILURE("added after a failure"),
+        ADDED_AFTER_LOOP_ENDED("added after a loop has ended");
+
+        private final String description;
+
+        PartitionChange(String description) {
+            this.description = description;
+        }
+
+        @Override
+        public String toString() {
+            return description;
+        }
+    }
+
+    @DataProvider
+    public Object[] partitionChanges() {
+        return PartitionChange.values();
+    }
+
+    @Test(timeOut = testTimeout, dataProvider = "partitionChanges")
+    public void testEachPartitionHasOneReceiveLoop(PartitionChange change) throws Exception {
+        // The test reports the changes of the partitions itself
+        disableBrokerSidePatternEvaluation();
+        String topic = newTopicName();
+        List<String> partitions = IntStream.range(0, 4).mapToObj(i -> topic + "-partition-" + i).toList();
+        @Cleanup
+        Consumer<byte[]> consumer = client.newConsumer().topicsPattern(Pattern.compile(topic + ".*"))
+                .patternAutoDiscoveryPeriod(1, TimeUnit.HOURS).subscriptionName("sub").subscribe();
+        PatternMultiTopicsConsumerImpl<byte[]> patternConsumer = (PatternMultiTopicsConsumerImpl<byte[]>) consumer;
+        // subscribe() can return before the constructor has set the listener
+        Awaitility.await().until(() -> patternConsumer.topicsChangeListener != null);
+        PatternMultiTopicsConsumerImpl.TopicsChangedListener listener = patternConsumer.topicsChangeListener;
+        admin.topics().createPartitionedTopic(topic, 2);
+
+        int expectedPartitions = 2;
+        if (change == PartitionChange.ADDED_AFTER_FAILURE) {
+            Consumer<byte[]> other = client.newConsumer().topic(partitions.get(1)).subscriptionName("sub").subscribe();
+            // The other consumer has the exclusive subscription of the second partition
+            assertThat(listener.onTopicsAdded(partitions.subList(0, 2))).failsWithin(Duration.ofSeconds(30))
+                    .withThrowableOfType(ExecutionException.class).havingRootCause()
+                    .isInstanceOf(PulsarClientException.ConsumerBusyException.class);
+            // The first partition isn't received from until the second one succeeds
+            assertThat(patternConsumer.getPartitions()).containsExactly(partitions.get(0));
+            assertThat(patternConsumer.getConsumers().get(0).pendingReceives).isEmpty();
+            other.close();
+            listener.onTopicsAdded(partitions.subList(1, 2)).get();
+        } else {
+            listener.onTopicsAdded(partitions.subList(0, 2)).get();
+            if (change == PartitionChange.REMOVED_AND_ADDED_AGAIN) {
+                listener.onTopicsRemoved(partitions.subList(1, 2)).get();
+                assertThat(patternConsumer.getPartitions()).containsExactly(partitions.get(0));
+                listener.onTopicsAdded(partitions.subList(1, 2)).get();
+            } else {
+                expectedPartitions = 4;
+                admin.topics().updatePartitionedTopic(topic, 4);
+                if (change == PartitionChange.ADDED_AFTER_LOOP_ENDED) {
+                    endReceiveLoop(patternConsumer, partitions.get(0));
+                }
+                if (change == PartitionChange.ADDED_TOGETHER) {
+                    listener.onTopicsAdded(partitions.subList(2, 4)).get();
+                } else {
+                    listener.onTopicsAdded(partitions.subList(2, 3)).get();
+                    listener.onTopicsAdded(partitions.subList(3, 4)).get();
+                }
+            }
+        }
+
+        assertOneReceiveLoopPerPartition(patternConsumer, expectedPartitions);
+        for (String partition : partitions.subList(0, expectedPartitions)) {
+            @Cleanup
+            Producer<byte[]> producer = client.newProducer().topic(partition).create();
+            producer.send(partition.getBytes(UTF_8));
+            Message<byte[]> message = consumer.receive(10, TimeUnit.SECONDS);
+            assertThat(message).as("message of " + partition).isNotNull();
+            assertThat(new String(message.getData(), UTF_8)).isEqualTo(partition);
+        }
+        assertOneReceiveLoopPerPartition(patternConsumer, expectedPartitions);
+    }
+
+    @Test(timeOut = testTimeout)
+    public void testAddedPartitionResumesPausedPartition() throws Exception {
+        disableBrokerSidePatternEvaluation();
+        String topic = newTopicName();
+        List<String> partitions = IntStream.range(0, 3).mapToObj(i -> topic + "-partition-" + i).toList();
+        @Cleanup
+        Consumer<byte[]> consumer = client.newConsumer().topicsPattern(Pattern.compile(topic + ".*"))
+                .patternAutoDiscoveryPeriod(1, TimeUnit.HOURS).subscriptionName("sub").receiverQueueSize(4)
+                .batchReceivePolicy(BatchReceivePolicy.builder().maxNumMessages(0).maxNumBytes(5).build())
+                .subscribe();
+        PatternMultiTopicsConsumerImpl<byte[]> patternConsumer = (PatternMultiTopicsConsumerImpl<byte[]>) consumer;
+        Awaitility.await().until(() -> patternConsumer.topicsChangeListener != null);
+        admin.topics().createPartitionedTopic(topic, 2);
+        patternConsumer.topicsChangeListener.onTopicsAdded(partitions.subList(0, 2)).get();
+        assertOneReceiveLoopPerPartition(patternConsumer, 2);
+
+        @Cleanup
+        Producer<byte[]> producer0 = client.newProducer().topic(partitions.get(0)).enableBatching(false).create();
+        @Cleanup
+        Producer<byte[]> producer1 = client.newProducer().topic(partitions.get(1)).enableBatching(false).create();
+        for (int i = 0; i < 4; i++) {
+            producer0.send(new byte[1]);
+        }
+        // The first partition has filled the queue
+        Awaitility.await().untilAsserted(() -> assertThat(patternConsumer.pausedConsumers).hasSize(1));
+        CompletableFuture<Messages<byte[]>> batch = consumer.batchReceiveAsync();
+        producer1.send(new byte[1]);
+        assertThat(batch.get(10, TimeUnit.SECONDS).size()).isEqualTo(5);
+
+        admin.topics().updatePartitionedTopic(topic, 3);
+        patternConsumer.topicsChangeListener.onTopicsAdded(partitions.subList(2, 3)).get();
+
+        assertOneReceiveLoopPerPartition(patternConsumer, 3);
+        producer0.send(new byte[1]);
+        assertThat(consumer.receive(10, TimeUnit.SECONDS)).isNotNull();
+    }
+
+    /** Ends the loop as a message does that arrives during an unsubscribe, which the broker then rejects. */
+    private void endReceiveLoop(PatternMultiTopicsConsumerImpl<byte[]> consumer, String partition) throws Exception {
+        ConsumerImpl<byte[]> child = consumer.getConsumers().stream()
+                .filter(c -> c.getTopic().equals(partition)).findFirst().orElseThrow();
+        Awaitility.await().untilAsserted(() -> assertThat(child.pendingReceives).hasSize(1));
+        child.setState(HandlerState.State.Closing);
+        @Cleanup
+        Producer<byte[]> producer = client.newProducer().topic(partition).create();
+        producer.send(new byte[0]);
+        assertThat(consumer.receive(10, TimeUnit.SECONDS)).isNotNull();
+        // The loop ends in the task that has handed over the message
+        consumer.internalPinnedExecutor.submit(() -> { }).get();
+        child.setState(HandlerState.State.Ready);
+        assertThat(child.pendingReceives).isEmpty();
+        assertThat(child.pendingBatchReceives).isEmpty();
+    }
+
+    /** Without messages, each receive loop has one receive waiting. Two loops could reorder the messages. */
+    private void assertOneReceiveLoopPerPartition(PatternMultiTopicsConsumerImpl<byte[]> consumer, int partitions) {
+        Awaitility.await().during(Duration.ofSeconds(1)).untilAsserted(() -> assertThat(consumer.getConsumers())
+                .hasSize(partitions).allSatisfy(child -> {
+                    assertThat(child.pendingBatchReceives).isEmpty();
+                    assertThat(child.pendingReceives).hasSize(1);
+                }));
     }
 }
