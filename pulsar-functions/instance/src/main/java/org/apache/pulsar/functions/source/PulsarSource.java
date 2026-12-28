@@ -23,6 +23,8 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import org.apache.pulsar.client.api.Consumer;
 import org.apache.pulsar.client.api.ConsumerBuilder;
@@ -38,6 +40,7 @@ import org.apache.pulsar.common.functions.FunctionConfig;
 import org.apache.pulsar.functions.api.Record;
 import org.apache.pulsar.functions.utils.CryptoUtils;
 import org.apache.pulsar.io.core.Source;
+import org.apache.pulsar.io.core.SourceContext;
 import org.bouncycastle.jce.provider.BouncyCastleProvider;
 
 public abstract class PulsarSource<T> implements Source<T> {
@@ -46,6 +49,8 @@ public abstract class PulsarSource<T> implements Source<T> {
     protected final Map<String, String> properties;
     protected final ClassLoader functionClassLoader;
     protected final TopicSchema topicSchema;
+    protected SourceContext sourceContext;
+    private final Map<String, CompletableFuture<Void>> tails = new ConcurrentHashMap<>();
 
     protected PulsarSource(PulsarClient pulsarClient,
                            PulsarSourceConfig pulsarSourceConfig,
@@ -128,10 +133,19 @@ public abstract class PulsarSource<T> implements Source<T> {
             schema = (Schema<T>) autoConsumeSchema
                     .unwrapInternalSchema(message.getSchemaVersion());
         }
+        // Register in delivery order, before asynchronous functions can reorder their results.
+        boolean effectivelyOnce = pulsarSourceConfig.getProcessingGuarantees()
+                == FunctionConfig.ProcessingGuarantees.EFFECTIVELY_ONCE;
+        boolean ordered = effectivelyOnce && pulsarSourceConfig.isOrderFunctionResults();
+        CompletableFuture<Void> completion = ordered ? new CompletableFuture<>() : null;
+        String topic = message.getTopicName();
+        CompletableFuture<Void> previous = ordered ? tails.put(topic, completion) : null;
         return PulsarRecord.<T>builder()
+                .previousRecord(previous)
+                .completion(completion)
                 .message(message)
                 .schema(schema)
-                .topicName(message.getTopicName())
+                .topicName(topic)
                 .customAckFunction(cumulative -> {
                     if (cumulative) {
                         consumer.acknowledgeCumulativeAsync(message)
@@ -139,20 +153,34 @@ public abstract class PulsarSource<T> implements Source<T> {
                     } else {
                         consumer.acknowledgeAsync(message).whenComplete((unused, throwable) -> message.release());
                     }
+                    if (ordered) {
+                        tails.remove(topic, completion);
+                        completion.complete(null);
+                    }
                 })
                 .ackFunction(() -> {
-                    if (pulsarSourceConfig
-                            .getProcessingGuarantees() == FunctionConfig.ProcessingGuarantees.EFFECTIVELY_ONCE) {
+                    if (effectivelyOnce) {
                         consumer.acknowledgeCumulativeAsync(message)
                                 .whenComplete((unused, throwable) -> message.release());
+                        if (ordered) {
+                            tails.remove(topic, completion);
+                            completion.complete(null);
+                        }
                     } else {
                         consumer.acknowledgeAsync(message).whenComplete((unused, throwable) -> message.release());
                     }
                 }).failFunction(() -> {
                     try {
-                        if (pulsarSourceConfig.getProcessingGuarantees()
-                                == FunctionConfig.ProcessingGuarantees.EFFECTIVELY_ONCE) {
-                            throw new RuntimeException("Failed to process message: " + message.getMessageId());
+                        if (effectivelyOnce) {
+                            RuntimeException failure = new RuntimeException("Failed to process message: "
+                                    + message.getMessageId());
+                            if (ordered) {
+                                completion.completeExceptionally(failure);
+                            }
+                            if (sourceContext != null) {
+                                sourceContext.fatal(failure);
+                            }
+                            throw failure;
                         }
                         consumer.negativeAcknowledge(message);
                     } finally {
