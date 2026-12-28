@@ -3728,6 +3728,12 @@ public class BrokerService implements Closeable {
                             disconnectClients, closeWithoutWaitingClientDisconnect)
                             : CompletableFuture.completedFuture(null))
                     .exceptionally(e -> {
+                        // Releasing the bundle can fence a cursor open during topic initialization. The loader
+                        // cleans up that topic. A fence from closing a loaded topic must still fail the unload.
+                        if (topicFuture.isCompletedExceptionally()
+                                && ExceptionUtils.indexOfType(e, ManagedLedgerFencedException.class) >= 0) {
+                            return null;
+                        }
                         if (e.getCause() instanceof BrokerServiceException.ServiceUnitNotReadyException
                                 && e.getMessage().contains("Please redo the lookup")) {
                             log.warn().attr("topic", topicName).log("Topic ownership check failed. Skipping it");
