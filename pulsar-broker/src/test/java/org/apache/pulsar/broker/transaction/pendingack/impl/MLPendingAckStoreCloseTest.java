@@ -226,7 +226,7 @@ public class MLPendingAckStoreCloseTest {
             PendingAckHandleImpl handle = (PendingAckHandleImpl) subscription.getPendingAckHandle();
             handle.pendingAckHandleFuture().get(1, TimeUnit.SECONDS);
             PersistentTopic topic = (PersistentTopic) subscription.getTopic();
-            when(topic.unsubscribe("business")).thenReturn(CompletableFuture.completedFuture(null));
+            when(topic.unsubscribe("business", subscription)).thenReturn(CompletableFuture.completedFuture(null));
 
             CompletableFuture<Void> failedDelete = subscription.delete();
             MetaStoreException failure = new MetaStoreException("Transient metadata failure");
@@ -234,13 +234,13 @@ public class MLPendingAckStoreCloseTest {
             context.completeLedgerClose(null);
             context.writerExecutor.runAll();
             assertThatThrownBy(() -> failedDelete.get(1, TimeUnit.SECONDS)).rootCause().isSameAs(failure);
-            verify(topic, never()).unsubscribe(any());
+            verify(topic, never()).unsubscribe(any(), any());
 
             CompletableFuture<Void> retriedDelete = subscription.delete();
             context.completeCursorClose(null);
             context.completeLedgerClose(null);
             retriedDelete.get(1, TimeUnit.SECONDS);
-            verify(topic).unsubscribe("business");
+            verify(topic).unsubscribe("business", subscription);
         }
     }
 

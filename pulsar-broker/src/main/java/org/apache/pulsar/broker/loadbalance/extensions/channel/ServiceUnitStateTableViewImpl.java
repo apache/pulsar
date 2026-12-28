@@ -22,6 +22,7 @@ package org.apache.pulsar.broker.loadbalance.extensions.channel;
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
 import static org.apache.pulsar.common.naming.NamespaceName.SYSTEM_NAMESPACE;
 import java.io.IOException;
+import java.time.Duration;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
@@ -147,6 +148,18 @@ public class ServiceUnitStateTableViewImpl extends ServiceUnitStateTableViewBase
             throw new IllegalStateException(INVALID_STATE_ERROR_MSG);
         }
         return tableview.get(key);
+    }
+
+    @Override
+    public CompletableFuture<ServiceUnitStateData> getLatestAsync(String key, Duration timeout) {
+        var view = tableview;
+        if (view == null) {
+            return CompletableFuture.failedFuture(new IllegalStateException(INVALID_STATE_ERROR_MSG));
+        }
+        // The timeout ends the refresh itself, so that the table view does not keep it.
+        return view.refreshAsync()
+                .orTimeout(timeout.toMillis(), MILLISECONDS)
+                .thenApply(__ -> get(key));
     }
 
     @Override

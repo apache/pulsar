@@ -41,6 +41,7 @@ import org.apache.bookkeeper.mledger.ManagedLedgerException.ConcurrentWaitCallba
 import org.apache.bookkeeper.mledger.ManagedLedgerException.NoMoreEntriesToReadException;
 import org.apache.bookkeeper.mledger.ManagedLedgerException.TooManyRequestsException;
 import org.apache.bookkeeper.mledger.Position;
+import org.apache.bookkeeper.mledger.PositionFactory;
 import org.apache.bookkeeper.mledger.impl.EntryImpl;
 import org.apache.commons.lang3.tuple.Pair;
 import org.apache.pulsar.broker.service.AbstractDispatcherSingleActiveConsumer;
@@ -79,6 +80,7 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
     // Bumped when issuing a read or disowning one, even when flow control prevents a replacement read.
     // Guarded by this dispatcher's monitor.
     private long readOpEpoch = 0L;
+    private Position cursorResetPosition;
 
     protected volatile int readBatchSize;
     protected final DispatcherReadFailureBackoff readFailureBackoff;
@@ -166,6 +168,12 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
         }
     }
 
+    @Override
+    public synchronized void cursorIsReset(Position position) {
+        // Adding the next consumer initializes the read state when the dispatcher is empty.
+        cursorResetPosition = consumers.isEmpty() ? null : position;
+    }
+
     synchronized void readEntriesComplete(List<Entry> entries, Consumer readConsumer, long epoch,
                                           long readOpEpoch, Position originalLedgerReadPosition) {
         readEntriesComplete(entries, readConsumer, epoch, readOpEpoch, getActiveConsumerGeneration(),
@@ -198,12 +206,12 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
 
         havePendingRead = false;
         Consumer currentConsumer = getActiveConsumer();
-        if (currentConsumer == null || readConsumer != currentConsumer
+        if (currentConsumer == null || !consumers.contains(currentConsumer) || readConsumer != currentConsumer
                 || readConsumerGeneration != getActiveConsumerGeneration() || topic.isTransferring()) {
             // The old owner cannot consume the new owner's first read or change its compaction boundary.
             EntryImpl.releaseDiscarded(entries);
             cursor.rewind(currentConsumer != null ? currentConsumer.readCompacted() : readConsumer.readCompacted());
-            if (currentConsumer != null) {
+            if (currentConsumer != null && consumers.contains(currentConsumer)) {
                 notifyActiveConsumerChanged(currentConsumer);
                 readMoreEntries(currentConsumer);
             }
@@ -435,6 +443,12 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
                             .log("Cancel the readMoreEntries because consumer is no longer the active consumer");
                     return;
                 }
+                if (!consumers.contains(consumer)) {
+                    log.info()
+                            .attr("consumerName", consumer.consumerName())
+                            .log("Cancel the readMoreEntries because consumer is no longer connected");
+                    return;
+                }
                 if (havePendingRead) {
                     log.debug("Skipping read due to pending read");
                     return;
@@ -453,6 +467,14 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
                 if (-1 == messagesToRead || bytesToRead == -1) {
                     // Skip read as topic/dispatcher has exceed the dispatch rate.
                     return;
+                }
+
+                if (cursorResetPosition != null) {
+                    // Apply the reset after any earlier read has finished. An explicit position at the start of
+                    // the first retained ledger can have the same mark-delete position as an earliest reset.
+                    isFirstRead = PositionFactory.EARLIEST.equals(cursorResetPosition);
+                    originalLedgerReadPosition = null;
+                    cursorResetPosition = null;
                 }
 
                 // Schedule read
@@ -504,7 +526,7 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
     private void resumeAfterCursorChange(Consumer readConsumer, long readConsumerGeneration) {
         havePendingRead = false;
         Consumer current = getActiveConsumer();
-        if (current != null && !cursor.isClosed()) {
+        if (current != null && consumers.contains(current) && !cursor.isClosed()) {
             if (readConsumer != current || readConsumerGeneration != getActiveConsumerGeneration()) {
                 notifyActiveConsumerChanged(current);
             }

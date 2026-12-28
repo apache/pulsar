@@ -1814,6 +1814,7 @@ public class ConsumerDeadLetterProcessingTest {
             when(connection.getMaxMessageSize()).thenReturn(Commands.DEFAULT_MAX_MESSAGE_SIZE);
             when(connection.getRemoteEndpointProtocolVersion()).thenReturn(ProtocolVersion.v12_VALUE);
             when(context.channel()).thenReturn(channel);
+            when(context.executor()).thenReturn(ImmediateEventExecutor.INSTANCE);
             when(context.voidPromise()).thenReturn(promise);
             doAnswer(invocation -> completeWrite(invocation.getArgument(0), channel))
                     .when(context).writeAndFlush(any(ByteBuf.class), any(ChannelPromise.class));
