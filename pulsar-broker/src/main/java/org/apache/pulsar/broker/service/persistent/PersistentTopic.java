@@ -1116,16 +1116,25 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                 lock.readLock().unlock();
             }
 
-            CompletableFuture<? extends Subscription> subscriptionFuture = isDurable
-                    ? getDurableSubscription(subscriptionName, initialPosition, startMessageRollbackDurationSec,
-                    replicatedSubscriptionState, subscriptionProperties)
-                    : getNonDurableSubscription(subscriptionName, startMessageId, initialPosition,
-                    startMessageRollbackDurationSec, readCompacted, subscriptionProperties);
+            CompletableFuture<? extends Subscription> opening;
+            try {
+                opening = isDurable
+                        ? getDurableSubscription(subscriptionName, initialPosition, startMessageRollbackDurationSec,
+                        replicatedSubscriptionState, subscriptionProperties)
+                        : getNonDurableSubscription(subscriptionName, startMessageId, initialPosition,
+                        startMessageRollbackDurationSec, readCompacted, subscriptionProperties);
+            } catch (RuntimeException e) {
+                // The failure handler below is what uncounts the consumer.
+                opening = FutureUtil.failedFuture(e);
+            }
+            CompletableFuture<? extends Subscription> subscriptionFuture = opening;
 
+            AtomicReference<Consumer> created = new AtomicReference<>();
             CompletableFuture<Consumer> future = subscriptionFuture.thenCompose(subscription -> {
                 Consumer consumer = new Consumer(subscription, subType, topic, consumerId, priorityLevel,
                         consumerName, isDurable, cnx, cnx.getAuthRole(), metadata,
                         readCompacted, keySharedMeta, startMessageId, consumerEpoch, schemaType);
+                created.set(consumer);
 
                 return addConsumerToSubscription(subscription, consumer).thenCompose(v -> {
                     if (subscription instanceof PersistentSubscription persistentSubscription) {
@@ -1142,7 +1151,6 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                                 log.warn("[{}][{}] {}", topic, subscriptionName, e.getMessage());
                             }
 
-                            decrementUsageCount();
                             return FutureUtil.failedFuture(e);
                         }
                         if (log.isDebugEnabled()) {
@@ -1150,7 +1158,6 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                                     consumer.consumerName(), currentUsageCount());
                         }
 
-                        decrementUsageCount();
                         return FutureUtil.failedFuture(
                                 new BrokerServiceException.ConnectionClosedException(
                                         "Connection was closed while the opening the cursor "));
@@ -1165,7 +1172,10 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
             });
 
             future.exceptionally(ex -> {
-                decrementUsageCount();
+                // Its removal from the subscription may have uncounted the consumer already.
+                if (created.get() == null || created.get().releaseUsageCount()) {
+                    decrementUsageCount();
+                }
 
                 if (ex.getCause() instanceof ConsumerBusyException) {
                     log.warn("[{}][{}] Consumer {} {} already connected: {}", topic, subscriptionName, consumerId,
@@ -1277,7 +1287,8 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                 }
                 log.warn("[{}] Failed to create subscription for {}: {}", topic, subscriptionName,
                         exception.getMessage());
-                decrementUsageCount();
+                // The usage count isn't decremented here: only a subscribe counts a consumer, and it uncounts it
+                // itself when this fails.
                 if (exception instanceof ManagedLedgerFencedException) {
                     brokerService.requireFreshOwnershipBeforeTopicReadmission(PersistentTopic.this);
                 }

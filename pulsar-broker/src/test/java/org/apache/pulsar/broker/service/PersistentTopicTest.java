@@ -85,6 +85,7 @@ import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
 import lombok.Cleanup;
 import org.apache.bookkeeper.client.LedgerHandle;
@@ -131,8 +132,10 @@ import org.apache.pulsar.client.api.Schema;
 import org.apache.pulsar.client.api.transaction.TxnID;
 import org.apache.pulsar.client.impl.ConnectionPool;
 import org.apache.pulsar.client.impl.LookupService;
+import org.apache.pulsar.client.impl.MessageIdImpl;
 import org.apache.pulsar.client.impl.ProducerBuilderImpl;
 import org.apache.pulsar.client.impl.PulsarClientImpl;
+import org.apache.pulsar.client.impl.TopicMessageIdImpl;
 import org.apache.pulsar.client.impl.conf.ProducerConfigurationData;
 import org.apache.pulsar.common.allocator.PulsarByteBufAllocator;
 import org.apache.pulsar.common.api.proto.CommandAck.AckType;
@@ -172,6 +175,7 @@ import org.slf4j.LoggerFactory;
 import org.testng.Assert;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 @Test(groups = "broker")
@@ -730,6 +734,148 @@ public class PersistentTopicTest extends MockedBookKeeperTestCase {
                 .initialPosition(InitialPosition.Latest).subscriptionProperties(Optional.empty())
                 .startMessageRollbackDurationSec(0).replicatedSubscriptionStateArg(false).keySharedMeta(null)
                 .build();
+    }
+
+    @Test
+    public void testFailedCursorOpenLeavesUsageCount() throws Exception {
+        PersistentTopic topic = new PersistentTopic(successTopicName, ledgerMock, brokerService);
+        topic.initialize().join();
+        ManagedLedgerException failure = new ManagedLedgerException("cursor open failed");
+        doAnswer(invocation -> {
+            OpenCursorCallback callback = invocation.getArgument(4);
+            callback.openCursorFailed(failure, invocation.getArgument(5));
+            return null;
+        }).when(ledgerMock).asyncOpenCursor(eq(successSubName), any(InitialPosition.class), any(), any(), any(), any());
+
+        // Creating a subscription doesn't count as a use of the topic
+        assertThatThrownBy(() -> topic.createSubscription(successSubName, InitialPosition.Latest, false,
+                Collections.emptyMap()).get(30, TimeUnit.SECONDS))
+                .hasRootCause(failure);
+        assertThat(topic.currentUsageCount()).isZero();
+
+        // A consumer that fails to subscribe is counted and then uncounted once
+        CommandSubscribe cmd = new CommandSubscribe()
+                .setConsumerId(1)
+                .setTopic(successTopicName)
+                .setSubscription(successSubName)
+                .setConsumerName("consumer-name")
+                .setRequestId(1)
+                .setSubType(SubType.Exclusive);
+        assertThatThrownBy(() -> topic.subscribe(getSubscriptionOption(cmd)).get(30, TimeUnit.SECONDS))
+                .hasRootCause(failure);
+        assertThat(topic.currentUsageCount()).isZero();
+    }
+
+    @Test
+    public void testSubscribeOfClosedConnectionLeavesUsageCount() throws Exception {
+        PersistentTopic topic = new PersistentTopic(successTopicName, ledgerMock, brokerService);
+        topic.initialize().join();
+        doReturn(false).when(serverCnx).isActive();
+        CommandSubscribe cmd = new CommandSubscribe()
+                .setConsumerId(1)
+                .setTopic(successTopicName)
+                .setSubscription(successSubName)
+                .setConsumerName("consumer-name")
+                .setRequestId(1)
+                .setSubType(SubType.Exclusive);
+
+        assertThatThrownBy(() -> topic.subscribe(getSubscriptionOption(cmd)).get(30, TimeUnit.SECONDS))
+                .hasRootCauseInstanceOf(BrokerServiceException.ConnectionClosedException.class);
+        // The consumer was counted, and is uncounted once.
+        Awaitility.await().untilAsserted(() -> assertThat(topic.currentUsageCount()).isZero());
+    }
+
+    @DataProvider
+    public Object[][] dispatcherFamilies() {
+        return new Object[][]{{SubType.Exclusive}, {SubType.Shared}};
+    }
+
+    /** As when a cursor reset or a topic close removes the consumer before the subscribe sees the closed connection. */
+    @Test(dataProvider = "dispatcherFamilies")
+    public void testSubscribeOfRemovedConsumerLeavesUsageCount(SubType subType) throws Exception {
+        PersistentTopic topic = new PersistentTopic(successTopicName, ledgerMock, brokerService);
+        topic.initialize().join();
+        AtomicInteger removed = new AtomicInteger();
+        doAnswer(invocation -> {
+            for (Consumer consumer : List.copyOf(topic.getSubscription(successSubName).getConsumers())) {
+                consumer.close();
+                removed.incrementAndGet();
+            }
+            return false;
+        }).when(serverCnx).isActive();
+        CommandSubscribe cmd = new CommandSubscribe()
+                .setConsumerId(1)
+                .setTopic(successTopicName)
+                .setSubscription(successSubName)
+                .setConsumerName("consumer-name")
+                .setRequestId(1)
+                .setSubType(subType);
+
+        assertThatThrownBy(() -> topic.subscribe(getSubscriptionOption(cmd)).get(30, TimeUnit.SECONDS))
+                .isInstanceOf(ExecutionException.class);
+        assertThat(removed.get()).isEqualTo(1);
+        Awaitility.await().untilAsserted(() -> assertThat(topic.currentUsageCount()).isZero());
+    }
+
+    @DataProvider
+    public Object[][] replacements() {
+        return new Object[][]{{SubType.Exclusive}, {SubType.Failover}};
+    }
+
+    /** A replacement equals the consumer it replaces: same consumer ID and client address. */
+    @Test(dataProvider = "replacements")
+    public void testLateCloseLeavesTheReplacement(SubType subType) throws Exception {
+        PersistentTopic topic = new PersistentTopic(successTopicName, ledgerMock, brokerService);
+        topic.initialize().get(30, TimeUnit.SECONDS);
+        // Keeps the subscription alive while the other consumer is away.
+        int others = subType == SubType.Exclusive ? 0 : 1;
+        if (others > 0) {
+            subscribe(topic, subType, 2);
+        }
+        Consumer consumer = subscribe(topic, subType, 1);
+        consumer.close();
+        Consumer replacement = subscribe(topic, subType, 1);
+        assertThat(replacement).isEqualTo(consumer);
+
+        try {
+            consumer.close();
+        } catch (BrokerServiceException expected) {
+            // A single-active dispatcher says that it doesn't have the consumer.
+        }
+        Subscription subscription = topic.getSubscription(successSubName);
+        assertThat(subscription.getConsumers()).anyMatch(attached -> attached == replacement);
+        assertThat(topic.currentUsageCount()).isEqualTo(others + 1);
+
+        replacement.close();
+        assertThat(topic.currentUsageCount()).isEqualTo(others);
+    }
+
+    private Consumer subscribe(Topic topic, SubType subType, long consumerId) throws Exception {
+        return topic.subscribe(SubscriptionOption.builder().cnx(serverCnx)
+                .subscriptionName(successSubName).consumerId(consumerId).subType(subType)
+                .consumerName("consumer-" + consumerId).isDurable(topic instanceof PersistentTopic)
+                .metadata(Collections.emptyMap()).initialPosition(InitialPosition.Latest)
+                .subscriptionProperties(Optional.empty())
+                .keySharedMeta(new KeySharedMeta().setKeySharedMode(KeySharedMode.AUTO_SPLIT))
+                .build()).get(30, TimeUnit.SECONDS);
+    }
+
+    /** A start message ID of a type that the non-durable subscribe doesn't take makes it throw. */
+    @Test
+    public void testSubscribeThatThrowsLeavesUsageCount() throws Exception {
+        PersistentTopic topic = new PersistentTopic(successTopicName, ledgerMock, brokerService);
+        topic.initialize().join();
+        SubscriptionOption option = SubscriptionOption.builder().cnx(serverCnx)
+                .subscriptionName(successSubName).consumerId(1).subType(SubType.Exclusive)
+                .consumerName("consumer-name").isDurable(false)
+                .startMessageId(new TopicMessageIdImpl(successTopicName, new MessageIdImpl(1, 1, -1)))
+                .metadata(Collections.emptyMap()).initialPosition(InitialPosition.Latest)
+                .subscriptionProperties(Optional.empty())
+                .build();
+
+        assertThatThrownBy(() -> topic.subscribe(option).get(30, TimeUnit.SECONDS))
+                .hasRootCauseInstanceOf(ClassCastException.class);
+        Awaitility.await().untilAsserted(() -> assertThat(topic.currentUsageCount()).isZero());
     }
 
     @Test

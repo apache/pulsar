@@ -463,7 +463,9 @@ public class PersistentSubscription extends AbstractSubscription {
 
         // invalid consumer remove will throw an exception
         // decrement usage is triggered only for valid consumer close
-        topic.decrementUsageCount();
+        if (consumer.releaseUsageCount()) {
+            topic.decrementUsageCount();
+        }
         if (log.isDebugEnabled()) {
             log.debug("[{}] [{}] [{}] Removed consumer -- count: {}", topic.getName(), subName, consumer.consumerName(),
                     topic.currentUsageCount());
