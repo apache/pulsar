@@ -42,8 +42,10 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.AbstractExecutorService;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
@@ -67,6 +69,7 @@ import org.apache.pulsar.common.api.proto.SegmentState;
 import org.apache.pulsar.common.naming.TopicName;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 /**
@@ -366,6 +369,147 @@ public class ScalableTopicProducerOrderingTest {
         assertThat(memory.currentUsage()).isZero();
     }
 
+    /** Failures that say nothing about the segment, although their text or their cause looks like it. */
+    @DataProvider
+    public static Object[][] misleadingFailures() {
+        String text = "The producer %s can not send message to the topic %s within given timeout";
+        List<Throwable> failures = new ArrayList<>();
+        for (String name : List.of("AlreadyClosed", "TopicTerminated", "already terminated",
+                "not found in active segments")) {
+            var timeout = new org.apache.pulsar.client.api.PulsarClientException.TimeoutException(
+                    String.format(text, name, "topic"));
+            failures.add(timeout);
+            // Their text repeats that of the cause
+            failures.add(new CompletionException(timeout));
+            failures.add(new org.apache.pulsar.client.api.PulsarClientException(timeout));
+            // The type that the broker's unknown errors get
+            failures.add(new org.apache.pulsar.client.api.PulsarClientException("Unknown error: " + name));
+        }
+        var closedLater = new org.apache.pulsar.client.api.PulsarClientException.TimeoutException("timed out");
+        closedLater.initCause(new AlreadyClosedException("closed"));
+        failures.add(closedLater);
+        // Failures of their own that have such a cause, for example when a key reader uses a closed client
+        for (var gone : List.of(new TopicTerminatedException("sealed"), new AlreadyClosedException("closed"))) {
+            var plain = new org.apache.pulsar.client.api.PulsarClientException(gone);
+            failures.add(plain);
+            failures.add(new CompletionException(plain));
+        }
+        return failures.stream().map(failure -> new Object[]{failure}).toArray(Object[][]::new);
+    }
+
+    /**
+     * The timeout of a segment producer fails all its pending messages, also those whose own timeout isn't over.
+     * They can be stored: they must not be sent to another segment because of a name in the text.
+     */
+    @Test(dataProvider = "misleadingFailures")
+    public void aFailureIsNotTakenForAGoneSegmentBecauseOfItsText(Throwable failure) {
+        create(L0);
+        var a1 = send(KEY_A, "a1");
+        var a2 = send(KEY_A, "a2");
+        complete(0, failure);
+        applyLayout(L1, L0);
+
+        assertThat(values(1)).isEmpty();
+        assertThat(a1).isCompletedExceptionally();
+        assertThat(a2).isCompletedExceptionally();
+        assertThat(producer.waitingSendCount()).isZero();
+        assertThat(memory.currentUsage()).isZero();
+    }
+
+    /** The first message ends with its own timeout, before the segment producer's timeout fails the second one. */
+    @Test
+    public void aMessageThatTheTimeoutOfAnOlderOneFailsIsNotSentToAnotherSegment() throws Exception {
+        create(L0, 1000);
+        var a1 = send(KEY_A, "a1");
+        var a2 = send(KEY_A, "a2");
+        sendTimeouts.get(0).fire();
+        dispatchExecutor.runAll();
+        assertFailedWithTimeout(a1);
+        assertThat(a2).isNotDone();
+
+        complete(0, new org.apache.pulsar.client.api.PulsarClientException.TimeoutException(
+                "The producer AlreadyClosed can not send message to the topic topic within given timeout"));
+        applyLayout(L1, L0);
+        dispatchExecutor.runAll();
+        assertFailedWithTimeout(a2);
+        assertThat(values(1)).isEmpty();
+        assertThat(memory.currentUsage()).isZero();
+    }
+
+    @DataProvider
+    public static Object[][] creationFailures() {
+        return new Object[][]{
+                // The broker's unknown error, for example when a ledger is closed during a transfer
+                {new org.apache.pulsar.client.api.PulsarClientException("org.apache.bookkeeper.mledger."
+                        + "ManagedLedgerException$ManagedLedgerAlreadyClosedException: closed")},
+                // A key reader that uses a closed client
+                {new org.apache.pulsar.client.api.PulsarClientException(
+                        new CompletionException(new AlreadyClosedException("closed")))}};
+    }
+
+    @Test(dataProvider = "creationFailures")
+    public void aFailedProducerCreationIsNotTakenForAGoneSegment(Throwable failure) {
+        var creation = new CompletableFuture<Producer<String>>();
+        doAnswer(__ -> creation).when(v4).createSegmentProducerAsync(any(), any());
+        create(L0);
+        var a1 = send(KEY_A, "a1");
+        creation.completeExceptionally(failure);
+        dispatchExecutor.runAll();
+        assertThat(a1).isCompletedExceptionally();
+
+        applyLayout(L1, L0);
+        dispatchExecutor.runAll();
+        assertThat(sent).isEmpty();
+        assertThat(producer.waitingSendCount()).isZero();
+        assertThat(memory.currentUsage()).isZero();
+    }
+
+    @DataProvider
+    public static Object[][] segmentGoneFailures() {
+        List<Throwable> failures = new ArrayList<>();
+        for (var gone : List.of(new TopicTerminatedException("sealed"), new AlreadyClosedException("closed"))) {
+            failures.add(gone);
+            failures.add(new CompletionException(gone));
+            failures.add(new ExecutionException(gone));
+        }
+        return failures.stream().map(failure -> new Object[]{failure}).toArray(Object[][]::new);
+    }
+
+    @Test(dataProvider = "segmentGoneFailures")
+    public void aGoneSegmentIsRecognizedByTheTypeOfTheFailure(Throwable failure) {
+        create(L0);
+        var a1 = send(KEY_A, "a1");
+        complete(0, failure);
+        assertThat(producer.waitingSendCount()).isEqualTo(1);
+
+        applyLayout(L1, L0);
+        assertThat(values(1)).containsExactly("a1");
+        complete(1, null);
+        assertThat(segmentOf(a1)).isEqualTo(1);
+        assertThat(memory.currentUsage()).isZero();
+    }
+
+    /** The segment never had the message: its producer isn't created, since the layout doesn't have it any more. */
+    @Test
+    public void aSendRoutedBeforeALayoutDroppedItsSegmentGoesToTheSuccessor() {
+        create(L0);
+        producer.queuedDispatchHook = __ -> {
+            producer.queuedDispatchHook = null;
+            listener.onLayoutChange(L1, L0);
+        };
+        var a1 = send(KEY_A, "a1");
+        var a2 = send(KEY_A, "a2");
+
+        assertThat(producer.sendsParkedOrHeld.get()).isPositive();
+        assertThat(values(0)).isEmpty();
+        assertThat(values(1)).containsExactly("a1", "a2");
+        complete(1, null);
+        assertThat(segmentOf(a1)).isEqualTo(1);
+        assertThat(segmentOf(a2)).isEqualTo(1);
+        assertThat(producer.waitingSendCount()).isZero();
+        assertThat(memory.currentUsage()).isZero();
+    }
+
     @Test
     public void holdsOnlyTheSendsOfTheKeysOfTheRetiringSegment() {
         create(L1);
@@ -603,6 +747,11 @@ public class ScalableTopicProducerOrderingTest {
         Class<?> alreadyClosed = org.apache.pulsar.client.api.v5.PulsarClientException.AlreadyClosedException.class;
         assertThat(send).failsWithin(0, TimeUnit.SECONDS).withThrowableThat()
                 .havingCause().isInstanceOf(alreadyClosed);
+    }
+
+    private static void assertFailedWithTimeout(CompletableFuture<?> send) {
+        assertThat(send).failsWithin(0, TimeUnit.SECONDS).withThrowableThat().havingCause()
+                .isInstanceOf(org.apache.pulsar.client.api.v5.PulsarClientException.TimeoutException.class);
     }
 
     private void create(ClientSegmentLayout initial) {
