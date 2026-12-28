@@ -19,6 +19,7 @@
 package org.apache.pulsar.broker.service.scalable;
 
 import static org.apache.pulsar.broker.service.scalable.PrometheusSamples.getSampleValue;
+import static org.apache.pulsar.broker.service.scalable.TransportCnxMocks.openCnx;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
@@ -135,6 +136,16 @@ public class ScalableTopicControllerFailoverTest {
         }
     }
 
+    @Test
+    public void testFollowerRefusesARegistrationAsNotTheLeader() throws Exception {
+        broker1.newController().initialize().get();
+        ScalableTopicController follower = broker2.newController();
+        follower.initialize().get();
+
+        assertThatThrownBy(() -> follower.registerConsumer("sub", "consumer-1", 1L, ScalableConsumerType.STREAM,
+                mock(TransportCnx.class))).isInstanceOf(NotControllerLeaderException.class);
+    }
+
     /**
      * The leader goes away, as when its broker shuts down or crashes, and the controller lock is released:
      * the election of the follower takes the lock over by itself. The follower must then serve as the
@@ -145,7 +156,7 @@ public class ScalableTopicControllerFailoverTest {
         ScalableTopicController leader = broker1.newController();
         leader.initialize().get();
         leader.registerConsumer("sub", "consumer-1", 1L, ScalableConsumerType.STREAM,
-                mock(TransportCnx.class)).get();
+                openCnx()).get();
         ScalableTopicController follower = broker2.newController();
         follower.initialize().get();
         assertThat(follower.isLeader()).as("broker 2, following broker 1").isFalse();
@@ -166,7 +177,7 @@ public class ScalableTopicControllerFailoverTest {
         // consumer-1 is restored from its persisted session: it keeps one of the two segments it can be
         // assigned until the sealed segment drains, and consumer-2 gets the other one.
         ConsumerAssignment assignment = follower.registerConsumer("sub", "consumer-2", 2L,
-                ScalableConsumerType.STREAM, mock(TransportCnx.class)).get();
+                ScalableConsumerType.STREAM, openCnx()).get();
         assertThat(assignment.assignedSegments())
                 .as("segments assigned to consumer-2 next to the restored consumer-1")
                 .hasSize(1);
@@ -192,7 +203,7 @@ public class ScalableTopicControllerFailoverTest {
             assertThat(first.isLeader()).as("broker 1, which lost the controller lock").isFalse();
         });
         assertThatThrownBy(() -> first.registerConsumer("sub", "consumer-1", 1L,
-                ScalableConsumerType.STREAM, mock(TransportCnx.class)))
+                ScalableConsumerType.STREAM, openCnx()))
                 .hasMessageContaining("not the leader");
     }
 
@@ -242,6 +253,9 @@ public class ScalableTopicControllerFailoverTest {
                     broker1.takeOverControllerLock();
                     Awaitility.await().atMost(Duration.ofSeconds(5))
                             .until(() -> first.isLeader() && !second.isLeader());
+                    // The controller is the leader before it records the takeover: wait for the takeover
+                    // itself, which completes after that.
+                    first.takeOverInProgress().get(5, TimeUnit.SECONDS);
                 }
             }
             if (restoreFails) {
@@ -469,7 +483,7 @@ public class ScalableTopicControllerFailoverTest {
     public void testConsumersOfADeposedLeaderSubscribeAgainWithTheNewOne() throws Exception {
         ScalableTopicController first = broker1.newController();
         first.initialize().get();
-        TransportCnx cnx1 = mock(TransportCnx.class);
+        TransportCnx cnx1 = openCnx();
         first.registerConsumer("sub", "consumer-1", 1L, ScalableConsumerType.STREAM, cnx1).get();
         ScalableTopicController second = broker2.newController();
         second.initialize().get();
@@ -478,7 +492,7 @@ public class ScalableTopicControllerFailoverTest {
 
         Awaitility.await().untilAsserted(() -> verify(cnx1).closeScalableConsumerSession(1L));
         Awaitility.await().until(second::isLeader);
-        TransportCnx cnx2 = mock(TransportCnx.class);
+        TransportCnx cnx2 = openCnx();
         ConsumerAssignment assignment = second.registerConsumer("sub", "consumer-1", 2L,
                 ScalableConsumerType.STREAM, cnx2).get();
         assertThat(assignment.assignedSegments()).as("segments assigned to consumer-1").hasSize(SEGMENTS);
@@ -497,7 +511,7 @@ public class ScalableTopicControllerFailoverTest {
     public void testConsumersSubscribeAgainAfterALeadershipBlip() throws Exception {
         ScalableTopicController controller = broker1.newController();
         controller.initialize().get();
-        TransportCnx cnx = mock(TransportCnx.class);
+        TransportCnx cnx = openCnx();
         controller.registerConsumer("sub", "consumer-1", 1L, ScalableConsumerType.STREAM, cnx).get();
         ScalableTopicController other = broker2.newController();
         other.initialize().get();
@@ -509,7 +523,7 @@ public class ScalableTopicControllerFailoverTest {
 
         verify(cnx).closeScalableConsumerSession(1L);
         ConsumerAssignment assignment = controller.registerConsumer("sub", "consumer-1", 2L,
-                ScalableConsumerType.STREAM, mock(TransportCnx.class)).get();
+                ScalableConsumerType.STREAM, openCnx()).get();
         assertThat(assignment.assignedSegments()).as("segments assigned to consumer-1").hasSize(SEGMENTS);
         assertThat(broker1.resources.listConsumersAsync(topic, "sub").get())
                 .as("registered consumers").containsExactly("consumer-1");

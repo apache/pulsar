@@ -20,9 +20,11 @@ package org.apache.pulsar.client.impl;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.atLeast;
 import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doCallRealMethod;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -42,8 +44,10 @@ import io.netty.channel.EventLoopGroup;
 import io.netty.channel.MultiThreadIoEventLoopGroup;
 import io.netty.channel.nio.NioIoHandler;
 import io.netty.util.ReferenceCountUtil;
+import io.netty.util.concurrent.EventExecutor;
 import io.netty.util.concurrent.Future;
 import io.netty.util.concurrent.GenericFutureListener;
+import io.netty.util.concurrent.ImmediateEventExecutor;
 import java.util.ArrayList;
 import java.util.BitSet;
 import java.util.Collections;
@@ -53,6 +57,7 @@ import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -65,7 +70,9 @@ import org.apache.pulsar.client.util.TimedCompletableFuture;
 import org.apache.pulsar.common.api.proto.BaseCommand;
 import org.apache.pulsar.common.api.proto.CommandAck.AckType;
 import org.apache.pulsar.common.api.proto.ProtocolVersion;
+import org.apache.pulsar.common.protocol.Commands;
 import org.awaitility.Awaitility;
+import org.mockito.stubbing.Answer;
 import org.testng.annotations.AfterClass;
 import org.testng.annotations.BeforeClass;
 import org.testng.annotations.DataProvider;
@@ -173,6 +180,7 @@ public class AcknowledgementsGroupingTrackerTest {
         doReturn(legacyBroker ? ProtocolVersion.v11_VALUE : ProtocolVersion.v12_VALUE)
                 .when(connection).getRemoteEndpointProtocolVersion();
         ChannelHandlerContext delayedContext = mock(ChannelHandlerContext.class);
+        doReturn(ImmediateEventExecutor.INSTANCE).when(delayedContext).executor();
         ChannelFuture pendingWrite = mock(ChannelFuture.class);
         List<GenericFutureListener<Future<Void>>> failureListeners = new ArrayList<>();
         doAnswer(invocation -> {
@@ -687,6 +695,148 @@ public class AcknowledgementsGroupingTrackerTest {
         tracker.close();
     }
 
+    /** A failed flush of the connection completes the futures of its other writes, whose callbacks are user code. */
+    @Test(timeOut = 30000)
+    public void testFlushesConnectionWithoutLock() {
+        PersistentAcknowledgmentsGroupingTracker tracker = newTracker(false);
+        ChannelHandlerContext ctx = ClientTestFixtures.mockChannelHandlerContext();
+        AtomicBoolean flushed = new AtomicBoolean();
+        doAnswer(invocation -> {
+            CompletableFuture.runAsync(tracker::flush).get(10, TimeUnit.SECONDS);
+            flushed.set(true);
+            return ctx;
+        }).when(ctx).flush();
+        doReturn(ctx).when(cnx).ctx();
+        try {
+            tracker.addAcknowledgment(new MessageIdImpl(5, 1, 0), AckType.Individual, Collections.emptyMap());
+            tracker.flush();
+            assertTrue(flushed.get());
+        } finally {
+            doReturn(successCtx).when(cnx).ctx();
+            tracker.close();
+        }
+    }
+
+    /** The flush completes the receipts itself when the connection no longer supports them. */
+    @Test(timeOut = 30000)
+    public void testCompletesReceiptsWithoutLock() throws Exception {
+        PersistentAcknowledgmentsGroupingTracker tracker = newTracker(true);
+        doReturn(true).when(consumer).isAckReceiptEnabled();
+        try {
+            CompletableFuture<Void> receipt =
+                    tracker.addAcknowledgment(new MessageIdImpl(5, 1, 0), AckType.Individual, Collections.emptyMap());
+            CompletableFuture<Void> callback = receipt.thenRun(() ->
+                    CompletableFuture.runAsync(tracker::flush).orTimeout(10, TimeUnit.SECONDS).join());
+            assertFalse(receipt.isDone());
+            doReturn(false).when(consumer).isAckReceiptEnabled();
+            tracker.flush();
+            assertTrue(callback.isDone());
+            callback.get();
+        } finally {
+            doReturn(false).when(consumer).isAckReceiptEnabled();
+            tracker.close();
+        }
+    }
+
+    /** The consumer closes before the event loop has written the acks of its last flush. */
+    @Test(dataProvider = "isNeedReceipt", timeOut = 30000)
+    public void testCloseKeepsReceiptsOfQueuedAcks(boolean supportsReceipts) throws Exception {
+        PersistentAcknowledgmentsGroupingTracker tracker = newTracker(true);
+        doReturn(true).when(consumer).isAckReceiptEnabled();
+        int protocolVersion = cnx.getRemoteEndpointProtocolVersion();
+        doReturn(supportsReceipts ? Commands.getCurrentProtocolVersion() : ProtocolVersion.v12_VALUE)
+                .when(cnx).getRemoteEndpointProtocolVersion();
+        ChannelHandlerContext ctx = ClientTestFixtures.mockChannelHandlerContext();
+        EventExecutor connectionEventLoop = mock(EventExecutor.class);
+        doReturn(connectionEventLoop).when(ctx).executor();
+        AtomicReference<Runnable> queued = new AtomicReference<>();
+        doAnswer(invocation -> {
+            queued.set(invocation.getArgument(0));
+            return null;
+        }).when(connectionEventLoop).execute(any());
+        doAnswer(invocation -> {
+            ReferenceCountUtil.release(invocation.getArgument(0));
+            invocation.getArgument(2, TimedCompletableFuture.class).complete(null);
+            return null;
+        }).when(cnx).newAckForReceiptWithFuture(any(), anyLong(), any());
+        doReturn(ctx).when(cnx).ctx();
+        try {
+            CompletableFuture<Void> receipt =
+                    tracker.addAcknowledgment(new MessageIdImpl(5, 1, 0), AckType.Individual, Collections.emptyMap());
+            tracker.close();
+            // The close fails the receipts of unsent acks on this event loop, which has a single thread
+            eventLoopGroup.submit(() -> { }).get();
+            assertFalse(receipt.isDone());
+            queued.get().run();
+            receipt.get(10, TimeUnit.SECONDS);
+        } finally {
+            doReturn(false).when(consumer).isAckReceiptEnabled();
+            doReturn(successCtx).when(cnx).ctx();
+            doCallRealMethod().when(cnx).newAckForReceiptWithFuture(any(), anyLong(), any());
+            doReturn(protocolVersion).when(cnx).getRemoteEndpointProtocolVersion();
+        }
+    }
+
+    @DataProvider
+    public Object[][] receiptsAndRejected() {
+        return new Object[][]{{false, false}, {false, true}, {true, false}, {true, true}};
+    }
+
+    /** The event loop rejects the commands, or the first write throws. */
+    @Test(dataProvider = "receiptsAndRejected")
+    public void testFlushFailsToSend(boolean receipts, boolean rejected) {
+        PersistentAcknowledgmentsGroupingTracker tracker = newTracker(receipts);
+        doReturn(receipts).when(consumer).isAckReceiptEnabled();
+        int protocolVersion = cnx.getRemoteEndpointProtocolVersion();
+        doReturn(Commands.getCurrentProtocolVersion()).when(cnx).getRemoteEndpointProtocolVersion();
+        ChannelHandlerContext ctx = mock(ChannelHandlerContext.class);
+        EventExecutor eventLoop = mock(EventExecutor.class);
+        doReturn(eventLoop).when(ctx).executor();
+        List<ByteBuf> buffers = new ArrayList<>();
+        doAnswer(invocation -> {
+            ((PersistentAcknowledgmentsGroupingTracker.AckWrites) invocation.getArgument(0)).commands
+                    .forEach(command -> buffers.add(command.buffer()));
+            if (rejected) {
+                throw new RejectedExecutionException("shut down");
+            }
+            invocation.getArgument(0, Runnable.class).run();
+            return null;
+        }).when(eventLoop).execute(any());
+        Answer<Object> failingWrite = invocation -> {
+            ReferenceCountUtil.release(invocation.getArgument(0));
+            throw new IllegalStateException("failed write");
+        };
+        doAnswer(failingWrite).when(ctx).write(any());
+        doAnswer(failingWrite).when(ctx).write(any(), any());
+        doAnswer(failingWrite).when(cnx).newAckForReceiptWithFuture(any(), anyLong(), any());
+        doReturn(ctx).when(cnx).ctx();
+        try {
+            tracker.addAcknowledgment(new MessageIdImpl(5, 1, 0), AckType.Cumulative, Collections.emptyMap());
+            CompletableFuture<Void> individual =
+                    tracker.addAcknowledgment(new MessageIdImpl(5, 3, 0), AckType.Individual, Collections.emptyMap());
+            tracker.flush();
+            assertThat(buffers).hasSize(2).allMatch(buffer -> buffer.refCnt() == 0);
+            assertEquals(individual.isCompletedExceptionally(), receipts);
+            // With a receipt, the application learns that the ack failed
+            assertEquals(tracker.getPendingIndividualAcksSize(), receipts ? 0 : 1);
+            verify(ctx, never()).flush();
+        } finally {
+            doReturn(false).when(consumer).isAckReceiptEnabled();
+            doReturn(successCtx).when(cnx).ctx();
+            doCallRealMethod().when(cnx).newAckForReceiptWithFuture(any(), anyLong(), any());
+            doReturn(protocolVersion).when(cnx).getRemoteEndpointProtocolVersion();
+            tracker.close();
+        }
+    }
+
+    private PersistentAcknowledgmentsGroupingTracker newTracker(boolean receipts) {
+        ConsumerConfigurationData<?> conf = new ConsumerConfigurationData<>();
+        conf.setAcknowledgementsGroupTimeMicros(TimeUnit.HOURS.toMicros(1));
+        conf.setAckReceiptEnabled(receipts);
+        doReturn(false).when(consumer).isAckReceiptEnabled();
+        return new PersistentAcknowledgmentsGroupingTracker(consumer, conf, eventLoopGroup);
+    }
+
     @Test
     public void testMixedChunkAndBatchAcksRestoreAfterWriteFailure() {
         ConsumerConfigurationData<?> conf = new ConsumerConfigurationData<>();
@@ -707,6 +857,7 @@ public class AcknowledgementsGroupingTrackerTest {
         List<BaseCommand> written = new ArrayList<>();
         ChannelHandlerContext failed = createFailedChannelHandlerContext();
         ChannelHandlerContext capturing = mock(ChannelHandlerContext.class);
+        doReturn(ImmediateEventExecutor.INSTANCE).when(capturing).executor();
         doAnswer(invocation -> {
             ByteBuf command = invocation.getArgument(0);
             ByteBuf view = command.duplicate();
@@ -716,8 +867,8 @@ public class AcknowledgementsGroupingTrackerTest {
             parsed.parseFrom(view, commandSize);
             parsed.materialize();
             written.add(parsed);
-            return failed.writeAndFlush(command);
-        }).when(capturing).writeAndFlush(any());
+            return failed.write(command);
+        }).when(capturing).write(any());
         try {
             consumer.unAckedChunkedMessageIdSequenceMap.put(chunked, chunks);
             tracker.addAcknowledgment(individual, AckType.Individual, Collections.emptyMap());
@@ -782,11 +933,12 @@ public class AcknowledgementsGroupingTrackerTest {
         doReturn(false).when(closingConsumer).isAckReceiptEnabled();
         tracker.close();
 
+        // The consumer closes the tracker under its lock. Waiting for the receipt itself could run the callback here
+        assertThat(callbackThread).succeedsWithin(10, TimeUnit.SECONDS)
+                .as("callbacks must not run on the closing thread")
+                .isNotSameAs(Thread.currentThread());
         assertFailsWithAlreadyClosed(individual);
         assertFailsWithAlreadyClosed(cumulative);
-        // The consumer closes the tracker under its lock
-        assertThat(callbackThread.join()).as("callbacks must not run on the closing thread")
-                .isNotSameAs(Thread.currentThread());
 
         // An ack that passed the consumer's state check before the close
         doReturn(cnx).when(closingConsumer).getClientCnx();
@@ -806,6 +958,8 @@ public class AcknowledgementsGroupingTrackerTest {
         conf.setAcknowledgementsGroupTimeMicros(TimeUnit.SECONDS.toMicros(10));
         conf.setAckReceiptEnabled(true);
         doReturn(true).when(consumer).isAckReceiptEnabled();
+        int protocolVersion = cnx.getRemoteEndpointProtocolVersion();
+        doReturn(Commands.getCurrentProtocolVersion()).when(cnx).getRemoteEndpointProtocolVersion();
         PersistentAcknowledgmentsGroupingTracker tracker =
                 new PersistentAcknowledgmentsGroupingTracker(consumer, conf, eventLoopGroup);
 
@@ -822,6 +976,7 @@ public class AcknowledgementsGroupingTrackerTest {
         assertEquals(tracker.getPendingIndividualAcksSize(), 0);
 
         failAckCommandSend.set(false);
+        doReturn(protocolVersion).when(cnx).getRemoteEndpointProtocolVersion();
         tracker.close();
     }
 
@@ -982,6 +1137,7 @@ public class AcknowledgementsGroupingTrackerTest {
 
     private ChannelHandlerContext createFailedChannelHandlerContext() {
         ChannelHandlerContext ctx = mock(ChannelHandlerContext.class);
+        doReturn(ImmediateEventExecutor.INSTANCE).when(ctx).executor();
         ChannelFuture listenerFuture = mock(ChannelFuture.class);
         ChannelFuture failedFuture = mock(ChannelFuture.class);
         when(failedFuture.isSuccess()).thenReturn(false);
