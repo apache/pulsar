@@ -505,7 +505,7 @@ public class ScalableTopicService {
 
     /**
      * Delete a subscription from a scalable topic (delegates to controller leader).
-     * Unregisters all consumers and deletes the subscription from every segment.
+     * Deletes the subscription from every segment. Refused if a consumer is connected.
      */
     public CompletableFuture<Void> deleteSubscription(TopicName topic, String subscription) {
         return getOrCreateController(topic)

@@ -1238,6 +1238,8 @@ public class ScalableTopics extends AdminResource {
                     description = "Don't have permission to administrate resources on this tenant"),
             @ApiResponse(responseCode = "403", description = "Don't have admin permission on the namespace"),
             @ApiResponse(responseCode = "404", description = "Scalable topic or subscription doesn't exist"),
+            @ApiResponse(responseCode = "412", description = "Subscription has active consumers. If they are only"
+                    + " attached to segments, it may have been deleted from other segments"),
             @ApiResponse(responseCode = "500", description = "Internal server error")})
     public void deleteSubscription(
             @Suspended final AsyncResponse asyncResponse,
