@@ -428,16 +428,10 @@ public abstract class AbstractDispatcherSingleActiveConsumer extends AbstractBas
         return CompletableFuture.completedFuture(null);
     }
 
-    /**
-     * By instance: a late second close must not remove the replacement, which equals the consumer it replaced.
-     */
-    protected boolean removeFromConsumers(Consumer consumer) {
-        return consumers.removeIf(registered -> registered == consumer);
-    }
-
     public synchronized void removeConsumer(Consumer consumer) throws BrokerServiceException {
         log.info().attr("consumer", consumer).log("Removing consumer");
-        if (!removeFromConsumers(consumer)) {
+        // By instance: a late second close must not remove the replacement, which equals the consumer it replaced.
+        if (!consumers.removeIf(registered -> registered == consumer)) {
             throw new ServerMetadataException("Consumer was not connected");
         }
 
