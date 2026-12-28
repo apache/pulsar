@@ -74,6 +74,8 @@ public class PersistentAcknowledgmentsGroupingTracker implements Acknowledgments
 
     private volatile CompletableFuture<Void> currentIndividualAckFuture;
     private volatile CompletableFuture<Void> currentCumulativeAckFuture;
+    // Of the last cumulative ack that was sent
+    private volatile CompletableFuture<Void> sentCumulativeAckFuture = CompletableFuture.completedFuture(null);
 
     private final LastCumulativeAck lastCumulativeAck = new LastCumulativeAck();
 
@@ -178,8 +180,7 @@ public class PersistentAcknowledgmentsGroupingTracker implements Acknowledgments
             }
             Optional<Lock> readLock = acquireReadLock();
             try {
-                if (messageIds.size() != 0) {
-                    addListAcknowledgment(messageIds);
+                if (addListAcknowledgment(messageIds)) {
                     return readLock.map(__ -> currentIndividualAckFuture)
                             .orElse(CompletableFuture.completedFuture(null));
                 } else {
@@ -194,21 +195,24 @@ public class PersistentAcknowledgmentsGroupingTracker implements Acknowledgments
         }
     }
 
-    private void addListAcknowledgment(List<MessageId> messageIds) {
+    // Returns whether an ack was queued, so that a flush completes the current future
+    private boolean addListAcknowledgment(List<MessageId> messageIds) {
+        boolean queued = false;
         for (MessageId messageId : messageIds) {
             MessageIdAdv messageIdAdv = (MessageIdAdv) messageId;
             if (MessageIdAdvUtils.isBatch(messageIdAdv)) {
-                addIndividualAcknowledgment(MessageIdAdvUtils.discardBatch(messageIdAdv),
+                queued |= addIndividualAcknowledgment(MessageIdAdvUtils.discardBatch(messageIdAdv),
                         messageIdAdv,
                         this::doIndividualAckAsync,
-                        this::doIndividualBatchAckAsync);
+                        this::doIndividualBatchAckAsync) != null;
             } else {
-                addIndividualAcknowledgment(messageIdAdv,
+                queued |= addIndividualAcknowledgment(messageIdAdv,
                         null,
                         this::doIndividualAckAsync,
-                        this::doIndividualBatchAckAsync);
+                        this::doIndividualBatchAckAsync) != null;
             }
         }
+        return queued;
     }
 
     @Override
@@ -222,7 +226,8 @@ public class PersistentAcknowledgmentsGroupingTracker implements Acknowledgments
         }
     }
 
-    private CompletableFuture<Void> addIndividualAcknowledgment(
+    // Returns null if the ack isn't queued
+    private @Nullable CompletableFuture<Void> addIndividualAcknowledgment(
             MessageIdAdv msgId,
             @Nullable MessageIdAdv batchMessageId,
             Function<MessageIdAdv, CompletableFuture<Void>> individualAckFunction,
@@ -237,7 +242,7 @@ public class PersistentAcknowledgmentsGroupingTracker implements Acknowledgments
         } else if (batchIndexAckEnabled) {
             return batchAckFunction.apply(batchMessageId);
         } else {
-            return CompletableFuture.completedFuture(null);
+            return null;
         }
     }
 
@@ -252,10 +257,11 @@ public class PersistentAcknowledgmentsGroupingTracker implements Acknowledgments
                 } else {
                     consumer.onAcknowledge(msgId, null);
                 }
-                return addIndividualAcknowledgment(msgId,
+                CompletableFuture<Void> individualAckFuture = addIndividualAcknowledgment(msgId,
                         batchMessageId,
                         __ -> doIndividualAck(__, properties),
                         __ -> doIndividualBatchAck(__, properties));
+                return individualAckFuture != null ? individualAckFuture : CompletableFuture.completedFuture(null);
             case Cumulative:
                 if (batchMessageId != null) {
                     consumer.onAcknowledgeCumulative(batchMessageId, null);
@@ -392,7 +398,8 @@ public class PersistentAcknowledgmentsGroupingTracker implements Acknowledgments
                     if (consumer.isAckReceiptEnabled() && lastCumulativeAck.compareTo(messageId) == 0) {
                         return CompletableFuture.<Void>completedFuture(null);
                     }
-                    return currentCumulativeAckFuture;
+                    // The last ack is this one, or includes it so that this one isn't sent
+                    return lastCumulativeAck.isFlushRequired() ? currentCumulativeAckFuture : sentCumulativeAckFuture;
                 }).orElse(CompletableFuture.completedFuture(null));
             } finally {
                 readLock.ifPresent(Lock::unlock);
@@ -530,6 +537,9 @@ public class PersistentAcknowledgmentsGroupingTracker implements Acknowledgments
             // Capture the generation and take its ACKs together: cleanup must not let an older flush take newer ACKs.
             generation = ackGeneration;
             lastCumulativeAckToFlush = lastCumulativeAck.flush();
+            if (lastCumulativeAckToFlush != null) {
+                sentCumulativeAckFuture = currentCumulativeAckFuture;
+            }
             if (lastCumulativeAckToFlush != null) {
                 this.consumer.unAckedChunkedMessageIdSequenceMap.remove(lastCumulativeAckToFlush.getMessageId());
             }
