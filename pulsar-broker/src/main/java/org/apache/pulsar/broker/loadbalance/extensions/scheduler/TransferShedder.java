@@ -619,8 +619,8 @@ public class TransferShedder implements NamespaceUnloadStrategy {
                                 log.info(String.format(
                                         "Total traffic %.2f KByte/s to transfer from min broker:%s to max broker:%s.",
                                         minBrokerBundleSwapThroughput / KB, minBroker, maxBroker));
-                                trafficMarkedToGain += minBrokerBundleSwapThroughput;
                             }
+                            trafficMarkedToGain += minBrokerBundleSwapThroughput;
                         }
                         unload = new Unload(maxBroker, bundle, Optional.of(minBroker));
                     } else {

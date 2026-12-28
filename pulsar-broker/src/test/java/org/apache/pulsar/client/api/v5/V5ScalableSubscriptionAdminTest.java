@@ -18,11 +18,14 @@
  */
 package org.apache.pulsar.client.api.v5;
 
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.testng.Assert.assertEquals;
 import java.time.Duration;
 import java.util.HashSet;
 import java.util.Set;
 import lombok.Cleanup;
+import org.apache.pulsar.client.admin.PulsarAdminException;
 import org.apache.pulsar.client.api.v5.schema.Schema;
 import org.apache.pulsar.common.policies.data.ScalableSubscriptionType;
 import org.testng.annotations.Test;
@@ -41,6 +44,26 @@ import org.testng.annotations.Test;
  * here as messages going missing.
  */
 public class V5ScalableSubscriptionAdminTest extends V5ClientBaseTest {
+
+    @Test
+    public void testCreateSubscriptionFailsWhenOneSegmentRefusesIt() throws Exception {
+        admin.namespaces().setMaxSubscriptionsPerTopic(getNamespace(), 1);
+        String topic = newScalableTopic(2);
+        var topics = admin.scalableTopics();
+        String firstSegment = topics.getStats(topic).getLayout().getSegments().get(0L).getName();
+        topics.createSegmentSubscriptionAsync(firstSegment, "existing").get();
+
+        assertThatThrownBy(() -> topics.createSubscription(topic, "sub", ScalableSubscriptionType.QUEUE))
+                .isInstanceOf(PulsarAdminException.ConflictException.class)
+                .hasMessageContaining("maximum number of subscriptions");
+        assertThat(topics.getSegmentStats(topic, 0L).getSubscriptions()).doesNotContainKey("sub");
+        assertThat(topics.getSegmentStats(topic, 1L).getSubscriptions()).containsKey("sub");
+
+        // The retry must succeed even though the second segment already has the subscription.
+        topics.deleteSegmentSubscriptionAsync(firstSegment, "existing").get();
+        topics.createSubscription(topic, "sub", ScalableSubscriptionType.QUEUE);
+        assertThat(topics.getSegmentStats(topic, 0L).getSubscriptions()).containsKey("sub");
+    }
 
     @Test
     public void testPreCreatedSubscriptionRetainsPreProductionMessages() throws Exception {
