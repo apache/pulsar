@@ -25,14 +25,30 @@ import org.apache.pulsar.client.api.TypedMessageBuilder;
 final class TelemetryMessage {
     static final int HEADER_BYTES = Long.BYTES * 4;
     private static final long MEASUREMENT_FLAG = 1;
+    private static final long ABORTED_FLAG = 2;
+    private static final long END_OF_SEGMENT_FLAG = 4;
 
     static byte[] encode(long deviceId, long sequence, boolean measurement, int size) {
+        return encode(deviceId, sequence, measurement ? MEASUREMENT_FLAG : 0, size);
+    }
+
+    /** A message of a transaction that the gateway is going to abort, which no application may receive. */
+    static byte[] encodeAborted(long deviceId, long sequence, boolean measurement, int size) {
+        return encode(deviceId, sequence, ABORTED_FLAG | (measurement ? MEASUREMENT_FLAG : 0), size);
+    }
+
+    /** The last message of a segment; the device is one whose key the topic routes to it. */
+    static byte[] encodeEndOfSegment(long deviceId, int segment, int size) {
+        return encode(deviceId, segment, END_OF_SEGMENT_FLAG, size);
+    }
+
+    private static byte[] encode(long deviceId, long sequence, long flags, int size) {
         byte[] payload = new byte[size];
         ByteBuffer.wrap(payload)
                 .putLong(deviceId)
                 .putLong(sequence)
                 .putLong(System.nanoTime())
-                .putLong(measurement ? MEASUREMENT_FLAG : 0);
+                .putLong(flags);
         return payload;
     }
 
@@ -41,8 +57,12 @@ final class TelemetryMessage {
             throw new IllegalArgumentException("Telemetry payload is shorter than " + HEADER_BYTES + " bytes");
         }
         ByteBuffer buffer = ByteBuffer.wrap(payload);
-        return new Decoded(buffer.getLong(), buffer.getLong(), buffer.getLong(),
-                (buffer.getLong() & MEASUREMENT_FLAG) != 0);
+        long deviceId = buffer.getLong();
+        long sequence = buffer.getLong();
+        long sentNanos = buffer.getLong();
+        long flags = buffer.getLong();
+        return new Decoded(deviceId, sequence, sentNanos, (flags & MEASUREMENT_FLAG) != 0,
+                (flags & ABORTED_FLAG) != 0, (flags & END_OF_SEGMENT_FLAG) != 0);
     }
 
     /** Keys the device's message: its ID as 8 big-endian bytes, or {@code device-<ID>} with string keys. */
@@ -61,13 +81,19 @@ final class TelemetryMessage {
         return key != null && key.length == Long.BYTES && ByteBuffer.wrap(key).getLong() == deviceId;
     }
 
-    private static String stringKey(long deviceId) {
+    /** The device's string key, {@code device-<ID>}. */
+    static String stringKey(long deviceId) {
         return "device-" + deviceId;
     }
 
     private TelemetryMessage() {
     }
 
-    record Decoded(long deviceId, long sequence, long sentNanos, boolean measurement) {
+    /**
+     * @param aborted the message belongs to a transaction that the gateway aborted
+     * @param endOfSegment the message only marks the end of the segment whose index is its sequence
+     */
+    record Decoded(long deviceId, long sequence, long sentNanos, boolean measurement, boolean aborted,
+                   boolean endOfSegment) {
     }
 }
