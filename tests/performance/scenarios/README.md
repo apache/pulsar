@@ -36,7 +36,9 @@ guide](../README.md) walks through running a scenario and reading its report.
 ## Scenarios for the standalone launcher
 
 These scenarios run the IoT telemetry workload: keyed telemetry messages from gateways to applications, with delivery
-and ordering checks; the applications use Key_Shared subscriptions, and the alert scenarios Shared ones.
+and ordering checks; the applications use Key_Shared subscriptions, and the alert scenarios Shared ones. The
+`iot-scalable-telemetry` scenarios run it on scalable topics with the V5 client, each with a control on partitioned
+topics with the v4 client.
 [The IoT telemetry scenario](docs/iot-telemetry.md) describes the workload in detail.
 
 | Scenario | What it runs | Memory configuration |
@@ -55,6 +57,14 @@ and ordering checks; the applications use Key_Shared subscriptions, and the aler
 | [`iot-telemetry-failover-processors.yaml`](iot-telemetry-failover-processors.yaml) | Hot-standby stream processors on partitioned topics: 20 gateways publish 20,000 messages per second to 4 topics of 12 partitions, consumed by 8 applications, each a Failover subscription with 3 pods, restarting one pod of each every 20 s | medium, about 11 GB |
 | [`iot-telemetry-partitioned.yaml`](iot-telemetry-partitioned.yaml) | Fleet telemetry on partitioned topics: 50 gateways publish 5,000 messages per second to 3 topics of 16 partitions, consumed by 10 applications with 20 pods each, each pod a multi-topics consumer of the 48 partitions | high, about 14 GB |
 | [`iot-telemetry-partitioned-max-rate.yaml`](iot-telemetry-partitioned-max-rate.yaml) | The capacity of partitioned-topic consumers: the 500 gateways of the high-rate scenario publish six million messages to one topic of 16 partitions without a rate limit, consumed by 2 applications with 2 pods each | high, about 14 GB |
+| [`iot-scalable-telemetry.yaml`](iot-scalable-telemetry.yaml) | Fleet telemetry on scalable topics: 5,000 messages per second from 50 gateways to 3 topics of 16 segments, read by 10 applications with 20 pods each with the V5 client's queue consumers | high, about 14 GB |
+| [`iot-scalable-telemetry-control.yaml`](iot-scalable-telemetry-control.yaml) | Its control: the same on partitioned topics of 16 partitions with Shared subscriptions and the v4 client | high, about 14 GB |
+| [`iot-scalable-telemetry-max-rate.yaml`](iot-scalable-telemetry-max-rate.yaml) | The capacity of a scalable topic with queue consumers: 500 gateways publish six million messages to one topic of 16 segments without a rate limit, consumed by 2 applications with 2 pods each | high, about 14 GB |
+| [`iot-scalable-telemetry-max-rate-control.yaml`](iot-scalable-telemetry-max-rate-control.yaml) | Its control: one topic of 16 partitions with Shared subscriptions and the v4 client | high, about 14 GB |
+| [`iot-scalable-telemetry-stream-max-rate.yaml`](iot-scalable-telemetry-stream-max-rate.yaml) | The capacity of a scalable topic with stream consumers, which keep each device's order and acknowledge cumulatively | high, about 14 GB |
+| [`iot-scalable-telemetry-stream-max-rate-control.yaml`](iot-scalable-telemetry-stream-max-rate-control.yaml) | Its control: one topic of 16 partitions with Failover subscriptions, acknowledged cumulatively, and the v4 client | high, about 14 GB |
+| [`iot-scalable-telemetry-transactions.yaml`](iot-scalable-telemetry-transactions.yaml) | Stream processors that acknowledge in transactions, with Oxia as the metadata store: 5,000 messages per second to one topic of 16 segments, read by 2 applications with 16 pods each, which commit a transaction for up to 10 messages. A host with 8 cores didn't keep up with this rate, see [how to lower it](docs/iot-telemetry.md#acknowledging-in-transactions) | high, about 14 GB |
+| [`iot-scalable-telemetry-transactional-sends.yaml`](iot-scalable-telemetry-transactional-sends.yaml) | Services that send in transactions, with Oxia as the metadata store: 64 threads send 100 transactions per second of 10 messages each, waiting for each message, to one topic of 16 segments, read by 16 pods | high, about 14 GB |
 | [`iot-device-shadow.yaml`](iot-device-shadow.yaml) | Device shadows on compacted topics: 10 gateways publish the 512-byte states of 300,000 devices at 10,000 messages per second to 4 topics that the broker compacts every 4 MB, read by 2 applications with 3 pods each, each pod reading every topic compacted from the start and one pod of each restarted every 30 s | medium, about 11 GB |
 | [`iot-alarm-retries.yaml`](iot-alarm-retries.yaml) | Alarm processing with retries and a dead letter topic: 10 gateways publish 5,000 alarms per second to 4 topics, processed by 4 applications, each a Shared subscription with 4 workers, which fail 5 % of the alarms twice and retry them through a retry topic, and dead-letter the 0.1 % that fail every attempt | medium, about 11 GB |
 | [`iot-scheduled-commands.yaml`](iot-scheduled-commands.yaml) | Scheduled device commands with delayed delivery: 10 gateways publish 5,000 commands per second to 4 topics, each delivered 1 to 5 minutes later to 4 applications, each a Shared subscription with 4 pods: up to about 1.5 million delayed messages per subscription | medium, about 11 GB |
@@ -125,6 +135,21 @@ dumps](../docs/heap-dumps.md) describes the other settings, such as dumps at giv
 ./gradlew :tests:performance:launcher:run \
   --args='--scenario tests/performance/scenarios/iot-telemetry.yaml --extends configs/heap-dumps-broker'
 ```
+
+### The bookies' journal settings
+
+The scenarios set `journalMaxGroupWaitMSec` to 1, the default of `conf/bookkeeper.conf`: a bookie flushes its journal
+buffer when the oldest waiting add has waited for 1 ms, or earlier when enough adds or bytes are waiting. This isn't an
+upper limit of the latency. The cluster that the integration tests share with this framework sets 0, which flushes as
+soon as no further add is queued.
+
+The setting changes how a bookie groups its journal's writes, so compare only runs with the same value.
+
+Set `cluster.bookies.env.journalMaxGroupWaitMSec` to `0` to compare with runs from before the scenarios had the setting.
+
+The other setting stays different from the default: `journalSyncData` is `false`. A bookie then answers after the
+buffered flush and doesn't wait for the fsync, which it still does periodically and when it starts a new journal file.
+So the latencies don't contain the time of an fsync.
 
 ### The bookies' journal on a tmpfs
 

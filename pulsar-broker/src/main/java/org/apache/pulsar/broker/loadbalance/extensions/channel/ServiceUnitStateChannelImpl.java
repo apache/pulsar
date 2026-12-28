@@ -46,6 +46,7 @@ import static org.apache.pulsar.common.naming.NamespaceName.SYSTEM_NAMESPACE;
 import static org.apache.pulsar.metadata.api.extended.SessionEvent.SessionLost;
 import static org.apache.pulsar.metadata.api.extended.SessionEvent.SessionReestablished;
 import com.google.common.annotations.VisibleForTesting;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -55,6 +56,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
@@ -87,6 +89,7 @@ import org.apache.pulsar.broker.loadbalance.extensions.models.Unload;
 import org.apache.pulsar.broker.loadbalance.impl.LoadManagerShared;
 import org.apache.pulsar.broker.namespace.LookupOptions;
 import org.apache.pulsar.broker.namespace.NamespaceService;
+import org.apache.pulsar.broker.service.BrokerService;
 import org.apache.pulsar.broker.service.BrokerServiceException;
 import org.apache.pulsar.broker.service.Topic;
 import org.apache.pulsar.client.admin.PulsarAdmin;
@@ -524,8 +527,7 @@ public class ServiceUnitStateChannelImpl implements ServiceUnitStateChannel {
             return false;
         }
         try {
-            var data = view.get(serviceUnit);
-            return state(data) == Owned && isTargetBroker(data.dstBroker());
+            return isOwnedByThisBroker(view.get(serviceUnit));
         } catch (RuntimeException e) {
             if (channelState != Started) {
                 // close() changes the state before it closes the view, and a view can fail while it is being closed
@@ -533,6 +535,37 @@ public class ServiceUnitStateChannelImpl implements ServiceUnitStateChannel {
             }
             throw e;
         }
+    }
+
+    private boolean isOwnedByThisBroker(ServiceUnitStateData data) {
+        return state(data) == Owned && isTargetBroker(data.dstBroker());
+    }
+
+    @Override
+    public CompletableFuture<Boolean> isOwnedInLatestStateAsync(String serviceUnit) {
+        return FutureUtil.supplySafely(() -> {
+            if (!isOwnedInLocalView(serviceUnit)) {
+                return CompletableFuture.completedFuture(false);
+            }
+            var view = this.tableview;
+            if (view == null) {
+                return CompletableFuture.failedFuture(new IllegalStateException("The channel is closed"));
+            }
+            // Half of the read timeout of the broker's own admin client.
+            var timeout = Duration.ofSeconds(pulsar.getConfiguration().getMetadataStoreOperationTimeoutSeconds())
+                    .dividedBy(2);
+            // The view can complete it on the thread that receives the channel's events, which must not wait for the
+            // rest. The local view is checked again for the channel's state and the registration, which can change
+            // meanwhile.
+            return view.getLatestAsync(serviceUnit, timeout)
+                    .thenApplyAsync(data -> isOwnedByThisBroker(data) && isOwnedInLocalView(serviceUnit),
+                            pulsar.getExecutor())
+                    // Also bounds the wait for the executor.
+                    .orTimeout(timeout.toMillis(), MILLISECONDS);
+        }).exceptionally(e -> {
+            throw new CompletionException(new BrokerServiceException.ServiceUnitNotReadyException(
+                    "Could not confirm that this broker owns " + serviceUnit, e));
+        });
     }
 
     private CompletableFuture<Optional<String>> getActiveOwnerAsync(
@@ -993,7 +1026,11 @@ public class ServiceUnitStateChannelImpl implements ServiceUnitStateChannel {
                     .onNamespaceBundleOwned(LoadManagerShared.getNamespaceBundle(pulsar, serviceUnit));
             lastOwnEventHandledAt = System.currentTimeMillis();
             stateChangeListeners.notify(serviceUnit, data, null);
-            log(null, serviceUnit, data, null);
+            // The leader leaves out the source broker when it gives the bundle of an unfinished transfer back to it.
+            var isGivenBackToSource = data.force() && StringUtils.isBlank(data.sourceBroker());
+            var future = isGivenBackToSource
+                    ? closeHalfClosedTopics(serviceUnit) : CompletableFuture.completedFuture(null);
+            future.whenComplete((__, e) -> log(e, serviceUnit, data, null));
         } else if (isTargetBroker(data.sourceBroker())) {
             var isOrphanCleanup = data.force();
             var isTransfer = isTransferCommand(data) && pulsar.getConfig().isLoadBalancerMultiPhaseBundleUnload();
@@ -1225,14 +1262,47 @@ public class ServiceUnitStateChannelImpl implements ServiceUnitStateChannel {
                                 .exception(ex)
                                 .log("Failed to close topics under bundle");
                         if (!disconnectClients) {
-                            // The failed transfer leaves the bundle owned by this broker, so a topic whose close
-                            // failed keeps serving its clients until a later close of the bundle closes it.
+                            // The source may regain ownership without another close of the bundle.
                             pulsar.getBrokerService().cleanFencedTopicsFromCache(bundle, topicFutures);
                         }
                     } else {
                         log.info().attr("bundle", bundle).attr("topicCount", unloadedTopics)
                                 .attr("unloadTimeMs", unloadBundleTime)
                                 .log("Unloaded bundle topics");
+                    }
+                });
+    }
+
+    /**
+     * Finishes closing the topics of a bundle that this broker started to transfer and then got back. The first phase
+     * of the transfer left them fenced and their clients connected, so they are unusable until they are closed and
+     * loaded again. That phase has already reported the bundle as unloaded, so this doesn't report it again.
+     */
+    private CompletableFuture<Integer> closeHalfClosedTopics(String serviceUnit) {
+        NamespaceBundle bundle = LoadManagerShared.getNamespaceBundle(pulsar, serviceUnit);
+        // See closeServiceUnit for why the close and the cleanup share one snapshot.
+        Map<String, CompletableFuture<Optional<Topic>>> topicFutures =
+                pulsar.getBrokerService().getTopicFuturesInBundle(bundle);
+        // Leave the loaded topics that are not half-closed alone: the event can also come without a transfer, e.g. when
+        // the table view syncer writes the existing entries again. A topic that is still loading has to be closed,
+        // because the first phase may be waiting to half-close it.
+        topicFutures.values().removeIf(topicFuture ->
+                BrokerService.extractTopic(topicFuture).filter(topic -> !topic.isTransferring()).isPresent());
+        if (topicFutures.isEmpty()) {
+            return CompletableFuture.completedFuture(0);
+        }
+        return pulsar.getBrokerService().unloadServiceUnit(
+                        bundle,
+                        true,
+                        true,
+                        pulsar.getConfig().getNamespaceBundleUnloadingTimeoutMs(),
+                        TimeUnit.MILLISECONDS,
+                        topicFutures)
+                .whenComplete((numClosedTopics, ex) -> {
+                    pulsar.getBrokerService().cleanUnloadedTopicFromCache(bundle, topicFutures);
+                    if (ex == null) {
+                        log.info().attr("bundle", bundle).attr("topicCount", numClosedTopics)
+                                .log("Closed the half-closed topics of a bundle that was given back to this broker");
                     }
                 });
     }
