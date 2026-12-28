@@ -19,6 +19,8 @@
 package org.apache.pulsar.broker.service;
 
 import static org.apache.pulsar.broker.stats.prometheus.PrometheusMetricsClient.parseMetrics;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.Mockito.doReturn;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNotNull;
@@ -28,6 +30,7 @@ import java.io.ByteArrayOutputStream;
 import java.lang.reflect.Field;
 import java.util.Collection;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import lombok.Cleanup;
 import org.apache.pulsar.PrometheusMetricsTestUtil;
@@ -41,6 +44,7 @@ import org.apache.pulsar.client.api.Schema;
 import org.apache.pulsar.client.api.SubscriptionType;
 import org.apache.pulsar.common.policies.data.DispatchRate;
 import org.apache.pulsar.common.policies.data.impl.DispatchRateImpl;
+import org.apache.pulsar.compaction.TopicCompactionService;
 import org.awaitility.Awaitility;
 import org.testng.Assert;
 import org.testng.annotations.AfterMethod;
@@ -112,6 +116,46 @@ public class TopicDispatchRateLimiterTest extends BrokerTestBase {
 
         Awaitility.await().atMost(10, TimeUnit.SECONDS).untilAsserted(() ->
             assertEquals(limiter.getDispatchRateOnMsg(), 1100L));
+    }
+
+    @Test
+    public void testRelativeToPublishRateChangedDuringTopicLoad() throws Exception {
+        pulsar.getConfiguration().setDispatchThrottlingRatePerTopicInMsg(100);
+        String loadedName = "persistent://" + newTopicName();
+        admin.topics().createNonPartitionedTopic(loadedName);
+        BrokerService broker = pulsar.getBrokerService();
+        PersistentTopic loaded = (PersistentTopic) broker.getTopicReference(loadedName).orElseThrow();
+        assertFalse(loaded.getDispatchRate().isRelativeToPublishRate());
+
+        // Hold initialization after both topics have read the broker dispatch rates.
+        String name = "persistent://" + newTopicName();
+        String failingName = "persistent://" + newTopicName();
+        admin.lookups().lookupTopic(name);
+        admin.lookups().lookupTopic(failingName);
+        var service = pulsar.newTopicCompactionService(name).get(10, TimeUnit.SECONDS);
+        var pending = new CompletableFuture<TopicCompactionService>();
+        var failing = new CompletableFuture<TopicCompactionService>();
+        doReturn(pending).when(pulsar).newTopicCompactionService(name);
+        doReturn(failing).when(pulsar).newTopicCompactionService(failingName);
+        var loading = broker.getOrCreateTopic(name);
+        var failedLoad = broker.getOrCreateTopic(failingName);
+        var failure = new IllegalStateException("Failed to initialize topic");
+        try {
+            Awaitility.await().until(() -> pending.getNumberOfDependents() > 0 && failing.getNumberOfDependents() > 0);
+            admin.brokers().updateDynamicConfiguration("dispatchThrottlingRateRelativeToPublishRate", "true");
+            // Wait for the listener, not just the configuration update.
+            Awaitility.await().until(() -> loaded.getDispatchRate().isRelativeToPublishRate());
+        } finally {
+            failing.completeExceptionally(failure);
+            pending.complete(service);
+        }
+        assertThatThrownBy(() -> failedLoad.get(10, TimeUnit.SECONDS)).hasRootCause(failure);
+        PersistentTopic topic = (PersistentTopic) loading.get(10, TimeUnit.SECONDS);
+        Awaitility.await().untilAsserted(() -> {
+            assertTrue(topic.getDispatchRate().isRelativeToPublishRate());
+            assertTrue(topic.getSubscriptionDispatchRate("sub").isRelativeToPublishRate());
+            assertTrue(topic.getReplicatorDispatchRate().isRelativeToPublishRate());
+        });
     }
 
     @Test
