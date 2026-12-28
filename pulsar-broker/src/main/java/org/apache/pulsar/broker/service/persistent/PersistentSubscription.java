@@ -1142,7 +1142,8 @@ public class PersistentSubscription extends AbstractSubscription {
         }
 
         // Keep both asynchronous callbacks and their continuations on the same completion path.
-        FutureUtil.supplySafely(findPosition).thenCompose(this::resetCursorInternal).whenComplete((ignore, error) -> {
+        CompletableFuture<Position> positionLookup = FutureUtil.supplySafely(findPosition);
+        positionLookup.thenCompose(this::resetCursorInternal).whenComplete((ignore, error) -> {
             synchronized (this) {
                 inProgressResetCursorFuture = null;
                 // A concurrent close owns its own fence.
@@ -1153,8 +1154,17 @@ public class PersistentSubscription extends AbstractSubscription {
             if (error == null) {
                 future.complete(null);
             } else {
-                log.error().exception(error).log("Error while resetting cursor");
                 Throwable cause = FutureUtil.unwrapCompletionException(error);
+                String message = "Error while resetting cursor";
+                // ManagedCursorImpl also reports a failed cursor write as an invalid position.
+                // Only a missing position during lookup is an expected client error.
+                if (cause instanceof SubscriptionInvalidCursorPosition && positionLookup.isCompletedExceptionally()) {
+                    log.warn().exceptionMessage(cause).log(message);
+                } else if (cause instanceof SubscriptionBusyException) {
+                    log.debug().exceptionMessage(cause).log(message);
+                } else {
+                    log.error().exception(error).log(message);
+                }
                 future.completeExceptionally(cause instanceof BrokerServiceException exception
                         ? exception : new BrokerServiceException(cause));
             }
