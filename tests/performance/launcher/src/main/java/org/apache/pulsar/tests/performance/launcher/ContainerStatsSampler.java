@@ -28,6 +28,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.OptionalLong;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
@@ -47,7 +48,10 @@ final class ContainerStatsSampler implements AutoCloseable {
     static final String FILE_NAME = RunReport.CONTAINER_STATS_FILE;
     private static final long INTERVAL_MILLIS = 1000;
 
-    /** One reading of a container: its cgroup's CPU time and each thread's voluntary and involuntary switches. */
+    /**
+     * One reading of a container: its cgroup's CPU time and each thread's voluntary and involuntary switches. A
+     * container whose CPU time can't be read, such as one that exited, has no reading.
+     */
     record Snapshot(long usageMicros, Map<String, long[]> threadSwitches) {
     }
 
@@ -62,6 +66,10 @@ final class ContainerStatsSampler implements AutoCloseable {
         public Map<String, Snapshot> read() {
             Map<String, Snapshot> snapshots = new LinkedHashMap<>();
             cgroups.forEach((name, cgroup) -> {
+                OptionalLong usage = parseUsageMicros(lines(cgroup.resolve("cpu.stat")));
+                if (usage.isEmpty()) {
+                    return;
+                }
                 Map<String, long[]> threads = new HashMap<>();
                 for (String tid : lines(cgroup.resolve("cgroup.threads"))) {
                     long[] switches = parseSwitches(lines(procfs.resolve(tid.trim()).resolve("status")));
@@ -69,7 +77,7 @@ final class ContainerStatsSampler implements AutoCloseable {
                         threads.put(tid.trim(), switches);
                     }
                 }
-                snapshots.put(name, new Snapshot(parseUsageMicros(lines(cgroup.resolve("cpu.stat"))), threads));
+                snapshots.put(name, new Snapshot(usage.getAsLong(), threads));
             });
             return snapshots;
         }
@@ -139,8 +147,10 @@ final class ContainerStatsSampler implements AutoCloseable {
                 voluntary += Math.max(0, thread.getValue()[0] - previous[0]);
                 involuntary += Math.max(0, thread.getValue()[1] - previous[1]);
             }
+            // A container that restarted counts its CPU time from its start
+            long usage = snapshot.usageMicros() - state.snapshot.usageMicros();
             row = String.format(Locale.ROOT, "%d,%s,%.3f,%.1f,%.1f", epochMillis, name,
-                    Math.max(0, snapshot.usageMicros() - state.snapshot.usageMicros()) / 1e6 / seconds,
+                    (usage >= 0 ? usage : snapshot.usageMicros()) / 1e6 / seconds,
                     voluntary / seconds, involuntary / seconds);
         }
         state.epochMillis = epochMillis;
@@ -148,14 +158,14 @@ final class ContainerStatsSampler implements AutoCloseable {
         return row;
     }
 
-    /** The {@code usage_usec} of a cgroup's {@code cpu.stat}, or 0. */
-    static long parseUsageMicros(List<String> cpuStat) {
+    /** The {@code usage_usec} of a cgroup's {@code cpu.stat}, or empty when it has none. */
+    static OptionalLong parseUsageMicros(List<String> cpuStat) {
         for (String line : cpuStat) {
             if (line.startsWith("usage_usec ")) {
-                return Long.parseLong(line.substring("usage_usec ".length()).trim());
+                return OptionalLong.of(Long.parseLong(line.substring("usage_usec ".length()).trim()));
             }
         }
-        return 0;
+        return OptionalLong.empty();
     }
 
     /** A thread's voluntary and involuntary context switches from its {@code status}, or {@code null}. */

@@ -38,6 +38,8 @@ import java.util.Optional;
 import java.util.TreeSet;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.Semaphore;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import lombok.CustomLog;
 import lombok.Getter;
@@ -65,6 +67,7 @@ import org.apache.pulsar.functions.proto.ProcessingGuarantees;
 import org.apache.pulsar.functions.proto.SinkSpec;
 import org.apache.pulsar.functions.proto.SourceSpec;
 import org.apache.pulsar.functions.secretsprovider.EnvironmentBasedSecretsProvider;
+import org.apache.pulsar.functions.source.PulsarRecord;
 import org.apache.pulsar.io.core.Sink;
 import org.apache.pulsar.io.core.SinkContext;
 import org.apache.pulsar.io.core.Source;
@@ -199,6 +202,21 @@ public class JavaInstanceRunnableTest {
         ArgumentCaptor<Long> timeCaptor = ArgumentCaptor.forClass(Long.class);
         verify(manager).processTimeEnd(timeCaptor.capture());
         Assert.assertEquals(timeCaptor.getValue(), javaExecutionResult.getStartTime());
+    }
+
+    @Test
+    public void testFilteredResultRetainsPermitUntilEarlierResultCompletes() throws Exception {
+        var runnable = getJavaInstanceRunnable(true, ProcessingGuarantees.EFFECTIVELY_ONCE);
+        Semaphore pending = new Semaphore(1);
+        CompletableFuture<Void> earlier = new CompletableFuture<>();
+        CompletableFuture<Void> completion = new CompletableFuture<>();
+        var record = PulsarRecord.builder().previousRecord(earlier).completion(completion)
+                .ackFunction(() -> completion.complete(null)).build();
+        JavaInstanceRunnable.acquirePendingPermit(record, pending);
+        runnable.handleResult(record, new JavaExecutionResult());
+        Assert.assertEquals(pending.availablePermits(), 0);
+        earlier.complete(null);
+        Assert.assertTrue(pending.tryAcquire(5, TimeUnit.SECONDS));
     }
 
     @Test

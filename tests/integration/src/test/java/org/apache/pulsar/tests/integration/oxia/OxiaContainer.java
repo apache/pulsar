@@ -34,10 +34,16 @@ public class OxiaContainer extends ChaosContainer<OxiaContainer> {
 
     public static final int OXIA_PORT = 6648;
     public static final int METRICS_PORT = 8080;
-    private static final int DEFAULT_SHARDS = 1;
+    public static final int DEFAULT_SHARDS = 1;
+    /** Whether Oxia syncs its write-ahead log to the disk: not in tests, as the bookies don't sync their journal. */
+    public static final boolean WAL_SYNC_DATA = false;
 
     public OxiaContainer(String clusterName) {
-        this(clusterName, OxiaTestImage.NAME, DEFAULT_SHARDS);
+        this(clusterName, OxiaTestImage.NAME);
+    }
+
+    public OxiaContainer(String clusterName, String imageName) {
+        this(clusterName, imageName, DEFAULT_SHARDS);
     }
 
     @SuppressWarnings("resource")
@@ -53,7 +59,7 @@ public class OxiaContainer extends ChaosContainer<OxiaContainer> {
         });
         setCommand("oxia", "standalone",
                 "--shards=" + shards,
-                "--wal-sync-data=false");
+                "--wal-sync-data=" + WAL_SYNC_DATA);
         waitingFor(
                 Wait.forHttp("/metrics")
                         .forPort(METRICS_PORT)
@@ -70,7 +76,7 @@ public class OxiaContainer extends ChaosContainer<OxiaContainer> {
     @Override
     protected void containerIsStarted(InspectContainerResponse containerInfo) {
         super.containerIsStarted(containerInfo);
-        // The image tag moves every day, so record the Oxia commit the test runs against
+        // The tests' image tag moves every day, so record the Oxia commit the test runs against
         log.info()
                 .attr("image", getDockerImageName())
                 .attr("revision", containerInfo.getConfig().getLabels().get(OxiaTestImage.REVISION_LABEL))

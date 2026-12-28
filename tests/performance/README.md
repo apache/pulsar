@@ -434,7 +434,8 @@ as [Before you start](#before-you-start) describes:
 
 To compare with a released Pulsar instead, run the baseline from the same checkout with
 `-Pperformance.clusterPulsarImage`, which runs ZooKeeper, the bookies and the brokers on an Alpine-based Pulsar image,
-such as the latest release or a particular one. The workloads, and so the Pulsar client, stay on the checkout:
+such as the latest release or a particular one. Oxia, if the scenario uses it, keeps its own image. The
+workloads, and so the Pulsar client, stay on the checkout:
 
 ```bash
 # The latest release
