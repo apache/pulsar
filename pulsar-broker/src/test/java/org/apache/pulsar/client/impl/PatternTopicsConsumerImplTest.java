@@ -1162,14 +1162,32 @@ public class PatternTopicsConsumerImplTest extends SharedPulsarBaseTest {
         }
     }
 
+    enum PartitionChange {
+        ADDED("added"),
+        ADDED_TOGETHER("added together"),
+        REMOVED_AND_ADDED_AGAIN("removed and added again"),
+        ADDED_AFTER_FAILURE("added after a failure"),
+        ADDED_AFTER_LOOP_ENDED("added after a loop has ended");
+
+        private final String description;
+
+        PartitionChange(String description) {
+            this.description = description;
+        }
+
+        @Override
+        public String toString() {
+            return description;
+        }
+    }
+
     @DataProvider
-    public Object[][] partitionChanges() {
-        return new Object[][] {{"added"}, {"added together"}, {"removed and added again"}, {"added after a failure"},
-                {"added after a loop has ended"}};
+    public Object[] partitionChanges() {
+        return PartitionChange.values();
     }
 
     @Test(timeOut = testTimeout, dataProvider = "partitionChanges")
-    public void testEachPartitionHasOneReceiveLoop(String change) throws Exception {
+    public void testEachPartitionHasOneReceiveLoop(PartitionChange change) throws Exception {
         // The test reports the changes of the partitions itself
         disableBrokerSidePatternEvaluation();
         String topic = newTopicName();
@@ -1184,7 +1202,7 @@ public class PatternTopicsConsumerImplTest extends SharedPulsarBaseTest {
         admin.topics().createPartitionedTopic(topic, 2);
 
         int expectedPartitions = 2;
-        if (change.equals("added after a failure")) {
+        if (change == PartitionChange.ADDED_AFTER_FAILURE) {
             Consumer<byte[]> other = client.newConsumer().topic(partitions.get(1)).subscriptionName("sub").subscribe();
             // The other consumer has the exclusive subscription of the second partition
             assertThat(listener.onTopicsAdded(partitions.subList(0, 2))).failsWithin(Duration.ofSeconds(30))
@@ -1197,17 +1215,17 @@ public class PatternTopicsConsumerImplTest extends SharedPulsarBaseTest {
             listener.onTopicsAdded(partitions.subList(1, 2)).get();
         } else {
             listener.onTopicsAdded(partitions.subList(0, 2)).get();
-            if (change.equals("removed and added again")) {
+            if (change == PartitionChange.REMOVED_AND_ADDED_AGAIN) {
                 listener.onTopicsRemoved(partitions.subList(1, 2)).get();
                 assertThat(patternConsumer.getPartitions()).containsExactly(partitions.get(0));
                 listener.onTopicsAdded(partitions.subList(1, 2)).get();
             } else {
                 expectedPartitions = 4;
                 admin.topics().updatePartitionedTopic(topic, 4);
-                if (change.equals("added after a loop has ended")) {
+                if (change == PartitionChange.ADDED_AFTER_LOOP_ENDED) {
                     endReceiveLoop(patternConsumer, partitions.get(0));
                 }
-                if (change.equals("added together")) {
+                if (change == PartitionChange.ADDED_TOGETHER) {
                     listener.onTopicsAdded(partitions.subList(2, 4)).get();
                 } else {
                     listener.onTopicsAdded(partitions.subList(2, 3)).get();
