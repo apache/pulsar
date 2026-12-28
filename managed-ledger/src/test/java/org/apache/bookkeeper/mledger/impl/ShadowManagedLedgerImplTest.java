@@ -458,6 +458,51 @@ public class ShadowManagedLedgerImplTest extends MockedBookKeeperTestCase {
         assertEquals(ledgerIds(sourceML), sourceLedgerIds);
     }
 
+    @DataProvider
+    public Object[][] storedEntryCounts() {
+        return new Object[][]{{0}, {1}};
+    }
+
+    @Test(timeOut = 20000, dataProvider = "storedEntryCounts")
+    public void testReopenedShadowReadsUnacknowledgedEntries(int storedEntries) throws Exception {
+        ManagedLedgerImpl source = (ManagedLedgerImpl) factory.open("source_reopen_read", defaultConfig()
+                .setMaxEntriesPerLedger(3)
+                .setRetentionTime(-1, TimeUnit.DAYS)
+                .setRetentionSizeInMB(-1));
+        byte[] data = new byte[10];
+        List<Position> positions = new ArrayList<>();
+        while (positions.size() < storedEntries) {
+            positions.add(source.addEntry(data));
+        }
+
+        // The shadow stores the ledger with its current entry count while the source is still writing to it
+        ShadowManagedLedgerImpl shadow = openShadowManagedLedger("shadow_reopen_read", source.getName());
+        assertEquals(factory.getManagedLedgerInfo(shadow.getName()).ledgers.get(0).entries, storedEntries);
+        ManagedCursor cursor = shadow.openCursor("cursor", InitialPosition.Earliest);
+        if (storedEntries > 0) {
+            // All the entries that the stored entry count includes are acknowledged
+            cursor.markDelete(positions.get(storedEntries - 1));
+        }
+
+        // The source fills the ledger and rolls over to a new one
+        while (positions.size() < 4) {
+            positions.add(source.addEntry(data));
+        }
+        Awaitility.await().until(() -> shadow.currentLedger.getId() == source.currentLedger.getId());
+        shadow.close();
+
+        ShadowManagedLedgerImpl reopenedShadow = openShadowManagedLedger(shadow.getName(), source.getName());
+        ManagedCursor reopenedCursor = reopenedShadow.openCursor("cursor");
+        List<Position> readPositions = new ArrayList<>();
+        while (reopenedCursor.hasMoreEntries()) {
+            for (Entry entry : reopenedCursor.readEntries(10)) {
+                readPositions.add(entry.getPosition());
+                entry.release();
+            }
+        }
+        assertEquals(readPositions, positions.subList(storedEntries, positions.size()));
+    }
+
     @Test
     public void testShadowSourcePropertyCannotBeRemoved() throws Exception {
         openSourceManagedLedgerWithClosedLedgers("source_ML_property");
