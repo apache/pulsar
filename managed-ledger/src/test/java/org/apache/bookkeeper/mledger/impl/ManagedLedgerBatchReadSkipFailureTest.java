@@ -22,11 +22,15 @@ import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.awaitility.Awaitility.await;
+import static org.mockito.ArgumentMatchers.argThat;
+import static org.mockito.ArgumentMatchers.same;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.timeout;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoMoreInteractions;
+import it.unimi.dsi.fastutil.longs.LongLongPair;
 import java.time.Duration;
+import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -36,6 +40,7 @@ import org.apache.bookkeeper.mledger.AsyncCallbacks.ResetCursorCallback;
 import org.apache.bookkeeper.mledger.Entry;
 import org.apache.bookkeeper.mledger.ManagedLedger;
 import org.apache.bookkeeper.mledger.ManagedLedgerConfig;
+import org.apache.bookkeeper.mledger.ManagedLedgerException;
 import org.apache.bookkeeper.mledger.Position;
 import org.apache.bookkeeper.mledger.PositionFactory;
 import org.apache.bookkeeper.mledger.util.ManagedLedgerUtils;
@@ -107,5 +112,69 @@ public class ManagedLedgerBatchReadSkipFailureTest extends MockedBookKeeperTestC
             releaseRead.complete(null);
             bkc.setReadHandleInterceptor(null);
         }
+    }
+
+    @DataProvider(name = "rangeCompletionOrders")
+    public Object[][] rangeCompletionOrders() {
+        return new Object[][] {{0, 1}, {1, 0}};
+    }
+
+    @Test(dataProvider = "rangeCompletionOrders")
+    public void testFilterFailurePreservesExpectedReadCount(int first, int second) {
+        List<LongLongPair> ranges = List.of(LongLongPair.of(0, 0), LongLongPair.of(10, 10));
+        OpReadEntry read = mock(OpReadEntry.class);
+        Object readCtx = new Object();
+        IllegalStateException cause = new IllegalStateException("skip condition failed");
+        var batch = new ManagedLedgerImpl.BatchReadEntriesCallback(
+                ranges, 2, read, PositionFactory.create(1, 10), readCtx, entryId -> {
+                    if (entryId == 0) {
+                        throw cause;
+                    }
+                    return false;
+                }, List.of());
+        batch.onRangeSubmitted();
+        batch.onRangeSubmitted();
+        batch.submissionFinished();
+
+        // The second range shares its read count with the cached entry. Whether it arrives before
+        // or after the first range fails, the reader never receives it.
+        @Cleanup("release")
+        EntryImpl cached = EntryImpl.create(1, 10, new byte[1], 1);
+        List<EntryImpl> entries = List.of(EntryImpl.create(1, 0, new byte[1]), EntryImpl.create(cached));
+        batch.readEntriesComplete(List.of(entries.get(first)), ranges.get(first));
+        batch.readEntriesComplete(List.of(entries.get(second)), ranges.get(second));
+
+        verify(read).readEntriesFailed(argThat(error -> error.getCause() == cause), same(readCtx));
+        verifyNoMoreInteractions(read);
+        assertThat(entries).allSatisfy(entry -> assertThat(entry.refCnt()).isZero());
+        assertThat(cached.getReadCountHandler().getExpectedReadCount()).isOne();
+    }
+
+    @Test(dataProvider = "rangeCompletionOrders")
+    public void testFailedFirstRangePreservesExpectedReadCount(int first, int second) {
+        List<LongLongPair> ranges = List.of(LongLongPair.of(0, 0), LongLongPair.of(10, 10));
+        OpReadEntry read = mock(OpReadEntry.class);
+        Object readCtx = new Object();
+        var batch = new ManagedLedgerImpl.BatchReadEntriesCallback(
+                ranges, 2, read, PositionFactory.create(1, 10), readCtx);
+        batch.onRangeSubmitted();
+        batch.onRangeSubmitted();
+        batch.submissionFinished();
+
+        // The second range is either late or discarded after the gap left by the failed first range.
+        ManagedLedgerException failure = new ManagedLedgerException("first range failed");
+        @Cleanup("release")
+        EntryImpl cached = EntryImpl.create(1, 10, new byte[1], 1);
+        EntryImpl copy = EntryImpl.create(cached);
+        List<Runnable> callbacks = List.of(
+                () -> batch.readEntriesFailed(failure, ranges.get(0)),
+                () -> batch.readEntriesComplete(List.of(copy), ranges.get(1)));
+        callbacks.get(first).run();
+        callbacks.get(second).run();
+
+        verify(read).readEntriesFailedGuarded(List.of(), failure, readCtx);
+        verifyNoMoreInteractions(read);
+        assertThat(copy.refCnt()).isZero();
+        assertThat(cached.getReadCountHandler().getExpectedReadCount()).isOne();
     }
 }

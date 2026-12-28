@@ -4184,9 +4184,8 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
             final ManagedLedgerException failure;
             synchronized (this) {
                 if (completed) {
-                    for (Entry entry : entries0) {
-                        entry.release();
-                    }
+                    // A late range was never delivered, so it must not consume an expected cache read.
+                    EntryImpl.releaseDiscarded(entries0);
                     return;
                 }
                 ManagedLedgerException filterFailure = collectEntriesLocked(entries0);
@@ -4341,8 +4340,9 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                         callback.readEntriesFailed(ManagedLedgerException.getManagedLedgerException(error), readCtx);
                         return;
                     }
+                    // Entries beyond the first gap must still be read on a retry.
                     for (int i = prefixLength; i < entries.size(); i++) {
-                        entries.get(i).release();
+                        EntryImpl.releaseDiscarded(entries.get(i));
                     }
                     List<Entry> prefix = entries.subList(0, prefixLength);
                     if (action == FinalizeAction.COMPLETE_PREFIX) {
