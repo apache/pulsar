@@ -50,9 +50,10 @@ import org.apache.pulsar.tests.performance.report.MarkdownPages;
  *
  * <p>Each run is a {@link PerformanceLauncher} in a JVM of its own, with this JVM's classpath and its
  * {@code performance.*} system properties. A side with a released Pulsar image runs ZooKeeper, the bookies and the
- * brokers in the test image built on it, as {@code -Pperformance.clusterPulsarImage} does; the gateways and the
- * applications always run this checkout's test image, and with it its Pulsar client. The arguments are the
- * launcher's, such as {@code --scenario} and {@code --name}.
+ * brokers in the test image built on it, as {@code -Pperformance.clusterPulsarImage} does. With
+ * {@code cluster.metadataStore: oxia}, Oxia runs in its own image, {@code cluster.oxiaImage}, instead of ZooKeeper. The
+ * gateways and the applications always run this checkout's test image, and with it its Pulsar client. The arguments
+ * are the launcher's, such as {@code --scenario} and {@code --name}.
  *
  * <p>System properties, which {@code :tests:performance:launcher:compareImages} and {@code compareImageWithCheckout}
  * set from Gradle properties:
@@ -467,7 +468,8 @@ public final class ImageComparison {
         s.append("# Comparison: ").append(a.label()).append(" (A) and ").append(b.label()).append(" (B)\n\n");
         s.append("- **A:** ").append(a.description()).append("\n");
         s.append("- **B:** ").append(b.description()).append("\n");
-        s.append("- **Clusters:** ZooKeeper, the bookies and the brokers run each side's Pulsar. The gateways and the"
+        s.append("- **Clusters:** the bookies and the brokers run each side's Pulsar, and so does ZooKeeper, unless the"
+                + " scenario's metadata store is Oxia, which has an image of its own. The gateways and the"
                 + " applications run this checkout's test image, and with it its Pulsar client.\n");
         s.append("- **Runs:** ").append(repetitions).append(" per side, alternating the order (A B, B A, ...): `")
                 .append(String.join(" ", launcherArgs)).append("`\n");
@@ -505,6 +507,9 @@ public final class ImageComparison {
         if (!charts.isEmpty()) {
             s.append("\n## The median runs\n\n");
             String labels = a.label() + " and " + comparisonLabel(a, b);
+            if (charts.stream().noneMatch(chart -> chart.startsWith("throughput"))) {
+                s.append("The throughput and backlog charts are left out: a run has no sampled topic stats.\n\n");
+            }
             for (String chart : charts) {
                 s.append("![").append(chartTitle(chart)).append(" of ").append(labels).append("](").append(chart)
                         .append(")\n\n");
