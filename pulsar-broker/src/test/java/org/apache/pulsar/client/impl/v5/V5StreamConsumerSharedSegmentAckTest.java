@@ -18,13 +18,17 @@
  */
 package org.apache.pulsar.client.impl.v5;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertTrue;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import org.apache.bookkeeper.mledger.Position;
 import org.apache.bookkeeper.mledger.PositionFactory;
@@ -38,12 +42,14 @@ import org.apache.pulsar.client.api.v5.StreamConsumer;
 import org.apache.pulsar.client.api.v5.StreamConsumerBuilder;
 import org.apache.pulsar.client.api.v5.Transaction;
 import org.apache.pulsar.client.api.v5.V5ClientBaseTest;
+import org.apache.pulsar.client.api.v5.config.BatchingPolicy;
 import org.apache.pulsar.client.api.v5.config.SubscriptionInitialPosition;
 import org.apache.pulsar.client.api.v5.config.TransactionPolicy;
 import org.apache.pulsar.client.api.v5.schema.Schema;
 import org.apache.pulsar.common.api.proto.CommandSubscribe.SubType;
 import org.apache.pulsar.common.policies.data.AutoScalePolicyOverride;
 import org.awaitility.Awaitility;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 /**
@@ -56,9 +62,11 @@ public class V5StreamConsumerSharedSegmentAckTest extends V5ClientBaseTest {
 
     private PulsarClient client;
     private Producer<String> producer;
+    private Producer<String> otherProducer;
     private StreamConsumer<String> a;
     private String sharedTopic;
     private String otherTopic;
+    private String keyOfA;
     private MessageId messageOfA;
     private MessageId messageOfB;
     private MessageId otherMessage;
@@ -77,11 +85,12 @@ public class V5StreamConsumerSharedSegmentAckTest extends V5ClientBaseTest {
         sharedTopic = newUnscaledTopic();
         otherTopic = newUnscaledTopic();
         producer = track(client.newProducer(Schema.string()).topic(sharedTopic).create());
-        Producer<String> otherProducer = track(client.newProducer(Schema.string()).topic(otherTopic).create());
-        a = track(consumer().namespace(getNamespace()).subscribe());
-        b = track(consumer().topic(sharedTopic).subscribe());
+        otherProducer = track(client.newProducer(Schema.string()).topic(otherTopic).create());
+        // The controller assigns segments in the order of the names, so A is the first to lose one
+        a = track(consumer().consumerName("z").namespace(getNamespace()).subscribe());
+        b = track(consumer().consumerName("b").topic(sharedTopic).subscribe());
         awaitSubscription(sharedTopic, SubType.Key_Shared, 2);
-        String keyOfA = findKey(producer, a, b);
+        keyOfA = findKey(producer, a, b);
         String keyOfB = findKey(producer, b, a);
 
         messageOfB = producer.newMessage().key(keyOfB).value("of-b").send();
@@ -181,17 +190,38 @@ public class V5StreamConsumerSharedSegmentAckTest extends V5ClientBaseTest {
         awaitAcked(otherTopic, otherMessage);
     }
 
-    /** As before, but A has subscribed to the segment again since, and the position is from that time. */
-    @Test(timeOut = 120_000)
-    public void abortedAckOfAnEarlierSubscribeCanBeRepeated() throws Exception {
+    @DataProvider
+    public static Object[][] segmentIsReleased() {
+        return new Object[][] {{false}, {true}};
+    }
+
+    /**
+     * As before, but the position is from a later time in which A shared the segment. In between, A either owned it
+     * whole or had released it to others.
+     */
+    @Test(timeOut = 120_000, dataProvider = "segmentIsReleased")
+    public void abortedAckOfAnEarlierSubscribeCanBeRepeated(boolean segmentIsReleased) throws Exception {
         shareSegment();
         b.acknowledgeCumulative(receivedOfB.id());
         awaitAcked(sharedTopic, messageOfB);
         Transaction aborted = client.newTransaction();
         a.acknowledgeCumulative(receivedOfA.id(), aborted);
-        b.close();
-        awaitSubscription(sharedTopic, SubType.Exclusive, 1);
-        b = track(consumer().topic(sharedTopic).subscribe());
+        if (segmentIsReleased) {
+            // Four consumers can share the segment.
+            List<StreamConsumer<String>> others = new ArrayList<>();
+            for (String name : List.of("c", "d", "e")) {
+                others.add(track(consumer().consumerName(name).topic(sharedTopic).subscribe()));
+            }
+            Awaitility.await().atMost(30, TimeUnit.SECONDS).untilAsserted(() ->
+                    assertThat(consumerNames(sharedTopic)).hasSize(4).noneMatch(name -> name.startsWith("z")));
+            for (StreamConsumer<String> other : others) {
+                other.close();
+            }
+        } else {
+            b.close();
+            awaitSubscription(sharedTopic, SubType.Exclusive, 1);
+            b = track(consumer().consumerName("b").topic(sharedTopic).subscribe());
+        }
         awaitSubscription(sharedTopic, SubType.Key_Shared, 2);
 
         MessageId later = producer.newMessage().key(findKey(producer, a, b)).value("later").send();
@@ -206,6 +236,36 @@ public class V5StreamConsumerSharedSegmentAckTest extends V5ClientBaseTest {
 
         a.acknowledgeCumulative(receivedLater.id());
         awaitAcked(sharedTopic, messageOfA);
+    }
+
+    /** A acks the messages of a batch in two steps, and B's message lies before the batch. */
+    @Test(timeOut = 120_000)
+    public void positionInABatchDoesNotCoverMessagesOfTheConsumerThatLeft() throws Exception {
+        shareSegment();
+        a.acknowledgeCumulative(receivedOfA.id());
+        Producer<String> batching = track(client.newProducer(Schema.string()).topic(sharedTopic)
+                .batchingPolicy(BatchingPolicy.builder().maxPublishDelay(Duration.ofSeconds(1)).maxMessages(3).build())
+                .create());
+        List<CompletableFuture<MessageId>> sends = new ArrayList<>();
+        for (int i = 0; i < 3; i++) {
+            sends.add(batching.async().newMessage().key(keyOfA).value("batch-" + i).send());
+        }
+        MessageId batch = sends.get(0).get(10, TimeUnit.SECONDS);
+        assertEquals(position(sends.get(2).get(10, TimeUnit.SECONDS)), position(batch), "one batch is needed");
+        List<Message<String>> received = List.of(receive(a), receive(a), receive(a));
+        assertEquals(received.get(2).value(), "batch-2");
+        a.acknowledgeCumulative(received.get(1).id());
+        otherMessage = otherProducer.newMessage().value("other-2").send();
+        held = receive(a);
+        assertEquals(held.value(), "other-2");
+        assertFalse(isAcked(sharedTopic, batch), "one message of the batch isn't acknowledged");
+        a.acknowledgeCumulative(received.get(2).id());
+        awaitAcked(sharedTopic, batch);
+        closeB();
+
+        a.acknowledgeCumulative(held.id());
+        awaitAcked(otherTopic, otherMessage);
+        assertMessageOfBIsNotAcked();
     }
 
     private StreamConsumerBuilder<String> consumer() throws Exception {
@@ -264,6 +324,10 @@ public class V5StreamConsumerSharedSegmentAckTest extends V5ClientBaseTest {
 
     private void awaitAcked(String topic, MessageId id) {
         Awaitility.await().atMost(30, TimeUnit.SECONDS).untilAsserted(() -> assertTrue(isAcked(topic, id)));
+    }
+
+    private List<String> consumerNames(String topic) throws Exception {
+        return subscription(topic).getConsumers().stream().map(consumer -> consumer.consumerName()).toList();
     }
 
     private boolean isAcked(String topic, MessageId id) throws Exception {
