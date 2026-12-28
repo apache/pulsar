@@ -272,6 +272,12 @@ final class ScalableQueueConsumer<T> implements QueueConsumerImpl<T>, DagWatchCl
         }
     }
 
+    /** Whether the segment of this message is subscribed, so that an ack is passed on by the calling thread. */
+    boolean isSubscribed(MessageId messageId) {
+        var future = segmentConsumers.get(((MessageIdV5) messageId).segmentId());
+        return future != null && future.isDone() && !future.isCompletedExceptionally();
+    }
+
     @Override
     public void negativeAcknowledge(MessageId messageId) {
         if (!(messageId instanceof MessageIdV5 id)) {
@@ -279,7 +285,13 @@ final class ScalableQueueConsumer<T> implements QueueConsumerImpl<T>, DagWatchCl
         }
         var future = segmentConsumers.get(id.segmentId());
         if (future != null) {
-            future.thenAccept(c -> c.negativeAcknowledge(id.v4MessageId()));
+            future.thenAccept(c -> {
+                // A negative ack given to a closing segment consumer can close its connection, which other producers
+                // and consumers share. Closing makes the broker redeliver the message anyway.
+                if (!closed) {
+                    c.negativeAcknowledge(id.v4MessageId());
+                }
+            });
         }
     }
 
