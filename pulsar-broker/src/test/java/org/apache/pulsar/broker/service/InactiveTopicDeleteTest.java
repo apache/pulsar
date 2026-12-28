@@ -35,6 +35,7 @@ import org.apache.pulsar.broker.service.persistent.PersistentTopic;
 import org.apache.pulsar.client.api.Consumer;
 import org.apache.pulsar.client.api.Message;
 import org.apache.pulsar.client.api.Producer;
+import org.apache.pulsar.client.api.SubscriptionType;
 import org.apache.pulsar.common.naming.NamespaceName;
 import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.policies.data.InactiveTopicDeleteMode;
@@ -787,6 +788,50 @@ public class InactiveTopicDeleteTest extends BrokerTestBase {
         producer.close();
         assertKeptByGC(List.of(topic));
         Assert.assertTrue(admin.topics().getList(namespace).contains(topic));
+    }
+
+    @Test(timeOut = 30000)
+    public void testKeepTopicWithUnreadMessagesAfterLosingItsLastLedger() throws Exception {
+        conf.setBrokerDeleteInactiveTopicsMode(InactiveTopicDeleteMode.delete_when_subscriptions_caught_up);
+        // The test runs the GC itself, with no max inactive duration: a run decides on the backlog at once
+        conf.setBrokerDeleteInactiveTopicsFrequencySeconds(3600);
+        conf.setBrokerDeleteInactiveTopicsMaxInactiveDurationSeconds(0);
+        super.baseSetup();
+        final String topic = "persistent://prop/ns-abc/testKeepTopicAfterLosingItsLastLedger-" + UUID.randomUUID();
+        final int unread = 3;
+        try (Consumer<byte[]> consumer = pulsarClient.newConsumer().topic(topic).subscriptionName("sub")
+                .subscriptionType(SubscriptionType.Shared).isAckReceiptEnabled(true).subscribe();
+             Producer<byte[]> producer = pulsarClient.newProducer().topic(topic).enableBatching(false).create()) {
+            for (int i = 0; i < unread + 2; i++) {
+                producer.send("lost".getBytes());
+            }
+            // The second message stays unacknowledged, so the subscription keeps individual acknowledgments
+            for (int i = 0; i < unread + 2; i++) {
+                Message<byte[]> message = consumer.receive();
+                if (i != 1) {
+                    consumer.acknowledgeAsync(message).get();
+                }
+            }
+        }
+        long lostLedgerId = getPersistentTopic(topic).getManagedLedger().getLedgersInfo().lastKey();
+        admin.topics().unload(topic);
+        Awaitility.await().until(() -> pulsar.getBrokerService().getTopicReference(topic).isEmpty());
+        assertNotNull(pulsarTestContext.getMockBookKeeper().getLedgerMap().remove(lostLedgerId));
+
+        // As many unread messages as there are acknowledgments in the lost ledger
+        try (Producer<byte[]> producer = pulsarClient.newProducer().topic(topic).enableBatching(false).create()) {
+            for (int i = 0; i < unread; i++) {
+                producer.send(("new-" + i).getBytes());
+            }
+        }
+        assertFalse(getPersistentTopic(topic).getManagedLedger().getLedgersInfo().containsKey(lostLedgerId));
+        assertKeptByGC(List.of(topic));
+        try (Consumer<byte[]> consumer = pulsarClient.newConsumer().topic(topic).subscriptionName("sub")
+                .subscriptionType(SubscriptionType.Shared).subscribe()) {
+            for (int i = 0; i < unread; i++) {
+                assertEquals(new String(consumer.receive().getValue()), "new-" + i);
+            }
+        }
     }
 
     private PersistentTopic getPersistentTopic(String topic) {

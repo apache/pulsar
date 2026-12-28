@@ -3485,6 +3485,55 @@ public class CompactionTest extends MockedPulsarServiceBaseTest {
         assertEquals(receiveUntilMarker(consumer, Schema.STRING, "marker"), List.of());
     }
 
+    @Test
+    public void testIndividualAcknowledgeAfterLosingTheLastLedger() throws Exception {
+        final String topicName = newUniqueName("persistent://my-tenant/my-ns/testAcknowledgeAfterLosingLedger");
+        final String subName = "my-sub";
+        pulsarClient.newConsumer().topic(topicName).subscriptionName(subName).readCompacted(true).subscribe().close();
+        try (Producer<String> producer = pulsarClient.newProducer(Schema.STRING)
+                .enableBatching(false).topic(topicName).create()) {
+            producer.newMessage().key("key-0").value("value-0").send();
+            for (int i = 0; i < 8; i++) {
+                producer.newMessage().key("key-" + (1 + i % 4)).value("value-" + (1 + i)).send();
+            }
+        }
+        compact(topicName);
+
+        // Acknowledge all the messages but the last one. The mark-delete position stays at the first message, before
+        // the messages that compaction removed.
+        try (Consumer<String> consumer = pulsarClient.newConsumer(Schema.STRING).topic(topicName)
+                .subscriptionName(subName).readCompacted(true).isAckReceiptEnabled(true).subscribe()) {
+            for (String value : List.of("value-0", "value-5", "value-6", "value-7")) {
+                Message<String> message = consumer.receive(10, TimeUnit.SECONDS);
+                assertNotNull(message);
+                assertEquals(message.getValue(), value);
+                consumer.acknowledgeAsync(message).get();
+            }
+        }
+
+        PersistentTopic topic =
+                (PersistentTopic) pulsar.getBrokerService().getTopicReference(topicName).orElseThrow();
+        long lostLedgerId = topic.getManagedLedger().getLedgersInfo().lastKey();
+        admin.topics().unload(topicName);
+        Awaitility.await().until(() -> pulsar.getBrokerService().getTopicReference(topicName).isEmpty());
+        assertNotNull(pulsarTestContext.getMockBookKeeper().getLedgerMap().remove(lostLedgerId));
+
+        // The compacted ledger still has the messages. Only the unacknowledged one must be delivered again.
+        @Cleanup
+        Consumer<String> consumer = pulsarClient.newConsumer(Schema.STRING).topic(topicName)
+                .subscriptionName(subName).readCompacted(true).subscribe();
+        @Cleanup
+        Producer<String> producer = pulsarClient.newProducer(Schema.STRING)
+                .enableBatching(false).topic(topicName).create();
+        producer.newMessage().key("key-new").value("value-new").send();
+        for (String value : List.of("value-8", "value-new")) {
+            Message<String> message = consumer.receive(10, TimeUnit.SECONDS);
+            assertNotNull(message);
+            assertEquals(message.getValue(), value);
+        }
+        assertEquals(admin.topics().getStats(topicName, true).getSubscriptions().get(subName).getMsgBacklog(), 1);
+    }
+
     @DataProvider(name = "truncatedBatchValidPrefixCases")
     public Object[][] truncatedBatchValidPrefixCases() {
         return new Object[][] {

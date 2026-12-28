@@ -756,6 +756,9 @@ public class PositionRangeSetTest {
         assertEquals(set.cardinality(0, 5, 1, 5), 5 + 6);
         // single ledger interior
         assertEquals(set.cardinality(1, 5, 1, 14), 10);
+        // only the ledgers that the filter accepts
+        assertEquals(set.cardinality(0, 5, 2, 2, ledgerId -> ledgerId != 1), 5 + 3);
+        assertEquals(set.cardinality(1, 5, 1, 14, ledgerId -> ledgerId != 1), 0);
     }
 
     @Test
