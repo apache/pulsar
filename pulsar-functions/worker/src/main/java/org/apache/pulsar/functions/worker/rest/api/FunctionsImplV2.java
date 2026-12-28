@@ -19,6 +19,7 @@
 package org.apache.pulsar.functions.worker.rest.api;
 
 import com.google.gson.Gson;
+import com.google.gson.JsonParser;
 import jakarta.ws.rs.core.Response;
 import java.io.InputStream;
 import java.net.URI;
@@ -39,14 +40,13 @@ import org.apache.pulsar.functions.proto.FunctionStatusList;
 import org.apache.pulsar.functions.utils.FunctionConfigUtils;
 import org.apache.pulsar.functions.worker.FunctionMetaDataManager;
 import org.apache.pulsar.functions.worker.PulsarWorkerService;
-import org.apache.pulsar.functions.worker.service.api.Functions;
 import org.apache.pulsar.functions.worker.service.api.FunctionsV2;
 import org.glassfish.jersey.media.multipart.FormDataContentDisposition;
 
 @CustomLog
 public class FunctionsImplV2 implements FunctionsV2<PulsarWorkerService> {
 
-    private final Functions<PulsarWorkerService> delegate;
+    private final FunctionsImpl delegate;
 
     public FunctionsImplV2(Supplier<PulsarWorkerService> workerServiceSupplier) {
         this.delegate = new FunctionsImpl(workerServiceSupplier);
@@ -133,12 +133,16 @@ public class FunctionsImplV2 implements FunctionsV2<PulsarWorkerService> {
         boolean hasProducerSpec = functionDetails.getSink().hasProducerSpec();
         FunctionConfig functionConfig = FunctionConfigUtils.convertFromDetails(functionDetails);
         // V2 updates historically did not overwrite stored values with these protobuf defaults.
-        if (functionConfig.getUserConfig().isEmpty()) {
+        if (functionConfig.getUserConfig().isEmpty() && functionConfig.getWindowConfig() == null) {
             functionConfig.setUserConfig(null);
+        }
+        if (Integer.valueOf(0).equals(functionConfig.getMaxMessageRetries())) {
+            functionConfig.setMaxMessageRetries(null);
         }
         if (Boolean.FALSE.equals(functionConfig.getCleanupSubscription())) {
             functionConfig.setCleanupSubscription(null);
         }
+        boolean preserveBatchingEnabled = false;
         if (!hasProducerSpec) {
             functionConfig.setProducerConfig(null);
         } else {
@@ -152,10 +156,19 @@ public class FunctionsImplV2 implements FunctionsV2<PulsarWorkerService> {
             if ("".equals(producerConfig.getBatchBuilder())) {
                 producerConfig.setBatchBuilder(null);
             }
+            if (producerConfig.getBatchingConfig() != null) {
+                // LightProto and BatchingConfig both use a primitive boolean and lose field presence.
+                var batching = JsonParser.parseString(functionDetailsJson).getAsJsonObject()
+                        .getAsJsonObject("sink").getAsJsonObject("producerSpec").getAsJsonObject("batchingSpec");
+                preserveBatchingEnabled = !batching.has("enabled") || batching.get("enabled").isJsonNull();
+                if (!batching.has("batchingMaxPublishDelayMs")) {
+                    producerConfig.getBatchingConfig().setBatchingMaxPublishDelayMs(null);
+                }
+            }
         }
 
         delegate.updateFunction(tenant, namespace, functionName, uploadedInputStream, fileDetail,
-                functionPkgUrl, functionConfig, authParams, null);
+                functionPkgUrl, functionConfig, authParams, null, preserveBatchingEnabled);
         return Response.ok().build();
     }
 

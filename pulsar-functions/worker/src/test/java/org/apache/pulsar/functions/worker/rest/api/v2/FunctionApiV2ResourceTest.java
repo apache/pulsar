@@ -36,7 +36,9 @@ import java.util.Map;
 import org.apache.pulsar.broker.authentication.AuthenticationParameters;
 import org.apache.pulsar.common.functions.FunctionConfig;
 import org.apache.pulsar.common.functions.UpdateOptionsImpl;
+import org.apache.pulsar.common.functions.WindowConfig;
 import org.apache.pulsar.common.util.RestException;
+import org.apache.pulsar.functions.api.examples.CommaWindowFunction;
 import org.apache.pulsar.functions.proto.CompressionType;
 import org.apache.pulsar.functions.proto.FunctionDetails;
 import org.apache.pulsar.functions.proto.FunctionMetaData;
@@ -82,6 +84,47 @@ public class FunctionApiV2ResourceTest extends AbstractFunctionApiResourceTest {
                                   UpdateOptionsImpl updateOptions) throws IOException {
         resource.updateFunction(tenant, namespace, functionName, uploadedInputStream, fileDetail, functionPkgUrl,
                 FunctionConfigUtils.convert(functionConfig).toJson(), authParams);
+    }
+
+    @Test(dataProvider = "legacyProducerUpdates")
+    public void testPartialRetryAndBatchingSettings(boolean enabled) {
+        FunctionDetails existing = mockedFunctionMetadata.getFunctionDetails();
+        existing.setRetryDetails().setMaxMessageRetries(3);
+        existing.getSink().setProducerSpec().setBatchingSpec().setEnabled(enabled).setBatchingMaxMessages(10)
+                .setBatchingMaxPublishDelayMs(42);
+        FunctionDetails request = new FunctionDetails().copyFrom(existing);
+        request.getRetryDetails().clearMaxMessageRetries().setDeadLetterTopic("dlq");
+        request.getSink().getProducerSpec().getBatchingSpec()
+                .clearEnabled().clearBatchingMaxPublishDelayMs().setBatchingMaxMessages(20);
+        FunctionDetails updated = updateDetails(request);
+        assertEquals(updated.getRetryDetails().getMaxMessageRetries(), 3);
+        assertEquals(updated.getRetryDetails().getDeadLetterTopic(), "dlq");
+        var batching = updated.getSink().getProducerSpec().getBatchingSpec();
+        assertEquals(batching.isEnabled(), enabled);
+        assertEquals(batching.getBatchingMaxMessages(), 20);
+        assertEquals(batching.getBatchingMaxPublishDelayMs(), 42);
+    }
+
+    @Test
+    public void testWindowOnlyConfigRemovesPreviousUserKeys() {
+        FunctionDetails existing = mockedFunctionMetadata.getFunctionDetails();
+        WindowConfig window = new WindowConfig().setWindowLengthCount(10)
+                .setActualWindowFunctionClassName(CommaWindowFunction.class.getName());
+        existing.setUserConfig(new Gson().toJson(Map.of(WindowConfig.WINDOW_CONFIG_KEY, window, "old", "value")));
+        FunctionDetails request = new FunctionDetails().copyFrom(existing);
+        request.setUserConfig(new Gson().toJson(Map.of(WindowConfig.WINDOW_CONFIG_KEY, window)));
+        FunctionConfig updated = FunctionConfigUtils.convertFromDetails(updateDetails(request));
+        assertEquals(updated.getUserConfig(), Map.of());
+        assertEquals(updated.getWindowConfig().getWindowLengthCount(), Integer.valueOf(10));
+    }
+
+    private FunctionDetails updateDetails(FunctionDetails request) {
+        mockedFunctionMetadata.setPackageLocation().setPackagePath(getPulsarApiExamplesNar().toURI().toString());
+        when(mockedManager.containsFunction(TENANT, NAMESPACE, FUNCTION)).thenReturn(true);
+        resource.updateFunction(TENANT, NAMESPACE, FUNCTION, null, null, null, request.toJson(), null);
+        ArgumentCaptor<FunctionMetaData> metadata = ArgumentCaptor.forClass(FunctionMetaData.class);
+        verify(mockedManager).updateFunctionOnLeader(metadata.capture(), eq(false));
+        return metadata.getValue().getFunctionDetails();
     }
 
     @DataProvider
