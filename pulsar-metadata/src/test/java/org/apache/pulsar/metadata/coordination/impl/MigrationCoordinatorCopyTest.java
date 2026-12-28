@@ -149,7 +149,8 @@ public class MigrationCoordinatorCopyTest {
         @Cleanup
         MigrationCoordinator coordinator = createCoordinator(sourceStore, Semaphore::new);
 
-        assertThatThrownBy(coordinator::startMigration).hasStackTraceContaining("modification count 1 instead of 0");
+        assertThatThrownBy(coordinator::startMigration)
+                .hasStackTraceContaining("modification count 1 instead of 0 (Oxia 0.15.3 or later is required)");
 
         assertThat(phase(sourceStore)).isEqualTo(MigrationPhase.FAILED);
     }

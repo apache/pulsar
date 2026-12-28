@@ -318,7 +318,7 @@ public class MigrationCoordinator implements AutoCloseable {
                             throw new CompletionException(new MetadataStoreException("Oxia didn't keep the version of "
                                     + path + ": version ID " + stored.versionId() + " instead of " + version
                                     + ", modification count " + stored.modificationsCount() + " instead of "
-                                    + modificationsCount));
+                                    + modificationsCount + " (Oxia 0.15.3 or later is required)"));
                         }
                         log.debug().attr("path", path).log("--- Copied");
                     });
