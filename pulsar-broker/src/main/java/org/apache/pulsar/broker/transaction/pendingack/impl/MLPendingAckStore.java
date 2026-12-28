@@ -58,6 +58,7 @@ import org.apache.bookkeeper.mledger.ManagedLedgerException.ManagedLedgerFencedE
 import org.apache.bookkeeper.mledger.Position;
 import org.apache.bookkeeper.mledger.PositionFactory;
 import org.apache.bookkeeper.mledger.impl.AckSetStateUtil;
+import org.apache.bookkeeper.mledger.util.Futures;
 import org.apache.commons.lang3.tuple.MutablePair;
 import org.apache.pulsar.broker.service.BrokerServiceException.PersistenceException;
 import org.apache.pulsar.broker.transaction.pendingack.PendingAckReplyCallBack;
@@ -625,7 +626,8 @@ public class MLPendingAckStore implements PendingAckStore {
         private void persistSkippedRange(ManagedLedgerException readFailure) {
             Range<Position> skipped = Range.openClosed(currentLoadPosition, lastConfirmedEntry);
             stopReplay();
-            FutureUtil.supplySafely(() -> cursor.updateCursorProperties(properties -> {
+            // A concurrent mark-delete can advance the cursor version. Retry only the idempotent save.
+            Futures.executeWithRetry(() -> cursor.updateCursorProperties(properties -> {
                 RangeSet<Position> ranges = readSkippedReplayRanges(properties);
                 Position checkpoint = cursor.getPersistentMarkDeletedPosition();
                 if (checkpoint != null) {
@@ -636,7 +638,7 @@ public class MLPendingAckStore implements PendingAckStore {
                         .map(range -> range.lowerEndpoint() + ":" + range.upperEndpoint())
                         .collect(Collectors.joining(",")));
                 return properties;
-            })).thenRunAsync(() -> {
+            }), BadVersionException.class, 3).thenRunAsync(() -> {
                 log.warn()
                         .exception(readFailure)
                         .attr("skippedRange", skipped)

@@ -685,9 +685,20 @@ public class MLPendingAckStoreTest extends TransactionTestBase {
         return cases.toArray(new Object[0][]);
     }
 
-    @Test
-    public void testForceRecoveryFailsReplayWhenSkipCannotBePersisted() throws Exception {
+    @DataProvider
+    public Object[][] skipPersistenceFailures() {
+        return new Object[][] {
+                {new ManagedLedgerException.MetaStoreException("cannot persist cursor"), false, 1},
+                {new ManagedLedgerException.BadVersionException("concurrent mark-delete"), true, 2},
+                {new ManagedLedgerException.BadVersionException("repeated conflicts"), false, 4}
+        };
+    }
+
+    @Test(dataProvider = "skipPersistenceFailures")
+    public void testForceRecoverySkipPersistence(ManagedLedgerException failure, boolean retrySucceeds,
+                                                  int expectedAttempts) throws Exception {
         ManagedCursor cursor = createReplayCursorMock();
+        when(cursor.getReadPosition()).thenReturn(PositionFactory.create(5, 11));
         when(cursor.hasMoreEntries()).thenReturn(true);
         doAnswer(invocation -> {
             AsyncCallbacks.ReadEntriesCallback callback = invocation.getArgument(1);
@@ -695,7 +706,9 @@ public class MLPendingAckStoreTest extends TransactionTestBase {
             return null;
         }).when(cursor).asyncReadEntries(anyInt(), any(), any(), any());
         CompletableFuture<Void> persisted = new CompletableFuture<>();
-        when(cursor.updateCursorProperties(any())).thenReturn(persisted);
+        when(cursor.updateCursorProperties(any())).thenReturn(persisted)
+                .thenReturn(retrySucceeds ? CompletableFuture.completedFuture(null)
+                        : CompletableFuture.failedFuture(failure));
         ManagedLedgerConfig config = new ManagedLedgerConfig();
         config.setLedgerForceRecovery(true);
         MLPendingAckStore store = createPendingAckStoreForReplay(cursor, config);
@@ -712,11 +725,19 @@ public class MLPendingAckStoreTest extends TransactionTestBase {
             verify(handle, never()).completeHandleFuture();
             verify(handle, never()).clearRecoveredCumulativeAck();
 
-            persisted.completeExceptionally(new ManagedLedgerException.MetaStoreException("cannot persist cursor"));
-            verify(handle, timeout(TimeUnit.SECONDS.toMillis(10)))
-                    .exceptionHandleFuture(any(PersistenceException.class));
-            verify(handle, never()).completeHandleFuture();
-            verify(handle, never()).clearRecoveredCumulativeAck();
+            persisted.completeExceptionally(failure);
+            if (retrySucceeds) {
+                verify(handle, timeout(TimeUnit.SECONDS.toMillis(10))).completeHandleFuture();
+                verify(handle).clearRecoveredCumulativeAck();
+                verify(handle, never()).exceptionHandleFuture(any());
+            } else {
+                verify(handle, timeout(TimeUnit.SECONDS.toMillis(10)))
+                        .exceptionHandleFuture(any(PersistenceException.class));
+                verify(handle, never()).completeHandleFuture();
+                verify(handle, never()).clearRecoveredCumulativeAck();
+            }
+            verify(cursor, times(expectedAttempts)).updateCursorProperties(any());
+            verify(cursor).asyncReadEntries(anyInt(), any(), any(), any());
         } finally {
             replayExecutor.shutdownNow();
         }
