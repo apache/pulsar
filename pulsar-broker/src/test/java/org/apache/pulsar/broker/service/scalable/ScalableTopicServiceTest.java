@@ -395,6 +395,120 @@ public class ScalableTopicServiceTest {
         assertThat(scheduler.getQueue().toArray()).containsExactlyInAnyOrder(tasks);
     }
 
+    /** A consumer whose first subscribe timed out while the controller was loading, and then repeated it. */
+    @Test(timeOut = 30_000)
+    public void testRegistrationsHeldByTheLoadArriveInTheirOrder() throws Exception {
+        TopicName topic = scalableTopic("order-load");
+        CompletableFuture<Void> load = holdLoad(topic);
+        TransportCnx first = openCnx();
+        TransportCnx repeat = openCnx();
+        var registrations = List.of(register(topic, first), register(topic, repeat));
+
+        load.complete(null);
+        for (var registration : registrations) {
+            registration.get(10, TimeUnit.SECONDS);
+        }
+        clearInvocations(first, repeat);
+        service.registerConsumer(topic, "sub", "other", 2, ScalableConsumerType.STREAM, openCnx())
+                .get(10, TimeUnit.SECONDS);
+
+        verify(repeat).sendScalableConsumerAssignment(eq(1L), any());
+        verify(first, never()).sendScalableConsumerAssignment(anyLong(), any());
+    }
+
+    @Test(timeOut = 30_000)
+    public void testUnsubscribeHeldByTheLoadFollowsItsRegistration() throws Exception {
+        TopicName topic = scalableTopic("order-unsubscribe");
+        CompletableFuture<Void> load = holdLoad(topic);
+        TransportCnx cnx = openCnx();
+        var registration = register(topic, cnx);
+        var unsubscribe = service.unregisterConsumer(topic, "sub", "consumer", 1, cnx);
+
+        load.complete(null);
+        registration.get(10, TimeUnit.SECONDS);
+        unsubscribe.get(10, TimeUnit.SECONDS);
+
+        assertThat(resources.listConsumersAsync(topic, "sub").get(10, TimeUnit.SECONDS)).isEmpty();
+    }
+
+    @Test(timeOut = 30_000)
+    public void testRequestsAfterAFailedLoadGetANewController() throws Exception {
+        TopicName topic = scalableTopic("order-failed-load");
+        CompletableFuture<Void> load = holdLoad(topic);
+        var held = List.of(register(topic, openCnx()), register(topic, openCnx()));
+
+        // Fails the restore of the sessions, which comes after the segments, once.
+        String subscriptionsPath = resources.topicPath(topic) + "/subscriptions";
+        store.failConditional(new MetadataStoreException("injected"), (op, path) ->
+                op == FaultInjectionMetadataStore.OperationType.GET_CHILDREN && path.equals(subscriptionsPath));
+        load.complete(null);
+        for (var registration : held) {
+            assertThat(registration).failsWithin(10, TimeUnit.SECONDS);
+        }
+
+        register(topic, openCnx()).get(10, TimeUnit.SECONDS);
+    }
+
+    /**
+     * A request can still hold an entry that is gone, and wait there for a load that never ends: the requests of
+     * the topic's next entry don't queue behind it.
+     */
+    @Test(timeOut = 30_000)
+    public void testRequestsOfANewEntryDoNotWaitForTheRemovedOne() throws Exception {
+        TopicName topic = scalableTopic("order-removed");
+        service.createScalableTopic(topic, 2).get();
+        var removed = service.controllerEntry(topic);
+        removed.get(10, TimeUnit.SECONDS);
+        service.removeControllerEntry(topic);
+        var held = service.inArrivalOrder(removed, new CompletableFuture<>(),
+                controller -> CompletableFuture.completedFuture(null));
+
+        // Answered, if only to be refused: the removed controller, which in the broker would be closed, still leads.
+        var next = register(topic, openCnx());
+        Awaitility.await().until(next::isDone);
+
+        assertThat(held).isNotDone();
+    }
+
+    @Test(timeOut = 30_000)
+    public void testMissingTopicsLeaveNoEntry() {
+        for (int i = 0; i < 3; i++) {
+            assertThat(register(scalableTopic("order-missing-" + i), openCnx()))
+                    .failsWithin(10, TimeUnit.SECONDS);
+        }
+
+        assertThat(service.controllerEntries()).isZero();
+    }
+
+    /** As many requests can wait for one load as there are consumers, which mustn't use up the stack. */
+    @Test(timeOut = 60_000)
+    public void testManyRequestsHeldByTheLoad() throws Exception {
+        TopicName topic = scalableTopic("order-many");
+        CompletableFuture<Void> load = holdLoad(topic);
+        List<CompletableFuture<Void>> unsubscribes = new ArrayList<>();
+        TransportCnx cnx = openCnx();
+        for (int i = 0; i < 20_000; i++) {
+            unsubscribes.add(service.unregisterConsumer(topic, "none", "consumer", i, cnx));
+        }
+
+        load.complete(null);
+
+        FutureUtil.waitForAll(unsubscribes).get(30, TimeUnit.SECONDS);
+    }
+
+    /** Creates the topic and starts loading its controller, which ends when the returned future is completed. */
+    private CompletableFuture<Void> holdLoad(TopicName topic) throws Exception {
+        service.createScalableTopic(topic, 2).get();
+        CompletableFuture<Void> create = new CompletableFuture<>();
+        when(scalableTopicsAdmin.createSegmentAsync(anyString(), any())).thenReturn(create);
+        assertThat(service.getOrCreateController(topic)).isNotDone();
+        return create;
+    }
+
+    private CompletableFuture<?> register(TopicName topic, TransportCnx cnx) {
+        return service.registerConsumer(topic, "sub", "consumer", 1, ScalableConsumerType.STREAM, cnx);
+    }
+
     @Test(timeOut = 10_000)
     public void testMetricsCleanupDoesNotWaitForControllerInitialization() throws Exception {
         TopicName topic = scalableTopic("metrics-cleanup-pending-init");
