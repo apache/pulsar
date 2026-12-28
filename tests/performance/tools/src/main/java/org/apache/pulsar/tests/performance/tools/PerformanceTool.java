@@ -72,8 +72,8 @@ public class PerformanceTool implements Callable<Integer> {
         Integer controlPort;
 
         @Option(names = "--run-id",
-                description = "Shared correlation ID, required when warmup is enabled or applications join"
-                        + " later; use a new ID per run")
+                description = "Shared correlation ID, required when warmup is enabled, applications join"
+                        + " later or applications.acknowledgmentBatch is set; use a new ID per run")
         String runId;
 
         IotScenario scenario() throws Exception {
@@ -85,6 +85,10 @@ public class PerformanceTool implements Callable<Integer> {
             if (scenario.hasLateApplications() && (runId == null || runId.isBlank())) {
                 throw new IllegalArgumentException(
                         "Applications that join later require the same --run-id for the producer and all consumers");
+            }
+            if (scenario.applications().acknowledgmentBatch() != null && (runId == null || runId.isBlank())) {
+                throw new IllegalArgumentException("applications.acknowledgmentBatch requires --run-id, which the"
+                        + " launcher answers the check of the backlog with");
             }
             return scenario;
         }

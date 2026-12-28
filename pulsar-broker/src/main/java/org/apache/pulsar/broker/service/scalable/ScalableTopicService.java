@@ -18,6 +18,7 @@
  */
 package org.apache.pulsar.broker.service.scalable;
 
+import com.google.common.annotations.VisibleForTesting;
 import io.opentelemetry.api.OpenTelemetry;
 import io.prometheus.metrics.model.registry.PrometheusRegistry;
 import java.lang.ref.WeakReference;
@@ -33,6 +34,7 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
+import java.util.function.Function;
 import lombok.CustomLog;
 import org.apache.pulsar.broker.PulsarServerException;
 import org.apache.pulsar.broker.resources.ScalableTopicMetadata;
@@ -87,8 +89,15 @@ public class ScalableTopicService {
      * concurrent {@link #getOrCreateController(TopicName)} callers share a single
      * initialize() attempt rather than racing to create separate instances.
      */
-    private final ConcurrentHashMap<String, CompletableFuture<ScalableTopicController>> controllers =
-            new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, ControllerEntry> controllers = new ConcurrentHashMap<>();
+
+    /**
+     * A topic's controller, and the order of the registrations and unsubscribes that wait for it: they are put and
+     * removed as one. Without the order, they would be dependents of one future, which run last in, first out.
+     */
+    static final class ControllerEntry extends CompletableFuture<ScalableTopicController> {
+        private final FutureUtil.Sequencer<Void> sessionChanges = FutureUtil.Sequencer.create();
+    }
 
     private final Map<WeakReference<PersistentTopic>, ScheduledFuture<?>> ownerChecks = new HashMap<>();
     private boolean ownerChecksStopped;
@@ -268,9 +277,18 @@ public class ScalableTopicService {
      * in progress is waited for, bounded, so that a request arriving meanwhile doesn't fail.
      */
     public CompletableFuture<ScalableTopicController> getOrCreateController(TopicName topic) {
+        return whenServing(topic, controllerEntry(topic));
+    }
+
+    @VisibleForTesting
+    ControllerEntry controllerEntry(TopicName topic) {
         String key = topic.toString();
-        CompletableFuture<ScalableTopicController> stored = controllers.compute(key,
+        return controllers.compute(key,
                 (k, existing) -> existing == null || isClosed(existing) ? newController(key, topic) : existing);
+    }
+
+    private CompletableFuture<ScalableTopicController> whenServing(TopicName topic, ControllerEntry stored) {
+        String key = topic.toString();
         // Evict failed futures so subsequent callers can retry. This runs *outside*
         // compute, so modifying the map here is safe.
         return stored.exceptionally(ex -> {
@@ -279,14 +297,14 @@ public class ScalableTopicService {
         }).thenCompose(this::awaitTakeOver);
     }
 
-    private CompletableFuture<ScalableTopicController> newController(String key, TopicName topic) {
+    private ControllerEntry newController(String key, TopicName topic) {
         ScalableTopicController controller = new ScalableTopicController(
                 topic, resources, brokerService, coordinationService);
         controller.setMetrics(metrics);
         if (consumerMetrics != null) {
             controller.setRebalanceListener(consumerMetrics::recordRebalance);
         }
-        CompletableFuture<ScalableTopicController> future = new CompletableFuture<>();
+        ControllerEntry future = new ControllerEntry();
         // Released once its topic is deleted: the admin delete stops the controller on the
         // broker serving it, not the ones other brokers hold for the topic. Closed before it is
         // removed, as in releaseController().
@@ -307,6 +325,30 @@ public class ScalableTopicService {
             }
         });
         return future;
+    }
+
+    /**
+     * Apply {@code change} to the controller once {@code controller} has it, after the changes that were given to
+     * the same entry before.
+     *
+     * <p>The order is that of the calls. A request that {@code ServerCnx} authorizes first takes its place here
+     * only then, so one that was authorized late comes after the ones authorized meanwhile.
+     */
+    @VisibleForTesting
+    <T> CompletableFuture<T> inArrivalOrder(ControllerEntry entry,
+            CompletableFuture<ScalableTopicController> controller,
+            Function<ScalableTopicController, CompletableFuture<T>> change) {
+        var result = new CompletableFuture<T>();
+        // Only the change's start waits for its turn, not its completion.
+        entry.sessionChanges.sequential(() -> controller.handle((c, ex) -> {
+            if (ex == null) {
+                FutureUtil.completeAfter(result, FutureUtil.supplySafely(() -> change.apply(c)));
+            } else {
+                result.completeExceptionally(ex);
+            }
+            return null;
+        }));
+        return result;
     }
 
     private static boolean isClosed(CompletableFuture<ScalableTopicController> controller) {
@@ -340,6 +382,17 @@ public class ScalableTopicService {
                     .whenComplete((__, ___) -> controllers.remove(key, future));
         }
         return CompletableFuture.completedFuture(null);
+    }
+
+    /** Drop a topic's entry, as when its controller finds the topic deleted, whatever its load has come to. */
+    @VisibleForTesting
+    void removeControllerEntry(TopicName topic) {
+        controllers.remove(topic.toString());
+    }
+
+    @VisibleForTesting
+    int controllerEntries() {
+        return controllers.size();
     }
 
     // --- Admin operations ---
@@ -534,10 +587,9 @@ public class ScalableTopicService {
                                                                    ScalableConsumerType
                                                                            consumerType,
                                                                    org.apache.pulsar.broker.service.TransportCnx cnx) {
-        return getOrCreateController(topic)
-                .thenCompose(controller ->
-                        controller.registerConsumer(subscription, consumerName, consumerId,
-                                consumerType, cnx));
+        ControllerEntry entry = controllerEntry(topic);
+        return inArrivalOrder(entry, whenServing(topic, entry), controller ->
+                controller.registerConsumer(subscription, consumerName, consumerId, consumerType, cnx));
     }
 
     /**
@@ -564,12 +616,14 @@ public class ScalableTopicService {
      * instead, which preserves the caller's registration ref and grace fallback.)
      */
     public CompletableFuture<Void> unregisterConsumer(TopicName topic, String subscription,
-                                                      String consumerName, long consumerId) {
-        CompletableFuture<ScalableTopicController> future = controllers.get(topic.toString());
-        if (future == null) {
+                                                      String consumerName, long consumerId,
+                                                      TransportCnx cnx) {
+        ControllerEntry entry = controllers.get(topic.toString());
+        if (entry == null) {
             return CompletableFuture.completedFuture(null);
         }
-        return future.thenCompose(c -> c.unregisterConsumer(subscription, consumerName, consumerId));
+        return inArrivalOrder(entry, entry,
+                c -> c.unregisterConsumer(subscription, consumerName, consumerId, cnx));
     }
 
     // --- Internal helpers ---

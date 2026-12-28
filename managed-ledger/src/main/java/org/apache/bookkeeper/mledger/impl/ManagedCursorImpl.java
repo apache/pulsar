@@ -1700,8 +1700,8 @@ public class ManagedCursorImpl implements ManagedCursor {
             // Check again for new entries after the configured time, then if still no entries are available register
             // to be notified
             if (getConfig().getNewEntriesCheckDelayInMillis() > 0) {
-                ledger.getScheduledExecutor().schedule(() -> checkForNewEntries(waitingRead, callback, ctx),
-                        getConfig().getNewEntriesCheckDelayInMillis(), TimeUnit.MILLISECONDS);
+                ledger.scheduleNewEntriesCheck(() -> checkForNewEntries(waitingRead, callback, ctx),
+                        getConfig().getNewEntriesCheckDelayInMillis());
             } else {
                 // If there's no delay, check directly from the same thread
                 checkForNewEntries(waitingRead, callback, ctx);
@@ -1722,17 +1722,21 @@ public class ManagedCursorImpl implements ManagedCursor {
                 return;
             }
 
-            if (!hasMoreEntries()) {
+            // Without a registration, the read has to start even if these entries are acknowledged meanwhile, for
+            // example because the backlog is cleared: nothing else would wake it up. It then ends without entries.
+            boolean moreEntries = hasMoreEntries();
+            if (moreEntries) {
+                log.debug("Skipping notification registering, entries available");
+            } else {
                 log.debug("Still no entries available, registering for notification");
                 // Let the managed ledger know we want to be notified whenever a new entry is published
                 ledger.addWaitingCursor(this);
-            } else {
-                log.debug("Skipping notification registering, entries available");
+                // Check again the entries count, since an entry could have been written between the time we
+                // checked and the time we've asked to be notified by managed ledger
+                moreEntries = hasMoreEntries();
             }
 
-            // Check again the entries count, since an entry could have been written between the time we
-            // checked and the time we've asked to be notified by managed ledger
-            if (hasMoreEntries()) {
+            if (moreEntries) {
                 log.debug("Found more entries");
                 // Try to cancel the notification request. Only this registration can be claimed: a cancelled and
                 // replaced read installs a new WaitingRead, even when it reuses the same OpReadEntry instance.
@@ -2767,6 +2771,17 @@ public class ManagedCursorImpl implements ManagedCursor {
 
     protected long getNumberOfEntries(Range<Position> range) {
         long allEntries = ledger.getNumberOfEntries(range);
+        Position lower = range.lowerEndpoint();
+        if (isTrimmedCompactedPosition(lower)) {
+            if (allEntries == 0) {
+                return 0;
+            }
+            // Retain old acknowledgments for redelivery filtering without counting them against retained entries.
+            Position firstRetained = ledger.getFirstPosition();
+            if (firstRetained != null && firstRetained.compareTo(lower) > 0) {
+                lower = firstRetained;
+            }
+        }
 
         log.debug().attr("range", range).attr("allEntries", allEntries).log("getNumberOfEntries");
 
@@ -2775,7 +2790,7 @@ public class ManagedCursorImpl implements ManagedCursor {
         lock.readLock().lock();
         try {
             deletedEntriesCount = individualDeletedMessages.cardinality(
-                    range.lowerEndpoint().getLedgerId(), range.lowerEndpoint().getEntryId(),
+                    lower.getLedgerId(), lower.getEntryId(),
                     range.upperEndpoint().getLedgerId(), range.upperEndpoint().getEntryId());
         } finally {
             lock.readLock().unlock();
@@ -3067,7 +3082,8 @@ public class ManagedCursorImpl implements ManagedCursor {
             // sometime ranges are connected but belongs to different ledgers so, they are placed sequentially
             // eg: (2:10..3:15] can be returned as (2:10..2:15],[3:0..3:15]. So, try to iterate over connected range and
             // found the last non-connected range which gives new markDeletePosition
-            while (positionAfterNewMarkDelete.compareTo(ledger.lastConfirmedEntry) <= 0) {
+            while (positionAfterNewMarkDelete.compareTo(ledger.lastConfirmedEntry) <= 0
+                    && !isTrimmedCompactedPosition(newMarkDeletePosition)) {
                 if (individualDeletedMessages.contains(positionAfterNewMarkDelete.getLedgerId(),
                         positionAfterNewMarkDelete.getEntryId())) {
                     Range<Position> rangeToBeMarkDeleted = individualDeletedMessages.rangeContaining(
@@ -3707,6 +3723,13 @@ public class ManagedCursorImpl implements ManagedCursor {
         }
     }
 
+    // Retained entry counts and the next valid ledger position cannot prove continuity after a trim.
+    // The compacted ledger may still contain unacknowledged entries after this position.
+    private boolean isTrimmedCompactedPosition(Position position) {
+        return this instanceof NonDurableCursorImpl cursor && cursor.isReadCompacted()
+                && ledger.getOptionalLedgerInfo(position.getLedgerId()).isEmpty();
+    }
+
     /**
      * Adds an entry acknowledged as a whole to the individually deleted messages, unless it was deleted. Called with
      * the write lock held.
@@ -3849,8 +3872,9 @@ public class ManagedCursorImpl implements ManagedCursor {
             }
 
             // If the lowerBound is ahead of MarkDelete, verify if there are any entries in-between
-            if (range.lowerEndpoint().compareTo(markDeletePosition) <= 0 || ledger
-                    .getNumberOfEntries(Range.openClosed(markDeletePosition, range.lowerEndpoint())) <= 0) {
+            if (range.lowerEndpoint().compareTo(markDeletePosition) <= 0
+                    || (ledger.getNumberOfEntries(Range.openClosed(markDeletePosition, range.lowerEndpoint())) <= 0
+                    && !isTrimmedCompactedPosition(markDeletePosition))) {
 
                 log.debug().attr("range", range).log("Found a position range to mark delete");
 
