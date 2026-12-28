@@ -383,8 +383,11 @@ public interface ScalableTopics {
                                                      ScalableSubscriptionType type);
 
     /**
-     * Delete a subscription from a scalable topic. Unregisters all consumers and removes
-     * the subscription from every segment topic.
+     * Delete a subscription from a scalable topic. Removes the subscription from every segment topic.
+     *
+     * <p>Fails with {@link PulsarAdminException.PreconditionFailedException} if the subscription has active
+     * consumers: close them and call it again. Also fails if a segment can't delete the subscription. It may
+     * have been deleted from other segments after a failure.
      *
      * @param topic        Topic name in the format "tenant/namespace/topic"
      * @param subscription Name of the subscription to delete

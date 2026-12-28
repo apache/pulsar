@@ -39,6 +39,7 @@ import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.timeout;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -1033,11 +1034,132 @@ public class ScalableTopicControllerTest {
     public void testDeleteSubscriptionRemovesInMemoryCoordinator() throws Exception {
         controller.initialize().get();
         controller.createSubscription("sub-a", SubscriptionType.STREAM).get();
-        controller.registerConsumer("sub-a", "c1", 1L, ScalableConsumerType.STREAM, openCnx()).get();
+        TransportCnx cnx = openCnx();
+        controller.registerConsumer("sub-a", "c1", 1L, ScalableConsumerType.STREAM, cnx).get();
+        controller.onConsumerDisconnect("sub-a", "c1", cnx);
 
         controller.deleteSubscription("sub-a").get();
         // After delete, the persisted consumer entries should be gone.
         assertEquals(resources.listConsumersAsync(topicName, "sub-a").get().size(), 0);
+    }
+
+    @DataProvider
+    public Object[][] registeredConsumerTypes() {
+        return new Object[][]{{ScalableConsumerType.STREAM}, {ScalableConsumerType.CHECKPOINT}};
+    }
+
+    /** The refused delete changes nothing: the consumer stays registered, and the segments keep their cursors. */
+    @Test(dataProvider = "registeredConsumerTypes")
+    public void testDeleteSubscriptionRefusedWithConnectedConsumer(ScalableConsumerType type) throws Exception {
+        controller.initialize().get();
+        controller.createSubscription("sub-a", SubscriptionType.STREAM).get();
+        TransportCnx cnx = openCnx();
+        controller.registerConsumer("sub-a", "c1", 1L, type, cnx).get();
+
+        assertDeleteRefused("sub-a");
+        verify(scalableTopics, never()).deleteSegmentSubscriptionAsync(anyString(), anyString());
+        assertThat(resources.getSubscriptionAsync(topicName, "sub-a").get()).isPresent();
+        assertThat(resources.listConsumersAsync(topicName, "sub-a").get()).containsExactly("c1");
+
+        controller.unregisterConsumer("sub-a", "c1", 1L, cnx).get();
+        controller.deleteSubscription("sub-a").get();
+        assertThat(resources.getSubscriptionAsync(topicName, "sub-a").get()).isEmpty();
+    }
+
+    /** The connection has closed, but the controller hasn't been told yet. */
+    @Test
+    public void testDeleteSubscriptionWithConsumerOnClosedConnection() throws Exception {
+        controller.initialize().get();
+        controller.createSubscription("sub-a", SubscriptionType.STREAM).get();
+        TransportCnx cnx = openCnx();
+        controller.registerConsumer("sub-a", "c1", 1L, ScalableConsumerType.CHECKPOINT, cnx).get();
+        when(cnx.isActive()).thenReturn(false);
+
+        controller.deleteSubscription("sub-a").get();
+
+        assertThat(resources.listConsumersAsync(topicName, "sub-a").get()).isEmpty();
+    }
+
+    /**
+     * A consumer that asked to leave doesn't hold back the delete if its registration couldn't be deleted: its client
+     * doesn't ask again, and keeps the connection open for its other consumers. It does if it registers again.
+     */
+    @Test
+    public void testDeleteSubscriptionAfterFailedUnregister() throws Exception {
+        controller.close().get();
+        resources = spy(resources);
+        doReturn(FutureUtil.failedFuture(new MetadataStoreException("session expired")))
+                .doReturn(FutureUtil.failedFuture(new MetadataStoreException("session expired")))
+                .doCallRealMethod()
+                .when(resources).unregisterConsumerAsync(topicName, "sub-a", "c1");
+        controller = newController(topicName);
+        controller.initialize().get();
+        controller.createSubscription("sub-a", SubscriptionType.STREAM).get();
+        TransportCnx cnx = openCnx();
+        controller.registerConsumer("sub-a", "c1", 1L, ScalableConsumerType.CHECKPOINT, cnx).get();
+        assertThatThrownBy(() -> controller.unregisterConsumer("sub-a", "c1", 1L, cnx).get())
+                .hasMessageContaining("session expired");
+
+        controller.registerConsumer("sub-a", "c1", 2L, ScalableConsumerType.CHECKPOINT, cnx).get();
+        assertDeleteRefused("sub-a");
+
+        assertThatThrownBy(() -> controller.unregisterConsumer("sub-a", "c1", 2L, cnx).get())
+                .hasMessageContaining("session expired");
+        controller.deleteSubscription("sub-a").get();
+        assertThat(resources.listConsumersAsync(topicName, "sub-a").get()).isEmpty();
+    }
+
+    private void assertDeleteRefused(String subscription) {
+        assertThatThrownBy(() -> controller.deleteSubscription(subscription).get(5, TimeUnit.SECONDS))
+                .cause().isInstanceOfSatisfying(RestException.class,
+                        ex -> assertThat(ex.getResponse().getStatus()).isEqualTo(412));
+    }
+
+    /**
+     * A segment that fails to delete the subscription fails the delete, once the other segments are done. Repeating
+     * the delete completes it, although the subscription's record is gone: the cursor that is left is found.
+     */
+    @Test
+    public void testDeleteSubscriptionReportsFailedSegmentAndCanBeRepeated() throws Exception {
+        controller.initialize().get();
+        controller.createSubscription("sub-a", SubscriptionType.STREAM).get();
+        managedLedgers.put(managedLedgerOf(0), List.of("sub-a"));
+        CompletableFuture<Void> lastSegment = new CompletableFuture<>();
+        PulsarAdminException failure = new PulsarAdminException(
+                new RuntimeException("not available"), "Segment not available", 503);
+        when(scalableTopics.deleteSegmentSubscriptionAsync(backingTopicOf(0), "sub-a"))
+                .thenReturn(CompletableFuture.failedFuture(failure))
+                .thenReturn(CompletableFuture.completedFuture(null));
+        when(scalableTopics.deleteSegmentSubscriptionAsync(backingTopicOf(3), "sub-a"))
+                .thenReturn(lastSegment)
+                .thenReturn(CompletableFuture.completedFuture(null));
+
+        CompletableFuture<Void> delete = controller.deleteSubscription("sub-a");
+        verify(scalableTopics, timeout(5000)).deleteSegmentSubscriptionAsync(backingTopicOf(3), "sub-a");
+        assertThat(delete).as("waits for the other segments").isNotDone();
+        lastSegment.complete(null);
+        assertThatThrownBy(() -> delete.get(5, TimeUnit.SECONDS)).hasCause(failure);
+        assertThat(resources.hasSubscriptionRecordAsync(topicName, "sub-a").get()).isFalse();
+
+        controller.deleteSubscription("sub-a").get(5, TimeUnit.SECONDS);
+
+        for (int segment = 0; segment < INITIAL_SEGMENTS; segment++) {
+            verify(scalableTopics, times(2)).deleteSegmentSubscriptionAsync(backingTopicOf(segment), "sub-a");
+        }
+    }
+
+    /** A segment without the subscription counts as deleted. A legacy segment answers with 404 then. */
+    @Test
+    public void testDeleteSubscriptionMissingOnSegment() throws Exception {
+        controller.initialize().get();
+        controller.createSubscription("sub-a", SubscriptionType.STREAM).get();
+        when(scalableTopics.deleteSegmentSubscriptionAsync(backingTopicOf(1), "sub-a"))
+                .thenReturn(CompletableFuture.failedFuture(segmentSubscriptionNotFound()));
+
+        controller.deleteSubscription("sub-a").get(5, TimeUnit.SECONDS);
+
+        verify(scalableTopics).deleteSegmentSubscriptionAsync(backingTopicOf(1), "sub-a");
+        assertThat(resources.getSubscriptionAsync(topicName, "sub-a").get()).isEmpty();
     }
 
     // --- splitSegment / mergeSegments ---
