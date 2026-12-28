@@ -168,7 +168,8 @@ public class ProxyRefreshAuthTest extends ProducerConsumerBase {
 
         AuthenticationToken authenticationToken = new AuthenticationToken(() -> {
             Calendar calendar = Calendar.getInstance();
-            calendar.add(Calendar.SECOND, 1);
+            // JJWT truncates expiration to whole seconds. Leave at least one full second for the handshake.
+            calendar.add(Calendar.SECOND, 2);
             return AuthTokenUtils.createToken(SECRET_KEY, "client", Optional.of(calendar.getTime()));
         });
 
