@@ -24,6 +24,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doCallRealMethod;
 import static org.mockito.Mockito.doReturn;
@@ -95,6 +96,7 @@ import org.apache.pulsar.transaction.common.exception.TransactionConflictExcepti
 import org.awaitility.Awaitility;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 @Test(groups = "broker")
@@ -935,6 +937,92 @@ public class PersistentSubscriptionTest {
                 .withCauseInstanceOf(BrokerServiceException.SubscriptionBusyException.class);
         assertThat(dispatcher.getConsumers()).hasSize(1);
         verify(cursorMock, never()).asyncResetCursor(any(), anyBoolean(), any());
+    }
+
+    @Test
+    public void testFailedDeleteDuringResetKeepsSubscriptionFenced() {
+        Dispatcher testDispatcher = mock(Dispatcher.class);
+        doReturn(true).when(testDispatcher).isConsumerConnected();
+        doReturn(CompletableFuture.completedFuture(null)).when(testDispatcher).disconnectActiveConsumers(true);
+        persistentSubscription.dispatcher = testDispatcher;
+        doReturn(Collections.emptyNavigableMap()).when(ledgerMock).getLedgersInfo();
+        CompletableFuture<Void> lookup = new CompletableFuture<>();
+        doAnswer(invocation -> {
+            AsyncCallbacks.FindEntryCallback callback = invocation.getArgument(4);
+            Object context = invocation.getArgument(5);
+            lookup.thenRun(() -> callback.findEntryComplete(PositionFactory.create(1, 20), context));
+            return null;
+        }).when(cursorMock).asyncFindNewestMatching(any(), any(), any(), any(), any(), any(), anyBoolean());
+        completeCursorResets();
+
+        CompletableFuture<Void> reset = persistentSubscription.resetCursor(100L);
+        assertThat(reset).isNotDone();
+        // The consumers stay connected until the reset has found the position.
+        assertThat(persistentSubscription.delete()).failsWithin(5, TimeUnit.SECONDS).withThrowableThat()
+                .withCauseInstanceOf(BrokerServiceException.SubscriptionBusyException.class);
+
+        assertThat(persistentSubscription.resetCursor(PositionFactory.create(1, 30)))
+                .as("second reset while the first one is in progress")
+                .failsWithin(5, TimeUnit.SECONDS).withThrowableThat()
+                .withCauseInstanceOf(BrokerServiceException.SubscriptionBusyException.class);
+
+        lookup.complete(null);
+        assertThat(reset).succeedsWithin(5, TimeUnit.SECONDS);
+        assertThat(persistentSubscription.resetCursor(PositionFactory.create(1, 30)))
+                .as("reset after the first one has ended").succeedsWithin(5, TimeUnit.SECONDS);
+    }
+
+    @Test(dataProvider = "dispatcherCloseFails")
+    public void testFailedDeleteAfterCloseKeepsSubscriptionFenced(boolean dispatcherCloseFails) {
+        RuntimeException failure = new RuntimeException("delete failed");
+        PersistentSubscription subscription = newSubscriptionWithFailingDelete(dispatcherCloseFails, failure);
+        assertThat(subscription.close(true, Optional.empty())).succeedsWithin(5, TimeUnit.SECONDS);
+
+        assertThat(subscription.delete()).failsWithin(5, TimeUnit.SECONDS)
+                .withThrowableThat().havingRootCause().isSameAs(failure);
+
+        assertThat(subscription.resetCursor(PositionFactory.create(1, 30))).failsWithin(5, TimeUnit.SECONDS)
+                .withThrowableThat().withCauseInstanceOf(BrokerServiceException.SubscriptionBusyException.class);
+    }
+
+    @DataProvider
+    public Object[][] dispatcherCloseFails() {
+        return new Object[][] {{false}, {true}};
+    }
+
+    @Test(dataProvider = "dispatcherCloseFails")
+    public void testFailedDeleteOpensItsOwnFence(boolean dispatcherCloseFails) {
+        RuntimeException failure = new RuntimeException("delete failed");
+        PersistentSubscription subscription = newSubscriptionWithFailingDelete(dispatcherCloseFails, failure);
+
+        assertThat(subscription.delete()).failsWithin(5, TimeUnit.SECONDS)
+                .withThrowableThat().havingRootCause().isSameAs(failure);
+
+        assertThat(subscription.resetCursor(PositionFactory.create(1, 30))).succeedsWithin(5, TimeUnit.SECONDS);
+    }
+
+    /** The delete fails either when the topic deletes the cursor, or afterwards when the dispatcher is closed. */
+    private PersistentSubscription newSubscriptionWithFailingDelete(boolean dispatcherCloseFails, Throwable failure) {
+        CompletableFuture<Void> failed = CompletableFuture.failedFuture(failure);
+        CompletableFuture<Void> succeeded = CompletableFuture.completedFuture(null);
+        PersistentTopic spiedTopic = spy(topic);
+        doReturn(dispatcherCloseFails ? succeeded : failed).when(spiedTopic).unsubscribe(eq(subName), any());
+        Dispatcher testDispatcher = mock(Dispatcher.class);
+        doReturn(dispatcherCloseFails ? failed : succeeded).when(testDispatcher).close();
+        doReturn(succeeded).when(testDispatcher).close(anyBoolean(), any());
+        completeCursorResets();
+        PersistentSubscription subscription = new PersistentSubscription(spiedTopic, subName, cursorMock, false);
+        // A reset waits for the recovery of the pending acks, which fails if the delete closes them before it is done
+        assertThat(subscription.getPendingAckHandle().pendingAckHandleFuture()).succeedsWithin(5, TimeUnit.SECONDS);
+        subscription.dispatcher = testDispatcher;
+        return subscription;
+    }
+
+    private void completeCursorResets() {
+        doAnswer(invocation -> {
+            invocation.<AsyncCallbacks.ResetCursorCallback>getArgument(2).resetComplete(null);
+            return null;
+        }).when(cursorMock).asyncResetCursor(any(), anyBoolean(), any());
     }
 
     private void rejectDispatcherReads() throws InterruptedException {
