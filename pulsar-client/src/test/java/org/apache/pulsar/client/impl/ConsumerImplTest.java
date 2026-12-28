@@ -2867,6 +2867,12 @@ public class ConsumerImplTest {
 
     private TransactionCoordinatorClientImpl setupDirectConsumer(
             String topicName, ConsumerConfigurationData<byte[]> conf, SubscriptionType subscriptionType) {
+        return setupDirectConsumer(topicName, conf, subscriptionType, null);
+    }
+
+    private TransactionCoordinatorClientImpl setupDirectConsumer(
+            String topicName, ConsumerConfigurationData<byte[]> conf, SubscriptionType subscriptionType,
+            MessageId startMessageId) {
         cleanup();
         ExecutorService directExecutor = MoreExecutors.newDirectExecutorService();
         ExecutorProvider directExecutorProvider = mock(ExecutorProvider.class);
@@ -2891,7 +2897,8 @@ public class ConsumerImplTest {
         consumerConf.setSubscriptionType(subscriptionType);
         consumerConf.setSubscriptionName("test-sub");
         consumer = ConsumerImpl.newConsumerImpl(client, topicName, consumerConf,
-                directExecutorProvider, -1, false, new CompletableFuture<>(), null, Schema.BYTES, null, true);
+                directExecutorProvider, -1, false, new CompletableFuture<>(), startMessageId, Schema.BYTES, null,
+                true);
         ClientCnx cnx = ClientTestFixtures.mockClientCnx();
         doReturn(Commands.getCurrentProtocolVersion()).when(cnx).getRemoteEndpointProtocolVersion();
         consumer.setClientCnx(cnx);
@@ -4130,6 +4137,58 @@ public class ConsumerImplTest {
         }
         assertThat(txnAcks).hasSize(1);
         assertTransactionAckEntry(txnAcks.get(0).getMessageIdAt(0), 24L, 141L);
+    }
+
+    @DataProvider
+    public Object[][] payloadProcessorsAndMetadataBatchSizes() {
+        // payload processor, number of messages in the metadata of a batch of 5 messages
+        return new Object[][] {
+                {"standard batch path", null, 5},
+                {"default payload processor", MessagePayloadProcessor.DEFAULT, 5},
+                {"processor of a format without the batch size in the metadata", new MessagePayloadProcessor() {
+                    @Override
+                    public <T> void process(MessagePayload payload, MessagePayloadContext context, Schema<T> schema,
+                                            java.util.function.Consumer<Message<T>> messageConsumer) {
+                        for (int i = 0; i < 5; i++) {
+                            messageConsumer.accept(context.getMessageAt(i, 5, payload, true, schema));
+                        }
+                    }
+                }, 1}
+        };
+    }
+
+    @Test(dataProvider = "payloadProcessorsAndMetadataBatchSizes", timeOut = 10000)
+    public void testTransactionalAckAfterTruncationCarriesIndexesBeforeStart(
+            String description, MessagePayloadProcessor payloadProcessor, int metadataBatchSize) throws Exception {
+        ConsumerConfigurationData<byte[]> conf = new ConsumerConfigurationData<>();
+        conf.setReceiverQueueSize(100);
+        conf.setPayloadProcessor(payloadProcessor);
+        conf.setBatchIndexAckEnabled(false);
+        conf.setAcknowledgementsGroupTimeMicros(0);
+        conf.setSubscriptionMode(SubscriptionMode.NonDurable);
+        TransactionCoordinatorClientImpl coordinator = setupDirectConsumer(PERSISTENT_TOPIC, conf,
+                SubscriptionType.Exclusive, new BatchMessageIdImpl(24L, 142L, -1, 1));
+        ClientCnx cnx = consumer.getClientCnx();
+        List<CommandAck> txnAcks = captureTransactionAcks(() -> CompletableFuture.completedFuture(null));
+
+        // Indexes 0-1 are dropped for being before the start, 2 is delivered and 3 fails: nothing else acknowledges
+        // 0-1, so the transactional ACK of 2 has to clear them along with the truncated 3-4 (whole-entry ACK).
+        byte[] payload = concatByteArrays(
+                serializeSingleBatchEntry("m0"),
+                serializeSingleBatchEntry("m1"),
+                serializeSingleBatchEntry("m2"),
+                new byte[] {0x00, 0x01});
+        deliverBatchFrameAndAssertReleased(cnx, 24L, 142L, metadataBatchSize, payload, description);
+        Message<byte[]> msg2 = receiveAndAssertPayload("m2", description);
+        try {
+            TransactionImpl txn = newTransaction(coordinator, 42L);
+            consumer.acknowledgeAsync(msg2.getMessageId(), txn).get(5, TimeUnit.SECONDS);
+            txn.commit().get(5, TimeUnit.SECONDS);
+        } finally {
+            msg2.release();
+        }
+        assertThat(txnAcks).hasSize(1);
+        assertTransactionAckEntry(txnAcks.get(0).getMessageIdAt(0), 24L, 142L);
     }
 
     @Test(dataProvider = "payloadProcessorModes", timeOut = 10000)

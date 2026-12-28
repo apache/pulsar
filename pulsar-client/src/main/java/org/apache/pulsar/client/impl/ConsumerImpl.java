@@ -1693,8 +1693,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                 // to the startMessageId
                 log.debug().attr("startMessageId", startMessageId)
                         .log("Ignoring message from before the startMessageId");
-                // The ack set is sized from the metadata, which a custom payload format may not fill in
-                if (shouldAcknowledgeEntriesBeforeStart() && numMessages == msgMetadata.getNumMessagesInBatch()) {
+                if (shouldAcknowledgeEntriesBeforeStart()) {
                     acknowledgeBatchIndexBeforeStart(messageId, index, ackSetInMessageId);
                 }
                 return null;
@@ -1828,7 +1827,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             ClientCnx currentCnx = cnx();
             if (entryContext != null && !deliveredIndexes.isEmpty()) {
                 discardCorruptedBatch(messageId, currentCnx, entryContext.getAckSetInMessageId(),
-                        entryContext.getDiscardedBatchIndexes(), deliveredIndexes,
+                        entryContext.getDiscardedBatchIndexes(), entryContext.getUnackedIndexes(), deliveredIndexes,
                         ValidationError.BatchDeSerializeError, remainingPermits);
             } else if (deliveredMessages.get() == 0) {
                 discardCorruptedMessage(messageId, currentCnx, ValidationError.BatchDeSerializeError, remainingPermits);
@@ -2511,6 +2510,17 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
     }
 
     /**
+     * Acknowledges an entry that a payload processor delivers as a single message and that is dropped for being before
+     * the start.
+     */
+    void acknowledgeEntryBeforeStart(MessageIdImpl entryId, MessageMetadata msgMetadata) {
+        final boolean isChunkedMessage = msgMetadata.hasNumChunksFromMsg() && msgMetadata.getNumChunksFromMsg() > 1;
+        if (!isChunkedMessage && !isMessageUndecryptable(msgMetadata) && shouldAcknowledgeEntriesBeforeStart()) {
+            doAcknowledge(entryId, AckType.Individual, Collections.emptyMap(), null);
+        }
+    }
+
+    /**
      * Marks a dropped batch index as acknowledged in the ack set shared by the messages of the entry, and acknowledges
      * the entry once nothing of it is left to acknowledge.
      */
@@ -2960,7 +2970,8 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
 
     private void discardCorruptedBatch(MessageIdImpl messageId, ClientCnx currentCnx,
                                        BitSet ackSetInMessageId, DiscardedBatchIndexes discardedBatchIndexes,
-                                       BitSet retainedIndexes, ValidationError validationError, int permits) {
+                                       BitSet unackedIndexes, BitSet retainedIndexes,
+                                       ValidationError validationError, int permits) {
         BitSetRecyclable pendingAckSet = null;
         boolean emptyAfterClear;
         synchronized (ackSetInMessageId) {
@@ -2972,7 +2983,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                 emptyAfterClear = true;
             } else {
                 if (discardedBatchIndexes != null && !conf.isBatchIndexAckEnabled()) {
-                    BitSet discarded = BitSet.valueOf(ackSetInMessageId.toLongArray());
+                    BitSet discarded = BitSet.valueOf(unackedIndexes.toLongArray());
                     discarded.andNot(retainedIndexes);
                     if (!discarded.isEmpty()) {
                         discardedBatchIndexes.record(discarded);
@@ -3050,15 +3061,11 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             discarded.set(i);
         }
         if (skippedPrefixIndexes != null) {
-            for (int i = skippedPrefixIndexes.nextSetBit(0); i >= 0;
-                    i = skippedPrefixIndexes.nextSetBit(i + 1)) {
-                if (ackSetInMessageId.get(i)) {
-                    if (discarded == null) {
-                        discarded = new BitSet();
-                    }
-                    discarded.set(i);
-                }
+            // Also the ones before the start, which are already cleared from the ack set
+            if (discarded == null) {
+                discarded = new BitSet();
             }
+            discarded.or(skippedPrefixIndexes);
         }
         return discarded;
     }

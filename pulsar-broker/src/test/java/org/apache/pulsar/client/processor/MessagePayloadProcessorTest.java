@@ -312,6 +312,14 @@ public class MessagePayloadProcessorTest extends SharedPulsarBaseTest {
         final Message<String> redelivered = consumer.receive(10, TimeUnit.SECONDS);
         Assert.assertNotNull(redelivered);
         Assert.assertEquals(redelivered.getValue(), "msg-1");
+
+        // the dropped message doesn't keep the entry in the backlog once the rest of it is acknowledged
+        consumer.acknowledge(redelivered);
+        final Message<String> last = consumer.receive(10, TimeUnit.SECONDS);
+        Assert.assertEquals(last.getValue(), "msg-2");
+        consumer.acknowledge(last);
+        Awaitility.await().untilAsserted(() -> Assert.assertEquals(
+                admin.topics().getStats(topic).getSubscriptions().get(subName).getMsgBacklog(), 0));
     }
 
     /**

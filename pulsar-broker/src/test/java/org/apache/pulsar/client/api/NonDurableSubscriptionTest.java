@@ -589,8 +589,16 @@ public class NonDurableSubscriptionTest extends SharedPulsarBaseTest {
 
     @DataProvider
     public static Object[][] batchingAndRecreation() {
-        // batching, recreate the subscription by unloading the topic (true) or by reconnecting the consumer (false)
-        return new Object[][] {{false, true}, {true, true}, {false, false}, {true, false}};
+        // batching, recreate the subscription by unloading the topic (true) or by reconnecting the consumer (false),
+        // payload processor
+        return new Object[][] {
+                {false, true, null},
+                {true, true, null},
+                {false, false, null},
+                {true, false, null},
+                {false, true, MessagePayloadProcessor.DEFAULT},
+                {true, true, MessagePayloadProcessor.DEFAULT},
+        };
     }
 
     @DataProvider
@@ -600,7 +608,9 @@ public class NonDurableSubscriptionTest extends SharedPulsarBaseTest {
     }
 
     @Test(dataProvider = "batchingAndRecreation")
-    public void testBacklogAfterNonDurableSubscriptionIsRecreated(boolean batching, boolean unload) throws Exception {
+    public void testBacklogAfterNonDurableSubscriptionIsRecreated(boolean batching, boolean unload,
+                                                                  MessagePayloadProcessor payloadProcessor)
+            throws Exception {
         String topicName = newTopicName();
         String subName = "non-durable-sub";
         // a client of its own: the test closes its consumer's connection
@@ -611,7 +621,7 @@ public class NonDurableSubscriptionTest extends SharedPulsarBaseTest {
                 .batchingMaxMessages(5).batchingMaxPublishDelay(1, TimeUnit.HOURS).create();
         @Cleanup
         Consumer<String> consumer = client.newConsumer(Schema.STRING).topic(topicName).subscriptionName(subName)
-                .subscriptionMode(SubscriptionMode.NonDurable)
+                .subscriptionMode(SubscriptionMode.NonDurable).messagePayloadProcessor(payloadProcessor)
                 .subscriptionInitialPosition(SubscriptionInitialPosition.Earliest).subscribe();
         for (int i = 0; i < 10; i++) {
             producer.sendAsync("message" + i);
