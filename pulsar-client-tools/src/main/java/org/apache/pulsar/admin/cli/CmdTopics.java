@@ -880,11 +880,11 @@ public class CmdTopics extends CmdBase {
         private Long expireTimeInSeconds = -1L;
 
         @Option(names = { "--position",
-                "-p" }, description = "message position to reset back to (ledgerId:entryId)", required = false)
+                "-p" }, description = "Expire messages up to this position (ledgerId:entryId)", required = false)
         private String messagePosition;
 
         @Option(names = { "-e", "--exclude-reset-position" },
-                description = "Exclude the reset position, start consume messages from the next position.")
+                description = "Keep the message at --position and expire only earlier messages.")
         private boolean excludeResetPosition = false;
 
         @Override
@@ -1185,8 +1185,7 @@ public class CmdTopics extends CmdBase {
                 System.out.println("Properties:");
                 print(message.getProperties());
             }
-            ByteBuf data = Unpooled.wrappedBuffer(message.getData());
-            System.out.println(ByteBufUtil.prettyHexDump(data));
+            printMessagePayload(message.getData());
         }
     }
 
@@ -1247,8 +1246,7 @@ public class CmdTopics extends CmdBase {
                     System.out.println("Properties:");
                     print(message.getProperties());
                 }
-                ByteBuf date = Unpooled.wrappedBuffer(message.getData());
-                System.out.println(ByteBufUtil.prettyHexDump(date));
+                printMessagePayload(message.getData());
             }
         }
     }
@@ -1360,6 +1358,19 @@ public class CmdTopics extends CmdBase {
         }
     }
 
+    static void printMessagePayload(byte[] data) {
+        if (data == null) {
+            System.out.println("Null value");
+            return;
+        }
+        ByteBuf buffer = Unpooled.wrappedBuffer(data);
+        try {
+            System.out.println(ByteBufUtil.prettyHexDump(buffer));
+        } finally {
+            buffer.release();
+        }
+    }
+
     public static void printMessages(List<Message<byte[]>> messages, boolean showServerMarker, CliCommand cli) {
         if (messages == null) {
             return;
@@ -1405,8 +1416,7 @@ public class CmdTopics extends CmdBase {
                 System.out.println("Properties:");
                 cli.print(msg.getProperties());
             }
-            ByteBuf data = Unpooled.wrappedBuffer(msg.getData());
-            System.out.println(ByteBufUtil.prettyHexDump(data));
+            printMessagePayload(msg.getData());
         }
     }
 

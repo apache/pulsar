@@ -46,6 +46,7 @@ import static org.apache.pulsar.common.naming.NamespaceName.SYSTEM_NAMESPACE;
 import static org.apache.pulsar.metadata.api.extended.SessionEvent.SessionLost;
 import static org.apache.pulsar.metadata.api.extended.SessionEvent.SessionReestablished;
 import com.google.common.annotations.VisibleForTesting;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -55,6 +56,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
@@ -525,8 +527,7 @@ public class ServiceUnitStateChannelImpl implements ServiceUnitStateChannel {
             return false;
         }
         try {
-            var data = view.get(serviceUnit);
-            return state(data) == Owned && isTargetBroker(data.dstBroker());
+            return isOwnedByThisBroker(view.get(serviceUnit));
         } catch (RuntimeException e) {
             if (channelState != Started) {
                 // close() changes the state before it closes the view, and a view can fail while it is being closed
@@ -534,6 +535,37 @@ public class ServiceUnitStateChannelImpl implements ServiceUnitStateChannel {
             }
             throw e;
         }
+    }
+
+    private boolean isOwnedByThisBroker(ServiceUnitStateData data) {
+        return state(data) == Owned && isTargetBroker(data.dstBroker());
+    }
+
+    @Override
+    public CompletableFuture<Boolean> isOwnedInLatestStateAsync(String serviceUnit) {
+        return FutureUtil.supplySafely(() -> {
+            if (!isOwnedInLocalView(serviceUnit)) {
+                return CompletableFuture.completedFuture(false);
+            }
+            var view = this.tableview;
+            if (view == null) {
+                return CompletableFuture.failedFuture(new IllegalStateException("The channel is closed"));
+            }
+            // Half of the read timeout of the broker's own admin client.
+            var timeout = Duration.ofSeconds(pulsar.getConfiguration().getMetadataStoreOperationTimeoutSeconds())
+                    .dividedBy(2);
+            // The view can complete it on the thread that receives the channel's events, which must not wait for the
+            // rest. The local view is checked again for the channel's state and the registration, which can change
+            // meanwhile.
+            return view.getLatestAsync(serviceUnit, timeout)
+                    .thenApplyAsync(data -> isOwnedByThisBroker(data) && isOwnedInLocalView(serviceUnit),
+                            pulsar.getExecutor())
+                    // Also bounds the wait for the executor.
+                    .orTimeout(timeout.toMillis(), MILLISECONDS);
+        }).exceptionally(e -> {
+            throw new CompletionException(new BrokerServiceException.ServiceUnitNotReadyException(
+                    "Could not confirm that this broker owns " + serviceUnit, e));
+        });
     }
 
     private CompletableFuture<Optional<String>> getActiveOwnerAsync(
@@ -1230,8 +1262,7 @@ public class ServiceUnitStateChannelImpl implements ServiceUnitStateChannel {
                                 .exception(ex)
                                 .log("Failed to close topics under bundle");
                         if (!disconnectClients) {
-                            // The failed transfer leaves the bundle owned by this broker, so a topic whose close
-                            // failed keeps serving its clients until a later close of the bundle closes it.
+                            // The source may regain ownership without another close of the bundle.
                             pulsar.getBrokerService().cleanFencedTopicsFromCache(bundle, topicFutures);
                         }
                     } else {
