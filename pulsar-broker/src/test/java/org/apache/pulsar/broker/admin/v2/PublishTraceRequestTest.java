@@ -62,14 +62,18 @@ public class PublishTraceRequestTest {
 
     @Test(timeOut = 30000)
     public void scalableTraceReturns503WhenScalableTopicsAreDisabled() throws Exception {
-        var request = new PublishTraceRequest("topic://tenant/ns/topic", 1, 0, 60);
-        try (var context = PulsarTestContext.builder()
-                .configCustomizer(config -> config.setScalableTopicsEnabled(false)).build();
-             var client = ClientBuilder.newClient();
-             var response = client.target(context.getPulsarService().getWebServiceAddress())
-                     .path("admin/v2/publish-trace/topics").request().post(Entity.json(request))) {
-            assertThat(response.getStatus()).isEqualTo(503);
-            assertThat(response.readEntity(ErrorData.class).reason).isEqualTo("Scalable topics are unavailable");
+        var publishTraceRequest = new PublishTraceRequest("topic://tenant/ns/topic", 1, 0, 60);
+        try (var pulsarTestContext = PulsarTestContext.builder()
+                .configCustomizer(brokerConfig -> brokerConfig.setScalableTopicsEnabled(false))
+                .build();
+             var httpClient = ClientBuilder.newClient();
+             var httpResponse = httpClient.target(pulsarTestContext.getPulsarService().getWebServiceAddress())
+                     .path("admin/v2/publish-trace/topics")
+                     .request()
+                     .post(Entity.json(publishTraceRequest))) {
+            assertThat(httpResponse.getStatus()).isEqualTo(503);
+            assertThat(httpResponse.readEntity(ErrorData.class).reason)
+                    .isEqualTo("Scalable topics are unavailable");
         }
     }
 
