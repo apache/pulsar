@@ -86,6 +86,34 @@ public class TopicStatsImplTest {
     }
 
     @Test
+    public void testAddAggregatesPartitionTimestampsInEitherOrder() {
+        TopicStatsImpl older = new TopicStatsImpl();
+        older.topicCreationTimeStamp = 10L;
+        older.lastPublishTimeStamp = 30L;
+        TopicStatsImpl newer = new TopicStatsImpl();
+        newer.topicCreationTimeStamp = 20L;
+        newer.lastPublishTimeStamp = 40L;
+        TopicStatsImpl unknown = new TopicStatsImpl();
+
+        PartitionedTopicStatsImpl aggregate = new PartitionedTopicStatsImpl();
+        aggregate.add(older);
+        aggregate.add(newer);
+        aggregate.add(unknown);
+        assertEquals(aggregate.getTopicCreationTimeStamp(), 10L);
+        assertEquals(aggregate.getLastPublishTimeStamp(), 40L);
+
+        aggregate.reset();
+        aggregate.add(unknown);
+        assertEquals(aggregate.getTopicCreationTimeStamp(), 0L);
+        assertEquals(aggregate.getLastPublishTimeStamp(), 0L);
+
+        aggregate.add(newer);
+        aggregate.add(older);
+        assertEquals(aggregate.getTopicCreationTimeStamp(), 10L);
+        assertEquals(aggregate.getLastPublishTimeStamp(), 40L);
+    }
+
+    @Test
     public void testAdd_EarliestMsgPublishTimeInBacklogs_Earliest() {
         TopicStatsImpl stats1 = new TopicStatsImpl();
         stats1.earliestMsgPublishTimeInBacklogs = 10L;
