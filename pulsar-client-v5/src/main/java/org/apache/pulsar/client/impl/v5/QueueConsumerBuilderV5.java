@@ -19,6 +19,7 @@
 package org.apache.pulsar.client.impl.v5;
 
 import java.time.Duration;
+import java.util.LinkedHashSet;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
@@ -84,6 +85,10 @@ final class QueueConsumerBuilderV5<T> implements QueueConsumerBuilder<T> {
                     new PulsarClientException.InvalidConfigurationException("Subscription name is required"));
         }
 
+        // The consumer reads its configuration for each new segment. With a copy, the builder can be changed and used
+        // again meanwhile. It has no topic names: the consumer of each segment sets its own.
+        ConsumerConfigurationData<T> consumerConf = conf.cloneForSubscribe(new LinkedHashSet<>());
+        DeadLetterPolicy dlqPolicy = this.dlqPolicy;
         // An explicit dead-letter topic that cannot be produced to (unparseable name or
         // non-persistent domain) must fail here: otherwise the DLQ producer creation throws
         // inside the per-message receive loop, the message is never acked, and the same
@@ -119,14 +124,14 @@ final class QueueConsumerBuilderV5<T> implements QueueConsumerBuilder<T> {
                                         + "dead-letter topics"));
             }
             return MultiTopicQueueConsumer.createAsync(
-                            client, v5Schema, conf, namespaceName, propertyFilters, dlqPolicy)
+                            client, v5Schema, consumerConf, namespaceName, propertyFilters, dlqPolicy)
                     .exceptionallyCompose(V5ExceptionMappings::failWithV5Exception);
         }
         TopicName topic = V5Utils.parseScalableTopicInput(topicName);
         DagWatchClient dagWatch = new DagWatchClient(client.v4Client(), topic);
         return dagWatch.start()
                 .thenCompose(initialLayout -> ScalableQueueConsumer.createAsync(
-                        client, v5Schema, conf, dagWatch, initialLayout, dlqPolicy))
+                        client, v5Schema, consumerConf, dagWatch, initialLayout, dlqPolicy))
                 .exceptionallyCompose(V5ExceptionMappings::failWithV5Exception);
     }
 
