@@ -37,6 +37,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicIntegerFieldUpdater;
 import java.util.concurrent.atomic.AtomicReferenceFieldUpdater;
 import java.util.concurrent.atomic.LongAdder;
@@ -104,6 +105,7 @@ public class Consumer {
     private final LongAdder messageAckCounter;
     private final Rate messageAckRate;
 
+    private final AtomicBoolean usageCountReleased = new AtomicBoolean();
     private volatile long firstMessagesSentTimestamp;
     private volatile long lastConsumedTimestamp;
     private volatile long lastAckedTimestamp;
@@ -541,6 +543,14 @@ public class Consumer {
 
     public boolean isWritable() {
         return cnx.isWritable();
+    }
+
+    /**
+     * Whether the caller is to take this consumer off its topic's usage count: true for the first caller only, as
+     * the consumer's removal from its subscription and a failed subscribe can both happen.
+     */
+    public boolean releaseUsageCount() {
+        return usageCountReleased.compareAndSet(false, true);
     }
 
     /**
