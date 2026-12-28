@@ -805,7 +805,9 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
 
     protected synchronized void handleAbort(TxnID txnID, AckType ackType) {
         if (ackType == AckType.Cumulative) {
-            this.cumulativeAckOfTransaction = null;
+            if (cumulativeAckOfTransaction != null && cumulativeAckOfTransaction.getKey().equals(txnID)) {
+                cumulativeAckOfTransaction = null;
+            }
         } else {
             if (this.individualAckOfTransaction != null) {
                 var pendingAckMessageForCurrentTxn = individualAckOfTransaction.get(txnID);
@@ -872,12 +874,12 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
 
     protected synchronized void handleCommit(TxnID txnID, AckType ackType, Map<String, Long> properties) {
         if (ackType == AckType.Cumulative) {
-            if (this.cumulativeAckOfTransaction != null) {
+            if (cumulativeAckOfTransaction != null && cumulativeAckOfTransaction.getKey().equals(txnID)) {
                 persistentSubscription.acknowledgeMessageAsync(
                         Collections.singletonList(this.cumulativeAckOfTransaction.getValue()),
                         AckType.Cumulative, properties);
+                cumulativeAckOfTransaction = null;
             }
-            this.cumulativeAckOfTransaction = null;
         } else if (individualAckOfTransaction != null) {
             var currentTxn = individualAckOfTransaction.get(txnID);
             if (currentTxn != null) {
@@ -997,6 +999,10 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
                 && compareToWithAckSet(position, this.cumulativeAckOfTransaction.getValue()) > 0) {
             this.cumulativeAckOfTransaction.setValue(position);
         }
+    }
+
+    synchronized void clearRecoveredCumulativeAck() {
+        cumulativeAckOfTransaction = null;
     }
 
     protected void handleCumulativeAckRecover(TxnID txnID, Position position) {
