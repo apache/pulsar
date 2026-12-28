@@ -390,6 +390,7 @@ public class MetadataStoreTest extends BaseMetadataStoreTest {
         @Cleanup
         MetadataStore store = MetadataStoreFactory.create(urlSupplier.get(),
                 MetadataStoreConfig.builder().fsyncEnable(false).build());
+        waitForNotificationStream(store);
 
         BlockingQueue<Notification> notifications = new LinkedBlockingDeque<>();
         store.registerCancellableListener(n -> {
@@ -459,6 +460,7 @@ public class MetadataStoreTest extends BaseMetadataStoreTest {
         @Cleanup
         MetadataStore store = MetadataStoreFactory.create(urlSupplier.get(),
                 MetadataStoreConfig.builder().fsyncEnable(false).build());
+        waitForNotificationStream(store);
         String key = newKey();
 
         List<Notification> cancelledListenerNotifications = new CopyOnWriteArrayList<>();
@@ -488,6 +490,57 @@ public class MetadataStoreTest extends BaseMetadataStoreTest {
 
         // The tests that list the root of a shared store don't expect it
         store.delete(key, Optional.empty()).join();
+    }
+
+    /**
+     * Waits until an {@link OxiaMetadataStore}'s notification stream is confirmed by the server. In oxia-client 0.10.4,
+     * {@code AsyncOxiaClient#notifications} returns before the server opens the stream, so a write right after store
+     * creation can commit first and never emit a notification.
+     */
+    private static void waitForNotificationStream(MetadataStore store) throws Exception {
+        if (!(store instanceof OxiaMetadataStore)) {
+            return;
+        }
+        String probeKey = "/notification-probe-" + UUID.randomUUID();
+        CountDownLatch notified = new CountDownLatch(1);
+        CountDownLatch deleted = new CountDownLatch(1);
+        Runnable cancel = store.registerCancellableListener(n -> {
+            if (n.getPath().equals(probeKey)) {
+                if (n.getType() == NotificationType.Deleted) {
+                    deleted.countDown();
+                } else {
+                    notified.countDown();
+                }
+            }
+        });
+        boolean probeDeleted = false;
+        try {
+            Awaitility.await()
+                    .pollDelay(Duration.ZERO)
+                    .pollInterval(Duration.ofMillis(50))
+                    .until(() -> {
+                        if (notified.getCount() == 0) {
+                            return true;
+                        }
+                        store.put(probeKey, new byte[0], Optional.empty()).join();
+                        return notified.await(100, TimeUnit.MILLISECONDS);
+                    });
+            store.delete(probeKey, Optional.empty()).join();
+            probeDeleted = true;
+            assertThat(deleted.await(10, TimeUnit.SECONDS))
+                    .as("probe key deletion notification should arrive before returning")
+                    .isTrue();
+        } finally {
+            cancel.run();
+            if (!probeDeleted) {
+                try {
+                    store.deleteIfExists(probeKey, Optional.empty()).join();
+                } catch (Exception e) {
+                    log.warn().attr("path", probeKey).exception(e)
+                            .log("Failed to clean up notification probe key");
+                }
+            }
+        }
     }
 
     @Test(dataProvider = "impl")
@@ -899,6 +952,7 @@ public class MetadataStoreTest extends BaseMetadataStoreTest {
         @Cleanup
         MetadataStore store2 = MetadataStoreFactory.create(urlSupplier.get(),
                 MetadataStoreConfig.builder().fsyncEnable(false).build());
+        waitForNotificationStream(store1);
 
         String parent = newKey();
         byte[] value = "value1".getBytes(StandardCharsets.UTF_8);
@@ -928,6 +982,7 @@ public class MetadataStoreTest extends BaseMetadataStoreTest {
         @Cleanup
         MetadataStore store2 = MetadataStoreFactory.create(urlSupplier.get(),
                 MetadataStoreConfig.builder().fsyncEnable(false).build());
+        waitForNotificationStream(store1);
 
         String parent = newKey();
         byte[] value = "value1".getBytes(StandardCharsets.UTF_8);
