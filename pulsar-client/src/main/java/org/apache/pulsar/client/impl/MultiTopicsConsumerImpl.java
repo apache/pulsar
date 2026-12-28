@@ -262,8 +262,19 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
         if (getState() == State.Ready) {
             newConsumers.forEach(consumer -> {
                 consumer.initializeReceiverQueuePermits();
-                internalPinnedExecutor.execute(() -> receiveMessageFromConsumer(consumer, true));
+                // Can be called again for a consumer that is being received from already, when a pattern consumer
+                // subscribes to another partition of its topic. One that isn't subscribed yet is started after that.
+                CompletableFuture<Consumer<T>> subscribed = consumer.subscribeFuture();
+                if (subscribed.isDone() && !subscribed.isCompletedExceptionally()) {
+                    internalPinnedExecutor.execute(() -> {
+                        if (consumer.markParentReceiveLoopStarted()) {
+                            receiveMessageFromConsumer(consumer, true);
+                        }
+                    });
+                }
             });
+            // A batch receive can have emptied the queue without resuming the consumers that were paused
+            internalPinnedExecutor.execute(this::resumeReceivingFromPausedConsumersIfNeeded);
         }
     }
 
@@ -350,6 +361,7 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
             if (ex instanceof PulsarClientException.AlreadyClosedException
                     || ex.getCause() instanceof PulsarClientException.AlreadyClosedException) {
                 // ignore the exception that happens when the consumer is closed
+                consumer.markParentReceiveLoopEnded();
                 return null;
             }
             log.error().attr("topic", consumer.getTopic())
