@@ -272,7 +272,7 @@ public class ServiceConfigurationTest {
             final ServiceConfiguration fileConfig =
                     PulsarConfigurationLoader.create(stream, ServiceConfiguration.class);
             assertTrue(fileConfig.isBookkeeperClientSeparatedIoThreadsEnabled());
-            assertEquals(fileConfig.getBookkeeperClientNumIoThreads(), Runtime.getRuntime().availableProcessors() * 2);
+            assertEquals(fileConfig.getBookkeeperClientNumIoThreads(), 4);
         }
         String confFile = "bookkeeperClientNumIoThreads=1\n"
                 + "bookkeeperClientSeparatedIoThreadsEnabled=true\n";

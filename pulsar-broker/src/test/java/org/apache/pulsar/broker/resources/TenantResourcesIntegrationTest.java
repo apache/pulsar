@@ -19,10 +19,13 @@
 package org.apache.pulsar.broker.resources;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.spy;
 import java.nio.charset.StandardCharsets;
 import java.util.Collections;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.TimeUnit;
 import lombok.Cleanup;
 import org.apache.pulsar.metadata.TestZKServer;
@@ -52,7 +55,8 @@ public class TenantResourcesIntegrationTest {
                     .handle((ignored, error) -> error).get(5, TimeUnit.SECONDS);
             // Callers distinguish this expected client error from unrelated IllegalStateExceptions, such as a
             // metadata write rejected while a migration is in progress, so the type has to stay dedicated.
-            assertThat(failure).isInstanceOf(TenantResources.TenantHasActiveNamespacesException.class)
+            assertThat(failure).isInstanceOf(CompletionException.class)
+                    .cause().isInstanceOf(TenantResources.TenantHasActiveNamespacesException.class)
                     .hasMessage("The tenant still has active namespaces");
         }
     }
@@ -68,12 +72,17 @@ public class TenantResourcesIntegrationTest {
             // Listing the parent still succeeds, but the namespace node cannot be read.
             store.getZkClient().setACL(path,
                     Collections.singletonList(new ACL(ZooDefs.Perms.WRITE, ZooDefs.Ids.ANYONE_ID_UNSAFE)), -1);
-            TenantResources resources = new TenantResources(store, 5);
+            // Reuse the denied read to detect a new wrapper around the same ZooKeeper failure.
+            var deniedRead = store.get(path);
+            var readStore = spy(store);
+            doReturn(deniedRead).when(readStore).get(path);
+            TenantResources resources = new TenantResources(readStore, 5);
             @Cleanup MetadataCache<?> cache = resources.getCache();
 
             Throwable failure = resources.hasActiveNamespace(tenant)
                     .handle((ignored, error) -> error).get(5, TimeUnit.SECONDS);
-            assertThat(failure).isInstanceOf(MetadataStoreException.class)
+            assertThat(failure).isSameAs(deniedRead.handle((ignored, error) -> error).get(5, TimeUnit.SECONDS))
+                    .cause().isInstanceOf(MetadataStoreException.class)
                     .hasCauseInstanceOf(KeeperException.NoAuthException.class);
         }
     }

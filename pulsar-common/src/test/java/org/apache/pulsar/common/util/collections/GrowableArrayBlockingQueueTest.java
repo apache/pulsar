@@ -85,6 +85,22 @@ public class GrowableArrayBlockingQueueTest {
     }
 
     @Test
+    public void drainToRejectsNullTargetEvenWhenEmpty() {
+        GrowableArrayBlockingQueue<Integer> queue = new GrowableArrayBlockingQueue<>();
+
+        assertThatThrownBy(() -> queue.drainTo(null)).isInstanceOf(NullPointerException.class);
+    }
+
+    @Test
+    public void drainToRejectsItselfWithoutReorderingElements() {
+        GrowableArrayBlockingQueue<Integer> queue = new GrowableArrayBlockingQueue<>(4);
+        queue.addAll(List.of(1, 2));
+
+        assertThatThrownBy(() -> queue.drainTo(queue, 1)).isInstanceOf(IllegalArgumentException.class);
+        assertThat(queue.toList()).containsExactly(1, 2);
+    }
+
+    @Test
     public void drainToKeepsRemainingItemsWhenTargetIsFull() {
         GrowableArrayBlockingQueue<Integer> queue = new GrowableArrayBlockingQueue<>(4);
         queue.addAll(List.of(1, 2, 3));

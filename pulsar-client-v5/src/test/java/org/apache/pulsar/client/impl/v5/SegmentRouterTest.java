@@ -144,6 +144,32 @@ public class SegmentRouterTest {
         assertThrows(IllegalStateException.class, () -> router.routeRoundRobin(List.of()));
     }
 
+    // --- routeSequenceId ---
+
+    @Test
+    public void testSequenceIdMovesOnlyToSuccessorsOfItsSegment() {
+        SegmentRouter router = new SegmentRouter();
+        List<ActiveSegment> before = List.of(seg(1, 0x0000, 0x7FFF), seg(2, 0x8000, 0xFFFF));
+        List<ActiveSegment> afterSplit =
+                List.of(seg(3, 0x0000, 0x3FFF), seg(4, 0x4000, 0x7FFF), seg(2, 0x8000, 0xFFFF));
+        for (long id = 0; id < 100; id++) {
+            long segment = router.routeSequenceId(id, before);
+            assertEquals(router.routeSequenceId(id, before), segment);
+            long successor = router.routeSequenceId(id, afterSplit);
+            assertEquals(successor == 2, segment == 2, "ID " + id + " moved to segment " + successor);
+        }
+    }
+
+    @Test
+    public void testSequenceIdIsRoutedRoundRobinOnARegularTopic() {
+        SegmentRouter router = new SegmentRouter();
+        List<ActiveSegment> segments = legacySegments(4);
+        for (long call = 0; call < 8; call++) {
+            // The same ID each time.
+            assertEquals(router.routeSequenceId(7, segments), call % 4);
+        }
+    }
+
     // --- mod-N routing for synthetic layouts (all legacy segments) ---
 
     @DataProvider
