@@ -2479,6 +2479,9 @@ public class ManagedLedgerTest extends MockedBookKeeperTestCase {
         Position first = ledger.addEntry("entry-0".getBytes(UTF_8));
         @Cleanup
         ManagedCursor cursor = ledger.openCursor("cursor");
+        // The add notifies the waiting cursors after its callback. Let that finish before the read starts to wait, or
+        // it completes the read without entries.
+        CompletableFuture.runAsync(() -> { }, ledger.getExecutor()).get(5, TimeUnit.SECONDS);
         RecordingReadEntriesCallback read = new RecordingReadEntriesCallback();
         cursor.asyncReadEntriesOrWait(1, read, null, PositionFactory.LATEST);
         assertThat(ledger.getWaitingCursorsCount()).isOne();
