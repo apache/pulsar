@@ -25,6 +25,7 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentSkipListMap;
@@ -43,6 +44,7 @@ import org.apache.pulsar.client.api.transaction.TransactionCoordinatorClientExce
 import org.apache.pulsar.client.api.transaction.TxnID;
 import org.apache.pulsar.common.api.proto.Subscription;
 import org.apache.pulsar.common.policies.data.TransactionCoordinatorStats;
+import org.apache.pulsar.common.protocol.CommandUtils;
 import org.apache.pulsar.common.util.FutureUtil;
 import org.apache.pulsar.common.util.RecoverTimeRecord;
 import org.apache.pulsar.transaction.coordinator.TransactionCoordinatorID;
@@ -163,7 +165,8 @@ public class MLTransactionMetadataStore
                                     final String owner = transactionMetadataEntry.hasOwner()
                                             ? transactionMetadataEntry.getOwner() : null;
                                     final TxnMetaImpl left = new TxnMetaImpl(txnID,
-                                            openTimestamp, timeoutAt, owner);
+                                            openTimestamp, timeoutAt, owner,
+                                            CommandUtils.txnProperties(transactionMetadataEntry.getPropertiesList()));
                                     txnMetaMap.put(transactionId, MutablePair.of(left, positions));
                                     onGoingTxnCount.increment();
                                     recoverTracker.handleOpenStatusTransaction(txnSequenceId,
@@ -244,6 +247,17 @@ public class MLTransactionMetadataStore
 
     @Override
     public CompletableFuture<TxnID> newTransaction(long timeOut, String owner) {
+        return newTransaction(timeOut, owner, Map.of());
+    }
+
+    @Override
+    public CompletableFuture<TxnID> newTransaction(long timeOut, String owner, Map<String, String> properties) {
+        final Map<String, String> snapshot;
+        try {
+            snapshot = Map.copyOf(properties);
+        } catch (RuntimeException e) {
+            return CompletableFuture.failedFuture(e);
+        }
         if (this.maxActiveTransactionsPerCoordinator == 0
                 || this.maxActiveTransactionsPerCoordinator > onGoingTxnCount.longValue()) {
             CompletableFuture<TxnID> completableFuture = new CompletableFuture<>();
@@ -273,13 +287,14 @@ public class MLTransactionMetadataStore
                     }
                     transactionMetadataEntry.setOwner(owner);
                 }
+                snapshot.forEach((key, value) -> transactionMetadataEntry.addProperty().setKey(key).setValue(value));
                 transactionLog.append(transactionMetadataEntry)
                         .whenComplete((position, throwable) -> {
                             if (throwable != null) {
                                 completableFuture.completeExceptionally(throwable);
                             } else {
                                 appendLogCount.increment();
-                                TxnMeta txn = new TxnMetaImpl(txnID, currentTimeMillis, timeOut, owner);
+                                TxnMeta txn = new TxnMetaImpl(txnID, currentTimeMillis, timeOut, owner, snapshot);
                                 List<Position> positions = new ArrayList<>();
                                 positions.add(position);
                                 Pair<TxnMeta, List<Position>> pair = MutablePair.of(txn, positions);

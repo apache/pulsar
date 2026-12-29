@@ -20,6 +20,7 @@ package org.apache.pulsar.transaction.coordinator;
 
 import com.google.common.annotations.Beta;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import org.apache.pulsar.client.api.transaction.TxnID;
 import org.apache.pulsar.common.policies.data.TransactionCoordinatorStats;
@@ -62,6 +63,15 @@ public interface TransactionMetadataStore {
      *         transaction.
      */
     CompletableFuture<TxnID> newTransaction(long timeoutInMills, String owner);
+
+    /** Create a transaction without silently dropping properties on stores that do not support them. */
+    default CompletableFuture<TxnID> newTransaction(long timeoutInMills, String owner, Map<String, String> properties) {
+        if (properties.isEmpty()) {
+            return newTransaction(timeoutInMills, owner);
+        }
+        return CompletableFuture.failedFuture(new UnsupportedOperationException(
+                "This transaction metadata store does not support transaction properties"));
+    }
 
     /**
      * Add the produced partitions to transaction identified by <tt>txnid</tt>.

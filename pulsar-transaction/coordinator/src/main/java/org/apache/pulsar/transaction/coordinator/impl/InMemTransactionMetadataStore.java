@@ -18,7 +18,9 @@
  */
 package org.apache.pulsar.transaction.coordinator.impl;
 
+import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
@@ -82,6 +84,11 @@ class InMemTransactionMetadataStore implements TransactionMetadataStore {
 
     @Override
     public CompletableFuture<TxnID> newTransaction(long timeoutInMills, String owner) {
+        return newTransaction(timeoutInMills, owner, Map.of());
+    }
+
+    @Override
+    public CompletableFuture<TxnID> newTransaction(long timeoutInMills, String owner, Map<String, String> properties) {
         if (owner != null) {
             if (StringUtils.isBlank(owner)) {
                 return CompletableFuture.failedFuture(new IllegalArgumentException("Owner can't be blank"));
@@ -91,8 +98,12 @@ class InMemTransactionMetadataStore implements TransactionMetadataStore {
             tcID.getId(),
             localID.getAndIncrement()
         );
-        TxnMetaImpl txn = new TxnMetaImpl(txnID, System.currentTimeMillis(), timeoutInMills, owner);
-        transactions.put(txnID, txn);
+        try {
+            transactions.put(txnID,
+                    new TxnMetaImpl(txnID, System.currentTimeMillis(), timeoutInMills, owner, properties));
+        } catch (RuntimeException e) {
+            return CompletableFuture.failedFuture(e);
+        }
         return CompletableFuture.completedFuture(txnID);
     }
 
@@ -170,7 +181,14 @@ class InMemTransactionMetadataStore implements TransactionMetadataStore {
 
     @Override
     public List<TxnMeta> getSlowTransactions(long timeout) {
-        return null;
+        List<TxnMeta> slowTransactions = new ArrayList<>();
+        transactions.values().forEach(txn -> {
+            TxnStatus status = txn.status();
+            if (status != TxnStatus.COMMITTED && status != TxnStatus.ABORTED && txn.getTimeoutAt() > timeout) {
+                slowTransactions.add(txn);
+            }
+        });
+        return slowTransactions;
     }
 
     @Override

@@ -358,14 +358,37 @@ public class TransactionMetaStoreHandlerTest {
         @Cleanup
         TransactionMetaStoreHandler handler = new TransactionMetaStoreHandler(0L, client,
                 URI.create("pulsar://leader.invalid:6650"), false, new CompletableFuture<>());
-        List<ByteBuf> sent = connectToSilentCoordinator(handler, true);
+        List<byte[]> frames = new CopyOnWriteArrayList<>();
+        List<ByteBuf> sent = connectToSilentCoordinator(handler, true, frames);
         CompletableFuture<TxnID> txn = handler.newTransactionAsync(1, TimeUnit.MINUTES, Map.of("job", "one"));
         ByteBuf first = awaitFirstSentRequest(sent);
+        handler.setState(HandlerState.State.Connecting);
+        connectToSilentCoordinator(handler, true, frames);
+        assertThat(frames).hasSize(2);
+        assertThat(frames.get(0)).isNotEmpty();
+        assertThat(frames.get(1)).isEqualTo(frames.get(0));
         handler.setState(HandlerState.State.Connecting);
         List<ByteBuf> resent = connectToSilentCoordinator(handler);
         assertUnsupportedProperties(txn);
         assertThat(resent).isEmpty();
         awaitReleased(handler, first);
+    }
+
+    @Test
+    public void testQueuedPropertiesFailOnBrokerWithoutTcHandshake() throws Exception {
+        @Cleanup
+        PulsarClientImpl client = (PulsarClientImpl) PulsarClient.builder()
+                .serviceUrl("pulsar://localhost:6650").build();
+        @Cleanup
+        TransactionMetaStoreHandler handler = new TransactionMetaStoreHandler(0L, client, "topic",
+                new CompletableFuture<>());
+        CompletableFuture<TxnID> txn = handler.newTransactionAsync(1, TimeUnit.MINUTES, Map.of("job", "one"));
+        ClientCnx cnx = mock(ClientCnx.class);
+        when(cnx.getRemoteEndpointProtocolVersion()).thenReturn(18);
+        handler.connectionOpened(cnx).get(10, TimeUnit.SECONDS);
+        assertUnsupportedProperties(txn);
+        verify(cnx, never()).ctx();
+        assertThat(handler.getPendingRequestsCount()).isZero();
     }
 
     private static void assertUnsupportedProperties(CompletableFuture<TxnID> txn) {
@@ -539,11 +562,12 @@ public class TransactionMetaStoreHandlerTest {
      * request is flushed.
      */
     private static List<ByteBuf> connectToSilentCoordinator(TransactionMetaStoreHandler handler) throws Exception {
-        return connectToSilentCoordinator(handler, false);
+        return connectToSilentCoordinator(handler, false, new CopyOnWriteArrayList<>());
     }
 
     private static List<ByteBuf> connectToSilentCoordinator(TransactionMetaStoreHandler handler,
-                                                             boolean supportsTxnProperties) throws Exception {
+                                                             boolean supportsTxnProperties,
+                                                             List<byte[]> frames) throws Exception {
         final ClientCnx cnx = mock(ClientCnx.class);
         when(cnx.isSupportsTxnProperties()).thenReturn(supportsTxnProperties);
         when(cnx.getRemoteEndpointProtocolVersion()).thenReturn(19);
@@ -553,6 +577,10 @@ public class TransactionMetaStoreHandlerTest {
         final ChannelHandlerContext ctx = mock(ChannelHandlerContext.class);
         when(ctx.writeAndFlush(any(), any())).thenAnswer(invocation -> {
             final ByteBuf request = invocation.getArgument(0);
+            // A channel consumes the bytes it writes. Retries still need to send the entire frame.
+            byte[] frame = new byte[request.readableBytes()];
+            request.readBytes(frame);
+            frames.add(frame);
             request.release();
             sentRequests.add(request);
             return null;
