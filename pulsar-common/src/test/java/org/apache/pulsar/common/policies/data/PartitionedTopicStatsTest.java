@@ -18,6 +18,8 @@
  */
 package org.apache.pulsar.common.policies.data;
 
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.tuple;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertTrue;
@@ -92,6 +94,33 @@ public class PartitionedTopicStatsTest {
         assertEquals(aggregate.subscriptions.get("sub").consumers.get(0).chunkedMessageRate, 0.75);
         assertEquals(aggregate.bytesOutInternalCounter, 40L);
         assertEquals(aggregate.systemTopicBytesInCounter, 60L);
+    }
+
+    @Test
+    public void testConsumerDrainingHashTotalsAcrossPartitions() {
+        PartitionedTopicStatsImpl aggregate = new PartitionedTopicStatsImpl();
+        aggregate.add(partitionWithDrainingHashes("c", 2, 5));
+        aggregate.add(partitionWithDrainingHashes("c", 3, 7));
+
+        SubscriptionStatsImpl subscription = aggregate.subscriptions.get("sub");
+        assertThat(subscription.consumers)
+                .extracting(ConsumerStatsImpl::getConsumerName, ConsumerStatsImpl::getDrainingHashesCount,
+                        ConsumerStatsImpl::getDrainingHashesUnackedMessages)
+                .containsExactly(tuple("c", 5, 12));
+
+        aggregate.add(partitionWithDrainingHashes("other", 1, 4));
+        assertThat(subscription.consumers)
+                .extracting(ConsumerStatsImpl::getConsumerName, ConsumerStatsImpl::getDrainingHashesCount,
+                        ConsumerStatsImpl::getDrainingHashesUnackedMessages)
+                .contains(tuple("other", 1, 4));
+    }
+
+    private static TopicStatsImpl partitionWithDrainingHashes(String name, int hashes, int unackedMessages) {
+        TopicStatsImpl partition = partitionWithConsumer(name, unackedMessages, false);
+        ConsumerStatsImpl consumer = partition.subscriptions.get("sub").consumers.get(0);
+        consumer.drainingHashesCount = hashes;
+        consumer.drainingHashesUnackedMessages = unackedMessages;
+        return partition;
     }
 
     @Test
