@@ -45,12 +45,14 @@ import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.core.config.Configurator;
 import org.apache.pulsar.broker.authentication.AuthenticationParameters;
 import org.apache.pulsar.client.admin.PulsarAdminException;
+import org.apache.pulsar.common.functions.ProducerConfig;
 import org.apache.pulsar.common.functions.UpdateOptionsImpl;
 import org.apache.pulsar.common.functions.Utils;
 import org.apache.pulsar.common.io.SourceConfig;
 import org.apache.pulsar.common.util.ClassLoaderUtils;
 import org.apache.pulsar.common.util.RestException;
 import org.apache.pulsar.functions.api.utils.IdentityFunction;
+import org.apache.pulsar.functions.proto.CompressionType;
 import org.apache.pulsar.functions.proto.FunctionDetails;
 import org.apache.pulsar.functions.proto.FunctionMetaData;
 import org.apache.pulsar.functions.proto.ProcessingGuarantees;
@@ -686,6 +688,25 @@ public class SourceApiV3ResourceTest extends AbstractFunctionsResourceTest {
             assertEquals(re.getResponse().getStatusInfo(), Response.Status.BAD_REQUEST);
             throw re;
         }
+    }
+
+    @Test
+    public void testUpdateSourceResetsDefaults() throws Exception {
+        mockWorkerUtils();
+        mockFunctionCommon(TENANT, NAMESPACE, source);
+        mockedFunctionMetaData.getFunctionDetails().getSink().setProducerSpec()
+                .setCompressionType(CompressionType.ZSTD).setMaxPendingMessages(100);
+        SourceConfig update = new SourceConfig();
+        update.setProducerConfig(ProducerConfig.builder().compressionType(
+                org.apache.pulsar.client.api.CompressionType.LZ4).build());
+        resource.updateSource(TENANT, NAMESPACE, source, null, null, getPulsarIODataGenNar().toURI().toString(),
+                update, null, null);
+
+        var metadata = ArgumentCaptor.forClass(FunctionMetaData.class);
+        Mockito.verify(mockedManager).updateFunctionOnLeader(metadata.capture(), eq(false));
+        var producer = metadata.getValue().getFunctionDetails().getSink().getProducerSpec();
+        assertEquals(producer.getCompressionType(), CompressionType.LZ4);
+        assertEquals(producer.getMaxPendingMessages(), 100);
     }
 
     @Test

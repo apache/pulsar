@@ -437,7 +437,9 @@ public class TransactionLowWaterMarkTest extends TransactionTestBase {
         @SuppressWarnings("unchecked")
         LinkedMap<TxnID, HashMap<Position, Position>> individualAckOfTransaction =
                 (LinkedMap<TxnID, HashMap<Position, Position>>) field2.get(pendingAckHandle);
-        return individualAckOfTransaction.containsKey(txnID);
+        synchronized (pendingAckHandle) {
+            return individualAckOfTransaction.containsKey(txnID);
+        }
     }
 
     private boolean checkTxnIsOngoingInTB(TxnID txnID) throws Exception {
