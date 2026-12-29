@@ -90,9 +90,13 @@ public class TopicStatsImplTest {
         TopicStatsImpl older = new TopicStatsImpl();
         older.topicCreationTimeStamp = 10L;
         older.lastPublishTimeStamp = 30L;
+        older.lastOffloadSuccessTimeStamp = 70L;
+        older.lastOffloadFailureTimeStamp = 50L;
         TopicStatsImpl newer = new TopicStatsImpl();
         newer.topicCreationTimeStamp = 20L;
         newer.lastPublishTimeStamp = 40L;
+        newer.lastOffloadSuccessTimeStamp = 60L;
+        newer.lastOffloadFailureTimeStamp = 80L;
         TopicStatsImpl unknown = new TopicStatsImpl();
 
         PartitionedTopicStatsImpl aggregate = new PartitionedTopicStatsImpl();
@@ -101,16 +105,22 @@ public class TopicStatsImplTest {
         aggregate.add(unknown);
         assertEquals(aggregate.getTopicCreationTimeStamp(), 10L);
         assertEquals(aggregate.getLastPublishTimeStamp(), 40L);
+        assertEquals(aggregate.getLastOffloadSuccessTimeStamp(), 70L);
+        assertEquals(aggregate.getLastOffloadFailureTimeStamp(), 80L);
 
         aggregate.reset();
         aggregate.add(unknown);
         assertEquals(aggregate.getTopicCreationTimeStamp(), 0L);
         assertEquals(aggregate.getLastPublishTimeStamp(), 0L);
+        assertEquals(aggregate.getLastOffloadSuccessTimeStamp(), 0L);
+        assertEquals(aggregate.getLastOffloadFailureTimeStamp(), 0L);
 
         aggregate.add(newer);
         aggregate.add(older);
         assertEquals(aggregate.getTopicCreationTimeStamp(), 10L);
         assertEquals(aggregate.getLastPublishTimeStamp(), 40L);
+        assertEquals(aggregate.getLastOffloadSuccessTimeStamp(), 70L);
+        assertEquals(aggregate.getLastOffloadFailureTimeStamp(), 80L);
     }
 
     @Test
