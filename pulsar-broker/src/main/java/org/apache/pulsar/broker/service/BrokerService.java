@@ -293,6 +293,8 @@ public class BrokerService implements Closeable {
     private final Map<String, Map<String, Map<String, Topic>>> multiLayerTopicsMap = new ConcurrentHashMap<>();
     private final Runnable cancelLocalMetadataStoreListener;
     private final Runnable cancelConfigurationMetadataStoreListener;
+    @Getter(AccessLevel.NONE)
+    private final Map<NamespaceName, ScheduledFuture<?>> pendingClusterRemovalRetries = new HashMap<>();
     private long numberOfNamespaceBundles = 0;
 
     private final EventLoopGroup acceptorGroup;
@@ -1144,6 +1146,10 @@ public class BrokerService implements Closeable {
 
             // unloads all namespaces gracefully without disrupting mutually
             unloadNamespaceBundlesGracefully();
+            synchronized (pendingClusterRemovalRetries) {
+                pendingClusterRemovalRetries.values().forEach(retry -> retry.cancel(false));
+                pendingClusterRemovalRetries.clear();
+            }
 
             // close replication clients
             replicationClients.forEach((cluster, client) -> {
@@ -4220,11 +4226,24 @@ public class BrokerService implements Closeable {
         if (pulsar.getBrokerService().isCurrentClusterAllowed(namespace, data)) {
             return;
         }
-        pulsar().getNamespaceService().getNamespaceBundleFactory()
-                .getBundlesAsync(namespace).thenAccept(bundles -> {
+        var bundlesFuture = FutureUtil.supplySafely(() -> pulsar.getNamespaceService().getNamespaceBundleFactory()
+                .getBundlesAsync(namespace));
+        bundlesFuture.whenComplete((bundles, error) -> {
+            if (error != null) {
+                log.warn().attr("namespace", namespace).exception(error)
+                        .log("Failed to list bundles after local cluster removal");
+                scheduleClusterRemovalRetry(namespace);
+                return;
+            }
             bundles.getBundles().forEach(bundle -> {
-                pulsar.getNamespaceService().isNamespaceBundleOwned(bundle).thenAccept(isExist -> {
-                    if (isExist) {
+                var ownership = FutureUtil.supplySafely(() -> pulsar.getNamespaceService()
+                        .isNamespaceBundleOwned(bundle));
+                ownership.whenComplete((owned, ownershipError) -> {
+                    if (ownershipError != null) {
+                        log.warn().attr("bundle", bundle).exception(ownershipError)
+                                .log("Failed to check bundle ownership after local cluster removal");
+                        scheduleClusterRemovalRetry(namespace);
+                    } else if (owned) {
                         this.pulsar().getExecutor().execute(() -> {
                             // Don't block the executor while the bundle unloads: the unload needs this executor
                             // to close the bundle's topics, and it may have a single thread.
@@ -4247,6 +4266,43 @@ public class BrokerService implements Closeable {
                     }
                 });
             });
+        });
+    }
+
+    private void scheduleClusterRemovalRetry(NamespaceName namespace) {
+        // Several ownership checks can fail together. Only one retry needs to read the current bundle layout.
+        synchronized (pendingClusterRemovalRetries) {
+            if (unloaded || pulsar.getState() != PulsarService.State.Started
+                    || pendingClusterRemovalRetries.containsKey(namespace)) {
+                return;
+            }
+            try {
+                pendingClusterRemovalRetries.put(namespace, pulsar.getExecutor().schedule(
+                        () -> retryClusterRemoval(namespace),
+                        AbstractTopic.POLICY_UPDATE_FAILURE_RETRY_TIME_SECONDS, TimeUnit.SECONDS));
+            } catch (RejectedExecutionException e) {
+                // The broker is shutting down.
+            }
+        }
+    }
+
+    private void retryClusterRemoval(NamespaceName namespace) {
+        synchronized (pendingClusterRemovalRetries) {
+            if (pendingClusterRemovalRetries.remove(namespace) == null
+                    || pulsar.getState() != PulsarService.State.Started) {
+                return;
+            }
+        }
+        // The namespace may have been deleted or the local cluster added back since the failed read.
+        FutureUtil.supplySafely(() -> pulsar.getPulsarResources().getNamespaceResources()
+                .refreshAndGetPoliciesAsync(namespace)).whenComplete((policies, error) -> {
+            if (error != null) {
+                log.warn().attr("namespace", namespace).exception(error)
+                        .log("Failed to refresh namespace policies after local cluster removal");
+                scheduleClusterRemovalRetry(namespace);
+            } else if (!unloaded && pulsar.getState() == PulsarService.State.Started) {
+                policies.filter(p -> !p.deleted).ifPresent(p -> unloadDeletedReplNamespace(p, namespace));
+            }
         });
     }
 
