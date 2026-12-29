@@ -53,8 +53,11 @@ import org.apache.pulsar.broker.admin.v2.PersistentTopics;
 import org.apache.pulsar.broker.resources.NamespaceResources;
 import org.apache.pulsar.broker.resources.NamespaceResources.PartitionedTopicResources;
 import org.apache.pulsar.broker.service.SharedPulsarBaseTest;
+import org.apache.pulsar.broker.service.Subscription;
+import org.apache.pulsar.broker.service.Topic;
 import org.apache.pulsar.broker.web.RestException;
 import org.apache.pulsar.client.admin.PulsarAdminException;
+import org.apache.pulsar.client.admin.PulsarAdminException.PreconditionFailedException;
 import org.apache.pulsar.client.api.Consumer;
 import org.apache.pulsar.client.api.Message;
 import org.apache.pulsar.client.api.MessageId;
@@ -178,6 +181,50 @@ public class AdminTopicApiTest extends SharedPulsarBaseTest {
             fail("expected a 404 error");
         } catch (Exception ex) {
             assertTrue(ex.getMessage().contains("not found"));
+        }
+    }
+
+    @Test
+    public void testDeleteNonPersistentSubscriptionWithActiveConsumerRequiresForce() throws Exception {
+        String topicName = "non-persistent://" + getNamespace() + "/" + UUID.randomUUID();
+        String subName = "sub";
+        try (Consumer<byte[]> consumer = pulsarClient.newConsumer().topic(topicName)
+                .subscriptionName(subName).subscribe()) {
+            Topic topic = getTopicReference(topicName).orElseThrow();
+            Subscription subscription = topic.getSubscription(subName);
+            long lastDisconnect = consumer.getLastDisconnectedTimestamp();
+
+            assertThrows(PreconditionFailedException.class,
+                    () -> admin.topics().deleteSubscription(topicName, subName, false));
+            assertThat(topic.getSubscription(subName)).isSameAs(subscription);
+            assertThat(consumer.isConnected()).isTrue();
+            assertThat(consumer.getLastDisconnectedTimestamp()).isEqualTo(lastDisconnect);
+
+            admin.topics().deleteSubscription(topicName, subName, true);
+            // The client can reconnect and create another subscription with the same name.
+            assertThat(topic.getSubscription(subName)).isNotSameAs(subscription);
+            assertThat(subscription.getConsumers()).isEmpty();
+            Awaitility.await().atMost(10, TimeUnit.SECONDS)
+                    .until(() -> consumer.getLastDisconnectedTimestamp() > lastDisconnect);
+        }
+    }
+
+    @Test
+    public void testNamespaceUnsubscribeRejectsActiveNonPersistentSubscription() throws Exception {
+        String nonPersistentTopic = "non-persistent://" + getNamespace() + "/" + UUID.randomUUID();
+        String subName = "sub";
+        try (Consumer<byte[]> consumer = pulsarClient.newConsumer().topic(nonPersistentTopic)
+                .subscriptionName(subName).subscribe()) {
+            Topic topic = getTopicReference(nonPersistentTopic).orElseThrow();
+            Subscription subscription = topic.getSubscription(subName);
+            long lastDisconnect = consumer.getLastDisconnectedTimestamp();
+
+            PreconditionFailedException error = Assert.expectThrows(PreconditionFailedException.class,
+                    () -> admin.namespaces().unsubscribeNamespace(getNamespace(), subName));
+            assertThat(error.getStatusCode()).isEqualTo(Response.Status.PRECONDITION_FAILED.getStatusCode());
+            assertThat(topic.getSubscription(subName)).isSameAs(subscription);
+            assertThat(consumer.isConnected()).isTrue();
+            assertThat(consumer.getLastDisconnectedTimestamp()).isEqualTo(lastDisconnect);
         }
     }
 
