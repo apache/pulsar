@@ -252,10 +252,11 @@ public class PendingAcksMap {
             if (pendingAcksRemoveHandler != null) {
                 try {
                     pendingAcksRemoveHandler.startBatch();
-                    processPendingAcks((ledgerId, entryId, batchSize, stickyKeyHash) -> {
-                        processor.accept(ledgerId, entryId, batchSize, stickyKeyHash);
-                        pendingAcksRemoveHandler.handleRemoving(consumer, ledgerId, entryId, stickyKeyHash, closed);
-                    });
+                    processPendingAcks(processor);
+                    // The processor can call remove() even for an earlier entry, which already notifies the handler.
+                    // Only report entries still pending after the entire traversal succeeds.
+                    processPendingAcks((ledgerId, entryId, count, hash) ->
+                            pendingAcksRemoveHandler.handleRemoving(consumer, ledgerId, entryId, hash, closed));
                 } finally {
                     pendingAcksRemoveHandler.endBatch();
                 }
