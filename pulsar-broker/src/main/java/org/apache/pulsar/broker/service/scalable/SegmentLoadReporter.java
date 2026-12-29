@@ -20,6 +20,8 @@ package org.apache.pulsar.broker.service.scalable;
 
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BooleanSupplier;
 import java.util.function.DoubleSupplier;
 import org.apache.pulsar.broker.resources.ScalableTopicResources;
 import org.apache.pulsar.broker.service.scalable.SegmentOwnerMetrics.LoadReportResult;
@@ -57,8 +59,9 @@ public class SegmentLoadReporter {
     private final DoubleSupplier rateChangeThreshold;
     private final SegmentOwnerMetrics metrics;
 
-    /** Last value written per load-record path, so we can skip immaterial updates. */
-    private final ConcurrentHashMap<String, SegmentLoadStats> lastWritten = new ConcurrentHashMap<>();
+    // Each ownership gets its own reference. After forget(), late reads and writes can only
+    // update the detached reference, never the baseline of a subsequent owner.
+    private final ConcurrentHashMap<String, AtomicReference<SegmentLoadStats>> lastWritten = new ConcurrentHashMap<>();
 
     public SegmentLoadReporter(ScalableTopicResources resources, DoubleSupplier rateChangeThreshold) {
         this(resources, rateChangeThreshold, null);
@@ -92,7 +95,14 @@ public class SegmentLoadReporter {
      */
     public CompletableFuture<Boolean> reportIfChanged(TopicName topic, long segmentId,
                                                       SegmentLoadStats current) {
-        return FutureUtil.supplySafely(() -> report(topic, segmentId, current)).whenComplete((written, error) -> {
+        return reportIfChanged(topic, segmentId, current, () -> true);
+    }
+
+    /** The broker's sweep can still be sampling a topic when it is unloaded or replaced. */
+    public CompletableFuture<Boolean> reportIfChanged(TopicName topic, long segmentId, SegmentLoadStats current,
+                                                      BooleanSupplier stillOwned) {
+        var report = FutureUtil.supplySafely(() -> report(topic, segmentId, current, stillOwned));
+        return report.whenComplete((written, error) -> {
             if (metrics != null) {
                 metrics.recordLoadReport(error != null ? LoadReportResult.FAILED
                         : written ? LoadReportResult.WRITTEN : LoadReportResult.UNCHANGED);
@@ -100,28 +110,34 @@ public class SegmentLoadReporter {
         });
     }
 
-    private CompletableFuture<Boolean> report(TopicName topic, long segmentId, SegmentLoadStats current) {
+    private CompletableFuture<Boolean> report(TopicName topic, long segmentId, SegmentLoadStats current,
+                                              BooleanSupplier stillOwned) {
         String path = resources.segmentLoadPath(topic, segmentId);
         double threshold = rateChangeThreshold.getAsDouble();
-        SegmentLoadStats last = lastWritten.get(path);
+        // Check ownership inside the insertion so a sweep can't recreate the entry after forget().
+        var entry = lastWritten.computeIfAbsent(path, __ -> stillOwned.getAsBoolean() ? new AtomicReference<>() : null);
+        if (entry == null) {
+            return CompletableFuture.completedFuture(false);
+        }
+        SegmentLoadStats last = entry.get();
         if (last == null) {
             return resources.getSegmentLoadAsync(topic, segmentId).thenCompose(stored -> {
-                stored.ifPresent(result -> lastWritten.putIfAbsent(path, result.getValue()));
-                SegmentLoadStats baseline = lastWritten.get(path);
+                stored.ifPresent(result -> entry.compareAndSet(null, result.getValue()));
+                SegmentLoadStats baseline = entry.get();
                 if (baseline != null && !isMaterialChange(baseline, current, threshold)) {
                     return CompletableFuture.completedFuture(false);
                 }
-                return write(topic, segmentId, path, current);
+                return write(topic, segmentId, entry, current, stillOwned);
             });
         }
         if (!isMaterialChange(last, current, threshold)) {
             return CompletableFuture.completedFuture(false);
         }
-        return write(topic, segmentId, path, current);
+        return write(topic, segmentId, entry, current, stillOwned);
     }
 
-    private CompletableFuture<Boolean> write(TopicName topic, long segmentId, String path,
-                                             SegmentLoadStats current) {
+    private CompletableFuture<Boolean> write(TopicName topic, long segmentId, AtomicReference<SegmentLoadStats> entry,
+                                             SegmentLoadStats current, BooleanSupplier stillOwned) {
         // The store creates the missing parents of a record it writes: Oxia as empty records, ZooKeeper as empty
         // container nodes. So a write under a deleted topic brings the topic's node back with no record, which the
         // namespace lists as a topic that can't be read, deleted or created again. The segment topics stay loaded
@@ -130,12 +146,12 @@ public class SegmentLoadReporter {
         // A delete between this read and the write still brings the node back: the store has no write that requires
         // the parent to exist.
         return resources.getScalableTopicMetadataAsync(topic, true).thenCompose(metadata -> {
-            if (metadata.isEmpty() || metadata.get().isDeleted()) {
+            if (metadata.isEmpty() || metadata.get().isDeleted() || !stillOwned.getAsBoolean()) {
                 return CompletableFuture.completedFuture(false);
             }
             return resources.reportSegmentLoadAsync(topic, segmentId, current)
                     .thenApply(__ -> {
-                        lastWritten.put(path, current);
+                        entry.set(current);
                         return true;
                     });
         });
