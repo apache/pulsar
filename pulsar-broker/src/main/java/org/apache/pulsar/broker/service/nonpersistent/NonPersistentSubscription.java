@@ -38,6 +38,7 @@ import org.apache.pulsar.broker.service.BrokerServiceException.ServerMetadataExc
 import org.apache.pulsar.broker.service.BrokerServiceException.SubscriptionFencedException;
 import org.apache.pulsar.broker.service.Consumer;
 import org.apache.pulsar.broker.service.Dispatcher;
+import org.apache.pulsar.broker.service.EntryFilterSupport;
 import org.apache.pulsar.broker.service.GetStatsOptions;
 import org.apache.pulsar.broker.service.Topic;
 import org.apache.pulsar.common.api.proto.CommandAck.AckType;
@@ -115,25 +116,22 @@ public class NonPersistentSubscription extends AbstractSubscription {
         }
 
         if (dispatcher == null || !dispatcher.isConsumerConnected()) {
-            Dispatcher previousDispatcher = null;
+            Dispatcher previousDispatcher = dispatcher;
 
             switch (consumer.subType()) {
             case Exclusive:
                 if (dispatcher == null || dispatcher.getType() != SubType.Exclusive) {
-                    previousDispatcher = dispatcher;
                     dispatcher = new NonPersistentDispatcherSingleActiveConsumer(SubType.Exclusive, 0, topic, this);
                 }
                 break;
             case Shared:
                 if (dispatcher == null || dispatcher.getType() != SubType.Shared) {
-                    previousDispatcher = dispatcher;
                     dispatcher = new NonPersistentDispatcherMultipleConsumers(topic, this);
                 }
                 break;
             case Failover:
                 int partitionIndex = TopicName.getPartitionIndex(topicName);
                 if (dispatcher == null || dispatcher.getType() != SubType.Failover) {
-                    previousDispatcher = dispatcher;
                     dispatcher = new NonPersistentDispatcherSingleActiveConsumer(SubType.Failover, partitionIndex,
                             topic, this);
                 }
@@ -143,7 +141,6 @@ public class NonPersistentSubscription extends AbstractSubscription {
                 if (dispatcher == null || dispatcher.getType() != SubType.Key_Shared
                         || !((NonPersistentStickyKeyDispatcherMultipleConsumers) dispatcher)
                                 .hasSameKeySharedPolicy(ksm)) {
-                    previousDispatcher = dispatcher;
                     this.dispatcher = new NonPersistentStickyKeyDispatcherMultipleConsumers(topic, this, ksm);
                 }
                 break;
@@ -151,7 +148,15 @@ public class NonPersistentSubscription extends AbstractSubscription {
                 return FutureUtil.failedFuture(new ServerMetadataException("Unsupported subscription type"));
             }
 
-            if (previousDispatcher != null) {
+            boolean dispatcherChanged = dispatcher != previousDispatcher;
+            if (dispatcherChanged && dispatcher instanceof EntryFilterSupport entryFilterSupport) {
+                // Refresh after publication to catch filter updates missed during construction.
+                // PersistentSubscription synchronizes getDispatcher(). Keep it lock-free here because
+                // NonPersistentTopic.publishMessage() calls it on the producer's event loop.
+                entryFilterSupport.refreshEntryFilters();
+            }
+
+            if (dispatcherChanged && previousDispatcher != null) {
                 previousDispatcher.close().thenRun(() -> {
                     log.info()
                             .log("Successfully closed previous dispatcher");
