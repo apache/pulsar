@@ -230,6 +230,9 @@ public class SubscriptionStatsImpl implements SubscriptionStats {
         msgExpired = 0;
         totalMsgExpired = 0;
         lastExpireTimestamp = 0L;
+        lastConsumedFlowTimestamp = 0L;
+        lastConsumedTimestamp = 0L;
+        lastAckedTimestamp = 0L;
         lastMarkDeleteAdvancedTimestamp = 0L;
         consumers.clear();
         drainingHashesCount = 0;
@@ -277,6 +280,12 @@ public class SubscriptionStatsImpl implements SubscriptionStats {
         this.msgRateExpired += stats.msgRateExpired;
         this.msgExpired += stats.msgExpired;
         this.totalMsgExpired += stats.totalMsgExpired;
+        this.lastExpireTimestamp = Math.max(this.lastExpireTimestamp, stats.lastExpireTimestamp);
+        this.lastConsumedFlowTimestamp = Math.max(this.lastConsumedFlowTimestamp, stats.lastConsumedFlowTimestamp);
+        this.lastConsumedTimestamp = Math.max(this.lastConsumedTimestamp, stats.lastConsumedTimestamp);
+        this.lastAckedTimestamp = Math.max(this.lastAckedTimestamp, stats.lastAckedTimestamp);
+        this.lastMarkDeleteAdvancedTimestamp = Math.max(
+                this.lastMarkDeleteAdvancedTimestamp, stats.lastMarkDeleteAdvancedTimestamp);
         this.isReplicated |= stats.isReplicated;
         this.isDurable |= stats.isDurable;
         if (this.consumers.size() != stats.consumers.size()) {
