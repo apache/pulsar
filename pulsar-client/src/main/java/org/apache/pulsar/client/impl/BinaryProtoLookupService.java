@@ -27,7 +27,9 @@ import java.net.InetSocketAddress;
 import java.net.URI;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
@@ -66,6 +68,8 @@ public class BinaryProtoLookupService implements LookupService {
     private final LatencyHistogram histoGetTopicMetadata;
     private final LatencyHistogram histoGetSchema;
     private final LatencyHistogram histoListTopics;
+    private final Set<CompletableFuture<GetTopicsResult>> pendingTopicLists = ConcurrentHashMap.newKeySet();
+    private volatile boolean closed;
 
     /**
      * @deprecated use {@link
@@ -373,6 +377,13 @@ public class BinaryProtoLookupService implements LookupService {
         long startTimeNanos = System.nanoTime();
         long retryUntilNanos =
                 startTimeNanos + TimeUnit.MILLISECONDS.toNanos(client.getConfiguration().getOperationTimeoutMs());
+        // Register before checking closed so either close() sees the lookup or the lookup sees the close.
+        pendingTopicLists.add(topicsFuture);
+        topicsFuture.whenComplete((result, error) -> pendingTopicLists.remove(topicsFuture));
+        if (closed) {
+            failTopicListOnClose(topicsFuture);
+            return topicsFuture;
+        }
         getTopicsUnderNamespace(namespace, Backoff.create(), startTimeNanos, retryUntilNanos, topicsFuture, mode,
                 topicsPattern, topicsHash, properties);
         return topicsFuture;
@@ -393,13 +404,26 @@ public class BinaryProtoLookupService implements LookupService {
                                          String topicsPattern,
                                          String topicsHash,
                                          @Nullable Map<String, String> properties) {
-        client.getCnxPool().getConnection(serviceNameResolver).thenComposeAsync(clientCnx -> {
+        // A shared scheduler can still run a queued retry after the lookup service has closed.
+        if (getTopicsResultFuture.isDone()) {
+            return;
+        }
+        CompletableFuture<ClientCnx> connection =
+                FutureUtil.supplySafely(() -> client.getCnxPool().getConnection(serviceNameResolver));
+        connection.thenComposeAsync(clientCnx -> {
+            if (getTopicsResultFuture.isDone()) {
+                client.getCnxPool().releaseConnection(clientCnx);
+                return getTopicsResultFuture;
+            }
             long requestId = client.newRequestId();
             ByteBuf request = Commands.newGetTopicsOfNamespaceRequest(
                 namespace.toString(), requestId, mode, topicsPattern, topicsHash, properties);
             return clientCnx.newGetTopicsOfNamespace(request, requestId)
                     .whenComplete((r, t) -> client.getCnxPool().releaseConnection(clientCnx));
         }, lookupPinnedExecutor).whenComplete((r, t) -> {
+            if (getTopicsResultFuture.isDone()) {
+                return;
+            }
             if (t == null) {
                 histoListTopics.recordSuccess(System.nanoTime() - startTimeNanos);
                 log.debug().attr("namespace", namespace)
@@ -424,9 +448,6 @@ public class BinaryProtoLookupService implements LookupService {
                 getTopicsResultFuture.completeExceptionally(timeoutException);
                 return;
             }
-            if (getTopicsResultFuture.isDone()) {
-                return;
-            }
             long nextDelayMs = Math.min(backoff.next().toMillis(), TimeUnit.NANOSECONDS.toMillis(remainingNanos));
             log.warn().attr("namespace", namespace)
                     .attr("nextDelayMs", nextDelayMs)
@@ -443,8 +464,15 @@ public class BinaryProtoLookupService implements LookupService {
         });
     }
 
+    private static void failTopicListOnClose(CompletableFuture<GetTopicsResult> future) {
+        future.completeExceptionally(new PulsarClientException.AlreadyClosedException("Lookup service already closed"));
+    }
+
     @Override
     public void close() throws Exception {
+        // The client's shutdownNow() can discard an accepted retry without notifying the lookup.
+        closed = true;
+        pendingTopicLists.forEach(BinaryProtoLookupService::failTopicListOnClose);
         if (createdLookupPinnedExecutor && lookupPinnedExecutor != null && !lookupPinnedExecutor.isShutdown()) {
             lookupPinnedExecutor.shutdown();
         }
