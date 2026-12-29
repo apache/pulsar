@@ -217,8 +217,8 @@ public class TableViewImplTest {
     }
 
     /**
-     * Fixture for the tail-read retry: a non-persistent topic, so {@code start()} issues the first tail
-     * read on the calling thread, and a table view that records every delayed retry instead of running it.
+     * An initially empty persistent topic lets {@code start()} issue the first tail read on the calling
+     * thread and lets a later refresh wait for a message. The table view records delayed retries.
      */
     private static final class TailRetryFixture implements AutoCloseable {
         final PulsarClientImpl client = mock(PulsarClientImpl.class);
@@ -249,6 +249,7 @@ public class TableViewImplTest {
             when(client.getConfiguration()).thenReturn(clientConf);
             when(builder.createAsync()).thenReturn(CompletableFuture.completedFuture(reader));
             when(reader.closeAsync()).thenReturn(CompletableFuture.completedFuture(null));
+            when(reader.getLastMessageIdsAsync()).thenReturn(CompletableFuture.completedFuture(List.of()));
             TableViewConfigurationData conf = new TableViewConfigurationData();
             conf.setTopicName(TAIL_RETRY_TOPIC);
             if (strategy == null) {
@@ -296,7 +297,7 @@ public class TableViewImplTest {
         }
     }
 
-    private static final String TAIL_RETRY_TOPIC = "non-persistent://tenant/ns/tail-retry";
+    private static final String TAIL_RETRY_TOPIC = "persistent://tenant/ns/tail-retry";
 
     private static CompletableFuture<Message<String>> failedRead() {
         return FutureUtil.failedFuture(new PulsarClientException.NotConnectedException());
@@ -499,12 +500,10 @@ public class TableViewImplTest {
             when(f.reader.readNextAsync()).thenThrow(new RejectedExecutionException("executor terminated"));
             f.runLatestRetry();
 
-            // The mocked reader would still answer, with an empty topic even.
-            when(f.reader.getLastMessageIdsAsync()).thenReturn(CompletableFuture.completedFuture(List.of()));
             CompletableFuture<Void> refresh = f.tableView.refreshAsync();
 
             assertFailedAsClosed(refresh, "A refresh after the tail reads stopped must fail right away");
-            verify(f.reader, never()).getLastMessageIdsAsync();
+            verify(f.reader).getLastMessageIdsAsync(); // Only the initial replay.
         }
     }
 
@@ -549,14 +548,11 @@ public class TableViewImplTest {
             when(f.reader.readNextAsync()).thenReturn(new CompletableFuture<>());
             f.tableView.start().get(5, TimeUnit.SECONDS);
             f.tableView.closeAsync().get(5, TimeUnit.SECONDS);
-            // The mocked reader would still answer, with an empty topic even: only the table view knows that
-            // nothing will be read any more.
-            when(f.reader.getLastMessageIdsAsync()).thenReturn(CompletableFuture.completedFuture(List.of()));
 
             CompletableFuture<Void> refresh = f.tableView.refreshAsync();
 
             assertFailedAsClosed(refresh, "A refresh on a closed table view must fail, empty topic or not");
-            verify(f.reader, never()).getLastMessageIdsAsync();
+            verify(f.reader).getLastMessageIdsAsync(); // Only the initial replay.
         }
     }
 
@@ -707,8 +703,9 @@ public class TableViewImplTest {
             assertTrue(clientClosed.await(10, TimeUnit.SECONDS));
             return FutureUtil.failedFuture(new PulsarClientException.AlreadyClosedException("Consumer already closed"));
         });
-        when(reader.getLastMessageIdsAsync()).thenReturn(CompletableFuture.completedFuture(
-                List.of(new TopicMessageIdImpl(TAIL_RETRY_TOPIC, new MessageIdImpl(1, 5, -1)))));
+        when(reader.getLastMessageIdsAsync()).thenReturn(CompletableFuture.completedFuture(List.of()))
+                .thenReturn(CompletableFuture.completedFuture(
+                        List.of(new TopicMessageIdImpl(TAIL_RETRY_TOPIC, new MessageIdImpl(1, 5, -1)))));
         TableViewConfigurationData conf = new TableViewConfigurationData();
         conf.setTopicName(TAIL_RETRY_TOPIC);
         try (TableViewImpl<String> tableView = new TableViewImpl<>(client, Schema.STRING, conf)) {

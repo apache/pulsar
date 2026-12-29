@@ -18,6 +18,7 @@
  */
 package org.apache.pulsar.client.impl;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doNothing;
@@ -207,6 +208,27 @@ public class TableViewTest extends MockedPulsarServiceBaseTest {
         } else {
             tv.refreshAsync().get(5, TimeUnit.SECONDS);
         }
+    }
+
+    @Test(dataProvider = "partition")
+    public void testRefreshNonPersistentTopic(int partitions) throws Exception {
+        String topic = "non-persistent://public/default/testRefreshNonPersistentTopic-" + partitions;
+        if (partitions == 0) {
+            admin.topics().createNonPartitionedTopic(topic);
+        } else {
+            admin.topics().createPartitionedTopic(topic, partitions);
+        }
+
+        TableView<byte[]> tableView = pulsarClient.newTableView().topic(topic).create();
+        try (tableView) {
+            Set<String> keys = publishMessages(topic, 3, false);
+            Awaitility.await().untilAsserted(() -> assertEquals(tableView.keySet(), keys));
+
+            tableView.refresh();
+            assertThat(tableView.refreshAsync()).isCompletedWithValue(null);
+            assertEquals(tableView.keySet(), keys);
+        }
+        Assert.expectThrows(PulsarClientException.AlreadyClosedException.class, tableView::refresh);
     }
 
     /**
