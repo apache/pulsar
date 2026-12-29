@@ -23,8 +23,12 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.isA;
 import static org.mockito.ArgumentMatchers.same;
+import static org.mockito.Mockito.doCallRealMethod;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.timeout;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoMoreInteractions;
 import java.util.ArrayList;
@@ -163,6 +167,39 @@ public class ManagedCursorReadGenerationTest extends MockedBookKeeperTestCase {
         assertThat(cursor.getPendingReadOpsCount()).isZero();
         assertThat(cursor.getReadPosition()).isEqualTo(target);
         assertThat(read(cursor, 1).get(5, TimeUnit.SECONDS)).containsExactly(target);
+    }
+
+    @Test(timeOut = 30000)
+    public void testReadRetriesNewlyConfirmedTail() throws Exception {
+        Position tail = fourth.getNext();
+        cursor.seek(tail);
+        Position limit = spy(tail.getNext());
+        // The first comparison admits the read. Confirm the tail when the bound is applied to the
+        // already sampled last confirmed entry, before the cursor checks for more entries.
+        doCallRealMethod().doAnswer(invocation -> {
+            ledger.addEntry(new byte[] {5});
+            return invocation.callRealMethod();
+        }).doCallRealMethod().when(limit).getEntryId();
+
+        var result = ManagedLedgerUtils.readEntries(cursor, 1, limit)
+                .thenApply(ManagedCursorReadGenerationTest::positionsAndRelease);
+        assertThat(result.get(5, TimeUnit.SECONDS)).containsExactly(tail);
+        assertThat(cursor.getReadPosition()).isEqualTo(tail.getNext());
+        assertThat(cursor.getPendingReadOpsCount()).isZero();
+    }
+
+    @Test(timeOut = 30000)
+    public void testReadRetriesAtMostOnceWithoutProgress() throws Exception {
+        Position tail = fourth.getNext();
+        cursor.seek(tail);
+        ManagedCursorImpl reader = spy(cursor);
+        // Keep reporting data past the sampled tail. The final false bounds a broken retry loop.
+        doReturn(true, true, false).when(reader).hasMoreEntries();
+
+        assertThat(read(reader, 1).get(5, TimeUnit.SECONDS)).isEmpty();
+        verify(reader, times(2)).advanceReadPosition(reader.readGeneration, tail);
+        assertThat(reader.getReadPosition()).isEqualTo(tail);
+        assertThat(reader.getPendingReadOpsCount()).isZero();
     }
 
     @Test(timeOut = 30000)

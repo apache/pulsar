@@ -92,7 +92,7 @@ class OpReadEntry implements ReadEntriesCallback {
     ManagedCursorImpl.ReadGeneration generation;
     boolean ownsRead;
     private long ackVersion;
-    private boolean retriedEmptyBatch;
+    private boolean retriedSamePosition;
     Position readPosition;
     private int count;
     long maxSizeBytes;
@@ -171,15 +171,11 @@ class OpReadEntry implements ReadEntriesCallback {
             throws ManagedLedgerException {
         if (returnedEntries.isEmpty() && lastReadPosition == null) {
             log.warn().attr("op", this).log("Read no entries unexpectedly");
-            // Storage may transiently return an empty range for confirmed entries. Preserve the
-            // retry at the same position but do not spin indefinitely if storage makes no progress.
-            boolean retry = !retriedEmptyBatch;
-            retriedEmptyBatch = true;
+            // Storage may transiently return an empty range for confirmed entries.
             nextReadPosition = readPosition;
-            checkReadCompletion(retry);
+            checkReadCompletion(true);
             return;
         }
-        retriedEmptyBatch = false;
         // The size loop below dereferences every slot. A null slot (e.g. a mixed range-cache
         // read whose storage leg answers short of the missing range leaves the slot unfilled)
         // would throw a bare NPE whose fallback path leaks the whole batch's buffers. Fail the
@@ -402,14 +398,20 @@ class OpReadEntry implements ReadEntriesCallback {
     }
 
     void checkReadCompletion() {
-        checkReadCompletion(false);
+        // The tail can become readable after the ledger sampled its last confirmed entry, even
+        // across a rollover. If nothing was delivered, let hasMoreEntries recheck that position.
+        boolean atTail = readUpToLastConfirmedEntry && entries.isEmpty() && readPosition.equals(nextReadPosition);
+        checkReadCompletion(atTail);
     }
 
-    private void checkReadCompletion(boolean retryEmpty) {
+    private void checkReadCompletion(boolean retrySamePosition) {
         if (entries.size() < count && !(readUpToLastConfirmedEntry && !entries.isEmpty())
-                && !isStale() && (retryEmpty || nextReadPosition.compareTo(readPosition) > 0)
+                && !isStale()
+                && (retrySamePosition ? !retriedSamePosition : nextReadPosition.compareTo(readPosition) > 0)
                 && nextReadPosition.compareTo(maxPosition) <= 0
                 && (callback instanceof OpScan ? cursor.hasMoreEntries(nextReadPosition) : cursor.hasMoreEntries())) {
+            // Allow only one retry without progress, including when storage keeps returning empty batches.
+            retriedSamePosition = retrySamePosition;
             cursor.ledger.getExecutor().execute(() -> {
                 try {
                     readPosition = cursor.ledger.startReadOperationOnLedger(nextReadPosition);
@@ -487,7 +489,7 @@ class OpReadEntry implements ReadEntriesCallback {
         skipCondition = null;
         skipOnlyMessageDeleted = false;
         skipOpenLedgerFullyAcked = false;
-        retriedEmptyBatch = false;
+        retriedSamePosition = false;
         readUpToLastConfirmedEntry = false;
         recyclerHandle.recycle(this);
     }
