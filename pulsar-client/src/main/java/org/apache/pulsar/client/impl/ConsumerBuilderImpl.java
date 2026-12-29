@@ -99,7 +99,15 @@ public class ConsumerBuilderImpl<T> implements ConsumerBuilder<T> {
 
     @Override
     public ConsumerBuilder<T> loadConf(Map<String, Object> config) {
-        this.conf = ConfigurationDataUtils.updateData(config, conf.clone(copyOfTopicNames()));
+        ConsumerConfigurationData<T> updated =
+                ConfigurationDataUtils.updateData(config, conf.clone(copyOfTopicNames()));
+        // The V5 consumer shares the configuration data but allows shorter processing timeouts.
+        checkAckTimeout(updated.getAckTimeoutMillis(), TimeUnit.MILLISECONDS);
+        checkAckTimeoutTickTime(updated.getTickDurationMillis());
+        checkNegativeAckPrecisionBitCount(updated.getNegativeAckPrecisionBitCnt());
+        checkReceiverQueueSize(updated.getReceiverQueueSize());
+        checkAcknowledgmentGroupTime(updated.getAcknowledgementsGroupTimeMicros());
+        conf = updated;
         return this;
     }
 
@@ -344,10 +352,14 @@ public class ConsumerBuilderImpl<T> implements ConsumerBuilder<T> {
 
     @Override
     public ConsumerBuilder<T> ackTimeout(long ackTimeout, TimeUnit timeUnit) {
-        checkArgument(ackTimeout == 0 || timeUnit.toMillis(ackTimeout) >= MIN_ACK_TIMEOUT_MILLIS,
-                "Ack timeout should be greater than " + MIN_ACK_TIMEOUT_MILLIS + " ms");
+        checkAckTimeout(ackTimeout, timeUnit);
         conf.setAckTimeoutMillis(timeUnit.toMillis(ackTimeout));
         return this;
+    }
+
+    private static void checkAckTimeout(long ackTimeout, TimeUnit timeUnit) {
+        checkArgument(ackTimeout == 0 || timeUnit.toMillis(ackTimeout) >= MIN_ACK_TIMEOUT_MILLIS,
+                "Ack timeout should be greater than " + MIN_ACK_TIMEOUT_MILLIS + " ms");
     }
 
     @Override
@@ -358,10 +370,15 @@ public class ConsumerBuilderImpl<T> implements ConsumerBuilder<T> {
 
     @Override
     public ConsumerBuilder<T> ackTimeoutTickTime(long tickTime, TimeUnit timeUnit) {
-        checkArgument(timeUnit.toMillis(tickTime) >= MIN_TICK_TIME_MILLIS,
-                "Ack timeout tick time should be greater than " + MIN_TICK_TIME_MILLIS + " ms");
-        conf.setTickDurationMillis(timeUnit.toMillis(tickTime));
+        long tickTimeMillis = timeUnit.toMillis(tickTime);
+        checkAckTimeoutTickTime(tickTimeMillis);
+        conf.setTickDurationMillis(tickTimeMillis);
         return this;
+    }
+
+    private static void checkAckTimeoutTickTime(long tickTimeMillis) {
+        checkArgument(tickTimeMillis >= MIN_TICK_TIME_MILLIS,
+                "Ack timeout tick time should be greater than " + MIN_TICK_TIME_MILLIS + " ms");
     }
 
     @Override
@@ -373,9 +390,13 @@ public class ConsumerBuilderImpl<T> implements ConsumerBuilder<T> {
 
     @Override
     public ConsumerBuilder<T> negativeAckRedeliveryDelayPrecision(int negativeAckPrecisionBitCount) {
-        checkArgument(negativeAckPrecisionBitCount >= 0, "negativeAckPrecisionBitCount needs to be >= 0");
+        checkNegativeAckPrecisionBitCount(negativeAckPrecisionBitCount);
         conf.setNegativeAckPrecisionBitCnt(negativeAckPrecisionBitCount);
         return this;
+    }
+
+    private static void checkNegativeAckPrecisionBitCount(int negativeAckPrecisionBitCount) {
+        checkArgument(negativeAckPrecisionBitCount >= 0, "negativeAckPrecisionBitCount needs to be >= 0");
     }
 
     @Override
@@ -448,16 +469,24 @@ public class ConsumerBuilderImpl<T> implements ConsumerBuilder<T> {
 
     @Override
     public ConsumerBuilder<T> receiverQueueSize(int receiverQueueSize) {
-        checkArgument(receiverQueueSize >= 0, "receiverQueueSize needs to be >= 0");
+        checkReceiverQueueSize(receiverQueueSize);
         conf.setReceiverQueueSize(receiverQueueSize);
         return this;
     }
 
+    static void checkReceiverQueueSize(int receiverQueueSize) {
+        checkArgument(receiverQueueSize >= 0, "receiverQueueSize needs to be >= 0");
+    }
+
     @Override
     public ConsumerBuilder<T> acknowledgmentGroupTime(long delay, TimeUnit unit) {
-        checkArgument(delay >= 0, "acknowledgmentGroupTime needs to be >= 0");
+        checkAcknowledgmentGroupTime(delay);
         conf.setAcknowledgementsGroupTimeMicros(unit.toMicros(delay));
         return this;
+    }
+
+    private static void checkAcknowledgmentGroupTime(long delay) {
+        checkArgument(delay >= 0, "acknowledgmentGroupTime needs to be >= 0");
     }
 
     @Override

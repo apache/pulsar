@@ -123,7 +123,9 @@ public class ReaderBuilderImpl<T> implements ReaderBuilder<T> {
 
     @Override
     public ReaderBuilder<T> loadConf(Map<String, Object> config) {
-        conf = ConfigurationDataUtils.updateData(config, conf.clone());
+        ReaderConfigurationData<T> updated = ConfigurationDataUtils.updateData(config, conf.clone());
+        ConsumerBuilderImpl.checkReceiverQueueSize(updated.getReceiverQueueSize());
+        conf = updated;
         return this;
     }
 
@@ -208,7 +210,7 @@ public class ReaderBuilderImpl<T> implements ReaderBuilder<T> {
 
     @Override
     public ReaderBuilder<T> receiverQueueSize(int receiverQueueSize) {
-        checkArgument(receiverQueueSize >= 0, "receiverQueueSize needs to be >= 0");
+        ConsumerBuilderImpl.checkReceiverQueueSize(receiverQueueSize);
         conf.setReceiverQueueSize(receiverQueueSize);
         return this;
     }
