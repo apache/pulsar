@@ -30,6 +30,7 @@ import static org.mockito.Mockito.verify;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNotNull;
+import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.fail;
 import io.oxia.client.ClientConfig;
@@ -39,6 +40,7 @@ import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.EnumSet;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
@@ -73,6 +75,8 @@ import org.apache.pulsar.metadata.api.MetadataStoreFactory;
 import org.apache.pulsar.metadata.api.Notification;
 import org.apache.pulsar.metadata.api.NotificationType;
 import org.apache.pulsar.metadata.api.Stat;
+import org.apache.pulsar.metadata.api.extended.CreateOption;
+import org.apache.pulsar.metadata.api.extended.MetadataStoreExtended;
 import org.apache.pulsar.metadata.impl.AbstractMetadataStore;
 import org.apache.pulsar.metadata.impl.DualMetadataStore;
 import org.apache.pulsar.metadata.impl.PulsarZooKeeperClient;
@@ -577,50 +581,59 @@ public class MetadataStoreTest extends BaseMetadataStoreTest {
         ZooKeeper zkClient = ((ZKMetadataStore) sourceStore).getZkClient();
         assertTrue(zkClient.getClientConfig().isSaslClientEnabled());
         ExecutorService executor = sourceStore.getEventExecutor();
-        final Runnable verify = () -> {
-            String currentThreadName = Thread.currentThread().getName();
-            String errorMessage = String.format("Expect to switch to thread %s, but currently it is thread %s",
-                    metadataStoreName, currentThreadName);
-            assertTrue(Thread.currentThread().getName().startsWith(metadataStoreName), errorMessage);
-        };
-
-        // Use thenApplyAsync to ensure the callback is scheduled on the store's executor.
-        // thenApply on an already-completed future runs synchronously on the calling thread,
-        // which would cause a false failure.
+        String threadName = CompletableFuture.supplyAsync(() -> Thread.currentThread().getName(), executor).get();
+        assertThat(threadName).startsWith(metadataStoreName);
 
         // put with node which has parent(but the parent node is not exists).
-        store.put(prefix + "/a1/b1/c1", "value".getBytes(), Optional.of(-1L)).thenApplyAsync((ignore) -> {
-            verify.run();
-            return null;
-        }, executor).join();
+        assertNull(completeOnEventThread(executor,
+                () -> store.put(prefix + "/a1/b1/c1", "value".getBytes(), Optional.of(-1L))));
         // put.
-        store.put(prefix + "/b1", "value".getBytes(), Optional.of(-1L)).thenApplyAsync((ignore) -> {
-            verify.run();
-            return null;
-        }, executor).join();
+        assertNull(completeOnEventThread(executor,
+                () -> store.put(prefix + "/b1", "value".getBytes(), Optional.of(-1L))));
         // get.
-        store.get(prefix + "/b1").thenApplyAsync((ignore) -> {
-            verify.run();
-            return null;
-        }, executor).join();
+        assertNull(completeOnEventThread(executor, () -> store.get(prefix + "/b1")));
         // get the node which is not exists.
-        store.get(prefix + "/non").thenApplyAsync((ignore) -> {
-            verify.run();
-            return null;
-        }, executor).join();
+        assertNull(completeOnEventThread(executor, () -> store.get(prefix + "/non")));
         // delete.
-        store.delete(prefix + "/b1", Optional.empty()).thenApplyAsync((ignore) -> {
-            verify.run();
-            return null;
-        }, executor).join();
+        assertNull(completeOnEventThread(executor,
+                () -> store.delete(prefix + "/b1", Optional.empty())));
         // delete the node which is not exists.
-        store.delete(prefix + "/non", Optional.empty()).thenApplyAsync((ignore) -> {
-            verify.run();
-            return null;
-        }, executor).exceptionally(ex -> {
-            verify.run();
-            return null;
-        }).join();
+        Throwable failure = completeOnEventThread(executor,
+                () -> store.delete(prefix + "/non", Optional.empty()));
+        assertTrue(FutureUtil.unwrapCompletionException(failure) instanceof NotFoundException);
+    }
+
+    /**
+     * Runs the operation and checks that the store completes it on the thread of its event executor. A callback runs on
+     * the thread that completes the future only if it was added before. So the executor's only thread is held until
+     * then: a callback on another thread means that the store didn't switch to it.
+     *
+     * @return the operation's failure, or null
+     */
+    private static Throwable completeOnEventThread(ExecutorService eventExecutor,
+                                                   Supplier<CompletableFuture<?>> operation) throws Exception {
+        CountDownLatch callbackAdded = new CountDownLatch(1);
+        CompletableFuture<Thread> eventThread = new CompletableFuture<>();
+        eventExecutor.execute(() -> {
+            eventThread.complete(Thread.currentThread());
+            try {
+                callbackAdded.await();
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        });
+        CompletableFuture<Thread> completedOn = new CompletableFuture<>();
+        AtomicReference<Throwable> failure = new AtomicReference<>();
+        try {
+            operation.get().whenComplete((ignore, ex) -> {
+                failure.set(ex);
+                completedOn.complete(Thread.currentThread());
+            });
+        } finally {
+            callbackAdded.countDown();
+        }
+        assertThat(completedOn.get(30, TimeUnit.SECONDS)).isSameAs(eventThread.get());
+        return failure.get();
     }
 
     @Test
@@ -932,5 +945,26 @@ public class MetadataStoreTest extends BaseMetadataStoreTest {
 
         // There is a chance watcher event is not triggered before the store1.exists() call.
         assertFalse(store1.exists(parent + "/b").get());
+    }
+
+    @Test(timeOut = 30_000)
+    public void testCreatedPathsDontStartWithThePathOfTheZkConnectString() throws Exception {
+        @Cleanup
+        MetadataStoreExtended store = MetadataStoreExtended.create(zks.getConnectionString() + "/" + UUID.randomUUID(),
+                MetadataStoreConfig.builder().build());
+        String parent = newKey();
+
+        // the first create makes the parent node too, the ones after it don't
+        for (int i = 0; i < 2; i++) {
+            String key = parent + "/key-" + i;
+            assertEquals(store.put(key, new byte[0], Optional.of(-1L)).get().getPath(), key);
+
+            String path = store.put(parent + "/id-", new byte[0], Optional.of(-1L),
+                    EnumSet.of(CreateOption.Sequential, CreateOption.Ephemeral)).get().getPath();
+            assertThat(path).matches(parent + "/id-\\d{10}");
+            assertTrue(store.exists(path).get());
+            store.delete(path, Optional.empty()).get();
+            assertFalse(store.exists(path).get());
+        }
     }
 }

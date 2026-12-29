@@ -305,7 +305,9 @@ public class PendingAckHandleImplThreadingTest {
             handle.handleCumulativeAckRecover(committed, first);
             handle.handleCumulativeAckRecover(rejected, PositionFactory.create(5, 5));
             handle.handleCommit(committed, AckType.Cumulative, Map.of());
-            assertThat(handle.getTransactionInPendingAckStats(rejected).cumulativeAckPosition).isNull();
+            // A different transaction's commit must neither apply nor discard the recovered ack.
+            assertThat(handle.getTransactionInPendingAckStats(rejected).cumulativeAckPosition).isEqualTo("5:5");
+            verify(subscription, never()).acknowledgeMessageAsync(anyList(), any(), any());
             handle.handleAbort(rejected, AckType.Individual);
         }).get(10, TimeUnit.SECONDS);
         assertThat(handle.getTransactionInPendingAckStats(rejected).cumulativeAckPosition).isNull();
