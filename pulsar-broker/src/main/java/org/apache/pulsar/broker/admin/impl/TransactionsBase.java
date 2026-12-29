@@ -235,8 +235,13 @@ public abstract class TransactionsBase extends AdminResource {
         txnMeta.ackedPartitions().forEach(transactionSubscription -> {
             String topic = transactionSubscription.getTopic();
             String subName = transactionSubscription.getSubscription();
-            CompletableFuture<TransactionInPendingAckStats> future =
-                    transactions.getTransactionInPendingAckStatsAsync(txnID, topic, subName);
+            CompletableFuture<TransactionInPendingAckStats> future = FutureUtil.supplySafely(
+                    () -> transactions.getTransactionInPendingAckStatsAsync(txnID, topic, subName))
+                    .exceptionally(error -> {
+                        log.debug().attr("txnId", txnID).attr("topic", topic).attr("subscription", subName)
+                                .exception(error).log("Failed to get pending ack stats for transaction metadata");
+                        return null;
+                    });
             ackedPartitionsFutures.add(future);
             if (ackFutures.containsKey(topic)) {
                 ackFutures.get(topic)
@@ -252,8 +257,13 @@ public abstract class TransactionsBase extends AdminResource {
         List<CompletableFuture<TransactionInBufferStats>> producedPartitionsFutures = new ArrayList<>();
         Map<String, CompletableFuture<TransactionInBufferStats>> produceFutures = new HashMap<>();
         txnMeta.producedPartitions().forEach(topic -> {
-            CompletableFuture<TransactionInBufferStats> future =
-                    transactions.getTransactionInBufferStatsAsync(txnID, topic);
+            CompletableFuture<TransactionInBufferStats> future = FutureUtil.supplySafely(
+                    () -> transactions.getTransactionInBufferStatsAsync(txnID, topic))
+                    .exceptionally(error -> {
+                        log.debug().attr("txnId", txnID).attr("topic", topic)
+                                .exception(error).log("Failed to get buffer stats for transaction metadata");
+                        return null;
+                    });
             producedPartitionsFutures.add(future);
             produceFutures.put(topic, future);
 

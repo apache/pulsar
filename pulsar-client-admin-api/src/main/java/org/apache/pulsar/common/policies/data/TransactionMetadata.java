@@ -18,6 +18,7 @@
  */
 package org.apache.pulsar.common.policies.data;
 
+import com.fasterxml.jackson.annotation.JsonInclude;
 import java.util.Map;
 import lombok.Data;
 
@@ -36,10 +37,12 @@ public class TransactionMetadata {
     /** The timeout of this transaction. */
     public long timeoutAt;
 
-    /** The producedPartitions of this transaction. */
+    /** Produced partitions. A null value means the partition's buffer stats were unavailable. */
+    @JsonInclude(value = JsonInclude.Include.NON_NULL, content = JsonInclude.Include.ALWAYS)
     public Map<String, TransactionInBufferStats> producedPartitions;
 
-    /** The ackedPartitions of this transaction. */
+    /** Subscriptions by partition. A null value for a subscription means its pending ack stats were unavailable. */
+    @JsonInclude(value = JsonInclude.Include.NON_NULL, content = JsonInclude.Include.ALWAYS)
     public Map<String, Map<String, TransactionInPendingAckStats>> ackedPartitions;
 
     /** The owner of this transaction. */
