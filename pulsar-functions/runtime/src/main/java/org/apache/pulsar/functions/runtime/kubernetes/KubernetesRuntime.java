@@ -37,6 +37,7 @@ import io.kubernetes.client.openapi.apis.AppsV1Api;
 import io.kubernetes.client.openapi.apis.CoreV1Api;
 import io.kubernetes.client.openapi.models.V1Container;
 import io.kubernetes.client.openapi.models.V1ContainerPort;
+import io.kubernetes.client.openapi.models.V1DeleteOptions;
 import io.kubernetes.client.openapi.models.V1EnvVar;
 import io.kubernetes.client.openapi.models.V1EnvVarSource;
 import io.kubernetes.client.openapi.models.V1LabelSelector;
@@ -45,6 +46,7 @@ import io.kubernetes.client.openapi.models.V1ObjectMeta;
 import io.kubernetes.client.openapi.models.V1PodList;
 import io.kubernetes.client.openapi.models.V1PodSpec;
 import io.kubernetes.client.openapi.models.V1PodTemplateSpec;
+import io.kubernetes.client.openapi.models.V1Preconditions;
 import io.kubernetes.client.openapi.models.V1ResourceRequirements;
 import io.kubernetes.client.openapi.models.V1Service;
 import io.kubernetes.client.openapi.models.V1ServicePort;
@@ -64,6 +66,7 @@ import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import lombok.CustomLog;
@@ -293,17 +296,26 @@ public class KubernetesRuntime implements Runtime {
      */
     @Override
     public void start() throws Exception {
-
+        String createdServiceUid = null;
         try {
-            submitService();
+            createdServiceUid = submitService();
             submitStatefulSet();
-
         } catch (Exception e) {
+            // A worker restart can find both resources already running. Only roll back our own Service.
+            if (createdServiceUid != null) {
+                try {
+                    deleteService(createdServiceUid);
+                } catch (Exception cleanupFailure) {
+                    if (cleanupFailure instanceof InterruptedException) {
+                        Thread.currentThread().interrupt();
+                    }
+                    e.addSuppressed(cleanupFailure);
+                }
+            }
             log.error().attr("tenant", instanceConfig.getFunctionDetails().getTenant())
                     .attr("namespace", instanceConfig.getFunctionDetails().getNamespace())
                     .attr("name", instanceConfig.getFunctionDetails().getName())
                     .exception(e).log("Failed start function in Kubernetes");
-            stop();
             throw e;
         }
 
@@ -460,20 +472,22 @@ public class KubernetesRuntime implements Runtime {
         return true;
     }
 
-    private void submitService() throws Exception {
+    // Return the UID only when this start created the Service. A conflict is a successful reuse.
+    private String submitService() throws Exception {
         final V1Service service = createService();
         log.info().attr("service", JSON.serialize(service))
                 .log("Submitting the following service to k8");
 
         String fqfn = FunctionCommon.getFullyQualifiedName(instanceConfig.getFunctionDetails());
 
+        AtomicReference<V1Service> createdService = new AtomicReference<>();
         Actions.Action createService = Actions.Action.builder()
                 .actionName(String.format("Submitting service for function %s", fqfn))
                 .numRetries(KubernetesRuntimeFactory.numRetries)
                 .sleepBetweenInvocationsMs(KubernetesRuntimeFactory.sleepBetweenRetriesMs)
                 .supplier(() -> {
                     try {
-                        coreClient.createNamespacedService(jobNamespace, service).execute();
+                        createdService.set(coreClient.createNamespacedService(jobNamespace, service).execute());
                     } catch (ApiException e) {
                         // already exists
                         if (e.getCode() == HTTP_CONFLICT) {
@@ -504,6 +518,8 @@ public class KubernetesRuntime implements Runtime {
         if (!success.get()) {
             throw new RuntimeException(String.format("Failed to create service for function %s", fqfn));
         }
+        return Optional.ofNullable(createdService.get()).map(V1Service::getMetadata).map(V1ObjectMeta::getUid)
+                .orElse(null);
     }
 
     @VisibleForTesting
@@ -726,6 +742,10 @@ public class KubernetesRuntime implements Runtime {
     }
 
     public void deleteService() throws InterruptedException {
+        deleteService(null);
+    }
+
+    private void deleteService(String serviceUid) throws InterruptedException {
         String fqfn = FunctionCommon.getFullyQualifiedName(instanceConfig.getFunctionDetails());
         String serviceName = createJobName(instanceConfig.getFunctionDetails(), this.jobName);
 
@@ -735,10 +755,13 @@ public class KubernetesRuntime implements Runtime {
                 .sleepBetweenInvocationsMs(KubernetesRuntimeFactory.sleepBetweenRetriesMs)
                 .supplier(() -> {
                     try {
-                        coreClient.deleteNamespacedService(serviceName, jobNamespace)
+                        var request = coreClient.deleteNamespacedService(serviceName, jobNamespace)
                                 .gracePeriodSeconds(0)
-                                .propagationPolicy("Foreground")
-                                .execute();
+                                .propagationPolicy("Foreground");
+                        if (serviceUid != null) {
+                            request.body(new V1DeleteOptions().preconditions(new V1Preconditions().uid(serviceUid)));
+                        }
+                        request.execute();
                     } catch (ApiException e) {
                         // if already deleted
                         if (e.getCode() == HTTP_NOT_FOUND) {
@@ -766,7 +789,9 @@ public class KubernetesRuntime implements Runtime {
                     V1Service response;
                     try {
                         response = coreClient.readNamespacedService(serviceName, jobNamespace).execute();
-
+                        if (serviceUid != null && !serviceUid.equals(response.getMetadata().getUid())) {
+                            return Actions.ActionResult.builder().success(true).build();
+                        }
                     } catch (ApiException e) {
                         // service is gone
                         if (e.getCode() == HTTP_NOT_FOUND) {
