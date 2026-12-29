@@ -189,6 +189,23 @@ public class SinkConfigUtilsTest {
         );
     }
 
+    @Test(dataProvider = "nullInputValues", dataProviderClass = FunctionConfigUtilsTest.class)
+    public void testNullInputValues(ConsumerConfig spec, String path) {
+        SinkConfig config = createSinkConfig();
+        config.getInputSpecs().put("test-input", spec);
+        String message = path + " cannot be null";
+        var details = new SinkConfigUtils.ExtractedSinkDetails(null, null, null);
+        assertThatThrownBy(() -> SinkConfigUtils.convert(config, details))
+                .isInstanceOf(IllegalArgumentException.class).hasMessage(message);
+        var sink = new LoadedFunctionPackage(getClass().getClassLoader(), ConnectorDefinition.class);
+        assertThatThrownBy(() -> SinkConfigUtils.validateAndExtractDetails(config, sink, null, true))
+                .isInstanceOf(IllegalArgumentException.class).hasMessage(message);
+        SinkConfig existing = createSinkConfig();
+        existing.getInputSpecs().put("test-input", new ConsumerConfig());
+        assertThatThrownBy(() -> SinkConfigUtils.validateUpdate(existing, config))
+                .isInstanceOf(IllegalArgumentException.class).hasMessage(message);
+    }
+
     @Test
     public void testConvertSchemaPropertiesRoundTrip() throws IOException {
         SinkConfig sinkConfig = new SinkConfig();
