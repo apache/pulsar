@@ -20,6 +20,7 @@ package org.apache.pulsar.broker.resources;
 
 import static org.apache.pulsar.common.util.Codec.decode;
 import com.google.common.annotations.VisibleForTesting;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -74,13 +75,20 @@ public class TopicResources {
         cancelSessionListener.run();
     }
 
+    private CompletableFuture<List<String>> getPersistentTopicChildren(NamespaceName ns) {
+        return FutureUtil.supplySafely(() -> store.getChildren(MANAGED_LEDGER_PATH + "/" + ns + "/persistent"));
+    }
+
+    /** Read-only managed-ledger child names, still encoded and including any partition suffix. */
+    public CompletableFuture<List<String>> listPersistentTopicChildrenAsync(NamespaceName ns) {
+        return getPersistentTopicChildren(ns).thenApply(Collections::unmodifiableList);
+    }
+
     /***
      * List persistent topics names under a namespace, the topic name contains the partition suffix.
      */
     public CompletableFuture<List<String>> listPersistentTopicsAsync(NamespaceName ns) {
-        String path = MANAGED_LEDGER_PATH + "/" + ns + "/persistent";
-
-        return store.getChildren(path).thenApply(children ->
+        return getPersistentTopicChildren(ns).thenApply(children ->
                 children.stream().map(c -> TopicName.get(TopicDomain.persistent.toString(), ns, decode(c)).toString())
                         .collect(Collectors.toList())
         );
