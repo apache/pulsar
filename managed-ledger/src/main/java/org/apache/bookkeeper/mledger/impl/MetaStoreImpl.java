@@ -467,18 +467,37 @@ public class MetaStoreImpl implements MetaStore, Consumer<Notification> {
         managedLedgerInfoUpdateCallbackMap.remove(PREFIX + ledgerName, callback);
     }
 
+    void refreshWatchedLedgerInfo() {
+        if (managedLedgerInfoUpdateCallbackMap.isEmpty()) {
+            return;
+        }
+        // Notifications can be lost while disconnected. Sync once in case the new ZooKeeper server is behind,
+        // then read the watched ledger lists off the metadata store's event thread.
+        FutureUtil.supplySafely(() -> store.sync(BASE_NODE)).thenRunAsync(() -> {
+            if (!closed) {
+                managedLedgerInfoUpdateCallbackMap.forEach(this::readWatchedLedgerInfo);
+            }
+        }, executor).exceptionally(ex -> {
+            log.warn().exception(ex).log("Failed to refresh watched managed ledgers after reconnecting");
+            return null;
+        });
+    }
+
     @Override
     public void accept(Notification notification) {
         if (!notification.getPath().startsWith(PREFIX) || notification.getType() != NotificationType.Modified) {
             return;
         }
         UpdateCallback<ManagedLedgerInfo> callback = managedLedgerInfoUpdateCallbackMap.get(notification.getPath());
-        if (callback == null) {
-            return;
+        if (callback != null) {
+            readWatchedLedgerInfo(notification.getPath(), callback);
         }
-        String ledgerName = notification.getPath().substring(PREFIX.length());
-        store.get(notification.getPath()).thenAcceptAsync(optResult -> {
-            if (optResult.isPresent()) {
+    }
+
+    private void readWatchedLedgerInfo(String path, UpdateCallback<ManagedLedgerInfo> callback) {
+        String ledgerName = path.substring(PREFIX.length());
+        FutureUtil.supplySafely(() -> store.get(path)).thenAcceptAsync(optResult -> {
+            if (optResult.isPresent() && !closed && managedLedgerInfoUpdateCallbackMap.get(path) == callback) {
                 ManagedLedgerInfo info;
                 try {
                     info = parseManagedLedgerInfo(optResult.get().getValue());

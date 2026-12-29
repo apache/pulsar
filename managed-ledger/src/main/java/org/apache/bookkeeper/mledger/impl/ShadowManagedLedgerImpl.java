@@ -331,9 +331,10 @@ public class ShadowManagedLedgerImpl extends ManagedLedgerImpl {
             return;
         }
         if (sourceLedgersStat.getVersion() >= stat.getVersion()) {
-            log.warn().attr("previousStat", sourceLedgersStat)
+            // A refresh after reconnecting can return the same version as the last notification.
+            log.debug().attr("previousStat", sourceLedgersStat)
                     .attr("currentStat", stat)
-                    .log("Newer version of mlInfo is already processed");
+                    .log("Already processed this or a newer version of the source ledger list");
             return;
         }
         sourceLedgersStat = stat;

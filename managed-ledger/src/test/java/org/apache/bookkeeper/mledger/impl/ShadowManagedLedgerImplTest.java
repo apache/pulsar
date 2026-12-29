@@ -26,7 +26,9 @@ import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.timeout;
 import static org.mockito.Mockito.verify;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
@@ -64,6 +66,8 @@ import org.apache.bookkeeper.test.MockedBookKeeperTestCase;
 import org.apache.pulsar.common.api.proto.CommandSubscribe.InitialPosition;
 import org.apache.pulsar.metadata.api.MetadataStoreException;
 import org.apache.pulsar.metadata.api.Stat;
+import org.apache.pulsar.metadata.api.extended.SessionEvent;
+import org.apache.pulsar.metadata.impl.FaultInjectionMetadataStore;
 import org.awaitility.Awaitility;
 import org.mockito.ArgumentCaptor;
 import org.testng.annotations.DataProvider;
@@ -260,6 +264,48 @@ public class ShadowManagedLedgerImplTest extends MockedBookKeeperTestCase {
                     .log("Last confirmed entries after write to future ledger");
             assertEquals(sourceML.lastConfirmedEntry, shadowML.lastConfirmedEntry);
         }
+    }
+
+    @DataProvider
+    public Object[][] reconnectEvents() {
+        return new Object[][]{
+                {SessionEvent.ConnectionLost, SessionEvent.Reconnected},
+                {SessionEvent.SessionLost, SessionEvent.SessionReestablished}
+        };
+    }
+
+    @Test(dataProvider = "reconnectEvents", timeOut = 30000)
+    public void testShadowCatchesUpAfterMissedRollover(SessionEvent lost, SessionEvent restored) throws Exception {
+        ManagedLedger source = factory.open("source_reconnect", defaultConfig()
+                .setMaxEntriesPerLedger(2)
+                .setRetentionTime(-1, TimeUnit.DAYS)
+                .setRetentionSizeInMB(-1));
+        byte[] data = new byte[10];
+        Position first = source.addEntry(data);
+
+        // The shadow shares the source's data but misses the notification for the rollover.
+        var shadowStore = spy(new FaultInjectionMetadataStore(metadataStore));
+        doReturn((Runnable) () -> { }).when(shadowStore).registerCancellableListener(any());
+        @Cleanup("shutdown") var shadowFactory = new ManagedLedgerFactoryImpl(shadowStore, bkc);
+        ManagedLedgerConfig config = defaultConfig();
+        config.setShadowSourceName(source.getName());
+        config.setProperties(Map.of(ManagedLedgerConfig.PROPERTY_SOURCE_TOPIC_KEY, source.getName()));
+        var shadow = (ShadowManagedLedgerImpl) shadowFactory.open("shadow_reconnect", config);
+        assertThat(shadow.getLastConfirmedEntry()).isEqualTo(first);
+
+        shadowStore.triggerSessionEvent(lost);
+        source.addEntry(data);
+        Position next = source.addEntry(data);
+        assertThat(next.getLedgerId()).isGreaterThan(first.getLedgerId());
+        AsyncCallbacks.AddEntryCallback callback = mock(AsyncCallbacks.AddEntryCallback.class);
+        shadow.asyncAddEntry(data, callback, next);
+        awaitExecutorTasks(shadow);
+        assertThat(shadow.currentLedger.getId()).isEqualTo(first.getLedgerId());
+        assertThat(shadow.pendingAddEntries).hasSize(1);
+
+        shadowStore.triggerSessionEvent(restored);
+        verify(callback, timeout(5000)).addComplete(eq(next), any(), eq(next));
+        assertThat(shadow.getLastConfirmedEntry()).isEqualTo(next);
     }
 
     private ManagedLedgerImpl openSourceManagedLedgerWithClosedLedgers(String name) throws Exception {
