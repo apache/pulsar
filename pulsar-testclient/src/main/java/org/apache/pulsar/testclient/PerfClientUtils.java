@@ -48,6 +48,7 @@ import org.apache.pulsar.client.impl.ClientBuilderImpl;
 import org.apache.pulsar.client.impl.conf.ClientConfigurationData;
 import org.apache.pulsar.common.util.DirectMemoryUtils;
 import org.apache.pulsar.tls.TlsPolicy;
+import picocli.CommandLine;
 
 /**
  * Utility for test clients.
@@ -180,10 +181,11 @@ public class PerfClientUtils {
                 .ioThreads(arguments.ioThreads)
                 .callbackThreads(arguments.listenerThreads);
         if (isNotBlank(arguments.proxyServiceURL)) {
-            ProxyProtocol v5Proto = arguments.proxyProtocol != null
-                    ? ProxyProtocol.valueOf(arguments.proxyProtocol.name())
-                    : null;
-            connectionPolicy.proxy(arguments.proxyServiceURL, v5Proto);
+            if (arguments.proxyProtocol == null) {
+                throw new CommandLine.ParameterException(arguments.getCommander(),
+                        "--proxy-protocol is required when --proxy-url is set");
+            }
+            connectionPolicy.proxy(arguments.proxyServiceURL, ProxyProtocol.valueOf(arguments.proxyProtocol.name()));
         }
 
         PulsarClientBuilder builder = org.apache.pulsar.client.api.v5.PulsarClient.builder()
