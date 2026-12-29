@@ -625,10 +625,26 @@ public class MetaStoreImpl implements MetaStore, Consumer<Notification> {
 
     @Override
     public void removeManagedLedger(String ledgerName, MetaStoreCallback<Void> callback) {
+        removeManagedLedgerWithExpectedVersion(ledgerName, Optional.empty(), callback);
+    }
+
+    @Override
+    public void removeManagedLedger(String ledgerName, Stat stat, MetaStoreCallback<Void> callback) {
+        removeManagedLedgerWithExpectedVersion(ledgerName,
+                stat != null ? Optional.of(stat.getVersion()) : Optional.empty(), callback);
+    }
+
+    @Override
+    public void removeManagedLedger(String ledgerName, long expectedVersion, MetaStoreCallback<Void> callback) {
+        removeManagedLedgerWithExpectedVersion(ledgerName, Optional.of(expectedVersion), callback);
+    }
+
+    private void removeManagedLedgerWithExpectedVersion(String ledgerName, Optional<Long> expectedVersion,
+                                                       MetaStoreCallback<Void> callback) {
         log.info("[{}] Remove ManagedLedger", ledgerName);
 
         String path = PREFIX + ledgerName;
-        store.delete(path, Optional.empty())
+        store.delete(path, expectedVersion)
                 .thenAcceptAsync(v -> {
                     if (log.isDebugEnabled()) {
                         log.debug("[{}] managed ledger delete done", ledgerName);
