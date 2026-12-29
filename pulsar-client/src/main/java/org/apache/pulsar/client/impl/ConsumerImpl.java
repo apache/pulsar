@@ -219,6 +219,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
     // order with the seek response: each message records the count when it arrives, so a message that arrived before
     // a seek can be told apart from one that arrived after it, wherever it is when the seek completes.
     private final AtomicLong seekCount = new AtomicLong();
+    private volatile long seekCountAtLastDelivery = -1;
 
     private final MessageIdAdv initialStartMessageId;
 
@@ -1456,6 +1457,11 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             }
             return;
         } else if (subscriptionMode == SubscriptionMode.Durable) {
+            // A cursor reset reconnects the consumer at the broker's position. A previous seek must not
+            // filter that replay, but keep its boundary if we reconnected before the first delivery.
+            if (updateStartMessageId && seekCountAtLastDelivery == seekCount.get()) {
+                startMessageId = null;
+            }
             return;
         }
 
@@ -1721,10 +1727,12 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             }
 
             // If the topic is non-persistent, we should not ignore any messages.
-            if (this.topicName.isPersistent() && isSameEntry(messageId) && isPriorBatchIndex(index)) {
+            MessageIdAdv start = startMessageId;
+            if (this.topicName.isPersistent() && isSameEntry(messageId, start)
+                    && (resetIncludeHead ? index < start.getBatchIndex() : index <= start.getBatchIndex())) {
                 // If we are receiving a batch message, we need to discard messages that were prior
                 // to the startMessageId
-                log.debug().attr("startMessageId", startMessageId)
+                log.debug().attr("startMessageId", start)
                         .log("Ignoring message from before the startMessageId");
                 return null;
             }
@@ -1956,6 +1964,12 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
     }
 
     void messageReceived(CommandMessage cmdMessage, ByteBuf headersAndPayload, ClientCnx cnx) {
+        if (subscriptionMode == SubscriptionMode.Durable && startMessageId != null) {
+            long currentSeek = seekCount.get();
+            if (seekCountAtLastDelivery != currentSeek && cnx == cnx()) {
+                seekCountAtLastDelivery = currentSeek;
+            }
+        }
         long[] ackSet = EMPTY_ACK_SET;
         if (cmdMessage.getAckSetsCount() > 0) {
             ackSet = new long[cmdMessage.getAckSetsCount()];
@@ -2596,26 +2610,18 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
      */
     boolean isEntryBeforeStart(MessageIdImpl messageId) {
         // If the topic is non-persistent, we should not ignore any messages.
-        if (this.topicName.isPersistent() && isSameEntry(messageId) && isPriorEntryIndex(messageId.getEntryId())) {
-            log.debug().attr("startMessageId", startMessageId)
+        MessageIdAdv start = startMessageId;
+        if (this.topicName.isPersistent() && !resetIncludeHead && isSameEntry(messageId, start)) {
+            log.debug().attr("startMessageId", start)
                     .log("Ignoring message from before the startMessageId");
             return true;
         }
         return false;
     }
 
-    private boolean isPriorEntryIndex(long idx) {
-        return resetIncludeHead ? idx < startMessageId.getEntryId() : idx <= startMessageId.getEntryId();
-    }
-
-    private boolean isPriorBatchIndex(long idx) {
-        return resetIncludeHead ? idx < startMessageId.getBatchIndex() : idx <= startMessageId.getBatchIndex();
-    }
-
-    private boolean isSameEntry(MessageIdImpl messageId) {
-        return startMessageId != null
-                && messageId.getLedgerId() == startMessageId.getLedgerId()
-                && messageId.getEntryId() == startMessageId.getEntryId();
+    private static boolean isSameEntry(MessageIdImpl messageId, MessageIdAdv start) {
+        return start != null && messageId.getLedgerId() == start.getLedgerId()
+                && messageId.getEntryId() == start.getEntryId();
     }
 
     /**
@@ -3972,6 +3978,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
 
         // we haven't read yet. use startMessageId for comparison
         if (lastDequeuedMessageId == MessageId.earliest) {
+            final MessageIdAdv startMessageId = this.startMessageId;
             if (startMessageId == null) {
                 internalGetLastMessageIdAsync().thenAccept(response -> {
                     lastMessageIdInBroker = response.lastMessageId;
