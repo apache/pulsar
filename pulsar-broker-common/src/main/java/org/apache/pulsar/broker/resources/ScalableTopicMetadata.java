@@ -81,6 +81,23 @@ public class ScalableTopicMetadata {
     @JsonInclude(JsonInclude.Include.NON_NULL)
     private PendingLayoutTransition pendingLayoutTransition;
 
+    /** Unpublished successors awaiting deletion, separate from both the DAG and the next pending plan. */
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    private CancelledSuccessors cancelledSuccessors;
+
+    public record CancelledSuccessors(String incarnationId, Map<Long, SegmentInfo> segments) {
+        public CancelledSuccessors {
+            segments = Map.copyOf(segments);
+        }
+    }
+
+    /** A topic created again under the same name can reuse the segment names. */
+    public Map<Long, SegmentInfo> cancelledSuccessorsForCurrentIncarnation() {
+        return cancelledSuccessors != null && incarnationId != null
+                && incarnationId.equals(cancelledSuccessors.incarnationId())
+                ? cancelledSuccessors.segments() : Map.of();
+    }
+
     /**
      * The fixed plan of a layout operation, including its original source fingerprints.
      *
@@ -107,6 +124,6 @@ public class ScalableTopicMetadata {
 
     /** The admin metadata response exposes only the published layout, never a broker's recovery plan. */
     public ScalableTopicMetadata withoutRecoveryMetadata() {
-        return toBuilder().incarnationId(null).pendingLayoutTransition(null).build();
+        return toBuilder().incarnationId(null).pendingLayoutTransition(null).cancelledSuccessors(null).build();
     }
 }

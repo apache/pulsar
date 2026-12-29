@@ -1514,7 +1514,12 @@ public class ScalableTopicController {
                     log.warn().attr("transition", pending.id()).attr("operation", pending.operation())
                             .attr("trigger", pending.trigger()).exceptionMessage(failure)
                             .log("Cancelled a layout transition that failed before sealing a segment");
-                    deleteCancelledSuccessors(pending);
+                    // Do not hold up the published layout on cleanup. GC retries any outstanding deletes.
+                    for (SegmentInfo successor : pending.replacements().values()) {
+                        if (!pending.sources().containsKey(successor.segmentId())) {
+                            deleteCancelledSuccessor(operationTerm, pending.incarnationId(), successor);
+                        }
+                    }
                     return true;
                 })
                 .exceptionally(ex -> {
@@ -1525,43 +1530,54 @@ public class ScalableTopicController {
     }
 
     /**
-     * Best effort: the successor IDs of a cancelled plan are never published nor reused. Each successor is
-     * deleted only while the topic record is still the one the plan was made for: once the topic is deleted
-     * and created again, a segment of the new topic can have the same name.
+     * Recheck the record in the store before each delete. The same segment name can belong to a new
+     * incarnation of the topic, and a previous attempt may already have cleared this entry.
      */
-    private void deleteCancelledSuccessors(PendingLayoutTransition pending) {
-        PulsarAdmin admin;
-        try {
-            admin = brokerService.getPulsar().getAdminClient();
-        } catch (PulsarServerException e) {
-            log.warn().attr("transition", pending.id()).exceptionMessage(e)
-                    .log("Failed to delete the successors of a cancelled layout transition");
-            return;
-        }
-        for (SegmentInfo successor : pending.replacements().values()) {
-            if (pending.sources().containsKey(successor.segmentId())) {
-                continue;
+    private CompletableFuture<Void> deleteCancelledSuccessor(long operationTerm, String incarnationId,
+                                                             SegmentInfo successor) {
+        String name = toSegmentPersistentName(successor);
+        return readTopicRecord().thenCompose(optMd -> {
+            ScalableTopicMetadata md = optMd.orElse(null);
+            if (!isCurrentTerm(operationTerm) || md == null || md.isDeleted()
+                    || !incarnationId.equals(md.getIncarnationId())
+                    || md.getSegments().containsKey(successor.segmentId())
+                    || !successor.equals(md.cancelledSuccessorsForCurrentIncarnation().get(successor.segmentId()))) {
+                return CompletableFuture.completedFuture(null);
             }
-            String segmentTopicName = toSegmentPersistentName(successor);
-            readTopicRecord()
-                    .thenCompose(optMd -> {
-                        if (optMd.isEmpty() || optMd.get().isDeleted()
-                                || !pending.incarnationId().equals(optMd.get().getIncarnationId())) {
-                            log.debug().attr("segment", segmentTopicName).log("Kept a successor of a cancelled"
-                                    + " layout transition: the topic was deleted or created again");
-                            return CompletableFuture.completedFuture(null);
-                        }
-                        return admin.scalableTopics().deleteSegmentAsync(segmentTopicName, true);
-                    })
-                    .exceptionally(ex -> {
-                        Throwable cause = FutureUtil.unwrapCompletionException(ex);
-                        if (!(cause instanceof PulsarAdminException.NotFoundException)) {
-                            log.warn().attr("segment", segmentTopicName).exceptionMessage(cause)
-                                    .log("Failed to delete a successor of a cancelled layout transition");
-                        }
-                        return null;
-                    });
-        }
+            try {
+                return brokerService.getPulsar().getAdminClient().scalableTopics().deleteSegmentAsync(name, true)
+                        .exceptionally(ex -> {
+                            if (!(FutureUtil.unwrapCompletionException(ex)
+                                    instanceof PulsarAdminException.NotFoundException)) {
+                                throw FutureUtil.wrapToCompletionException(ex);
+                            }
+                            return null;
+                        })
+                        .thenCompose(__ -> resources.removeCancelledSuccessorAsync(topicName, incarnationId,
+                                successor, () -> isCurrentTerm(operationTerm)));
+            } catch (PulsarServerException e) {
+                return CompletableFuture.failedFuture(e);
+            }
+        }).exceptionally(ex -> {
+            log.warn().attr("segment", name).exceptionMessage(ex)
+                    .log("Failed to clean up a cancelled successor, will retry on the next GC tick");
+            return null;
+        });
+    }
+
+    private CompletableFuture<Void> retryCancelledSuccessors(long operationTerm) {
+        return resources.getScalableTopicMetadataAsync(topicName).thenCompose(optMd -> {
+            CompletableFuture<Void> cleanup = CompletableFuture.completedFuture(null);
+            if (optMd.isPresent() && !optMd.get().isDeleted()) {
+                ScalableTopicMetadata md = optMd.get();
+                // Each acknowledgement updates the same topic record, so retry one at a time.
+                for (SegmentInfo successor : md.cancelledSuccessorsForCurrentIncarnation().values()) {
+                    cleanup = cleanup.thenCompose(__ ->
+                            deleteCancelledSuccessor(operationTerm, md.getIncarnationId(), successor));
+                }
+            }
+            return cleanup;
+        });
     }
 
     /**
@@ -2630,7 +2646,7 @@ public class ScalableTopicController {
     // --- Sealed-segment GC ---
 
     /**
-     * One iteration of the sealed-segment GC. For every sealed segment in the current
+     * Retry outstanding deletes of cancelled successors. For every sealed segment in the current
      * layout whose retention window has expired, checks the backlog of every registered
      * subscription and of every durable subscription of its backing topic; if all of them
      * are drained, prunes the segment from the DAG (CAS) and deletes its backing
@@ -2643,14 +2659,20 @@ public class ScalableTopicController {
      * <p>Visible for tests; in production it's invoked by the scheduled task.
      */
     CompletableFuture<Void> runGcTickAsync() {
-        if (!isLeader() || closed) {
-            return CompletableFuture.completedFuture(null);
+        long operationTerm;
+        SegmentLayout layout;
+        synchronized (this) {
+            if (!isLeader() || closed || currentLayout == null) {
+                return CompletableFuture.completedFuture(null);
+            }
+            operationTerm = term;
+            layout = currentLayout;
         }
-        final SegmentLayout layout = currentLayout;
-        if (layout == null) {
-            return CompletableFuture.completedFuture(null);
-        }
+        // Unpublished successors are independent of retention and the published DAG.
+        return CompletableFuture.allOf(retryCancelledSuccessors(operationTerm), pruneSealedSegments(layout));
+    }
 
+    private CompletableFuture<Void> pruneSealedSegments(SegmentLayout layout) {
         // Candidates: sealed segments past their retention horizon. We resolve
         // retention once per tick — cheap, and avoids per-segment policy lookups.
         return resolveRetentionMillisAsync()

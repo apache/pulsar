@@ -181,6 +181,35 @@ public class ScalableTopicLayoutTransitionTest {
     }
 
     @Test
+    public void testCancelledSuccessorsSurviveOtherWritesUntilIndividuallyDeleted() throws Exception {
+        @Cleanup
+        Fixture fixture = new Fixture(initialMetadata());
+        PendingLayoutTransition first = plan(fixture.initial, UUID.randomUUID().toString());
+        fixture.reserve(first);
+        fixture.resources.cancelLayoutTransitionAsync(fixture.topic, first, () -> true).get(10, TimeUnit.SECONDS);
+        ScalableTopicMetadata cancelled = fixture.read();
+        assertThat(cancelled.cancelledSuccessorsForCurrentIncarnation()).containsOnlyKeys(1L, 2L);
+        assertThat(cancelled.withoutRecoveryMetadata().getCancelledSuccessors()).isNull();
+
+        // A projection that knows only the published DAG must not erase the cleanup records.
+        fixture.resources.updateScalableTopicAsync(fixture.topic, ScalableTopicMetadata::withoutRecoveryMetadata)
+                .get(10, TimeUnit.SECONDS);
+        PendingLayoutTransition next = plan(cancelled, UUID.randomUUID().toString());
+        fixture.reserve(next);
+        fixture.resources.cancelLayoutTransitionAsync(fixture.topic, next, () -> true).get(10, TimeUnit.SECONDS);
+
+        SegmentInfo deleted = first.replacements().get(1L);
+        assertRejected(fixture.resources.removeCancelledSuccessorAsync(fixture.topic, first.incarnationId(),
+                deleted, () -> false));
+        assertRejected(fixture.resources.removeCancelledSuccessorAsync(fixture.topic, UUID.randomUUID().toString(),
+                deleted, () -> true));
+        assertThat(fixture.read().cancelledSuccessorsForCurrentIncarnation()).containsOnlyKeys(1L, 2L, 3L, 4L);
+        fixture.resources.removeCancelledSuccessorAsync(fixture.topic, first.incarnationId(), deleted, () -> true)
+                .get(10, TimeUnit.SECONDS);
+        assertThat(fixture.read().cancelledSuccessorsForCurrentIncarnation()).containsOnlyKeys(2L, 3L, 4L);
+    }
+
+    @Test
     public void testCommitRecordsTheSourceAsSealedWhenItsTerminationWasConfirmed() throws Exception {
         @Cleanup
         Fixture fixture = new Fixture(initialMetadata());
@@ -272,6 +301,7 @@ public class ScalableTopicLayoutTransitionTest {
         JsonNode json = ObjectMapperFactory.getMapper().reader().readTree(value);
         assertThat(json.has("incarnationId")).isFalse();
         assertThat(json.has("pendingLayoutTransition")).isFalse();
+        assertThat(json.has("cancelledSuccessors")).isFalse();
 
         ScalableTopicMetadata decoded = ObjectMapperFactory.getMapper().reader()
                 .forType(ScalableTopicMetadata.class).readValue(value);
