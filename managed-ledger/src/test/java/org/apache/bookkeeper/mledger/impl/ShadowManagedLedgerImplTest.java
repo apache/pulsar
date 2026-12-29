@@ -26,7 +26,9 @@ import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.timeout;
 import static org.mockito.Mockito.verify;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
@@ -40,6 +42,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
@@ -60,6 +63,7 @@ import org.apache.bookkeeper.mledger.Position;
 import org.apache.bookkeeper.mledger.PositionFactory;
 import org.apache.bookkeeper.mledger.proto.ManagedLedgerInfo;
 import org.apache.bookkeeper.mledger.proto.ManagedLedgerInfo.LedgerInfo;
+import org.apache.bookkeeper.mledger.util.MockClock;
 import org.apache.bookkeeper.test.MockedBookKeeperTestCase;
 import org.apache.pulsar.common.api.proto.CommandSubscribe.InitialPosition;
 import org.apache.pulsar.metadata.api.MetadataStoreException;
@@ -547,6 +551,81 @@ public class ShadowManagedLedgerImplTest extends MockedBookKeeperTestCase {
         assertThat(shadowML.getState()).isEqualTo(ManagedLedgerImpl.State.LedgerOpened);
         assertThat(shadowML.currentLedger.getId()).isEqualTo(sourceML.currentLedger.getId());
         assertThat(ledgerIds(shadowML)).isEqualTo(ledgerIds(sourceML));
+    }
+
+    @DataProvider
+    public Object[][] offloadedSourceStates() {
+        return new Object[][]{{true}, {false}};
+    }
+
+    @Test(timeOut = 30000, dataProvider = "offloadedSourceStates")
+    public void testShadowReadsOffloadedLastLedger(boolean terminated) throws Exception {
+        String sourceName = "source_offloaded_last_" + terminated;
+        String shadowName = "shadow_offloaded_last_" + terminated;
+        MockClock clock = new MockClock();
+        var offloader = new OffloadPrefixReadTest.MockLedgerOffloader();
+        offloader.getOffloadPolicies().setManagedLedgerOffloadDeletionLagInMillis(0L);
+        ManagedLedgerConfig config = defaultConfig().setMaxEntriesPerLedger(2)
+                .setRetentionTime(-1, TimeUnit.DAYS).setRetentionSizeInMB(-1)
+                .setLedgerOffloader(offloader).setClock(clock);
+        // Leave an empty ledger in the stored list of a shadow that misses the source reload.
+        ManagedLedger emptySource = factory.open(sourceName, config);
+        openShadowManagedLedger(shadowName + "_stale", sourceName).close();
+        emptySource.close();
+
+        ManagedLedgerImpl source = (ManagedLedgerImpl) factory.open(sourceName, config);
+        for (int i = 0; i < 5; i++) {
+            source.addEntry(new byte[]{(byte) i});
+        }
+        Position last = source.terminate();
+        source.offloadPrefix(last);
+        clock.advance(1, TimeUnit.MINUTES);
+        CompletableFuture<Void> trimmed = new CompletableFuture<>();
+        source.internalTrimConsumedLedgers(trimmed);
+        trimmed.get(5, TimeUnit.SECONDS);
+        Awaitility.await().atMost(5, TimeUnit.SECONDS).until(() -> !bkc.getLedgers().contains(last.getLedgerId()));
+        source.close();
+        if (!terminated) {
+            // A source can drop its empty successor without terminating. Replay two such snapshots to a shadow
+            // that receives the last position before it sees the ledger in the source's list.
+            String path = "/managed-ledgers/" + sourceName;
+            ManagedLedgerInfo info = new ManagedLedgerInfo();
+            info.addAllLedgerInfos(source.ledgers.headMap(last.getLedgerId()).values());
+            metadataStore.put(path, info.toByteArray(), Optional.empty()).get(5, TimeUnit.SECONDS);
+            @Cleanup ShadowManagedLedgerImpl watching = openShadowManagedLedger(shadowName + "_watch", sourceName,
+                    defaultConfig().setLedgerOffloader(offloader));
+            var callback = mock(AsyncCallbacks.AddEntryCallback.class);
+            watching.asyncAddEntry(new byte[]{4}, callback, last);
+            awaitExecutorTasks(watching);
+            assertThat(watching.pendingAddEntries).hasSize(1);
+            info.addLedgerInfo().copyFrom(source.ledgers.get(last.getLedgerId()));
+            metadataStore.put(path, info.toByteArray(), Optional.empty()).get(5, TimeUnit.SECONDS);
+            verify(callback, timeout(5000)).addComplete(eq(last), any(), eq(last));
+            assertThat(watching.getLastConfirmedEntry()).isEqualTo(last);
+        }
+
+        // Open a fresh shadow and one with the obsolete empty ledger.
+        for (String name : List.of(shadowName, shadowName + "_stale")) {
+            @Cleanup ShadowManagedLedgerImpl shadow = openShadowManagedLedger(name, sourceName,
+                    defaultConfig().setLedgerOffloader(offloader));
+            assertThat(shadow.getNumberOfEntries()).isEqualTo(5);
+            assertThat(shadow.getTotalSize()).isEqualTo(5);
+            assertThat(ledgerIds(shadow)).isEqualTo(ledgerIds(source));
+            assertThat(shadow.getLastConfirmedEntry()).isEqualTo(last);
+            ManagedCursor cursor = shadow.openCursor("cursor", InitialPosition.Earliest);
+            assertThat(cursor.getNumberOfEntriesInBacklog(true)).isEqualTo(5);
+            for (int i = 0; i < 5; i++) {
+                assertThat(cursor.readEntries(1).get(0).getDataAndRelease()).containsExactly((byte) i);
+            }
+            assertThat(cursor.hasMoreEntries()).isFalse();
+        }
+
+        @Cleanup ShadowManagedLedgerImpl reopened = openShadowManagedLedger(shadowName, sourceName,
+                defaultConfig().setLedgerOffloader(offloader));
+        assertThat(reopened.openCursor("cursor").getNumberOfEntriesInBacklog(true)).isEqualTo(5);
+        var callback = mock(AsyncCallbacks.AddEntryCallback.class);
+        reopened.asyncAddEntry(new byte[]{4}, callback, last);
+        verify(callback, timeout(5000)).addComplete(eq(last), any(), eq(last));
     }
 
     @Test

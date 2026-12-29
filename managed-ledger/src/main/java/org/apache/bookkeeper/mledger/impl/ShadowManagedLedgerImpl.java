@@ -50,6 +50,8 @@ import org.apache.pulsar.metadata.api.Stat;
 public class ShadowManagedLedgerImpl extends ManagedLedgerImpl {
     private final String sourceMLName;
     private volatile Stat sourceLedgersStat;
+    // Shadow adds carry source positions even when the last ledger has no BookKeeper handle.
+    private volatile long currentSourceLedgerId = -1;
     // The newest update of the source that arrived before its ledgers were loaded from the first read
     private ManagedLedgerInfo pendingSourceInfo;
     private Stat pendingSourceStat;
@@ -116,12 +118,21 @@ public class ShadowManagedLedgerImpl extends ManagedLedgerImpl {
                             .log("Recovering managed ledger terminated");
                 }
 
-                final long lastLedgerId = ledgers.lastKey();
+                LedgerInfo lastLedger = ledgers.lastEntry().getValue();
+                final long lastLedgerId = lastLedger.getLedgerId();
+                if (isOffloadedAndDeletedFromBookKeeper(lastLedger)) {
+                    useOffloadedLedger(lastLedger, mlInfo.hasTerminatedPosition());
+                    STATE_UPDATER.set(ShadowManagedLedgerImpl.this, State.LedgerOpened);
+                    ShadowManagedLedgerImpl.super.initialize(callback, ctx);
+                    return;
+                }
                 mbean.startDataLedgerOpenOp();
                 AsyncCallback.OpenCallback opencb = (rc, lh, ctx1) -> executor.execute(() -> {
                     mbean.endDataLedgerOpenOp();
                     log.debug().attr("name", name).attr("ledgerId", lastLedgerId).log("Opened source ledger");
-                    if (rc == BKException.Code.OK) {
+                    if (offloadedWhileOpening(lastLedgerId, lh)) {
+                        ShadowManagedLedgerImpl.super.initialize(callback, ctx);
+                    } else if (rc == BKException.Code.OK) {
                         LedgerInfo info =
                                 new LedgerInfo()
                                         .setLedgerId(lastLedgerId)
@@ -133,6 +144,7 @@ public class ShadowManagedLedgerImpl extends ManagedLedgerImpl {
                         //Always consider the last ledger is opened in source.
                         STATE_UPDATER.set(ShadowManagedLedgerImpl.this, State.LedgerOpened);
                         currentLedger = lh;
+                        currentSourceLedgerId = lastLedgerId;
 
                         if (managedLedgerInterceptor != null) {
                             managedLedgerInterceptor
@@ -215,7 +227,7 @@ public class ShadowManagedLedgerImpl extends ManagedLedgerImpl {
             if (li.getEntries() > 0) {
                 NUMBER_OF_ENTRIES_UPDATER.addAndGet(this, li.getEntries());
                 TOTAL_SIZE_UPDATER.addAndGet(this, li.getSize());
-            } else if (li.getLedgerId() != currentLedger.getId()) {
+            } else if (li.getLedgerId() != currentSourceLedgerId) {
                 iterator.remove();
             } else {
                 // Recovery sets a close time, but the empty current ledger is still open in the source.
@@ -243,6 +255,26 @@ public class ShadowManagedLedgerImpl extends ManagedLedgerImpl {
                 callback.initializeFailed(new ManagedLedgerException(e));
             }
         });
+    }
+
+    private void useOffloadedLedger(LedgerInfo ledger, boolean terminated) {
+        // The source has closed this ledger. Keep its final counts and offload context for reads.
+        currentSourceLedgerId = ledger.getLedgerId();
+        if (!terminated) {
+            lastConfirmedEntry = PositionFactory.create(currentSourceLedgerId, ledger.getEntries() - 1);
+        }
+    }
+
+    private boolean offloadedWhileOpening(long ledgerId, LedgerHandle handle) {
+        // A newer source update may have installed the offload context while BookKeeper was opening the ledger.
+        LedgerInfo info = ledgers.get(ledgerId);
+        if (info == null || !isOffloadedAndDeletedFromBookKeeper(info)) {
+            return false;
+        }
+        if (handle != null) {
+            closeReadHandleAsync(handle, log);
+        }
+        return true;
     }
 
     private void initLastConfirmedEntry() {
@@ -278,15 +310,15 @@ public class ShadowManagedLedgerImpl extends ManagedLedgerImpl {
         }
 
         log.debug().attr("name", name)
-                .attr("ledgerId", currentLedger.getId())
+                .attr("ledgerId", currentSourceLedgerId)
                 .attr("entries", currentLedgerEntries)
                 .attr("posLedgerId", position.getLedgerId())
                 .attr("posEntryId", position.getEntryId())
                 .log("Add entry into shadow ledger");
         pendingAddEntries.add(addOperation);
-        if (position.getLedgerId() <= currentLedger.getId()) {
+        if (position.getLedgerId() <= currentSourceLedgerId) {
             // Write into lastLedger
-            if (position.getLedgerId() == currentLedger.getId()) {
+            if (position.getLedgerId() == currentSourceLedgerId) {
                 addOperation.setLedger(currentLedger);
             }
             currentLedgerEntries = position.getEntryId();
@@ -321,6 +353,10 @@ public class ShadowManagedLedgerImpl extends ManagedLedgerImpl {
                 .attr("previousStat", sourceLedgersStat)
                 .attr("stat", stat)
                 .log("New SourceManagedLedgerInfo");
+        // A notification queued before close must not reopen the shadow. A pending deletion still needs updates.
+        if (state == State.Closed) {
+            return;
+        }
         if (sourceLedgersStat == null) {
             // The ledgers of the source are not loaded yet. Leave the newest update to the initialization, which is
             // still waiting for its first read of the source.
@@ -381,14 +417,35 @@ public class ShadowManagedLedgerImpl extends ManagedLedgerImpl {
                 }
             }
         }
-        Long lastLedgerId = newLedgerInfos.lastKey();
-        // open the last ledger.
-        if (lastLedgerId != null && !(currentLedger != null && currentLedger.getId() == lastLedgerId)) {
-            ledgers.put(lastLedgerId, newLedgerInfos.get(lastLedgerId));
+        if (newLedgerInfos.isEmpty()) {
+            return;
+        }
+        LedgerInfo lastLedger = newLedgerInfos.lastEntry().getValue();
+        long lastLedgerId = lastLedger.getLedgerId();
+        if (lastLedgerId != currentSourceLedgerId && isOffloadedAndDeletedFromBookKeeper(lastLedger)) {
+            if (currentLedger != null) {
+                if (!newLedgerInfos.containsKey(currentSourceLedgerId)) {
+                    ledgers.computeIfPresent(currentSourceLedgerId, (id, old) -> old.getEntries() == 0 ? null : old);
+                }
+                closeReadHandleAsync(currentLedger, log);
+                currentLedger = null;
+            }
+            useOffloadedLedger(lastLedger, mlInfo.hasTerminatedPosition());
+            currentLedgerEntries = 0;
+            currentLedgerSize = 0;
+            if (!state.isFenced()) {
+                updateLedgersIdsComplete(null);
+                maybeUpdateCursorBeforeTrimmingConsumedLedger();
+            }
+        } else if (lastLedgerId != currentSourceLedgerId) {
+            ledgers.put(lastLedgerId, lastLedger);
             mbean.startDataLedgerOpenOp();
             AsyncCallback.OpenCallback opencb = (rc, lh, ctx1) -> executor.execute(() -> {
                         mbean.endDataLedgerOpenOp();
                         log.debug().attr("name", name).attr("ledgerId", lastLedgerId).log("Opened new source ledger");
+                        if (offloadedWhileOpening(lastLedgerId, lh)) {
+                            return;
+                        }
                         if (rc == BKException.Code.OK) {
                             long entries = lh.getLastAddConfirmed() + 1;
                             LedgerInfo info = new LedgerInfo()
@@ -406,6 +463,7 @@ public class ShadowManagedLedgerImpl extends ManagedLedgerImpl {
                                 }
                             }
                             currentLedger = lh;
+                            currentSourceLedgerId = lastLedgerId;
                             currentLedgerEntries = 0;
                             currentLedgerSize = 0;
                             initLastConfirmedEntry();
@@ -466,8 +524,8 @@ public class ShadowManagedLedgerImpl extends ManagedLedgerImpl {
         // Process all the pending addEntry requests
         for (OpAddEntry op : pendingAddEntries) {
             Position position = (Position) op.getCtx();
-            if (position.getLedgerId() <= currentLedger.getId()) {
-                if (position.getLedgerId() == currentLedger.getId()) {
+            if (position.getLedgerId() <= currentSourceLedgerId) {
+                if (position.getLedgerId() == currentSourceLedgerId) {
                     op.setLedger(currentLedger);
                 } else {
                     op.setLedger(null);
