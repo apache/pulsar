@@ -209,6 +209,7 @@ import org.apache.pulsar.common.protocol.ByteBufPair;
 import org.apache.pulsar.common.protocol.CommandUtils;
 import org.apache.pulsar.common.protocol.Commands;
 import org.apache.pulsar.common.protocol.PulsarHandler;
+import org.apache.pulsar.common.protocol.TxnPropertyLimits;
 import org.apache.pulsar.common.protocol.schema.SchemaData;
 import org.apache.pulsar.common.protocol.schema.SchemaVersion;
 import org.apache.pulsar.common.schema.SchemaType;
@@ -288,6 +289,7 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
     private final boolean schemaValidationEnforced;
     private String authMethod = "none";
     private final int maxMessageSize;
+    private final TxnPropertyLimits txnPropertyLimits;
     private boolean readyForReads;
     private RequestFrameMemoryController requestMemory;
     private PulsarFlowControlHandler requestFlowControl;
@@ -416,6 +418,8 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
         this.maxNonPersistentPendingMessages = conf.getMaxConcurrentNonPersistentMessagePerConnection();
         this.schemaValidationEnforced = conf.isSchemaValidationEnforced();
         this.maxMessageSize = conf.getMaxMessageSize();
+        this.txnPropertyLimits = new TxnPropertyLimits(conf.getMaxTransactionProperties(),
+                conf.getMaxTransactionPropertyLength());
         this.maxPendingSendRequests = conf.getMaxPendingPublishRequestsPerConnection();
         this.resumeReadsThreshold = maxPendingSendRequests / 2;
         this.encryptionRequireOnProducer = conf.isEncryptionRequireOnProducer();
@@ -1978,7 +1982,7 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
                 scalableTopicsEnabled,
                 scalableTopicsEnabled
                         && service.getPulsar().getConfig().isTransactionCoordinatorScalableTopicsEnabled(),
-                true, conf.isTransactionCoordinatorEnabled()));
+                true, conf.isTransactionCoordinatorEnabled() ? txnPropertyLimits : null));
         state = State.Connected;
         service.getPulsarStats().recordConnectionCreateSuccess();
         log.debug()
@@ -4381,6 +4385,14 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
 
         if (!checkTransactionEnableAndSendError(requestId)) {
             return;
+        }
+
+        if (command.getPropertiesCount() > 0) {
+            String error = txnPropertyLimits.validationError(command);
+            if (error != null) {
+                commandSender.sendNewTxnErrorResponse(requestId, tcId.getId(), ServerError.NotAllowedError, error);
+                return;
+            }
         }
 
         if (command.isScalable()) {

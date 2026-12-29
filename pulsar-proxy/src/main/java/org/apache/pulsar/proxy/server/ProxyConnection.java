@@ -81,6 +81,7 @@ import org.apache.pulsar.common.api.proto.ServerError;
 import org.apache.pulsar.common.configuration.anonymizer.DefaultAuthenticationRoleLoggingAnonymizer;
 import org.apache.pulsar.common.protocol.Commands;
 import org.apache.pulsar.common.protocol.PulsarHandler;
+import org.apache.pulsar.common.protocol.TxnPropertyLimits;
 import org.apache.pulsar.common.util.Runnables;
 import org.apache.pulsar.common.util.netty.NettyChannelUtil;
 import org.apache.pulsar.policies.data.loadbalancer.ServiceLookupData;
@@ -538,7 +539,7 @@ public class ProxyConnection extends PulsarHandler {
                             && connected.getFeatureFlags().isSupportsTcMetadataDiscovery(),
                     connected.hasFeatureFlags()
                             && connected.getFeatureFlags().isSupportsAutoProduceBytesWithoutSchema(),
-                    connected.hasFeatureFlags() && connected.getFeatureFlags().isSupportsTxnProperties());
+                    TxnPropertyLimits.from(connected));
             writeAndFlush(msg);
             // Start auth refresh task only if we are not forwarding authorization credentials
             if (!service.getConfiguration().isForwardAuthorizationCredentials()) {

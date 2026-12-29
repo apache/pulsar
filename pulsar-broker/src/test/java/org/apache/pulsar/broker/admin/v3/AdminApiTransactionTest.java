@@ -18,6 +18,7 @@
  */
 package org.apache.pulsar.broker.admin.v3;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyString;
@@ -69,6 +70,7 @@ import org.apache.pulsar.client.api.SubscriptionType;
 import org.apache.pulsar.client.api.TransactionIsolationLevel;
 import org.apache.pulsar.client.api.transaction.Transaction;
 import org.apache.pulsar.client.api.transaction.TransactionBuilder;
+import org.apache.pulsar.client.api.transaction.TransactionCoordinatorClientException;
 import org.apache.pulsar.client.api.transaction.TxnID;
 import org.apache.pulsar.client.impl.BatchMessageIdImpl;
 import org.apache.pulsar.client.impl.MessageIdImpl;
@@ -595,7 +597,7 @@ public class AdminApiTransactionTest extends MockedPulsarServiceBaseTest {
     @Test(timeOut = 60000)
     public void testTransactionPropertiesSurviveBrokerRestart() throws Exception {
         initTransaction(1);
-        Map<String, String> expected = Map.of("job", "stream", "attempt", "2");
+        Map<String, String> expected = Map.of("键".repeat(256), "🚀".repeat(256));
         Map<String, String> properties = new HashMap<>(expected);
         TransactionBuilder builder = pulsarClient.newTransaction().withTransactionTimeout(5, TimeUnit.MINUTES)
                 .withProperties(properties);
@@ -608,8 +610,14 @@ public class AdminApiTransactionTest extends MockedPulsarServiceBaseTest {
         assertTransactionProperties(plain, Map.of());
 
         pulsarClient.close();
-        restartBroker();
+        restartBroker(config -> config.setMaxTransactionProperties(0));
         replacePulsarClient(PulsarClient.builder().serviceUrl(lookupUrl.toString()).enableTransaction(true));
+        // Tighter limits apply only to new transactions. Replay must keep the original metadata.
+        assertThat(pulsarClient.newTransaction().withProperties(expected).build())
+                .failsWithin(5, TimeUnit.SECONDS).withThrowableOfType(ExecutionException.class)
+                .withCauseInstanceOf(TransactionCoordinatorClientException.class)
+                .withMessageContaining("maxTransactionProperties (0)");
+        pulsarClient.newTransaction().build().get().abort().get();
         assertTransactionProperties(tagged, expected);
         assertTransactionProperties(cleared, Map.of());
         assertTransactionProperties(plain, Map.of());

@@ -49,7 +49,8 @@ public interface TransactionBuilder {
      * Replace the transaction properties with a snapshot of the supplied map. An empty map clears them.
      * Properties are visible in transaction metadata and slow transaction queries. They do not grant
      * access or change the transaction owner. Avoid storing secrets in them.
-     * If the coordinator does not support non-empty properties, {@link #build()} fails.
+     * If properties are unsupported or exceed the coordinator's limits, {@link #build()} fails.
+     * The default limits are one property per transaction and 256 Unicode code points each for the key and value.
      *
      * @param properties identifiers for this transaction, with non-null keys and values
      * @return this builder

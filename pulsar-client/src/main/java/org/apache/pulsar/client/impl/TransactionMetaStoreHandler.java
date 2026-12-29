@@ -57,6 +57,7 @@ import org.apache.pulsar.common.api.proto.ServerError;
 import org.apache.pulsar.common.api.proto.Subscription;
 import org.apache.pulsar.common.api.proto.TxnAction;
 import org.apache.pulsar.common.protocol.Commands;
+import org.apache.pulsar.common.protocol.TxnPropertyLimits;
 import org.apache.pulsar.common.util.Backoff;
 import org.apache.pulsar.common.util.collections.ConcurrentLongHashMap;
 
@@ -324,6 +325,14 @@ public class TransactionMetaStoreHandler extends HandlerState
         } catch (RuntimeException e) {
             return CompletableFuture.failedFuture(e);
         }
+        // Fail before waiting for a permit or encoding an oversized command when already connected.
+        ClientCnx current = cnx();
+        if (!snapshot.isEmpty() && current != null && getState() == State.Ready) {
+            String error = txnPropertiesError(current, snapshot);
+            if (error != null) {
+                return CompletableFuture.failedFuture(new TransactionCoordinatorClientException(error));
+            }
+        }
         CompletableFuture<TxnID> callback = new CompletableFuture<>();
         if (!canSendRequest(callback)) {
             return callback;
@@ -331,10 +340,16 @@ public class TransactionMetaStoreHandler extends HandlerState
         long requestId = client.newRequestId();
         ByteBuf cmd = Commands.newTxn(transactionCoordinatorId, requestId, unit.toMillis(timeout), scalable, snapshot);
         String description = String.format("Create new transaction %s", transactionCoordinatorId);
-        OpForTxnIdCallBack op = OpForTxnIdCallBack.create(cmd, callback, client, description, cnx());
-        op.hasProperties = !snapshot.isEmpty();
+        OpForTxnIdCallBack op = OpForTxnIdCallBack.create(cmd, callback, client, description, current);
+        op.properties = snapshot;
         registerAndSend(requestId, op);
         return callback;
+    }
+
+    private static String txnPropertiesError(ClientCnx cnx, Map<String, String> properties) {
+        TxnPropertyLimits limits = cnx.getTxnPropertyLimits();
+        return limits == null ? "The connected broker does not support transaction properties"
+                : limits.validationError(properties);
     }
 
     void handleNewTxnResponse(CommandNewTxnResponse response) {
@@ -659,7 +674,7 @@ public class TransactionMetaStoreHandler extends HandlerState
     }
 
     private static class OpForTxnIdCallBack extends OpBase<TxnID> {
-        private boolean hasProperties;
+        private Map<String, String> properties;
 
         static OpForTxnIdCallBack create(ByteBuf cmd, CompletableFuture<TxnID> callback, PulsarClientImpl client,
                                          String description, ClientCnx clientCnx) {
@@ -687,6 +702,7 @@ public class TransactionMetaStoreHandler extends HandlerState
             this.callback = null;
             this.description = null;
             this.clientCnx = null;
+            this.properties = null;
             recyclerHandle.recycle(this);
         }
 
@@ -813,12 +829,13 @@ public class TransactionMetaStoreHandler extends HandlerState
                 ClientCnx cnx = cnx();
                 if (cnx != null) {
                     // A queued or retried request may be sent to a different broker after a leader change.
-                    if (op instanceof OpForTxnIdCallBack create && create.hasProperties
-                            && !cnx.isSupportsTxnProperties()) {
-                        op.callback.completeExceptionally(new TransactionCoordinatorClientException(
-                                "The connected broker does not support transaction properties"));
-                        onResponse(op);
-                        return false;
+                    if (op instanceof OpForTxnIdCallBack create && !create.properties.isEmpty()) {
+                        String error = txnPropertiesError(cnx, create.properties);
+                        if (error != null) {
+                            op.callback.completeExceptionally(new TransactionCoordinatorClientException(error));
+                            onResponse(op);
+                            return false;
+                        }
                     }
                     // Each write advances its own reader index. Keep the original intact for retries.
                     cnx.ctx().writeAndFlush(op.cmd.duplicate().retain(), cnx.ctx().voidPromise());

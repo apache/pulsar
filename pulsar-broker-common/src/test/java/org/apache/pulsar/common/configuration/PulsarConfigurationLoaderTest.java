@@ -225,6 +225,29 @@ public class PulsarConfigurationLoaderTest {
     }
 
     @Test
+    public void testTransactionPropertyLimits() throws Exception {
+        Properties properties = new Properties();
+        properties.setProperty("clusterName", "test");
+        ServiceConfiguration defaults = PulsarConfigurationLoader.create(properties, ServiceConfiguration.class);
+        assertEquals(defaults.getMaxTransactionProperties(), 1);
+        assertEquals(defaults.getMaxTransactionPropertyLength(), 256);
+
+        properties.setProperty("maxTransactionProperties", "0");
+        properties.setProperty("maxTransactionPropertyLength", "32");
+        ServiceConfiguration custom = PulsarConfigurationLoader.create(properties, ServiceConfiguration.class);
+        assertEquals(custom.getMaxTransactionProperties(), 0);
+        assertEquals(custom.getMaxTransactionPropertyLength(), 32);
+        assertTrue(isComplete(custom));
+        for (String field : new String[]{"maxTransactionProperties", "maxTransactionPropertyLength"}) {
+            properties.setProperty(field, "-1");
+            ServiceConfiguration invalid = PulsarConfigurationLoader.create(properties, ServiceConfiguration.class);
+            assertTrue(expectThrows(IllegalArgumentException.class, () -> isComplete(invalid))
+                    .getMessage().contains(field));
+            properties.remove(field);
+        }
+    }
+
+    @Test
     public void testReplicationMaxReadProcessingStepsPerTurn() throws Exception {
         Properties properties = new Properties();
         properties.setProperty("clusterName", "test");

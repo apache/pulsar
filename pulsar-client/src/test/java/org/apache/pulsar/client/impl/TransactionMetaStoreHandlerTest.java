@@ -53,6 +53,7 @@ import org.apache.pulsar.client.api.PulsarClientException;
 import org.apache.pulsar.client.api.transaction.TransactionCoordinatorClientException;
 import org.apache.pulsar.client.api.transaction.TxnID;
 import org.apache.pulsar.common.api.proto.TxnAction;
+import org.apache.pulsar.common.protocol.TxnPropertyLimits;
 import org.awaitility.Awaitility;
 import org.testng.annotations.Test;
 
@@ -351,6 +352,45 @@ public class TransactionMetaStoreHandlerTest {
     }
 
     @Test
+    public void testPropertyLimitsFailBeforeWritingOrWaitingForAResponse() throws Exception {
+        @Cleanup
+        PulsarClientImpl client = (PulsarClientImpl) PulsarClient.builder()
+                .serviceUrl("pulsar://localhost:6650").build();
+        @Cleanup
+        TransactionMetaStoreHandler handler = new TransactionMetaStoreHandler(0L, client, "topic",
+                new CompletableFuture<>());
+        int permits = handler.getAvailableRequestPermits();
+        Map<String, String> twoProperties = Map.of("a", "1", "b", "2");
+        CompletableFuture<TxnID> queued = handler.newTransactionAsync(1, TimeUnit.MINUTES, twoProperties);
+        List<byte[]> frames = new CopyOnWriteArrayList<>();
+        List<ByteBuf> sent = connectToSilentCoordinator(handler, new TxnPropertyLimits(1, 256), frames);
+        assertLimitFailure(queued, "maxTransactionProperties");
+        assertLimitFailure(handler.newTransactionAsync(1, TimeUnit.MINUTES, twoProperties), "maxTransactionProperties");
+        String key = "键".repeat(256);
+        String value = "🚀".repeat(256);
+        assertLimitFailure(handler.newTransactionAsync(1, TimeUnit.MINUTES, Map.of(key + "x", value)), "key");
+        assertLimitFailure(handler.newTransactionAsync(1, TimeUnit.MINUTES, Map.of(key, value + "x")), "value");
+        assertThat(sent).isEmpty();
+        assertThat(handler.getAvailableRequestPermits()).isEqualTo(permits);
+        assertThat(handler.getPendingRequestsCount()).isZero();
+
+        CompletableFuture<TxnID> valid = handler.newTransactionAsync(1, TimeUnit.MINUTES, Map.of(key, value));
+        ByteBuf first = awaitFirstSentRequest(sent);
+        handler.setState(HandlerState.State.Connecting);
+        connectToSilentCoordinator(handler, new TxnPropertyLimits(1, 255), frames);
+        assertLimitFailure(valid, "maxTransactionPropertyLength");
+        assertThat(frames).hasSize(1);
+        awaitReleased(handler, first);
+        assertThat(handler.getAvailableRequestPermits()).isEqualTo(permits);
+    }
+
+    private static void assertLimitFailure(CompletableFuture<TxnID> future, String reason) {
+        assertThat(future).isCompletedExceptionally();
+        assertThat(future).failsWithin(Duration.ofSeconds(1)).withThrowableOfType(ExecutionException.class)
+                .withCauseInstanceOf(TransactionCoordinatorClientException.class).withMessageContaining(reason);
+    }
+
+    @Test
     public void testResendChecksNewLeaderSupport() throws Exception {
         @Cleanup
         PulsarClientImpl client = (PulsarClientImpl) PulsarClient.builder()
@@ -359,11 +399,12 @@ public class TransactionMetaStoreHandlerTest {
         TransactionMetaStoreHandler handler = new TransactionMetaStoreHandler(0L, client,
                 URI.create("pulsar://leader.invalid:6650"), false, new CompletableFuture<>());
         List<byte[]> frames = new CopyOnWriteArrayList<>();
-        List<ByteBuf> sent = connectToSilentCoordinator(handler, true, frames);
+        TxnPropertyLimits limits = new TxnPropertyLimits(1, 256);
+        List<ByteBuf> sent = connectToSilentCoordinator(handler, limits, frames);
         CompletableFuture<TxnID> txn = handler.newTransactionAsync(1, TimeUnit.MINUTES, Map.of("job", "one"));
         ByteBuf first = awaitFirstSentRequest(sent);
         handler.setState(HandlerState.State.Connecting);
-        connectToSilentCoordinator(handler, true, frames);
+        connectToSilentCoordinator(handler, limits, frames);
         assertThat(frames).hasSize(2);
         assertThat(frames.get(0)).isNotEmpty();
         assertThat(frames.get(1)).isEqualTo(frames.get(0));
@@ -562,14 +603,14 @@ public class TransactionMetaStoreHandlerTest {
      * request is flushed.
      */
     private static List<ByteBuf> connectToSilentCoordinator(TransactionMetaStoreHandler handler) throws Exception {
-        return connectToSilentCoordinator(handler, false, new CopyOnWriteArrayList<>());
+        return connectToSilentCoordinator(handler, null, new CopyOnWriteArrayList<>());
     }
 
     private static List<ByteBuf> connectToSilentCoordinator(TransactionMetaStoreHandler handler,
-                                                             boolean supportsTxnProperties,
+                                                             TxnPropertyLimits limits,
                                                              List<byte[]> frames) throws Exception {
         final ClientCnx cnx = mock(ClientCnx.class);
-        when(cnx.isSupportsTxnProperties()).thenReturn(supportsTxnProperties);
+        when(cnx.getTxnPropertyLimits()).thenReturn(limits);
         when(cnx.getRemoteEndpointProtocolVersion()).thenReturn(19);
         answerConnectRequests(cnx);
         when(cnx.channel()).thenReturn(mock(Channel.class));

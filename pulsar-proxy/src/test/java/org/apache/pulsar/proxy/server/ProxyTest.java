@@ -86,6 +86,7 @@ import org.apache.pulsar.common.policies.data.RetentionPolicies;
 import org.apache.pulsar.common.policies.data.TopicType;
 import org.apache.pulsar.common.protocol.CommandUtils;
 import org.apache.pulsar.common.protocol.Commands;
+import org.apache.pulsar.common.protocol.TxnPropertyLimits;
 import org.apache.pulsar.common.schema.SchemaInfo;
 import org.apache.pulsar.common.util.FutureUtil;
 import org.apache.pulsar.common.util.netty.EventLoopUtil;
@@ -495,7 +496,8 @@ public class ProxyTest extends MockedPulsarServiceBaseTest {
                     BaseCommand response = new BaseCommand().setType(BaseCommand.Type.CONNECTED);
                     response.setConnected().setServerVersion("test").setProtocolVersion(connect.getProtocolVersion());
                     if (flag > 0) {
-                        response.getConnected().setFeatureFlags().setSupportsTxnProperties(flag == 2);
+                        response.getConnected().setFeatureFlags().setSupportsTxnProperties(flag == 2)
+                                .setMaxTxnProperties(7).setMaxTxnPropertyLength(29);
                     }
                     ctx.writeAndFlush(Commands.serializeWithSize(response));
                 });
@@ -506,6 +508,7 @@ public class ProxyTest extends MockedPulsarServiceBaseTest {
                             InetSocketAddress.createUnresolved(target.getHost(), target.getPort()), 0)
                             .get(10, TimeUnit.SECONDS);
                     assertThat(cnx.isSupportsTxnProperties()).isEqualTo(mode == 2);
+                    assertThat(cnx.getTxnPropertyLimits()).isEqualTo(mode == 2 ? new TxnPropertyLimits(7, 29) : null);
                 }
             }
         } finally {

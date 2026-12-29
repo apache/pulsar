@@ -85,6 +85,7 @@ import org.apache.pulsar.common.api.proto.CommandWatchTopicUpdate;
 import org.apache.pulsar.common.api.proto.ServerError;
 import org.apache.pulsar.common.protocol.Commands;
 import org.apache.pulsar.common.protocol.PulsarHandler;
+import org.apache.pulsar.common.protocol.TxnPropertyLimits;
 import org.apache.pulsar.common.util.netty.EventLoopUtil;
 import org.awaitility.Awaitility;
 import org.mockito.ArgumentCaptor;
@@ -451,6 +452,8 @@ public class ClientCnxTest {
                 cnx.handleConnected(connected);
                 assertThat(cnx.isSupportsScalableTopics()).isEqualTo(expectedSupport);
                 assertThat(cnx.isSupportsTxnProperties()).isEqualTo(expectedTxnProperties);
+                assertThat(cnx.getTxnPropertyLimits())
+                        .isEqualTo(expectedTxnProperties ? new TxnPropertyLimits(1, 256) : null);
             });
         }
     }

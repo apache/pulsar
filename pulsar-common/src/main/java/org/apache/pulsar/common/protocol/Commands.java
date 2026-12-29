@@ -396,10 +396,14 @@ public class Commands {
 
     public static ByteBuf newConnected(int clientProtocolVersion, int maxMessageSize, boolean supportsTopicWatchers,
                                        boolean supportsScalableTopics, boolean supportsTcMetadataDiscovery,
-                                       boolean supportsAutoProduceBytesWithoutSchema, boolean supportsTxnProperties) {
+                                       boolean supportsAutoProduceBytesWithoutSchema, TxnPropertyLimits txnLimits) {
         BaseCommand cmd = newConnectedCommand(clientProtocolVersion, maxMessageSize, supportsTopicWatchers,
                 supportsScalableTopics, supportsTcMetadataDiscovery, supportsAutoProduceBytesWithoutSchema);
-        cmd.getConnected().getFeatureFlags().setSupportsTxnProperties(supportsTxnProperties);
+        if (txnLimits != null) {
+            cmd.getConnected().getFeatureFlags().setSupportsTxnProperties(true)
+                    .setMaxTxnProperties(txnLimits.maxProperties())
+                    .setMaxTxnPropertyLength(txnLimits.maxPropertyLength());
+        }
         return serializeWithSize(cmd);
     }
 

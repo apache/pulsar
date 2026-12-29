@@ -327,6 +327,9 @@ message FeatureFlags {
   optional bool supports_tc_metadata_discovery = 9 [default = false];
   optional bool supports_auto_produce_bytes_without_schema = 10 [default = false];
   optional bool supports_txn_properties = 11 [default = false];
+  // Broker limits for NEW_TXN. The length applies separately to each key and value, in Unicode code points.
+  optional uint32 max_txn_properties = 12 [default = 1];
+  optional uint32 max_txn_property_length = 13 [default = 256];
 }
 
 message CommandConnected {

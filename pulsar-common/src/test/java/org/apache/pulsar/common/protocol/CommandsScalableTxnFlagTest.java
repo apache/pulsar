@@ -64,6 +64,17 @@ public class CommandsScalableTxnFlagTest {
     }
 
     @Test
+    public void transactionLimitsDoNotLeakAcrossConnections() {
+        TxnPropertyLimits limits = new TxnPropertyLimits(3, 99);
+        var enabled = parseFrame(Commands.newConnected(21, 1024, false, false, false, true, limits)).getConnected();
+        assertEquals(TxnPropertyLimits.from(enabled), limits);
+        var disabled = parseFrame(Commands.newConnected(21, 1024, false, false, false, true, null)).getConnected();
+        assertFalse(disabled.getFeatureFlags().isSupportsTxnProperties());
+        assertFalse(disabled.getFeatureFlags().hasMaxTxnProperties());
+        assertFalse(disabled.getFeatureFlags().hasMaxTxnPropertyLength());
+    }
+
+    @Test
     public void newTxnPropertiesDoNotLeakAcrossCommands() {
         Map<String, String> properties = Map.of("job", "stream", "attempt", "2");
         CommandNewTxn txn = parseFrame(Commands.newTxn(3L, 42L, 5000L, true, properties)).getNewTxn();

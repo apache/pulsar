@@ -77,6 +77,7 @@ public class AdminApiTransactionWithAuthTest extends MockedPulsarServiceBaseTest
         conf.setAuthenticationEnabled(true);
         conf.setAuthorizationEnabled(true);
         conf.setTransactionCoordinatorEnabled(true);
+        conf.setMaxTransactionProperties(2);
         conf.getProperties().setProperty("tokenSecretKey", "data:;base64,"
                 + Base64.getEncoder().encodeToString(SECRET_KEY.getEncoded()));
         conf.setAuthenticationProviders(Set.of(AuthenticationProviderToken.class.getName()));

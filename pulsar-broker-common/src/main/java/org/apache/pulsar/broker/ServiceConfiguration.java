@@ -4396,6 +4396,20 @@ public class ServiceConfiguration implements PulsarConfiguration {
 
     @FieldContext(
             category = CATEGORY_TRANSACTION,
+            minValue = 0,
+            doc = "Maximum number of properties per new transaction. Zero disables transaction properties."
+    )
+    private int maxTransactionProperties = 1;
+
+    @FieldContext(
+            category = CATEGORY_TRANSACTION,
+            minValue = 0,
+            doc = "Maximum number of Unicode code points in each transaction property key or value."
+    )
+    private int maxTransactionPropertyLength = 256;
+
+    @FieldContext(
+            category = CATEGORY_TRANSACTION,
             doc = "Enable the metadata-driven transaction coordinator used by scalable topics."
                     + " When true, transaction wire commands flagged as scalable (sent by v5 SDK"
                     + " clients) are served by the metadata-store-backed coordinator, while legacy"
