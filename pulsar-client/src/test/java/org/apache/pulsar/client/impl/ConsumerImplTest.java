@@ -1737,7 +1737,7 @@ public class ConsumerImplTest {
     }
 
     @Test
-    public void testStartMessageRollbackIsSentUntilConsumerSeeks() {
+    public void testStartMessageRollbackIsSentUntilConsumerSeeks() throws Exception {
         consumerConf.setSubscriptionMode(SubscriptionMode.NonDurable);
         ConsumerImpl<byte[]> subscriber = ConsumerImpl.newConsumerImpl(consumer.client, PERSISTENT_TOPIC, consumerConf,
                 executorProvider, -1, false, false, new CompletableFuture<>(), MessageId.earliest, Schema.BYTES, null,
@@ -1760,27 +1760,33 @@ public class ConsumerImplTest {
         subscriber.connectionOpened(cnx).join();
         assertThat(sentRollbacks).containsExactly(3600L);
 
-        // A failed seek leaves the consumer at its initial position
-        seekResponse.set(CompletableFuture.failedFuture(new PulsarClientException("seek failed")));
-        assertThat(subscriber.seekAsync(1L)).isCompletedExceptionally();
-        reconnect(subscriber, cnx);
+        // An unload closes the consumer before the broker rejects the seek.
+        seekResponse.set(new CompletableFuture<>());
+        CompletableFuture<Void> failedSeek = subscriber.seekAsync(1L);
+        CompletableFuture<Void> reconnect = reconnect(subscriber, cnx);
+        seekResponse.get().completeExceptionally(new PulsarClientException("Consumer not found"));
+        assertThat(failedSeek).isCompletedExceptionally();
+        reconnect.get(5, TimeUnit.SECONDS);
         assertThat(sentRollbacks).containsExactly(3600L, 3600L);
 
-        // The broker closes the consumer while it handles the seek, so the consumer can reconnect before the response
+        // The broker also closes the consumer during a successful seek. Wait for its response before subscribing.
         seekResponse.set(new CompletableFuture<>());
         CompletableFuture<Void> seek = subscriber.seekAsync(1L);
-        reconnect(subscriber, cnx);
-        assertThat(sentRollbacks).containsExactly(3600L, 3600L, 0L);
+        reconnect = reconnect(subscriber, cnx);
+        assertThat(reconnect).isNotDone();
+        assertThat(sentRollbacks).containsExactly(3600L, 3600L);
 
         seekResponse.get().complete(null);
-        assertThat(seek).isCompleted();
-        reconnect(subscriber, cnx);
+        reconnect.get(5, TimeUnit.SECONDS);
+        seek.get(5, TimeUnit.SECONDS);
+        assertThat(sentRollbacks).containsExactly(3600L, 3600L, 0L);
+        reconnect(subscriber, cnx).get(5, TimeUnit.SECONDS);
         assertThat(sentRollbacks).containsExactly(3600L, 3600L, 0L, 0L);
     }
 
-    private static void reconnect(ConsumerImpl<byte[]> consumer, ClientCnx cnx) {
+    private static CompletableFuture<Void> reconnect(ConsumerImpl<byte[]> consumer, ClientCnx cnx) {
         consumer.connectionClosed(cnx, Optional.of(0L), Optional.empty());
-        consumer.connectionOpened(cnx).join();
+        return consumer.connectionOpened(cnx);
     }
 
     private ConsumerInterceptor<byte[]> blockingArrivalInterceptor(CountDownLatch arrivalStarted,
