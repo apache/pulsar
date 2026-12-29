@@ -296,6 +296,13 @@ public class ProxyService implements Closeable {
             proxyConfig.logTlsClientAuthMode("proxy");
         }
 
+        // Check an overridden timeout before handleConnect can report it as an authentication failure.
+        ClientConfigurationData lookupClientConf = null;
+        if (proxyConfig.isTlsEnabledWithBroker()
+                || proxyConfig.getProperties().containsKey("brokerClient_operationTimeoutMs")) {
+            lookupClientConf = ProxyConnection.createClientConfiguration(this);
+        }
+
         if (!isBlank(proxyConfig.getMetadataStoreUrl()) && !isBlank(proxyConfig.getConfigurationMetadataStoreUrl())) {
             localMetadataStore = createLocalMetadataStore();
             configMetadataStore = createConfigurationMetadataStore();
@@ -360,7 +367,6 @@ public class ProxyService implements Closeable {
             // they are computed after the binds below. That is fine: this representative config is read only
             // for its tls* fields (see createClientConfiguration's javadoc), and ClientTlsFactorySupport never
             // looks at the service URL. Do not start depending on the URL here without moving this back.
-            ClientConfigurationData lookupClientConf = ProxyConnection.createClientConfiguration(this);
             // brokerClientPurpose=true: this lookup transport reuses tlsFactoryClassName to carry the
             // brokerClientTlsFactoryClassName selection, so a custom by-name factory is wrapped to resolve the
             // transport's CLIENT_DEFAULT request under the fixed BROKER_CLIENT purpose (matches the direct path

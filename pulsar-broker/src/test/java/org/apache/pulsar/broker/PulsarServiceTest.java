@@ -585,6 +585,35 @@ public class PulsarServiceTest extends MockedPulsarServiceBaseTest {
     }
 
     @Test
+    public void testBrokerClientOperationTimeout() throws Exception {
+        var config = new ServiceConfiguration();
+        config.setClusterName("test");
+        try (var broker = new PulsarService(config)) {
+            assertThat(broker.createClientConfigurationData().getOperationTimeoutMs()).isEqualTo(30000);
+            for (long timeout : List.of(1L, 60000L)) {
+                config.getProperties().setProperty("brokerClient_operationTimeoutMs", Long.toString(timeout));
+                assertThat(broker.createClientConfigurationData().getOperationTimeoutMs()).isEqualTo(timeout);
+            }
+            for (String timeout : List.of("0", "-1")) {
+                config.getProperties().setProperty("brokerClient_operationTimeoutMs", timeout);
+                assertThatThrownBy(broker::createClientConfigurationData)
+                        .isInstanceOf(IllegalArgumentException.class)
+                        .hasMessageContaining("brokerClient_operationTimeoutMs");
+            }
+        }
+    }
+
+    @Test
+    public void testBrokerClientOperationTimeoutRejectedDuringConstruction() {
+        var config = new ServiceConfiguration();
+        config.setClusterName("test");
+        config.getProperties().setProperty("brokerClient_operationTimeoutMs", "0");
+        assertThatThrownBy(() -> new PulsarService(config).close())
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("brokerClient_operationTimeoutMs");
+    }
+
+    @Test
     public void testBacklogAndRetentionCheck() throws PulsarServerException {
         ServiceConfiguration config = new ServiceConfiguration();
         config.setClusterName("test");

@@ -19,6 +19,7 @@
 package org.apache.pulsar.proxy.server;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.testng.Assert.assertEquals;
@@ -35,8 +36,11 @@ import io.netty.handler.codec.haproxy.HAProxyProxiedProtocol;
 import io.netty.handler.codec.haproxy.HAProxyTLV;
 import io.netty.util.ReferenceCountUtil;
 import java.util.Collections;
+import java.util.List;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import org.apache.pulsar.client.impl.auth.AuthenticationDisabled;
 import org.apache.pulsar.client.impl.conf.ClientConfigurationData;
 import org.testng.annotations.Test;
 
@@ -72,6 +76,43 @@ public class ProxyConnectionTest {
         proxyConfiguration.setTlsEnabledWithBroker(false);
         clientConfiguration = proxyConnection.createClientConfiguration();
         assertEquals(clientConfiguration.getServiceUrl(), proxyUrl);
+    }
+
+    @Test
+    public void testBrokerClientOperationTimeout() {
+        var config = new ProxyConfiguration();
+        var service = mock(ProxyService.class);
+        doReturn(config).when(service).getConfiguration();
+        var connection = new ProxyConnection(service, null);
+        assertThat(connection.createClientConfiguration().getOperationTimeoutMs()).isEqualTo(30000);
+        for (long timeout : List.of(1L, 60000L)) {
+            config.getProperties().setProperty("brokerClient_operationTimeoutMs", Long.toString(timeout));
+            assertThat(connection.createClientConfiguration().getOperationTimeoutMs()).isEqualTo(timeout);
+        }
+        for (String timeout : List.of("0", "-1")) {
+            config.getProperties().setProperty("brokerClient_operationTimeoutMs", timeout);
+            assertThatThrownBy(connection::createClientConfiguration)
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("brokerClient_operationTimeoutMs");
+        }
+    }
+
+    @Test
+    public void testBrokerClientOperationTimeoutRejectedAtStartup() throws Exception {
+        for (boolean tls : List.of(false, true)) {
+            var config = new ProxyConfiguration();
+            config.setClusterName("test");
+            config.setServicePort(Optional.empty());
+            config.setTlsEnabledWithBroker(tls);
+            config.getProperties().setProperty("brokerClient_operationTimeoutMs", "0");
+            try (var service = new ProxyService(config, null, AuthenticationDisabled.INSTANCE)) {
+                service.setGracefulShutdown(false);
+                assertThatThrownBy(service::start)
+                        .isInstanceOf(IllegalArgumentException.class)
+                        .hasMessageContaining("brokerClient_operationTimeoutMs");
+                assertThat(service.getBrokerClientSslContext()).isNull();
+            }
+        }
     }
 
     /**
