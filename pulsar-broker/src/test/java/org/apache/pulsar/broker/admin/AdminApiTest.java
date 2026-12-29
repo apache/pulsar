@@ -3337,8 +3337,11 @@ public class AdminApiTest extends MockedPulsarServiceBaseTest {
                 .build();
         ConsumerBuilder<byte[]> consumerBuilder = client.newConsumer().topic("persistent://prop-xyz/ns1/ds2")
                 .subscriptionType(SubscriptionType.Shared);
+        @Cleanup
         Consumer<byte[]> consumer1 = consumerBuilder.clone().subscriptionName("my-sub1").subscribe();
+        @Cleanup
         Consumer<byte[]> consumer2 = consumerBuilder.clone().subscriptionName("my-sub2").subscribe();
+        @Cleanup
         Consumer<byte[]> consumer3 = consumerBuilder.clone().subscriptionName("my-sub3").subscribe();
 
         assertEquals(admin.topics().getSubscriptions("persistent://prop-xyz/ns1/ds2").size(), 3);
@@ -3376,9 +3379,10 @@ public class AdminApiTest extends MockedPulsarServiceBaseTest {
         subStats1 = topicStats.getSubscriptions().get("my-sub1");
         assertEquals(subStats1.getMsgBacklog(), 0);
         assertTrue(subStats1.getLastMarkDeleteAdvancedTimestamp() > 0L);
-        long sub2lastMarkDeleteAdvancedTimestamp = subStats1.getLastMarkDeleteAdvancedTimestamp();
+        long sub1Timestamp = subStats1.getLastMarkDeleteAdvancedTimestamp();
         subStats2 = topicStats.getSubscriptions().get("my-sub2");
         assertEquals(subStats2.getMsgBacklog(), 5);
+        long sub2Timestamp = subStats2.getLastMarkDeleteAdvancedTimestamp();
         subStats3 = topicStats.getSubscriptions().get("my-sub3");
         assertEquals(subStats3.getMsgBacklog(), 10);
         assertEquals(subStats3.getLastMarkDeleteAdvancedTimestamp(), 0L);
@@ -3389,24 +3393,16 @@ public class AdminApiTest extends MockedPulsarServiceBaseTest {
             // my-sub1 has no msg backlog, so expire message won't be issued on that subscription
             assertTrue(e.getMessage().startsWith("Expire message by timestamp not issued on topic"));
         }
-        // Wait at most 2 seconds for sub3's message to expire.
-        Awaitility.await().untilAsserted(() -> assertTrue(
-                admin.topics().getStats("persistent://prop-xyz/ns1/ds2")
-                        .getSubscriptions().get("my-sub3").getLastMarkDeleteAdvancedTimestamp() > 0L));
-        topicStats = admin.topics().getStats("persistent://prop-xyz/ns1/ds2");
-        subStats1 = topicStats.getSubscriptions().get("my-sub1");
-        assertEquals(subStats1.getMsgBacklog(), 0);
-        assertEquals(subStats1.getLastMarkDeleteAdvancedTimestamp(), subStats1.getLastMarkDeleteAdvancedTimestamp());
-        // Wait at most 2 seconds for rest of sub2's message to expire.
-        subStats2 = topicStats.getSubscriptions().get("my-sub2");
-        assertEquals(subStats2.getMsgBacklog(), 0);
-        assertTrue(subStats2.getLastMarkDeleteAdvancedTimestamp() > sub2lastMarkDeleteAdvancedTimestamp);
-        subStats3 = topicStats.getSubscriptions().get("my-sub3");
-        assertEquals(subStats3.getMsgBacklog(), 0);
-
-        consumer1.close();
-        consumer2.close();
-        consumer3.close();
+        // Expiration completes independently for each subscription. Observe all three in the same snapshot.
+        Awaitility.await().untilAsserted(() -> {
+            var subscriptions = admin.topics().getStats("persistent://prop-xyz/ns1/ds2").getSubscriptions();
+            assertEquals(subscriptions.get("my-sub1").getMsgBacklog(), 0);
+            assertEquals(subscriptions.get("my-sub1").getLastMarkDeleteAdvancedTimestamp(), sub1Timestamp);
+            assertEquals(subscriptions.get("my-sub2").getMsgBacklog(), 0);
+            assertTrue(subscriptions.get("my-sub2").getLastMarkDeleteAdvancedTimestamp() > sub2Timestamp);
+            assertEquals(subscriptions.get("my-sub3").getMsgBacklog(), 0);
+            assertTrue(subscriptions.get("my-sub3").getLastMarkDeleteAdvancedTimestamp() > 0L);
+        });
     }
 
     @SuppressWarnings("deprecation")
@@ -3429,12 +3425,10 @@ public class AdminApiTest extends MockedPulsarServiceBaseTest {
 
         assertEquals(admin.topics().getSubscriptions("persistent://prop-xyz/ns1/ds2-partition-2").size(), 1);
         publishMessagesOnPersistentTopic("persistent://prop-xyz/ns1/ds2-partition-2", 10);
-        try {
-            admin.topics().expireMessages("persistent://prop-xyz/ns1/ds2-partition-2", "my-sub",
-                    new MessageIdImpl(1, 1, 1), false);
-        } catch (Exception e) {
-            assertTrue(e.getMessage().contains("Invalid parameter for expire message by position"));
-        }
+        var error = Assert.expectThrows(PreconditionFailedException.class, () ->
+                admin.topics().expireMessages("persistent://prop-xyz/ns1/ds2-partition-2", "my-sub",
+                        new MessageIdImpl(1, 1, 1), false));
+        assertTrue(error.getMessage().contains("Invalid parameter for expire message by position"));
     }
 
     /**
