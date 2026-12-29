@@ -460,12 +460,14 @@ public class LoadReport implements LoadManagerReport {
 
     @Override
     public double getMsgThroughputIn() {
-        return msgRateIn;
+        Map<String, NamespaceBundleStats> bundles = bundleStats;
+        return bundles == null ? 0.0 : bundles.values().stream().mapToDouble(stats -> stats.msgThroughputIn).sum();
     }
 
     @Override
     public double getMsgThroughputOut() {
-        return msgRateOut;
+        Map<String, NamespaceBundleStats> bundles = bundleStats;
+        return bundles == null ? 0.0 : bundles.values().stream().mapToDouble(stats -> stats.msgThroughputOut).sum();
     }
 
     @Override
