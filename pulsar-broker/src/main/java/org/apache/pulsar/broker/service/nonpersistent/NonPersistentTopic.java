@@ -1305,14 +1305,15 @@ public class NonPersistentTopic extends AbstractTopic implements Topic, TopicPol
 
     @Override
     public CompletableFuture<Void> unsubscribe(String subscriptionName) {
-        // Remove the subscription before returning: the broker acknowledges the close of the last consumer right after
-        // this call, and the topic must not count the subscription after that (e.g. as activity in the inactive topic
-        // GC). The subscriptions map allows removals while it is being iterated.
-        NonPersistentSubscription sub = subscriptions.remove(subscriptionName);
-        if (sub != null) {
-            // preserve accumulative stats form removed subscription
+        return unsubscribe(subscriptionName, subscriptions.get(subscriptionName));
+    }
+
+    CompletableFuture<Void> unsubscribe(String subscriptionName, NonPersistentSubscription expectedSubscription) {
+        // Remove the subscription before acknowledging the last consumer's close.
+        // Match the instance to avoid removing a new subscription with the same name.
+        if (expectedSubscription != null && subscriptions.remove(subscriptionName, expectedSubscription)) {
             GetStatsOptions getStatsOptions = new GetStatsOptions(false, false, false, false, false);
-            SubscriptionStatsImpl stats = sub.getStats(getStatsOptions);
+            SubscriptionStatsImpl stats = expectedSubscription.getStats(getStatsOptions);
             bytesOutFromRemovedSubscriptions.add(stats.bytesOutCounter);
             msgOutFromRemovedSubscriptions.add(stats.msgOutCounter);
 

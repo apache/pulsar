@@ -20,6 +20,7 @@ package org.apache.pulsar.broker.service.nonpersistent;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.SoftAssertions.assertSoftly;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNotNull;
@@ -34,6 +35,7 @@ import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import lombok.Cleanup;
 import org.apache.pulsar.broker.resources.PulsarResources;
 import org.apache.pulsar.broker.service.AbstractTopic;
@@ -474,6 +476,81 @@ public class NonPersistentTopicTest extends BrokerTestBase {
                 .until(() -> subscriptionMap.get(keySharedSubName) == null);
     }
 
+    @Test(timeOut = 60_000)
+    public void testUnsubscribePreservesReplacementSubscription() throws Exception {
+        String topicName = "non-persistent://" + newTopicName();
+        String subscriptionName = "shared-subscription";
+        @Cleanup
+        Producer<String> producer = pulsarClient.newProducer(Schema.STRING)
+                .topic(topicName).enableBatching(false).create();
+        BrokerService brokerService = pulsar.getBrokerService();
+        NonPersistentTopic topic = (NonPersistentTopic) brokerService.getTopicReference(topicName).orElseThrow();
+
+        // Mock the original connection so the test can pause unsubscribe in removedConsumer().
+        TransportCnx originalConnection = Mockito.mock(TransportCnx.class);
+        Mockito.doReturn(true).when(originalConnection).isActive();
+        Mockito.doReturn(brokerService).when(originalConnection).getBrokerService();
+        SubscriptionOption originalSubscriptionOption = SubscriptionOption.builder()
+                .cnx(originalConnection)
+                .subscriptionName(subscriptionName)
+                .subType(CommandSubscribe.SubType.Shared)
+                .consumerName("original")
+                .subscriptionProperties(Optional.empty())
+                .build();
+        var originalBrokerConsumer = topic.subscribe(originalSubscriptionOption).get(10, TimeUnit.SECONDS);
+        var originalSubscription = originalBrokerConsumer.getSubscription();
+
+        var replacementClientConsumerReference = new AtomicReference<Consumer<String>>();
+        var replacementSubscriptionReference = new AtomicReference<NonPersistentSubscription>();
+        Mockito.doAnswer(ignoredInvocation -> {
+            // Consumer.close() calls subscription.removeConsumer() before cnx.removedConsumer(),
+            // so the original subscription should already have been removed.
+            assertThat(topic.getSubscription(subscriptionName)).isNull();
+
+            // Reuse the name before doUnsubscribe() calls delete() on the original subscription.
+            Consumer<String> replacementClientConsumer = pulsarClient.newConsumer(Schema.STRING)
+                    .topic(topicName)
+                    .subscriptionName(subscriptionName)
+                    .subscriptionType(SubscriptionType.Shared)
+                    .subscribe();
+            replacementClientConsumerReference.set(replacementClientConsumer);
+
+            // Save the new subscription to verify that it survives the original unsubscribe.
+            NonPersistentSubscription replacementSubscription = topic.getSubscriptions().get(subscriptionName);
+            assertThat(replacementSubscription).isNotNull().isNotSameAs(originalSubscription);
+            replacementSubscriptionReference.set(replacementSubscription);
+            return null;
+        }).when(originalConnection).removedConsumer(originalBrokerConsumer);
+
+        try {
+            // Trigger both cleanup paths with a single unsubscribe: consumer.close() followed by delete().
+            originalSubscription.doUnsubscribe(originalBrokerConsumer, false).get(10, TimeUnit.SECONDS);
+            var subscriptionAfterUnsubscribe = topic.getSubscription(subscriptionName);
+            NonPersistentSubscription replacementSubscription = replacementSubscriptionReference.get();
+            var replacementBrokerConsumer = replacementSubscription.getConsumers().get(0);
+            // Wait for both the consumer and the dispatcher to have permits before publishing.
+            Awaitility.await().atMost(10, TimeUnit.SECONDS).untilAsserted(() -> {
+                assertThat(replacementBrokerConsumer.getAvailablePermits()).as("consumer permits").isPositive();
+                assertThat(replacementSubscription.getDispatcher().hasPermits()).as("dispatcher has permits").isTrue();
+            });
+
+            producer.sendAsync("after-unsubscribe").get(10, TimeUnit.SECONDS);
+            Consumer<String> replacementClientConsumer = replacementClientConsumerReference.get();
+            Message<String> receivedMessage = replacementClientConsumer.receive(5, TimeUnit.SECONDS);
+            String receivedValue = receivedMessage == null ? null : receivedMessage.getValue();
+            assertSoftly(softly -> {
+                softly.assertThat(subscriptionAfterUnsubscribe)
+                        .as("subscription after unsubscribe").isSameAs(replacementSubscription);
+                softly.assertThat(receivedValue)
+                        .as("message received by the replacement consumer").isEqualTo("after-unsubscribe");
+            });
+        } finally {
+            Consumer<String> replacementClientConsumer = replacementClientConsumerReference.get();
+            if (replacementClientConsumer != null) {
+                replacementClientConsumer.close();
+            }
+        }
+    }
 
     @Test
     public void testReconnectWhileSubscriptionRemovalIsPending() throws Exception {
@@ -494,10 +571,10 @@ public class NonPersistentTopicTest extends BrokerTestBase {
         CompletableFuture<Void> removalQueued = new CompletableFuture<>();
         CompletableFuture<Void> allowRemoval = new CompletableFuture<>();
         Mockito.doAnswer(inv -> {
-            CompletableFuture<Void> removal = allowRemoval.thenCompose(__ -> topic.unsubscribe(subName));
+            CompletableFuture<Void> removal = allowRemoval.thenCompose(__ -> topic.unsubscribe(subName, subscription));
             removalQueued.complete(null);
             return removal;
-        }).when(spyTopic).unsubscribe(subName);
+        }).when(spyTopic).unsubscribe(subName, subscription);
 
         try {
             @Cleanup

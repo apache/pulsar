@@ -186,14 +186,11 @@ public class NonPersistentSubscription extends AbstractSubscription {
         if (consumer.releaseUsageCount()) {
             topic.decrementUsageCount();
         }
-        // Unsubscribe when all the consumers disconnected. At a late close, the topic can already have another
-        // subscription with this name.
-        if (dispatcher != null && CollectionUtils.isEmpty(dispatcher.getConsumers())
-                && topic.getSubscription(subName) == this) {
-            // Fence under the same lock as addConsumer before queuing removal, so a reconnect cannot
-            // attach to this subscription while it is being removed from the topic.
+        if (dispatcher != null && CollectionUtils.isEmpty(dispatcher.getConsumers())) {
+            // Fence under the same lock as addConsumer so a reconnect cannot attach to this subscription
+            // while it is being removed from the topic.
             IS_FENCED_UPDATER.set(this, TRUE);
-            topic.unsubscribe(subName);
+            topic.unsubscribe(subName, this);
         }
 
         log.debug()
@@ -416,8 +413,10 @@ public class NonPersistentSubscription extends AbstractSubscription {
             });
         }
 
-        // cursor close handles pending delete (ack) operations
-        closeSubscriptionFuture.thenCompose(v -> topic.unsubscribe(subName)).thenAccept(v -> {
+        // doUnsubscribe() closes the consumer before calling delete(). Closing the last consumer
+        // removes the subscription, so another consumer may have already subscribed with the same name.
+        // Pass this instance to avoid removing the new subscription.
+        closeSubscriptionFuture.thenCompose(v -> topic.unsubscribe(subName, this)).thenAccept(v -> {
             synchronized (this) {
                 (dispatcher != null ? dispatcher.close() : CompletableFuture.completedFuture(null)).thenRun(() -> {
                     log.info()
