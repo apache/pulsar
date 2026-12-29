@@ -4118,7 +4118,11 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                 .failedFuture(new PulsarClientException.AlreadyClosedException(
                     String.format("The consumer %s was already closed when the subscription %s of the topic %s "
                             + "getting the last message id", consumerName, subscription, topicName.toString())));
-                }
+        }
+        if (!topicName.isPersistent()) {
+            return FutureUtil.failedFuture(new PulsarClientException.NotSupportedException(
+                    "Getting the last message ID is not supported on non-persistent topic " + topicName));
+        }
 
         AtomicLong opTimeoutMs = new AtomicLong(client.getConfiguration().getOperationTimeoutMs());
         Backoff backoff = Backoff.builder()

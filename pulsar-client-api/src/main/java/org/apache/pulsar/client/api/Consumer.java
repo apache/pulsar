@@ -617,6 +617,7 @@ public interface Consumer<T> extends Closeable, MessageAcknowledger {
      * Get all the last message id of the topics the consumer subscribed.
      *
      * @return the list of TopicMessageId instances of all the topics that the consumer subscribed
+     * @throws PulsarClientException.NotSupportedException if any subscribed topic is non-persistent
      * @throws PulsarClientException if failed to get last message id.
      * @apiNote It's guaranteed that the owner topic of each TopicMessageId in the returned list is different from owner
      *   topics of other TopicMessageId instances

@@ -2029,6 +2029,24 @@ public class ConsumerImplTest {
         }
     }
 
+    @Test
+    public void testNonPersistentLastMessageIdDoesNotContactBroker() {
+        ClientCnx cnx = ClientTestFixtures.mockClientCnx();
+        doReturn(Commands.getCurrentProtocolVersion()).when(cnx).getRemoteEndpointProtocolVersion();
+        consumer.setClientCnx(cnx);
+        doAnswer(invocation -> {
+            invocation.<ByteBuf>getArgument(0).release();
+            return new CompletableFuture<>();
+        }).when(cnx).sendGetLastMessageId(any(), anyLong());
+
+        var ids = consumer.getLastMessageIdsAsync();
+        var available = consumer.hasMessageAvailableAsync();
+
+        verify(cnx, never()).sendGetLastMessageId(any(), anyLong());
+        assertThat(ids).isCompletedExceptionally();
+        assertThat(available).isCompletedExceptionally();
+    }
+
     /**
      * On a non-persistent topic the broker keeps nothing to replay, so an ack timeout can never lead to a
      * redelivery: {@code NonPersistentSubscription.redeliverUnacknowledgedMessages} is a no-op. Tracking
