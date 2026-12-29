@@ -18,11 +18,14 @@
  */
 package org.apache.pulsar.client.api;
 
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ForkJoinPool;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import lombok.Cleanup;
 import lombok.CustomLog;
@@ -446,6 +449,44 @@ public class ConsumerBatchReceiveTest extends SharedPulsarBaseTest {
         CountDownLatch latch = new CountDownLatch(messagesToSend + 1);
         receiveAsync(consumer, messagesToSend, latch);
         latch.await();
+    }
+
+    @Test(dataProvider = "partitioned")
+    public void testInterruptedBatchReceiveLeavesNextMessageAvailable(boolean partitioned) throws Exception {
+        String topic = newTopicName();
+        if (partitioned) {
+            // Use a single partition so both messages arrive in order.
+            admin.topics().createPartitionedTopic(topic, 1);
+        }
+        @Cleanup
+        Producer<String> producer = pulsarClient.newProducer(Schema.STRING).topic(topic).create();
+        @Cleanup
+        Consumer<String> consumer = pulsarClient.newConsumer(Schema.STRING)
+                .topic(topic)
+                .subscriptionName("sub")
+                .batchReceivePolicy(BatchReceivePolicy.builder().maxNumMessages(1).timeout(1, TimeUnit.MINUTES).build())
+                .subscribe();
+
+        FutureTask<Boolean> receive = new FutureTask<>(() -> {
+            assertThatThrownBy(consumer::batchReceive).isInstanceOf(PulsarClientException.class)
+                    .hasCauseInstanceOf(InterruptedException.class);
+            return Thread.currentThread().isInterrupted();
+        });
+        Thread receiver = new Thread(receive, "batch-receive");
+        receiver.start();
+        try {
+            // The timeout is scheduled only after the batch request has been queued.
+            Awaitility.await().until(((ConsumerBase<?>) consumer)::hasBatchReceiveTimeout);
+        } finally {
+            receiver.interrupt();
+        }
+        assertThat(receive.get(5, TimeUnit.SECONDS)).as("interrupt status after batchReceive").isTrue();
+
+        // A second message lets the next receive complete even if the abandoned request took the first.
+        CompletableFuture<Messages<String>> next = consumer.batchReceiveAsync();
+        producer.send("first");
+        producer.send("second");
+        assertThat(next.get(10, TimeUnit.SECONDS)).extracting(Message::getValue).containsExactly("first");
     }
 
     @Test(dataProvider = "partitioned")
