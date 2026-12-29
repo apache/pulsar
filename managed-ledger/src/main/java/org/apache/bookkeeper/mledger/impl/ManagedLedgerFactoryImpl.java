@@ -1344,14 +1344,20 @@ public class ManagedLedgerFactoryImpl implements ManagedLedgerFactory {
     private void removeManagedLedgerMetadata(String managedLedgerName, long expectedVersion,
                                              DeleteLedgerCallback callback, Object ctx) {
         store.removeManagedLedger(managedLedgerName, expectedVersion, new MetaStoreCallback<Void>() {
+            private final AtomicBoolean completed = new AtomicBoolean();
+
             @Override
             public void operationComplete(Void result, Stat stat) {
-                callback.deleteLedgerComplete(ctx);
+                if (completed.compareAndSet(false, true)) {
+                    callback.deleteLedgerComplete(ctx);
+                }
             }
 
             @Override
             public void operationFailed(MetaStoreException e) {
-                callback.deleteLedgerFailed(new ManagedLedgerException(e), ctx);
+                if (completed.compareAndSet(false, true)) {
+                    callback.deleteLedgerFailed(new ManagedLedgerException(e), ctx);
+                }
             }
         });
     }

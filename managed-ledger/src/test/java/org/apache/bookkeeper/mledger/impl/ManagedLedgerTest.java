@@ -6193,15 +6193,23 @@ public class ManagedLedgerTest extends MockedBookKeeperTestCase {
         assertThat(metadataStore.exists(path).join()).isTrue();
     }
 
-    @Test(timeOut = 30000)
-    public void testDeleteCallbackFiresOnceWhenCompletionThrows() throws Exception {
-        String name = "delete-callback-throws";
+    @DataProvider
+    public Object[][] closeBeforeDelete() {
+        return new Object[][] {{false}, {true}};
+    }
+
+    @Test(timeOut = 30000, dataProvider = "closeBeforeDelete")
+    public void testDeleteCallbackFiresOnceWhenCompletionThrows(boolean closeFirst) throws Exception {
+        String name = "delete-callback-throws-" + closeFirst;
         ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open(name);
         ledger.addEntry("entry".getBytes(UTF_8));
         AtomicInteger completeCalls = new AtomicInteger();
         AtomicInteger failedCalls = new AtomicInteger();
         CountDownLatch done = new CountDownLatch(1);
-        ledger.asyncDelete(new DeleteLedgerCallback() {
+        if (closeFirst) {
+            ledger.close();
+        }
+        factory.asyncDelete(name, new DeleteLedgerCallback() {
             @Override
             public void deleteLedgerComplete(Object ctx) {
                 completeCalls.incrementAndGet();
