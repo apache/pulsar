@@ -507,6 +507,9 @@ public class MetaStoreImpl implements MetaStore, Consumer<Notification> {
         for (int i = 0; i < info.getPropertiesCount(); i++) {
             mlInfo.addProperty().copyFrom(info.getPropertyAt(i));
         }
+        if (info.hasPublication()) {
+            mlInfo.setPublication(info.getPublication());
+        }
         return mlInfo;
     }
 
