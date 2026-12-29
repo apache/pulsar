@@ -1228,7 +1228,7 @@ public class ScalableTopics extends AdminResource {
             @PathParam("segmentId") long segmentId,
             @QueryParam("authoritative") @DefaultValue("false") boolean authoritative) {
         validateNamespaceName(tenant, namespace);
-        TopicName tn = parseTopicName(TopicDomain.topic.value(), namespaceName, encodedTopic);
+        TopicName tn = parseTopicName(TopicDomain.topic.value(), namespaceName, decodeTopic(encodedTopic));
         offloadTarget(tn, segmentId, authoritative)
                 .thenAccept(ScalableTopics::triggerClosedLedgers)
                 .thenAccept(__ -> response.resume(Response.noContent().build()))
@@ -1249,7 +1249,7 @@ public class ScalableTopics extends AdminResource {
             @PathParam("segmentId") long segmentId,
             @QueryParam("authoritative") @DefaultValue("false") boolean authoritative) {
         validateNamespaceName(tenant, namespace);
-        TopicName tn = parseTopicName(TopicDomain.topic.value(), namespaceName, encodedTopic);
+        TopicName tn = parseTopicName(TopicDomain.topic.value(), namespaceName, decodeTopic(encodedTopic));
         offloadTarget(tn, segmentId, authoritative)
                 .thenApply(PersistentTopic::offloadStatus)
                 .thenAccept(response::resume)
@@ -1268,7 +1268,7 @@ public class ScalableTopics extends AdminResource {
             @PathParam("namespace") String namespace,
             @PathParam("topic") @Encoded String encodedTopic) {
         validateNamespaceName(tenant, namespace);
-        TopicName tn = parseTopicName(TopicDomain.topic.value(), namespaceName, encodedTopic);
+        TopicName tn = parseTopicName(TopicDomain.topic.value(), namespaceName, decodeTopic(encodedTopic));
         authorizedLayout(tn, TopicOperation.OFFLOAD)
                 .thenCompose(layout -> {
                     try {
@@ -1298,7 +1298,7 @@ public class ScalableTopics extends AdminResource {
             @PathParam("namespace") String namespace,
             @PathParam("topic") @Encoded String encodedTopic) {
         validateNamespaceName(tenant, namespace);
-        TopicName tn = parseTopicName(TopicDomain.topic.value(), namespaceName, encodedTopic);
+        TopicName tn = parseTopicName(TopicDomain.topic.value(), namespaceName, decodeTopic(encodedTopic));
         authorizedLayout(tn, TopicOperation.OFFLOAD)
                 .thenCompose(layout -> {
                     try {
