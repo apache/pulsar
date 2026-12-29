@@ -1119,7 +1119,7 @@ public class BrokerService implements Closeable {
         try {
             log.info("Shutting down Pulsar Broker service");
             if (scalableTopicService != null) {
-                scalableTopicService.stopControllerOwnerChecks();
+                scalableTopicService.stopControllerTasks();
             }
             var requestMemoryStopped = requestFrameMemoryController == null
                     ? CompletableFuture.<Void>completedFuture(null)

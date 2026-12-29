@@ -56,6 +56,7 @@ import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.RunnableScheduledFuture;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
@@ -342,6 +343,48 @@ public class ScalableTopicServiceTest {
         service = null;
         scheduler.shutdown();
         assertTrue(scheduler.awaitTermination(2, TimeUnit.SECONDS));
+    }
+
+    @Test
+    public void testShutdownCancelsDrainPollAndIgnoresLateDisconnect() throws Exception {
+        var config = new ServiceConfiguration();
+        config.setScalableTopicAutoScaleEnabled(false);
+        config.setScalableTopicDrainPollIntervalSeconds(Optional.of("3600,3600"));
+        when(pulsar.getConfig()).thenReturn(config);
+        TopicName topic = scalableTopic("shutdown-stream");
+        service.createScalableTopic(topic, 1).get();
+        var cnx = openCnx();
+        register(topic, cnx).get(10, TimeUnit.SECONDS);
+        assertThat(scheduler.getQueue()).as("drain poll")
+                .anyMatch(task -> task instanceof RunnableScheduledFuture<?> timer && !timer.isPeriodic());
+
+        service.stopControllerTasks();
+        service.onConsumerDisconnect(topic, "sub", "consumer", cnx);
+
+        assertThat(scheduler.getQueue()).isEmpty();
+        assertThat(resources.listConsumersAsync(topic, "sub").get()).containsExactly("consumer");
+        assertThat(store.exists(resources.controllerLockPath(topic)).get()).isTrue();
+        assertThat(service.getOrCreateController(topic)).failsWithin(5, TimeUnit.SECONDS);
+    }
+
+    @Test(timeOut = 30_000)
+    public void testShutdownDuringControllerInitialization() throws Exception {
+        TopicName topic = scalableTopic("shutdown-loading");
+        var load = holdLoad(topic);
+        try {
+            resources.registerConsumerAsync(topic, "sub", "one").get();
+            var pending = register(topic, openCnx());
+            assertThat(pending).isNotDone();
+            service.stopControllerTasks();
+
+            // A takeover finishing after shutdown must not restore timers or serve the pending registration.
+            load.complete(null);
+            assertThat(pending).failsWithin(5, TimeUnit.SECONDS);
+            assertThat(scheduler.getQueue()).isEmpty();
+            assertThat(resources.listConsumersAsync(topic, "sub").get()).containsExactly("one");
+        } finally {
+            load.complete(null);
+        }
     }
 
     @Test
@@ -648,9 +691,7 @@ public class ScalableTopicServiceTest {
             assertSame(FutureUtil.unwrapCompletionException(e.getCause().getCause()), injected,
                     "the attempt must fail restoring the sessions, got: " + e.getCause());
         }
-        // The failed attempt never served, so it scheduled no GC or auto split/merge tick. It left
-        // c1's grace timer, which the close cancels, and a takeover retry, which the close doesn't
-        // cancel but makes a no-op: the queue empties once that retry ran.
+        // The failed attempt never served. Closing it cancels both c1's grace timer and the takeover retry.
         Awaitility.await().untilAsserted(() -> {
             assertFalse(store.exists(lockPath).get(), "the failed controller must give the lock back");
             assertTrue(scheduler.getQueue().isEmpty(), "the failed controller must leave no task scheduled");
@@ -703,9 +744,7 @@ public class ScalableTopicServiceTest {
 
         service.releaseController(tn).get();
         assertFalse(store.exists(lockPath).get());
-        // Once the failed attempt's takeover retry ran, as a no-op.
-        Awaitility.await().untilAsserted(() ->
-                assertTrue(scheduler.getQueue().isEmpty(), "no task may outlive the released controller"));
+        assertTrue(scheduler.getQueue().isEmpty(), "no task may outlive the released controller");
     }
 
     @Test
