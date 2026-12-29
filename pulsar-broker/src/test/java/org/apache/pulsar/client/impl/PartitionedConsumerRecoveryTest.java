@@ -27,9 +27,12 @@ import org.apache.pulsar.broker.service.SharedPulsarBaseTest;
 import org.apache.pulsar.broker.service.persistent.PersistentTopic;
 import org.apache.pulsar.client.api.Consumer;
 import org.apache.pulsar.client.api.Message;
+import org.apache.pulsar.client.api.MessageId;
 import org.apache.pulsar.client.api.Producer;
+import org.apache.pulsar.client.api.Reader;
 import org.apache.pulsar.client.api.Schema;
 import org.apache.pulsar.client.api.SubscriptionInitialPosition;
+import org.apache.pulsar.client.api.SubscriptionMode;
 import org.apache.pulsar.client.api.SubscriptionType;
 import org.apache.pulsar.common.schema.SchemaInfo;
 import org.apache.pulsar.utils.TestLogAppender;
@@ -39,6 +42,68 @@ import org.testng.annotations.Test;
 
 @Test(groups = "broker-impl")
 public class PartitionedConsumerRecoveryTest extends SharedPulsarBaseTest {
+
+    @Test(timeOut = 30000)
+    public void testReaderAtLatestReadsMessagesPublishedBeforePartitionDiscovery() throws Exception {
+        String topic = newTopicName();
+        admin.topics().createPartitionedTopic(topic, 2);
+        try (Producer<String> original = pulsarClient.newProducer(Schema.STRING)
+                .topic(topic + "-partition-0").create()) {
+            original.send("before-creation");
+            try (Reader<String> reader = pulsarClient.newReader(Schema.STRING).topic(topic)
+                    .startMessageId(MessageId.latest).create()) {
+                original.send("after-creation");
+                assertThat(reader.readNext(5, TimeUnit.SECONDS)).extracting(Message::getValue)
+                        .isEqualTo("after-creation");
+
+                admin.topics().updatePartitionedTopic(topic, 4);
+                try (Producer<String> added = pulsarClient.newProducer(Schema.STRING)
+                        .topic(topic + "-partition-3").create()) {
+                    added.send("before-discovery");
+                    MultiTopicsConsumerImpl<String> consumer = ((MultiTopicsReaderImpl<String>) reader)
+                            .getMultiTopicsConsumer();
+                    runPartitionUpdate(consumer);
+                    consumer.partitionsAutoUpdateFuture.get(10, TimeUnit.SECONDS);
+                    added.send("after-discovery");
+
+                    assertThat(reader.readNext(5, TimeUnit.SECONDS)).extracting(Message::getValue)
+                            .isEqualTo("before-discovery");
+                    assertThat(reader.readNext(5, TimeUnit.SECONDS)).extracting(Message::getValue)
+                            .isEqualTo("after-discovery");
+                }
+            }
+        }
+    }
+
+    @Test(timeOut = 30000)
+    public void testNonDurableConsumerReadsMessagesPublishedBeforePartitionRetry() throws Exception {
+        String topic = newTopicName();
+        String partition = topic + "-partition-2";
+        admin.topics().createPartitionedTopic(topic, 2);
+        try (MultiTopicsConsumerImpl<String> consumer = (MultiTopicsConsumerImpl<String>) pulsarClient
+                .newConsumer(Schema.STRING).topic(topic).subscriptionName("sub")
+                .subscriptionMode(SubscriptionMode.NonDurable).subscribe()) {
+            admin.topics().updatePartitionedTopic(topic, 3);
+            try (Consumer<String> blocker = pulsarClient.newConsumer(Schema.STRING).topic(partition)
+                    .subscriptionName("sub").subscriptionMode(SubscriptionMode.NonDurable).subscribe()) {
+                runPartitionUpdate(consumer);
+                consumer.partitionsAutoUpdateFuture.get(10, TimeUnit.SECONDS);
+                assertThat(consumer.consumers.get(partition).subscribeFuture()).isCompletedExceptionally();
+            }
+
+            try (Producer<String> producer = pulsarClient.newProducer(Schema.STRING).topic(partition).create()) {
+                producer.send("before-retry");
+                runPartitionUpdate(consumer);
+                consumer.partitionsAutoUpdateFuture.get(10, TimeUnit.SECONDS);
+                producer.send("after-retry");
+
+                assertThat(consumer.receive(5, TimeUnit.SECONDS)).extracting(Message::getValue)
+                        .isEqualTo("before-retry");
+                assertThat(consumer.receive(5, TimeUnit.SECONDS)).extracting(Message::getValue)
+                        .isEqualTo("after-retry");
+            }
+        }
+    }
 
     @DataProvider(name = "expandBeforeRecovery")
     public Object[][] expandBeforeRecovery() {
