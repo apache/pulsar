@@ -18,6 +18,7 @@
  */
 package org.apache.pulsar.testclient;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.any;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
@@ -37,6 +38,7 @@ import org.apache.bookkeeper.mledger.AsyncCallbacks.OpenLedgerCallback;
 import org.apache.bookkeeper.mledger.ManagedLedger;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
 import org.apache.bookkeeper.mledger.impl.ManagedLedgerFactoryImpl;
+import org.apache.pulsar.utils.TestLogAppender;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
@@ -56,13 +58,27 @@ public class ManagedLedgerWriterShutdownTest {
                 invocation.<OpenLedgerCallback>getArgument(2).openLedgerComplete(ledger, null);
                 return null;
             }).when(factory).asyncOpen(any(), any(), any(), any(), any());
-        })) {
+        }); TestLogAppender appender = TestLogAppender.create(ManagedLedgerWriter.class)) {
             ManagedLedgerWriter writer = new ManagedLedgerWriter();
             writer.parse(new String[]{"-md", "memory:local", "--threads", "2", "-r", "20",
                     "-m", "4", "-o", "1"});
             Throwable thrown = expectThrows(IllegalStateException.class, writer::run);
             assertTrue(thrown.getCause() instanceof TimeoutException);
             verify(factories.constructed().get(0)).shutdown();
+
+            // No write completes before the timeout. Both interval and final reports must print the zero values.
+            var messages = appender.getEvents().stream()
+                    .filter(event -> event.getLoggerName().equals(ManagedLedgerWriter.class.getName()))
+                    .map(event -> event.getMessage().getFormattedMessage().replaceAll("\\s+", " "))
+                    .toList();
+            String latency = ("Latency: mean: %1$.3f ms - med: %1$.3f - 95pct: %1$.3f - 99pct: %1$.3f"
+                    + " - 99.9pct: %1$.3f - 99.99pct: %1$.3f").formatted(0.0);
+            assertThat(messages).contains(
+                    "Throughput produced: %d msg --- %.1f msg/s --- %.1f Mbit/s --- ".formatted(0, 0.0, 0.0)
+                            + latency + " - Max: %.3f".formatted(0.0),
+                    "Aggregated throughput stats --- %d records sent --- %.3f msg/s --- %.3f Mbit/s"
+                            .formatted(0, 0.0, 0.0),
+                    "Aggregated latency stats --- " + latency + " - 99.999pct: %.3f - Max: %.3f".formatted(0.0, 0.0));
         }
     }
 

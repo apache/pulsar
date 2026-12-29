@@ -25,7 +25,6 @@ import com.fasterxml.jackson.databind.ObjectWriter;
 import com.google.common.util.concurrent.RateLimiter;
 import io.netty.buffer.ByteBuf;
 import io.netty.util.concurrent.DefaultThreadFactory;
-import java.text.DecimalFormat;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -63,7 +62,6 @@ import org.apache.pulsar.metadata.api.MetadataStoreConfig;
 import org.apache.pulsar.metadata.api.extended.MetadataStoreExtended;
 import org.apache.pulsar.metadata.bookkeeper.AbstractMetadataDriver;
 import org.apache.pulsar.metadata.bookkeeper.PulsarMetadataClientDriver;
-import org.apache.pulsar.testclient.utils.PaddingDecimalFormat;
 import picocli.CommandLine;
 import picocli.CommandLine.Command;
 import picocli.CommandLine.Option;
@@ -382,21 +380,18 @@ public class ManagedLedgerWriter extends CmdBase{
 
             reportHistogram = recorder.getIntervalHistogram(reportHistogram);
 
-            log.info()
-                    .attr("produced", INTFORMAT.format(total))
-                    .attr("msg", THROUGHPUTFORMAT.format(rate))
-                    .attr("msg2", THROUGHPUTFORMAT.format(throughput))
-                    .attr("mean", DEC.format(reportHistogram.getMean() / 1000.0))
-                    .attr("med", DEC.format(reportHistogram.getValueAtPercentile(50) / 1000.0))
-                    .attr("pct", DEC.format(reportHistogram.getValueAtPercentile(95) / 1000.0))
-                    .attr("pct2", DEC.format(reportHistogram.getValueAtPercentile(99) / 1000.0))
-                    .attr("pct3", DEC.format(reportHistogram.getValueAtPercentile(99.9) / 1000.0))
-                    .attr("pct4", DEC.format(reportHistogram.getValueAtPercentile(99.99) / 1000.0))
-                    .attr("max", DEC.format(reportHistogram.getMaxValue() / 1000.0))
-                    .log("Throughput produced:  msg ---  msg/s ---  Mbit/s"
-                            + " --- Latency: mean:  ms - med: - 95pct:"
-                            + "  - 99pct:  - 99.9pct:  - 99.99pct:"
-                            + "  - Max:");
+            log.infof("Throughput produced: %7d msg --- %8.1f msg/s --- %8.1f Mbit/s"
+                            + " --- Latency: mean: %7.3f ms - med: %7.3f"
+                            + " - 95pct: %7.3f - 99pct: %7.3f"
+                            + " - 99.9pct: %7.3f - 99.99pct: %7.3f - Max: %7.3f",
+                    total, rate, throughput,
+                    reportHistogram.getMean() / 1000.0,
+                    reportHistogram.getValueAtPercentile(50) / 1000.0,
+                    reportHistogram.getValueAtPercentile(95) / 1000.0,
+                    reportHistogram.getValueAtPercentile(99) / 1000.0,
+                    reportHistogram.getValueAtPercentile(99.9) / 1000.0,
+                    reportHistogram.getValueAtPercentile(99.99) / 1000.0,
+                    reportHistogram.getMaxValue() / 1000.0);
 
             reportHistogram.reset();
 
@@ -445,35 +440,27 @@ public class ManagedLedgerWriter extends CmdBase{
 
     private void printAggregatedThroughput(long start) {
         double elapsed = (System.nanoTime() - start) / 1e9;
-        double rate = totalMessagesSent.sum() / elapsed;
+        long total = totalMessagesSent.sum();
+        double rate = total / elapsed;
         double throughput = totalBytesSent.sum() / elapsed / 1024 / 1024 * 8;
-        log.info()
-                .attr("stats", totalMessagesSent)
-                .attr("sent", TOTALFORMAT.format(rate))
-                .attr("msg", TOTALFORMAT.format(throughput))
-                .log("Aggregated throughput stats --- records sent --- msg/s --- Mbit/s");
+        log.infof("Aggregated throughput stats --- %d records sent --- %.3f msg/s --- %.3f Mbit/s",
+                total, rate, throughput);
     }
 
     private void printAggregatedStats() {
         Histogram reportHistogram = cumulativeRecorder.getIntervalHistogram();
 
-        log.info()
-                .attr("mean", DEC.format(reportHistogram.getMean() / 1000.0))
-                .attr("med", DEC.format(reportHistogram.getValueAtPercentile(50) / 1000.0))
-                .attr("pct", DEC.format(reportHistogram.getValueAtPercentile(95) / 1000.0))
-                .attr("pct2", DEC.format(reportHistogram.getValueAtPercentile(99) / 1000.0))
-                .attr("pct3", DEC.format(reportHistogram.getValueAtPercentile(99.9) / 1000.0))
-                .attr("pct4", DEC.format(reportHistogram.getValueAtPercentile(99.99) / 1000.0))
-                .attr("pct5", DEC.format(reportHistogram.getValueAtPercentile(99.999) / 1000.0))
-                .attr("max", DEC.format(reportHistogram.getMaxValue() / 1000.0))
-                .log("Aggregated latency stats --- Latency: mean:"
-                        + "  ms - med:  - 95pct:  - 99pct:"
-                        + "  - 99.9pct: - 99.99pct:  - 99.999pct:"
-                        + "  - Max:");
+        log.infof("Aggregated latency stats --- Latency: mean: %7.3f ms"
+                        + " - med: %7.3f - 95pct: %7.3f - 99pct: %7.3f"
+                        + " - 99.9pct: %7.3f - 99.99pct: %7.3f"
+                        + " - 99.999pct: %7.3f - Max: %7.3f",
+                reportHistogram.getMean() / 1000.0,
+                reportHistogram.getValueAtPercentile(50) / 1000.0,
+                reportHistogram.getValueAtPercentile(95) / 1000.0,
+                reportHistogram.getValueAtPercentile(99) / 1000.0,
+                reportHistogram.getValueAtPercentile(99.9) / 1000.0,
+                reportHistogram.getValueAtPercentile(99.99) / 1000.0,
+                reportHistogram.getValueAtPercentile(99.999) / 1000.0,
+                reportHistogram.getMaxValue() / 1000.0);
     }
-
-    static final DecimalFormat THROUGHPUTFORMAT = new PaddingDecimalFormat("0.0", 8);
-    static final DecimalFormat DEC = new PaddingDecimalFormat("0.000", 7);
-    static final DecimalFormat TOTALFORMAT = new DecimalFormat("0.000");
-    static final DecimalFormat INTFORMAT = new PaddingDecimalFormat("0", 7);
 }
