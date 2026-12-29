@@ -159,6 +159,7 @@ import org.apache.pulsar.metadata.api.MetadataStoreException;
 import org.apache.pulsar.metadata.api.Stat;
 import org.apache.pulsar.metadata.api.extended.SessionEvent;
 import org.apache.pulsar.metadata.impl.FaultInjectionMetadataStore;
+import org.assertj.core.api.SoftAssertions;
 import org.awaitility.Awaitility;
 import org.mockito.ArgumentCaptor;
 import org.mockito.MockedStatic;
@@ -575,6 +576,53 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
         entries = c2.readEntries(2);
         assertEquals(entries.size(), 0);
         entries.forEach(Entry::release);
+    }
+
+    @Test(dataProvider = "booleans", timeOut = 20000)
+    public void testAutoSkipWhenLedgerMissingOnBookiesOrMetadataServer(boolean metadataMissing) throws Exception {
+        ManagedLedgerFactoryConfig factoryConfig = new ManagedLedgerFactoryConfig();
+        factoryConfig.setMaxCacheSize(0);
+        @Cleanup("shutdown") ManagedLedgerFactory uncachedFactory =
+                new ManagedLedgerFactoryImpl(metadataStore, bkc, factoryConfig);
+        ManagedLedgerConfig config = defaultConfig().setMaxEntriesPerLedger(10);
+        config.setAutoSkipNonRecoverableData(true);
+        @Cleanup ManagedLedger ledger = uncachedFactory.open("partly-lost-ledger", config);
+        @Cleanup ManagedCursor reader = ledger.openCursor("reader");
+        @Cleanup ManagedCursor idle = ledger.openCursor("idle");
+        Position initialMarkDelete = idle.getMarkDeletedPosition();
+        List<Position> expected = new ArrayList<>();
+        for (int i = 0; i < 12; i++) {
+            expected.add(ledger.addEntry(new byte[1]));
+        }
+        Position lost = expected.get(5);
+        Position lastInLedger = expected.get(9);
+        expected.subList(5, metadataMissing ? 10 : 6).clear();
+        bkc.setReadHandleInterceptor((id, first, last, entries) -> {
+            if (id == lost.getLedgerId() && first <= lost.getEntryId() && last >= lost.getEntryId()) {
+                entries.close();
+                return CompletableFuture.failedFuture(metadataMissing
+                        ? new BKException.BKNoSuchLedgerExistsOnMetadataServerException()
+                        : new BKException.BKNoSuchLedgerExistsException());
+            }
+            return CompletableFuture.completedFuture(entries);
+        });
+
+        List<Position> received = new ArrayList<>();
+        while (reader.hasMoreEntries()) {
+            List<Entry> entries = reader.readEntries(1);
+            try {
+                received.add(entries.getFirst().getPosition());
+            } finally {
+                entries.forEach(Entry::release);
+            }
+        }
+        SoftAssertions.assertSoftly(softly -> {
+            softly.assertThat(received).containsExactlyElementsOf(expected);
+            softly.assertThat(reader.isMessageDeleted(lost)).isTrue();
+            softly.assertThat(idle.getMarkDeletedPosition())
+                    .isEqualTo(metadataMissing ? lastInLedger : initialMarkDelete);
+            softly.assertThat(idle.isMessageDeleted(lost)).isEqualTo(metadataMissing);
+        });
     }
 
     @Test(timeOut = 20000)

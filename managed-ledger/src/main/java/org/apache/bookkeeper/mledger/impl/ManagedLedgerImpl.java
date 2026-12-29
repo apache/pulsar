@@ -7222,6 +7222,28 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
         }
     }
 
+    // Keep the exception type that direct reads (e.g. getMessageById) use to report a missing message.
+    private static final class LedgerNotFoundOnBookiesException extends LedgerNotExistException {
+        LedgerNotFoundOnBookiesException() {
+            super(BKException.getMessage(Code.NoSuchLedgerExistsException));
+        }
+    }
+
+    public static ManagedLedgerException createReadException(Throwable error) {
+        Throwable cause = FutureUtil.unwrapCompletionException(error);
+        if (cause instanceof org.apache.bookkeeper.client.api.BKException bk
+                && bk.getCode() == Code.NoSuchLedgerExistsException) {
+            // Only the bookies for the requested entry reported the ledger missing. Other entries may
+            // still be readable from a different write quorum or ensemble.
+            return new LedgerNotFoundOnBookiesException();
+        }
+        return createManagedLedgerException(cause);
+    }
+
+    static boolean isMissingLedger(Exception exception) {
+        return exception instanceof LedgerNotExistException && !(exception instanceof LedgerNotFoundOnBookiesException);
+    }
+
     public static ManagedLedgerException createManagedLedgerException(int bkErrorCode) {
         if (bkErrorCode == BKException.Code.TooManyRequestsException) {
             return new TooManyRequestsException("Too many request error from bookies");

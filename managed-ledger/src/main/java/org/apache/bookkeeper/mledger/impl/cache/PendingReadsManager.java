@@ -18,7 +18,7 @@
  */
 package org.apache.bookkeeper.mledger.impl.cache;
 
-import static org.apache.bookkeeper.mledger.impl.ManagedLedgerImpl.createManagedLedgerException;
+import static org.apache.bookkeeper.mledger.impl.ManagedLedgerImpl.createReadException;
 import io.prometheus.metrics.core.metrics.Counter;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -347,7 +347,7 @@ public class PendingReadsManager {
         // this method isn't synchronized since that could lead to deadlocks
         private void readEntriesFailed(List<ReadEntriesCallbackWithContext> callbacks, Throwable error) {
             for (ReadEntriesCallbackWithContext callback : callbacks) {
-                ManagedLedgerException mlException = createManagedLedgerException(error);
+                ManagedLedgerException mlException = createReadException(error);
                 callback.callback.readEntriesFailed(mlException, callback.ctx);
             }
         }
@@ -462,7 +462,7 @@ public class PendingReadsManager {
                         })
                         .whenComplete((finalResult, e) -> {
                             if (e != null) {
-                                callback.readEntriesFailed(createManagedLedgerException(e), ctx);
+                                callback.readEntriesFailed(createReadException(e), ctx);
                                 releaseEntriesSafely(readFromLeftFuture);
                                 releaseEntriesSafely(readFromMidFuture);
                                 releaseEntriesSafely(readFromRightFuture);
