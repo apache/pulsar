@@ -601,6 +601,29 @@ public class BrokerServiceAutoTopicCreationTest extends BrokerTestBase{
         }
     }
 
+    @Test(dataProvider = "trueFalse")
+    public void testNegativeMaxPartitionsDoesNotLimitAutoCreation(boolean updateMax) throws Exception {
+        ServiceConfiguration config = pulsar.getConfiguration();
+        config.setAllowAutoTopicCreation(true);
+        config.setAllowAutoTopicCreationType(TopicType.PARTITIONED);
+        if (updateMax) {
+            config.setDefaultNumPartitions(4);
+            admin.brokers().updateDynamicConfiguration("maxNumPartitionsPerPartitionedTopic", "-1");
+            Awaitility.await().until(() -> config.getMaxNumPartitionsPerPartitionedTopic() == -1);
+        } else {
+            config.setMaxNumPartitionsPerPartitionedTopic(-1);
+            int originalDefault = config.getDefaultNumPartitions();
+            admin.brokers().updateDynamicConfiguration("defaultNumPartitions", "4");
+            Awaitility.await().until(() -> config.getDefaultNumPartitions() != originalDefault);
+        }
+
+        assertEquals(config.getDefaultNumPartitions(), 4);
+        String topic = BrokerTestUtil.newUniqueName("persistent://prop/ns-abc/negative-max-partitions");
+        try (Producer<byte[]> producer = pulsarClient.newProducer().topic(topic).create()) {
+            assertEquals(admin.topics().getPartitionedTopicMetadata(topic).partitions, 4);
+        }
+    }
+
     @Test
     public void testDynamicConfigurationTopicAutoCreationPartitionedWhenDefaultMoreThanMax()
             throws PulsarAdminException, PulsarClientException {

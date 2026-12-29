@@ -4600,7 +4600,7 @@ public class BrokerService implements Closeable {
 
     private void updateDefaultNumPartitions(int numPartitions) {
         int maxNumPartitions = pulsar.getConfiguration().getMaxNumPartitionsPerPartitionedTopic();
-        if (maxNumPartitions == 0 || maxNumPartitions > numPartitions) {
+        if (maxNumPartitions <= 0 || maxNumPartitions > numPartitions) {
             this.pulsar.getConfiguration().setDefaultNumPartitions(numPartitions);
         } else {
             this.pulsar.getConfiguration().setDefaultNumPartitions(maxNumPartitions);
@@ -4608,7 +4608,7 @@ public class BrokerService implements Closeable {
     }
 
     private void updateMaxNumPartitionsPerPartitionedTopic(int maxNumPartitions) {
-        if (maxNumPartitions == 0) {
+        if (maxNumPartitions <= 0) {
             this.pulsar.getConfiguration().setMaxNumPartitionsPerPartitionedTopic(maxNumPartitions);
             return;
         }
