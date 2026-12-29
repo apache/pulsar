@@ -238,6 +238,17 @@ public class TestCmdTopics {
     }
 
     @Test
+    public void testRunDeleteSingleTopicWithException() throws PulsarAdminException {
+        String topic = "persistent://tenant/namespace/topic";
+        doThrow(new PulsarAdminException("mock fail")).when(mockTopics).delete(topic, false);
+
+        boolean success = cmdTopics.run(new String[]{"delete", topic});
+
+        verify(mockTopics).delete(topic, false);
+        assertFalse(success);
+    }
+
+    @Test
     public void testRunDeleteMultipleTopics() throws PulsarAdminException, IOException {
         // Setup: Specify a regex to delete multiple topics
         deleteCmd.topic = "persistent://tenant/namespace/.*";
@@ -255,6 +266,31 @@ public class TestCmdTopics {
         verify(mockTopics, times(1)).getList("tenant/namespace");
         verify(mockTopics, times(1)).delete("persistent://tenant/namespace/topic1", false);
         verify(mockTopics, times(1)).delete("persistent://tenant/namespace/topic2", false);
+    }
+
+    @Test
+    public void testRunDeleteRegexWithException() throws PulsarAdminException {
+        String first = "persistent://tenant/namespace/topic1";
+        String second = "persistent://tenant/namespace/topic2";
+        String other = "persistent://tenant/namespace/other";
+        when(mockTopics.getList("tenant/namespace")).thenReturn(List.of(first, other, second));
+        doThrow(new PulsarAdminException("mock fail")).when(mockTopics).delete(first, true);
+
+        boolean success = cmdTopics.run(new String[]{"delete", "-r", "--force",
+                "persistent://tenant/namespace/topic.*"});
+
+        verify(mockTopics).delete(first, true);
+        verify(mockTopics).delete(second, true);
+        verify(mockTopics, never()).delete(eq(other), anyBoolean());
+        assertFalse(success);
+    }
+
+    @Test
+    public void testRunDeleteRegexWithoutMatches() throws PulsarAdminException {
+        when(mockTopics.getList("tenant/namespace")).thenReturn(List.of("persistent://tenant/namespace/other"));
+
+        assertTrue(cmdTopics.run(new String[]{"delete", "-r", "persistent://tenant/namespace/topic.*"}));
+        verify(mockTopics, never()).delete(anyString(), anyBoolean());
     }
 
     @Test
@@ -284,35 +320,27 @@ public class TestCmdTopics {
 
     @Test
     public void testRunDeleteTopicsFromFileWithException() throws PulsarAdminException, IOException {
-        // Setup: Create a temporary file and write some topics to it.
-        // Configure the delete method of mockTopics to throw a PulsarAdminException on any input.
         doThrow(new PulsarAdminException("mock fail")).when(mockTopics).delete(anyString(), anyBoolean());
-        Path tempFile = Files.createTempFile("topics", ".txt");
         List<String> topics = List.of(
                 "persistent://tenant/namespace/topic1",
                 "persistent://tenant/namespace/topic2");
-        Files.write(tempFile, topics);
+        var output = new StringWriter();
+        cmdTopics.getCommander().setOut(new PrintWriter(output, true));
+        Path tempFile = Files.createTempFile("topics", ".txt");
+        try {
+            Files.write(tempFile, topics);
 
-        // Setup: Specify the temporary file as input for the delete command
-        deleteCmd.topic = tempFile.toString();
-        deleteCmd.readFromFile = true;
+            boolean success = cmdTopics.run(new String[]{"delete", "--from-file", tempFile.toString()});
 
-        // Act: Run the delete command
-        // Since we have configured the delete method of mockTopics to throw an exception when called,
-        // an exception should be thrown here.
-        deleteCmd.run();
-
-        // Assert: Verify that the delete method was called once for each topic in the file,
-        // even if one of them threw an exception.
-        // This proves that the program continues to attempt to delete the other topics
-        // even if an exception occurred while deleting a topic.
-        for (String topic : topics) {
-            verify(mockTopics, times(1)).delete(topic, false);
+            for (String topic : topics) {
+                verify(mockTopics).delete(topic, false);
+                assertTrue(output.toString().contains(topic));
+            }
+            assertTrue(output.toString().contains("mock fail"));
+            assertFalse(success);
+        } finally {
+            Files.delete(tempFile);
         }
-
-        // Cleanup: Delete the temporary file and recreate the mockTopics.
-        Files.delete(tempFile);
-        mockTopics = mock(Topics.class);
     }
 
     @SuppressWarnings("deprecation")

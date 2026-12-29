@@ -19,6 +19,7 @@
 package org.apache.pulsar.admin.cli;
 
 import static org.apache.commons.lang3.StringUtils.isNotBlank;
+import static org.apache.pulsar.client.admin.internal.BaseResource.getApiException;
 import com.google.common.base.Strings;
 import com.google.common.collect.Lists;
 import com.google.gson.Gson;
@@ -633,35 +634,32 @@ public class CmdTopics extends CmdBase {
             if (readFromFile && regex) {
                 throw new ParameterException("Could not apply regex when read topics from file.");
             }
+            List<String> topics;
             if (readFromFile) {
-                List<String> topicsFromFile = Files.readAllLines(Path.of(topic));
-                for (String t : topicsFromFile) {
-                    try {
-                        getTopics().delete(t, force);
-                    } catch (Exception e) {
-                        print("Failed to delete topic: " + t + ". Exception: " + e);
-                    }
-                }
+                topics = Files.readAllLines(Path.of(topic));
             } else {
                 String topicName = validateTopicName(topic);
-                if (regex) {
-                    String namespace = TopicName.get(topic).getNamespace();
-                    List<String> topics = getTopics().getList(namespace);
-                    topics = topics.stream().filter(s -> s.matches(topicName)).toList();
-                    for (String t : topics) {
-                        try {
-                            getTopics().delete(t, force);
-                        } catch (Exception e) {
-                            print("Failed to delete topic: " + t + ". Exception: " + e);
-                        }
-                    }
-                } else {
-                    try {
-                        getTopics().delete(topicName, force);
-                    } catch (Exception e) {
-                        print("Failed to delete topic: " + topic + ". Exception: " + e);
+                if (!regex) {
+                    getTopics().delete(topicName, force);
+                    return;
+                }
+                String namespace = TopicName.get(topic).getNamespace();
+                topics = getTopics().getList(namespace).stream().filter(s -> s.matches(topicName)).toList();
+            }
+
+            Exception firstFailure = null;
+            for (String t : topics) {
+                try {
+                    getTopics().delete(t, force);
+                } catch (Exception e) {
+                    print("Failed to delete topic: " + t + ". Exception: " + e);
+                    if (firstFailure == null) {
+                        firstFailure = e;
                     }
                 }
+            }
+            if (firstFailure != null) {
+                throw getApiException(firstFailure);
             }
         }
     }
