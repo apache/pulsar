@@ -23,14 +23,22 @@ import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertTrue;
 import com.google.common.util.concurrent.MoreExecutors;
 import io.netty.util.Timer;
 import java.time.Clock;
+import java.time.Instant;
+import java.time.ZoneOffset;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.Callable;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.Phaser;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -50,6 +58,7 @@ import org.testng.annotations.Test;
  */
 public class BucketDelayedDeliveryTrackerThreadSafetyTest {
 
+    private final Clock clock = Clock.fixed(Instant.now(), ZoneOffset.UTC);
     private BucketDelayedDeliveryTracker tracker;
     private AbstractPersistentDispatcherMultipleConsumers dispatcher;
     private ManagedCursor cursor;
@@ -88,7 +97,7 @@ public class BucketDelayedDeliveryTrackerThreadSafetyTest {
                 .thenReturn(CompletableFuture.completedFuture(null));
 
         tracker = new BucketDelayedDeliveryTracker(
-            dispatcher, timer, 1000, Clock.systemUTC(), true, storage,
+            dispatcher, timer, 1000, clock, true, storage,
             100, 1000, 100, 10  // Restore original minIndexCountPerBucket for proper testing
         );
 
@@ -150,7 +159,7 @@ public class BucketDelayedDeliveryTrackerThreadSafetyTest {
                     for (int j = 0; j < operationsPerThread; j++) {
                         long ledgerId = threadId * 1000 + j;
                         long entryId = j;
-                        long deliverAt = System.currentTimeMillis() + 10000; // 10s delay
+                        long deliverAt = clock.millis() + 10000; // 10s delay
                         tracker.addMessage(ledgerId, entryId, deliverAt);
                     }
                 } catch (Exception e) {
@@ -184,7 +193,7 @@ public class BucketDelayedDeliveryTrackerThreadSafetyTest {
      */
     @Test
     public void testAddMessageWithNonMonotonicLedgerIds() {
-        long deliverAt = System.currentTimeMillis() + 10000;
+        long deliverAt = clock.millis() + 10000;
 
         // Add messages with increasing ledger IDs to establish the mutable bucket range.
         tracker.addMessage(100, 0, deliverAt);
@@ -205,7 +214,7 @@ public class BucketDelayedDeliveryTrackerThreadSafetyTest {
     public void testConcurrentNextDeliveryTime() throws Exception {
         // Add some messages first
         for (int i = 0; i < 100; i++) {
-            tracker.addMessage(i, i, System.currentTimeMillis() + (i * 1000));
+            tracker.addMessage(i, i, clock.millis() + (i * 1000));
         }
 
         final int numThreads = 20;
@@ -270,7 +279,7 @@ public class BucketDelayedDeliveryTrackerThreadSafetyTest {
                                     tracker.containsMessage(threadId * 1000 + j, j);
                                     break;
                                 case 1: // addMessage calls
-                                    tracker.addMessage(threadId * 1000 + j, j, System.currentTimeMillis() + 5000);
+                                    tracker.addMessage(threadId * 1000 + j, j, clock.millis() + 5000);
                                     break;
                                 case 2: // nextDeliveryTime calls
                                     tracker.nextDeliveryTime();
@@ -316,83 +325,62 @@ public class BucketDelayedDeliveryTrackerThreadSafetyTest {
         assertTrue(completedOperations.get() > 0, "Some operations should complete");
     }
 
-    /**
-     * Test data consistency under high concurrency.
-     * Verifies that the hybrid approach maintains data integrity.
-     */
     @Test
     public void testDataConsistencyUnderConcurrency() throws Exception {
         final int numWriteThreads = 8;
         final int numReadThreads = 16;
         final int messagesPerWriter = 500;
-        final CountDownLatch startLatch = new CountDownLatch(1);
-        final CountDownLatch writersDone = new CountDownLatch(numWriteThreads);
-        final CountDownLatch readersDone = new CountDownLatch(numReadThreads);
-        final AtomicInteger foundMessages = new AtomicInteger(0);
-        final AtomicInteger totalMessagesAdded = new AtomicInteger(0);
+        final int batchSize = 100;
+        final long deliverAt = clock.millis() + TimeUnit.SECONDS.toMillis(30);
 
-        // Writer threads add messages
-        for (int i = 0; i < numWriteThreads; i++) {
-            final int writerId = i;
-            executorService.submit(() -> {
-                try {
-                    startLatch.await();
-                    for (int j = 0; j < messagesPerWriter; j++) {
-                        long ledgerId = writerId * 10000 + j;
-                        long entryId = j;
-                        boolean added = tracker.addMessage(ledgerId, entryId, System.currentTimeMillis() + 30000);
-                        if (added) {
-                            totalMessagesAdded.incrementAndGet();
-                        }
+        // Each round reads the positions published in earlier rounds while writers add the next batch.
+        // Only completed writes are required to be visible, regardless of how the workers are scheduled.
+        for (int offset = 0; offset < messagesPerWriter; offset += batchSize) {
+            final int published = offset;
+            final int limit = Math.min(published + batchSize, messagesPerWriter);
+            CyclicBarrier start = new CyclicBarrier(numWriteThreads + numReadThreads);
+            List<Callable<Void>> tasks = new ArrayList<>();
+            for (int i = 0; i < numWriteThreads; i++) {
+                final long firstLedger = i * 10_000L;
+                tasks.add(() -> {
+                    start.await(10, TimeUnit.SECONDS);
+                    for (int entry = published; entry < limit; entry++) {
+                        long ledger = firstLedger + entry;
+                        assertTrue(tracker.addMessage(ledger, entry, deliverAt),
+                                "Rejected delayed message " + ledger + ":" + entry);
                     }
-                } catch (Exception e) {
-                    // Ignore exceptions for this test
-                } finally {
-                    writersDone.countDown();
-                }
-            });
+                    return null;
+                });
+            }
+
+            for (int i = 0; i < numReadThreads; i++) {
+                tasks.add(() -> {
+                    start.await(10, TimeUnit.SECONDS);
+                    assertPublishedMessages(numWriteThreads, published, limit);
+                    return null;
+                });
+            }
+
+            for (Future<Void> task : executorService.invokeAll(tasks, 30, TimeUnit.SECONDS)) {
+                task.get();
+            }
+            assertEquals(tracker.getNumberOfDelayedMessages(), (long) numWriteThreads * limit);
         }
+        assertPublishedMessages(numWriteThreads, messagesPerWriter, messagesPerWriter);
+    }
 
-        // Reader threads check for messages
-        for (int i = 0; i < numReadThreads; i++) {
-            final int readerId = i;
-            executorService.submit(() -> {
-                try {
-                    startLatch.await();
-
-                    // Read for a while to catch messages being added
-                    long endTime = System.currentTimeMillis() + 5000; // Read for 5 seconds
-                    while (System.currentTimeMillis() < endTime) {
-                        for (int writerId = 0; writerId < numWriteThreads; writerId++) {
-                            for (int j = 0; j < messagesPerWriter; j++) {
-                                long ledgerId = writerId * 10000 + j;
-                                long entryId = j;
-                                if (tracker.containsMessage(ledgerId, entryId)) {
-                                    foundMessages.incrementAndGet();
-                                }
-                            }
-                        }
-                        Thread.sleep(10); // Small delay to allow writes
-                    }
-                } catch (Exception e) {
-                    // Ignore exceptions for this test
-                } finally {
-                    readersDone.countDown();
+    private void assertPublishedMessages(int writers, int published, int limit) {
+        for (int writer = 0; writer < writers; writer++) {
+            for (int entry = 0; entry < limit; entry++) {
+                long ledger = writer * 10_000L + entry;
+                if (entry < published) {
+                    assertTrue(tracker.containsMessage(ledger, entry),
+                            "Missing delayed message " + ledger + ":" + entry);
                 }
-            });
+                assertFalse(tracker.containsMessage(ledger, entry + 1L),
+                        "Unexpected delayed message " + ledger + ":" + (entry + 1L));
+            }
         }
-
-        startLatch.countDown();
-
-        assertTrue(writersDone.await(30, TimeUnit.SECONDS), "Writers should complete");
-        assertTrue(readersDone.await(30, TimeUnit.SECONDS), "Readers should complete");
-
-        // Verify final consistency
-        long finalMessageCount = tracker.getNumberOfDelayedMessages();
-        assertTrue(finalMessageCount >= 0, "Message count should be non-negative");
-
-        // The exact counts may vary due to timing, but we should have some successful operations
-        assertTrue(totalMessagesAdded.get() > 0, "Some messages should have been added");
     }
 
     /**
@@ -403,7 +391,7 @@ public class BucketDelayedDeliveryTrackerThreadSafetyTest {
     public void testOptimisticReadPerformance() throws Exception {
         // Add baseline messages
         for (int i = 0; i < 1000; i++) {
-            tracker.addMessage(i, i, System.currentTimeMillis() + 60000);
+            tracker.addMessage(i, i, clock.millis() + 60000);
         }
 
         final int[] threadCounts = {1, 2, 4, 8, 16};
