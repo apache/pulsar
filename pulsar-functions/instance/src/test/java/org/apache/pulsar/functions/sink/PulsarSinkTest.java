@@ -568,27 +568,18 @@ public class PulsarSinkTest {
         schema = sink.initializeSchema();
         assertTrue(schema instanceof AutoConsumeSchema);
 
-        // generic record type (no serde and wrong schema type)
-        pulsarSinkConfig = getPulsarConfigs();
-        pulsarSinkConfig.setSerdeClassName(null);
-        pulsarSinkConfig.setSchemaType(SchemaType.AVRO.toString());
-        pulsarSinkConfig.setTypeClassName(GenericRecord.class.getName());
-        sink = new PulsarSink<>(
-            pulsarClient, pulsarSinkConfig, new HashMap<>(), mock(ComponentStatsManager.class),
-            Thread.currentThread().getContextClassLoader(), producerCache);
-        schema = sink.initializeSchema();
-        assertTrue(schema instanceof AutoConsumeSchema);
-
-        // generic record type (no serde and AUTO_CONSUME schema type)
-        pulsarSinkConfig = getPulsarConfigs();
-        pulsarSinkConfig.setSerdeClassName(null);
-        pulsarSinkConfig.setSchemaType(SchemaType.AUTO_CONSUME.toString());
-        pulsarSinkConfig.setTypeClassName(GenericRecord.class.getName());
-        sink = new PulsarSink<>(
-            pulsarClient, pulsarSinkConfig, new HashMap<>(), mock(ComponentStatsManager.class),
-            Thread.currentThread().getContextClassLoader(), producerCache);
-        schema = sink.initializeSchema();
-        assertTrue(schema instanceof AutoConsumeSchema);
+        // GenericRecord always uses AUTO_CONSUME, even with a configured schema name or class.
+        for (String schemaType : List.of("AVRO", "avro", "AvRo", "AUTO_CONSUME", "auto_consume",
+                AutoConsumeSchema.class.getName())) {
+            pulsarSinkConfig = getPulsarConfigs();
+            pulsarSinkConfig.setSerdeClassName(null);
+            pulsarSinkConfig.setSchemaType(schemaType);
+            pulsarSinkConfig.setTypeClassName(GenericRecord.class.getName());
+            sink = new PulsarSink<>(
+                    pulsarClient, pulsarSinkConfig, new HashMap<>(), mock(ComponentStatsManager.class),
+                    Thread.currentThread().getContextClassLoader(), producerCache);
+            assertTrue(sink.initializeSchema() instanceof AutoConsumeSchema, schemaType);
+        }
 
         // generic record type (default serde and AUTO_CONSUME schema type)
         pulsarSinkConfig = getPulsarConfigs();
