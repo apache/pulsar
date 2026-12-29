@@ -135,6 +135,7 @@ public class SinkConfigUtils {
             sinkConfig.getTopicToSerdeClassName().forEach((topicName, serde) -> {
                 sourceSpec.putInputSpecs(topicName)
                         .setSerdeClassName(serde == null ? "" : serde)
+                        .clearSchemaType()
                         .setIsRegexPattern(false);
             });
         }
@@ -142,17 +143,24 @@ public class SinkConfigUtils {
             sinkConfig.getTopicToSchemaType().forEach((topicName, schemaType) -> {
                 sourceSpec.putInputSpecs(topicName)
                         .setSchemaType(schemaType == null ? "" : schemaType)
+                        .clearSerdeClassName()
                         .setIsRegexPattern(false);
             });
         }
         if (sinkConfig.getInputSpecs() != null) {
             sinkConfig.getInputSpecs().forEach((topic, spec) -> {
-                ConsumerSpec bldr = sourceSpec.putInputSpecs(topic)
-                        .setIsRegexPattern(spec.isRegexPattern());
-                if (StringUtils.isNotBlank(spec.getSchemaType())) {
-                    bldr.setSchemaType(spec.getSchemaType());
-                } else if (StringUtils.isNotBlank(spec.getSerdeClassName())) {
-                    bldr.setSerdeClassName(spec.getSerdeClassName());
+                boolean hasCustomEncoding = (sinkConfig.getTopicToSerdeClassName() != null
+                        && sinkConfig.getTopicToSerdeClassName().containsKey(topic))
+                        || (sinkConfig.getTopicToSchemaType() != null
+                        && sinkConfig.getTopicToSchemaType().containsKey(topic));
+                ConsumerSpec bldr = sourceSpec.putInputSpecs(topic);
+                if (!hasCustomEncoding) {
+                    bldr.setIsRegexPattern(spec.isRegexPattern());
+                    if (StringUtils.isNotBlank(spec.getSchemaType())) {
+                        bldr.setSchemaType(spec.getSchemaType());
+                    } else if (StringUtils.isNotBlank(spec.getSerdeClassName())) {
+                        bldr.setSerdeClassName(spec.getSerdeClassName());
+                    }
                 }
                 if (spec.getReceiverQueueSize() != null) {
                     bldr.setReceiverQueueSize().setValue(spec.getReceiverQueueSize());
