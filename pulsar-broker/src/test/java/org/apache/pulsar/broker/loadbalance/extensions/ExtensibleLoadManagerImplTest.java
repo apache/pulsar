@@ -358,11 +358,25 @@ public class ExtensibleLoadManagerImplTest extends ExtensibleLoadManagerImplBase
         assertEquals(ExtensibleLoadManagerImpl.getAssignedBrokerLookupData(pulsar1, topic).get(),
                 Optional.of(assigned));
 
-        var registry = spy(primaryLoadManager.getBrokerRegistry());
+        // Only the destination lookup should see the failure. The live broker also uses its registry
+        // for background lookups and for unloading the namespace before the next test.
+        var registry = mock(BrokerRegistry.class);
         doReturn(CompletableFuture.failedFuture(new MetadataStoreException("Broker lookup failed")))
                 .when(registry).lookupAsync(assigned.getBrokerId());
-        doReturn(registry).doCallRealMethod().when(primaryLoadManager).getBrokerRegistry();
-        assertTrue(ExtensibleLoadManagerImpl.getAssignedBrokerLookupData(pulsar1, topic).get().isEmpty());
+        var loadManager = mock(ExtensibleLoadManagerImpl.class);
+        doReturn(channel1).when(loadManager).getServiceUnitStateChannel();
+        doReturn(registry).when(loadManager).getBrokerRegistry();
+        var lookupPulsar = mock(PulsarService.class);
+        doReturn(pulsar1.getConfig()).when(lookupPulsar).getConfig();
+        doReturn(pulsar1.getNamespaceService()).when(lookupPulsar).getNamespaceService();
+        doReturn(new AtomicReference<>(new ExtensibleLoadManagerWrapper(loadManager))).when(lookupPulsar)
+                .getLoadManager();
+
+        // The read-only lookup used by namespace unload must still see the real broker.
+        var owner = pulsar1.getNamespaceService().getLookupResultForWebRequest(topicAndBundle.getRight(),
+                LookupOptions.builder().readOnly(true).build()).orElseThrow();
+        assertEquals(owner.getLookupData().getHttpUrl(), assigned.getWebServiceUrl());
+        assertTrue(ExtensibleLoadManagerImpl.getAssignedBrokerLookupData(lookupPulsar, topic).get().isEmpty());
         verify(registry).lookupAsync(assigned.getBrokerId());
     }
 
