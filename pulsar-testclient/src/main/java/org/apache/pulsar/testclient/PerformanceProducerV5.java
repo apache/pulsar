@@ -19,6 +19,7 @@
 package org.apache.pulsar.testclient;
 
 import static org.apache.commons.lang3.StringUtils.isNotBlank;
+import static org.apache.pulsar.common.protocol.Commands.DEFAULT_MAX_MESSAGE_SIZE;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.time.Instant;
@@ -94,7 +95,7 @@ public class PerformanceProducerV5
 
         // Batching and chunking are mutually exclusive. Chunking wins when both are requested.
         if (arguments.chunkingAllowed) {
-            producerBuilder.chunkingPolicy(ChunkingPolicy.builder().enabled(true).build());
+            producerBuilder.chunkingPolicy(ChunkingPolicy.builder().chunkSize(DEFAULT_MAX_MESSAGE_SIZE).build());
             producerBuilder.batchingPolicy(BatchingPolicy.ofDisabled());
         } else if (arguments.disableBatching || (arguments.batchTimeMillis <= 0.0 && arguments.batchMaxMessages <= 0)) {
             producerBuilder.batchingPolicy(BatchingPolicy.ofDisabled());

@@ -24,6 +24,8 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import lombok.Cleanup;
+import org.apache.bookkeeper.mledger.impl.ManagedLedgerImpl;
+import org.apache.pulsar.broker.service.persistent.PersistentTopic;
 import org.apache.pulsar.broker.transaction.metadata.TxnMetadataStore;
 import org.apache.pulsar.broker.transaction.metadata.TxnPaths;
 import org.apache.pulsar.client.api.v5.Message;
@@ -35,6 +37,7 @@ import org.apache.pulsar.client.api.v5.V5ClientBaseTest;
 import org.apache.pulsar.client.api.v5.config.SubscriptionInitialPosition;
 import org.apache.pulsar.client.api.v5.config.TransactionPolicy;
 import org.apache.pulsar.client.api.v5.schema.Schema;
+import org.apache.pulsar.common.api.proto.CommandSubscribe.InitialPosition;
 import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.policies.data.AutoScalePolicyOverride;
 import org.apache.pulsar.common.scalable.HashRange;
@@ -96,6 +99,32 @@ public class ScalableTopicSegmentDeleteTxnStateTest extends V5ClientBaseTest {
                 .as("transaction state of %s after deleting its backing topic", parent)
                 .isEmpty();
         assertChildrenKeepTxnState(children);
+    }
+
+    /** The callers of the segment deletion don't retry, so a single call has to delete everything. */
+    @Test
+    public void testDeleteSegmentWithFencedLedgerDeletesDataAndTxnState() throws Exception {
+        String topic = newScalableTopic(1);
+        PulsarClient client = newTxnClient();
+        @Cleanup
+        Producer<String> producer = client.newProducer(Schema.string())
+                .topic(topic)
+                .create();
+        String parent = abortThenSplit(topic, client, producer);
+        PersistentTopic parentTopic = (PersistentTopic) getPulsar().getBrokerService()
+                .getTopicIfExists(parent).get().orElseThrow();
+        parentTopic.createSubscription("sub", InitialPosition.Earliest, false, null).get();
+        ((ManagedLedgerImpl) parentTopic.getManagedLedger()).setFenced();
+
+        admin.scalableTopics().deleteSegment(parent, true);
+
+        assertThat(getPulsar().getPulsarResources().getTopicResources()
+                .persistentTopicExists(TopicName.get(parent)).get())
+                .as("the managed ledger of %s after its deletion", parent)
+                .isFalse();
+        assertThat(txnState(parent))
+                .as("transaction state of %s after deleting its backing topic", parent)
+                .isEmpty();
     }
 
     @Test

@@ -181,9 +181,14 @@ public class PackagesManagementImpl implements PackagesManagement {
 
     @Override
     public CompletableFuture<Void> delete(PackageName packageName) {
-        return CompletableFuture.allOf(
-            storage.deleteAsync(metadataPath(packageName)),
-            storage.deleteAsync(packagePath(packageName)));
+        // BookKeeper stores metadata below the data path, so delete it first.
+        return storage.deleteIfExistsAsync(metadataPath(packageName))
+            .thenCompose(metadataDeleted -> storage.deleteIfExistsAsync(packagePath(packageName))
+                .thenApply(packageDeleted -> metadataDeleted || packageDeleted))
+            .thenCompose(deleted -> deleted
+                ? CompletableFuture.completedFuture(null)
+                : CompletableFuture.failedFuture(
+                    new NotFoundException(String.format("Package '%s' does not exist", packageName))));
     }
 
     @Override

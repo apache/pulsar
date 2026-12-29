@@ -33,6 +33,7 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertThrows;
 import static org.testng.Assert.assertTrue;
 import io.netty.util.concurrent.DefaultThreadFactory;
@@ -757,6 +758,50 @@ public class SchedulerManagerTest {
                 argThat(a -> Arrays.equals(a.toByteArray(), assignment2Updated2.toByteArray())));
         verify(functionRuntimeManager, times(1)).processAssignment(
                 argThat(a -> Arrays.equals(a.toByteArray(), assignment2Updated3.toByteArray())));
+    }
+
+    @Test
+    public void testUpdateTurnsOffSkipToLatest() throws Exception {
+        FunctionMetaData function = createFunctionMetaData("tenant-1", "namespace-1", "func-1", 1, 5);
+        function.getFunctionDetails().setSource().setSubscriptionName("sub-1").setSkipToLatest(true);
+        FunctionMetaData functionUpdated = createFunctionMetaData("tenant-1", "namespace-1", "func-1", 1, 6);
+        functionUpdated.getFunctionDetails().setSource().setSubscriptionName("sub-1").setSkipToLatest(false);
+        doReturn(List.of(functionUpdated)).when(functionMetaDataManager).getAllFunctionMetaData();
+
+        ThreadRuntimeFactory factory = mock(ThreadRuntimeFactory.class);
+        doReturn(factory).when(functionRuntimeManager).getRuntimeFactory();
+
+        // the running instance is still assigned with the metadata from before the update
+        Assignment assignment = createAssignment("worker-1", function, 0);
+        Map<String, Assignment> workerAssignments = new HashMap<>();
+        workerAssignments.put(FunctionCommon.getFullyQualifiedInstanceId(assignment.getInstance()), assignment);
+        Map<String, Map<String, Assignment>> currentAssignments = new HashMap<>();
+        currentAssignments.put("worker-1", workerAssignments);
+        doReturn(currentAssignments).when(functionRuntimeManager).getCurrentAssignments();
+
+        doReturn(List.of(WorkerInfo.of("worker-1", "workerHostname-1", 5000)))
+                .when(membershipManager).getCurrentMembership();
+        doReturn(true).when(leaderService).isLeader();
+
+        callSchedule();
+
+        List<Invocation> invocations = getMethodInvocationDetails(message, TypedMessageBuilder.class.getMethod("value",
+                Object.class));
+        assertEquals(invocations.size(), 1);
+        Assignment published = parseAssignment((byte[]) invocations.get(0).getRawArguments()[0]);
+        FunctionMetaData publishedMetaData = published.getInstance().getFunctionMetaData();
+        assertEquals(publishedMetaData.getVersion(), 6);
+        assertFalse(publishedMetaData.getFunctionDetails().getSource().isSkipToLatest());
+        Assignment expected = createAssignment("worker-1", functionUpdated, 0);
+        assertEquals(published.toByteArray(), expected.toByteArray());
+        verify(functionRuntimeManager, times(1)).processAssignment(
+                argThat(a -> Arrays.equals(a.toByteArray(), expected.toByteArray())));
+
+        // the assignment now matches the metadata, so another round has nothing to update
+        schedulerManager.schedule().get(30, TimeUnit.SECONDS);
+        verify(message, times(1)).value(any());
+        verify(functionRuntimeManager, times(1)).processAssignment(any());
+        verify(errorNotifier, never()).triggerError(any());
     }
 
     @Test
