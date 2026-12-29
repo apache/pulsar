@@ -907,7 +907,10 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             } else {
                 ackSet.clear(0, batchId.getBatchIndex() + 1);
             }
-            if (!wasEmpty && ackSet.isEmpty() && discardedIndexes != null) {
+            if (wasEmpty || !ackSet.isEmpty()) {
+                return;
+            }
+            if (discardedIndexes != null) {
                 if (discardedIndexes.hasDeferredOrdinaryAck()) {
                     discardedIndexes.markEntryAcknowledged();
                     sendDeferredOrdinaryAck = true;
@@ -932,6 +935,9 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             }
         } else if (sendDeferredDiscard) {
             sendDeferredDiscardAck(MessageIdAdvUtils.discardBatch(batchId));
+        } else if (isAckTimeoutTrackingEnabled()) {
+            // The timeout tracker holds the entry ID. Both deferred ACK paths already remove it.
+            unAckedMessageTracker.remove(MessageIdAdvUtils.discardBatch(batchId));
         }
     }
 
