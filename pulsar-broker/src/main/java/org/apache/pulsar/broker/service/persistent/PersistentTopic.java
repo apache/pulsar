@@ -1661,7 +1661,10 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                 .thenCompose(__ -> bucketDelayedDeliveryTrackerFactory
                         .cleanResidualSnapshots(persistentSubscription.getCursor()))
                 .whenComplete((__, ex) -> {
-                    if (ex != null) {
+                    // A concurrent delete can close the old cursor before cleanup updates its properties.
+                    if (subscriptions.get(subscriptionName) != persistentSubscription) {
+                        unsubscribeFuture.complete(null);
+                    } else if (ex != null) {
                         unsubscribeFuture.completeExceptionally(ex);
                     } else {
                         asyncDeleteCursorWithCleanCompactionLedger(persistentSubscription, unsubscribeFuture);
@@ -1684,7 +1687,14 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
             return;
         }
         if ((!isCompactionSubscription(subscriptionName)) || !(subscription instanceof PulsarCompactorSubscription)) {
-            asyncDeleteCursor(subscriptionName, subscription, unsubscribeFuture);
+            // Check and submit under the same lock as cursor creation. The ledger looks up the cursor by name.
+            synchronized (ledger) {
+                if (subscriptions.get(subscriptionName) == subscription) {
+                    asyncDeleteCursor(subscriptionName, subscription, unsubscribeFuture);
+                    return;
+                }
+            }
+            unsubscribeFuture.complete(null);
             return;
         }
 
@@ -1695,6 +1705,12 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                         new SubscriptionBusyException("the subscription is deleting by another task"));
                 return;
             }
+        }
+        // A previous delete may have finished before we acquired the compaction guard.
+        if (subscriptions.get(subscriptionName) != subscription) {
+            disablingCompaction.set(false);
+            unsubscribeFuture.complete(null);
+            return;
         }
         // Unsubscribe compaction cursor and delete compacted ledger. Normally we wait for any in-flight compaction
         // to finish first, but a compaction that completed exceptionally must not block the cursor deletion: it
