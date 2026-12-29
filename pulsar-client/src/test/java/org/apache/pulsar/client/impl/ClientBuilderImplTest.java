@@ -407,6 +407,32 @@ public class ClientBuilderImplTest {
         }).isInstanceOf(IllegalArgumentException.class);
     }
 
+    @Test
+    public void testMaxConcurrentLookupRequestsRejectsNonPositiveValue() {
+        // Without a permit, every lookup would stay in the waiting queue and never complete
+        for (int value : new int[]{0, -1}) {
+            assertThatThrownBy(() -> PulsarClient.builder().maxConcurrentLookupRequests(value))
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("maxConcurrentLookupRequests");
+        }
+        assertThat(concurrentLookupRequest(PulsarClient.builder().maxConcurrentLookupRequests(1))).isEqualTo(1);
+    }
+
+    @Test
+    public void testLoadConfRejectsNonPositiveConcurrentLookupRequest() {
+        for (int value : new int[]{0, -1}) {
+            assertThatThrownBy(() -> PulsarClient.builder().loadConf(Map.of("concurrentLookupRequest", value)))
+                    .hasRootCauseInstanceOf(IllegalArgumentException.class)
+                    .hasStackTraceContaining("maxConcurrentLookupRequests");
+        }
+        assertThat(concurrentLookupRequest(PulsarClient.builder().loadConf(Map.of("concurrentLookupRequest", 1))))
+                .isEqualTo(1);
+    }
+
+    private static int concurrentLookupRequest(ClientBuilder builder) {
+        return ((ClientBuilderImpl) builder).getClientConfigurationData().getConcurrentLookupRequest();
+    }
+
     private void assertThatAuthIsNotSet(Authentication authentication) {
         // getAuthentication() returns disabled when null
         assertThat(authentication).isInstanceOf(AuthenticationDisabled.class);

@@ -35,6 +35,7 @@ import static org.testng.Assert.fail;
 import jakarta.ws.rs.core.Response;
 import jakarta.ws.rs.core.StreamingOutput;
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -54,6 +55,7 @@ import org.apache.pulsar.functions.proto.ConsumerSpec;
 import org.apache.pulsar.functions.proto.FunctionDetails;
 import org.apache.pulsar.functions.proto.FunctionMetaData;
 import org.apache.pulsar.functions.proto.ProcessingGuarantees;
+import org.apache.pulsar.functions.proto.ProducerSpec;
 import org.apache.pulsar.functions.proto.SourceSpec;
 import org.apache.pulsar.functions.proto.SubscriptionPosition;
 import org.apache.pulsar.functions.source.TopicSchema;
@@ -344,6 +346,53 @@ public class FunctionApiV3ResourceTest extends AbstractFunctionApiResourceTest {
 
     }
 
+    @Test
+    public void testUpdateBuiltinFunctionParallelism() {
+        FunctionConfig update = new FunctionConfig();
+        update.setParallelism(PARALLELISM + 1);
+        FunctionMetaData updated = updateBuiltinFunction(update, null, null);
+
+        assertThat(updated.getFunctionDetails().getParallelism()).isEqualTo(PARALLELISM + 1);
+        assertThat(updated.getFunctionDetails().getBuiltin()).isEqualTo("exclamation");
+        assertThat(updated.getPackageLocation().getPackagePath()).isEqualTo("builtin://exclamation");
+    }
+
+    @Test
+    public void testUpdateBuiltinFunctionWithUpload() throws IOException {
+        mockWorkerUtils();
+        try (InputStream upload = new FileInputStream(getPulsarApiExamplesJar())) {
+            FunctionMetaData updated = updateBuiltinFunction(new FunctionConfig(), upload, null);
+            assertThat(updated.getFunctionDetails().getBuiltin()).isNullOrEmpty();
+            assertThat(updated.getPackageLocation().getPackagePath()).startsWith(TENANT + "/" + NAMESPACE + "/");
+            assertThat(updated.getPackageLocation().getOriginalFileName()).isEqualTo(mockedFormData.getFileName());
+        }
+    }
+
+    @Test
+    public void testUpdateBuiltinFunctionWithPackageUrl() {
+        String url = getPulsarApiExamplesJar().toURI().toString();
+        FunctionMetaData updated = updateBuiltinFunction(new FunctionConfig(), null, url);
+
+        assertThat(updated.getFunctionDetails().getBuiltin()).isNullOrEmpty();
+        assertThat(updated.getPackageLocation().getPackagePath()).isEqualTo(url);
+    }
+
+    private FunctionMetaData updateBuiltinFunction(FunctionConfig update, InputStream upload, String packageUrl) {
+        registerBuiltinFunction("exclamation", getPulsarApiExamplesNar());
+        FunctionConfig registration = createDefaultFunctionConfig();
+        registration.setJar("builtin://exclamation");
+        registerFunction(TENANT, NAMESPACE, FUNCTION, null, null, null, registration);
+        ArgumentCaptor<FunctionMetaData> metadata = ArgumentCaptor.forClass(FunctionMetaData.class);
+        verify(mockedManager).updateFunctionOnLeader(metadata.capture(), eq(false));
+        when(mockedManager.containsFunction(TENANT, NAMESPACE, FUNCTION)).thenReturn(true);
+        when(mockedManager.getFunctionMetaData(TENANT, NAMESPACE, FUNCTION)).thenReturn(metadata.getValue());
+
+        updateFunction(TENANT, NAMESPACE, FUNCTION, upload, upload == null ? null : mockedFormData,
+                packageUrl, update, null, null);
+        verify(mockedManager, times(2)).updateFunctionOnLeader(metadata.capture(), eq(false));
+        return metadata.getValue();
+    }
+
     @DataProvider
     public Object[][] updatedSchemaProperties() {
         return new Object[][] {{"registered"}, {"updated"}};
@@ -565,6 +614,69 @@ public class FunctionApiV3ResourceTest extends AbstractFunctionApiResourceTest {
                 .isInstanceOf(RestException.class)
                 .hasMessage("Update contains no change");
         verify(mockedManager, never()).updateFunctionOnLeader(any(), eq(false));
+    }
+
+    @Test
+    public void testUpdateFunctionWithOnlyBatchBuilderChange() {
+        mockedFunctionMetadata.getFunctionDetails().getSink().setProducerSpec()
+                .setBatchBuilder("DEFAULT").setMaxPendingMessages(100);
+        FunctionConfig update = new FunctionConfig();
+        update.setBatchBuilder("KEY_BASED");
+
+        ProducerSpec producerSpec = updateAndGetDetails(update).getSink().getProducerSpec();
+        assertThat(producerSpec.getBatchBuilder()).isEqualTo("KEY_BASED");
+        assertThat(producerSpec.getMaxPendingMessages()).isEqualTo(100);
+    }
+
+    @DataProvider
+    public Object[][] changedSkipToLatest() {
+        return new Object[][] {
+                // stored value, updated value, whether another field changes too
+                {false, true, false},
+                {false, true, true},
+                {true, false, false},
+                {true, false, true}
+        };
+    }
+
+    @Test(dataProvider = "changedSkipToLatest")
+    public void testUpdateFunctionStoresChangedSkipToLatest(boolean stored, boolean updated,
+                                                            boolean changeParallelism) {
+        mockedFunctionMetadata.getFunctionDetails().getSource().setSkipToLatest(stored);
+        FunctionConfig update = new FunctionConfig();
+        update.setSkipToLatest(updated);
+        if (changeParallelism) {
+            update.setParallelism(PARALLELISM + 1);
+        }
+
+        assertThat(updateAndGetSource(update).isSkipToLatest()).isEqualTo(updated);
+        assertThat(mockedFunctionMetadata.getFunctionDetails().getSource().isSkipToLatest())
+                .as("existing metadata must not be modified").isEqualTo(stored);
+    }
+
+    @Test
+    public void testUpdateFunctionKeepsSkipToLatestWhenOmitted() {
+        mockedFunctionMetadata.getFunctionDetails().getSource().setSkipToLatest(true);
+        FunctionConfig update = new FunctionConfig();
+        update.setParallelism(PARALLELISM + 1);
+
+        assertThat(updateAndGetSource(update).isSkipToLatest()).isTrue();
+    }
+
+    @DataProvider
+    public Object[][] skipToLatestValues() {
+        return new Object[][] {{false}, {true}};
+    }
+
+    @Test(dataProvider = "skipToLatestValues", expectedExceptions = RestException.class,
+            expectedExceptionsMessageRegExp = "Update contains no change")
+    public void testUpdateFunctionWithStoredSkipToLatestIsNoChange(boolean stored) {
+        mockedFunctionMetadata.getFunctionDetails().getSource().setSkipToLatest(stored);
+        when(mockedManager.containsFunction(TENANT, NAMESPACE, FUNCTION)).thenReturn(true);
+        FunctionConfig update = new FunctionConfig();
+        update.setSkipToLatest(stored);
+
+        updateFunction(TENANT, NAMESPACE, FUNCTION, null, null, null, update, null, null);
     }
 
     @DataProvider

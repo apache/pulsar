@@ -333,12 +333,18 @@ public class FunctionsImpl extends ComponentImpl implements Functions<PulsarWork
             throw new RestException(Response.Status.BAD_REQUEST, e.getMessage());
         }
 
-        if (existingFunctionConfig.equals(mergedConfig) && isBlank(functionPkgUrl) && uploadedInputStream == null
+        boolean hasNewPackage = isNotBlank(functionPkgUrl) || uploadedInputStream != null;
+        if (existingFunctionConfig.equals(mergedConfig) && !hasNewPackage
                 && (updateOptions == null || !updateOptions.isUpdateAuthData())) {
             log.error().attr("tenant", tenant).attr("namespace", namespace).attr("componentName", functionName)
 
                     .log("/ / Update contains no changes");
             throw new RestException(Response.Status.BAD_REQUEST, "Update contains no change");
+        }
+
+        boolean replacingBuiltin = hasNewPackage && isNotBlank(existingComponent.getFunctionDetails().getBuiltin());
+        if (replacingBuiltin) {
+            mergedConfig.setJar(null);
         }
 
         FunctionDetails functionDetails;
@@ -356,6 +362,7 @@ public class FunctionsImpl extends ComponentImpl implements Functions<PulsarWork
                         mergedConfig, componentPackageFile);
                 if (existingComponent.getPackageLocation().getPackagePath().startsWith(Utils.BUILTIN)
                         && !isFunctionCodeBuiltin(functionDetails)
+                        && isBlank(functionPkgUrl)
                         && (componentPackageFile == null || fileDetail == null)) {
                     throw new IllegalArgumentException(ComponentTypeUtils.toString(componentType)
                             + " Package is not provided");
@@ -384,12 +391,16 @@ public class FunctionsImpl extends ComponentImpl implements Functions<PulsarWork
             // merge from existing metadata
             FunctionMetaData functionMetaDataObj = new FunctionMetaData();
             functionMetaDataObj.copyFrom(existingComponent);
+            if (replacingBuiltin) {
+                functionMetaDataObj.getFunctionDetails().clearBuiltin();
+            }
             // LightProto copyFrom merges entries and skips default values. Replace changed specs, including zeros.
             mergedConfig.getInputSpecs().forEach((topic, input) -> {
                 if (!input.equals(existingFunctionConfig.getInputSpecs().get(topic))) {
                     functionMetaDataObj.getFunctionDetails().getSource().getInputSpecs(topic).clear();
                 }
             });
+            functionMetaDataObj.getFunctionDetails().getSource().clearSkipToLatest();
             functionMetaDataObj.setFunctionDetails().copyFrom(functionDetails);
 
             // LightProto copyFrom skips Latest and false. Apply explicit resets to the merged details.
@@ -447,7 +458,7 @@ public class FunctionsImpl extends ComponentImpl implements Functions<PulsarWork
             }
 
             PackageLocationMetaData packageLocationMetaData;
-            if (isNotBlank(functionPkgUrl) || uploadedInputStream != null) {
+            if (hasNewPackage) {
                 FunctionMetaData metaData = FunctionMetaDataUtils.incrMetadataVersion(functionMetaDataObj,
                         functionMetaDataObj);
                 try {

@@ -67,6 +67,10 @@ final class CheckpointConsumerBuilderV5<T> implements CheckpointConsumerBuilder<
 
         TopicName topic = V5Utils.parseScalableTopicInput(topicName);
         // Snapshot now: the builder may be reused or changed while the consumer is being created.
+        Checkpoint startPosition = this.startPosition;
+        String consumerName = this.consumerName;
+        String consumerGroup = this.consumerGroup;
+        ConsumerEncryptionPolicy encryptionPolicy = this.encryptionPolicy;
         Map<String, String> readerProperties = new TreeMap<>(properties);
 
         if (consumerGroup != null && !consumerGroup.isEmpty()) {
