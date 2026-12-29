@@ -124,6 +124,9 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
      */
     private Pair<TxnID, Position> cumulativeAckOfTransaction;
 
+    // An append can finish before applyIfTerminal resolves the previous owner's outcome.
+    private final Map<TxnID, CompletableFuture<Void>> inFlightCumulativeAcks = new ConcurrentHashMap<>();
+
     private final String topicName;
 
     private final String subName;
@@ -419,23 +422,29 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
 
         Position position = positions.get(0);
 
+        // The caller can cancel its future while the store is still writing the ack.
+        CompletableFuture<Void> applied = new CompletableFuture<>();
+        CompletableFuture<Void> pending = inFlightCumulativeAcks.merge(txnID, applied, CompletableFuture::allOf);
+        pending.whenComplete((__, error) -> inFlightCumulativeAcks.remove(txnID, pending));
+        FutureUtil.completeAfter(completableFuture, applied);
+
         this.pendingAckStoreFuture.thenCompose(pendingAckStore ->
                 pendingAckStore.appendCumulativeAck(txnID, position).thenAcceptAsync(v -> {
                         log.debug()
                                 .attr("txnId", txnID)
                                 .attr("position", position)
                                 .log("cumulativeAcknowledgeMessage");
-                    applyAppendedCumulativeAck(pendingAckStore, txnID, position, completableFuture, true);
+                    applyAppendedCumulativeAck(pendingAckStore, txnID, position, applied, true);
                 }, internalPinnedExecutor).exceptionallyAsync(e -> {
                     //we also modify the in memory state when append fail, because we don't know the persistent
                     // state, when wereplay it, it will produce the wrong operation. so we append fail, we should
                     // wait tc time out or client abort this transaction.
                     handleCumulativeAck(txnID, position);
-                    completableFuture.completeExceptionally(e.getCause());
+                    applied.completeExceptionally(e.getCause());
                     return null;
                 }, internalPinnedExecutor)
         ).exceptionally(e -> {
-            completableFuture.completeExceptionally(e);
+            applied.completeExceptionally(e);
             return null;
         });
     }
@@ -459,19 +468,19 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
             if (applyOtherTxnIfTerminal && !otherTxnID.equals(txnID)) {
                 // The other transaction may already be committed or aborted, with the outcome not applied here
                 // yet: apply it first, then check again.
-                pendingAckStore.applyIfTerminal(otherTxnID).whenCompleteAsync((__, e) -> {
+                pendingAckStore.applyIfTerminal(otherTxnID).handleAsync((__, e) -> {
                     if (e != null) {
                         log.warn()
                                 .attr("txnId", otherTxnID)
                                 .exception(e)
                                 .log("Failed to apply the outcome of the transaction holding the cumulative ack");
                     }
-                    try {
-                        applyAppendedCumulativeAck(pendingAckStore, txnID, position, completableFuture, false);
-                    } catch (Throwable t) {
-                        completableFuture.completeExceptionally(t);
-                    }
-                }, internalPinnedExecutor);
+                    applyAppendedCumulativeAck(pendingAckStore, txnID, position, completableFuture, false);
+                    return null;
+                }, internalPinnedExecutor).exceptionally(e -> {
+                    completableFuture.completeExceptionally(e);
+                    return null;
+                });
                 return;
             }
             String errorMsg = "[" + topicName + "][" + subName + "] Transaction:" + txnID
@@ -517,6 +526,27 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
         return completableFuture;
     }
 
+    private void afterCumulativeAcks(TxnID txnID, CompletableFuture<Void> result, Runnable endTxn) {
+        CompletableFuture<Void> pending = inFlightCumulativeAcks.get(txnID);
+        if (pending == null) {
+            endTxn.run();
+            return;
+        }
+        // Even a failed append can install the owner. Wait for this transaction only, since another
+        // transaction's applyIfTerminal may need to commit or abort this one to finish its ack.
+        pending.handleAsync((__, error) -> {
+            if (checkIfClose()) {
+                result.completeExceptionally(new ServiceUnitNotReadyException("Pending ack handle closed"));
+            } else {
+                endTxn.run();
+            }
+            return null;
+        }, internalPinnedExecutor).exceptionally(e -> {
+            result.completeExceptionally(e);
+            return null;
+        });
+    }
+
     private void addCommitTxnRequest(TxnID txnId, Map<String, Long> properties, long lowWaterMark,
                                     CompletableFuture<Void> completableFuture) {
         acceptQueue.add(() -> internalCommitTxn(txnId, properties, lowWaterMark, completableFuture));
@@ -524,6 +554,11 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
 
     private void internalCommitTxn(TxnID txnID, Map<String, Long> properties, long lowWaterMark,
                                    CompletableFuture<Void> commitFuture) {
+        afterCumulativeAcks(txnID, commitFuture, () -> commitAfterAcks(txnID, properties, lowWaterMark, commitFuture));
+    }
+
+    private void commitAfterAcks(TxnID txnID, Map<String, Long> properties, long lowWaterMark,
+                                 CompletableFuture<Void> commitFuture) {
         // It's valid to create transaction then commit without doing any operation, which will cause
         // pendingAckMessagesMap to be null.
         if (this.cumulativeAckOfTransaction != null) {
@@ -629,8 +664,14 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
         acceptQueue.add(() -> internalAbortTxn(txnId, consumer, lowWaterMark, completableFuture));
     }
 
-    private CompletableFuture<Void> internalAbortTxn(TxnID txnId, Consumer consumer,
-                                 long lowWaterMark, CompletableFuture<Void> abortFuture) {
+    private void internalAbortTxn(TxnID txnId, Consumer consumer, long lowWaterMark,
+                                  CompletableFuture<Void> abortFuture) {
+        abortFuture.whenComplete((__, t) -> this.handleStats.recordAbortTxn(t == null));
+        afterCumulativeAcks(txnId, abortFuture, () -> abortAfterAcks(txnId, consumer, lowWaterMark, abortFuture));
+    }
+
+    private void abortAfterAcks(TxnID txnId, Consumer consumer, long lowWaterMark,
+                                CompletableFuture<Void> abortFuture) {
         if (this.cumulativeAckOfTransaction != null) {
             pendingAckStoreFuture.thenAccept(pendingAckStore ->
                     pendingAckStore.appendAbortMark(txnId, AckType.Cumulative).thenAcceptAsync(v -> {
@@ -695,7 +736,6 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
         } else {
             abortFuture.complete(null);
         }
-        return abortFuture.whenComplete((__, t) -> this.handleStats.recordAbortTxn(t == null));
     }
 
     @Override
