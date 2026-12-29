@@ -1228,6 +1228,9 @@ public class BucketDelayedDeliveryTracker extends AbstractDelayedDeliveryTracker
         CompletableFuture<Void> loadFuture = bucket.asyncLoadNextBucketSnapshotEntry()
                 .thenAccept(indexList -> {
                     synchronized (BucketDelayedDeliveryTracker.this) {
+                        if (closed) {
+                            return;
+                        }
                         if (CollectionUtils.isEmpty(indexList)) {
                             removeBucket(Range.closed(bucket.getStartLedgerId(), bucket.getEndLedgerId()));
                             // Don't hold delivery on the delete; clear() waits for it.

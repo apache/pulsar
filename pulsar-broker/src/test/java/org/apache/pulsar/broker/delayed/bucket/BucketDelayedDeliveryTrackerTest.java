@@ -690,6 +690,7 @@ public class BucketDelayedDeliveryTrackerTest extends AbstractDeliveryTrackerTes
      */
     private static class GateSecondSegmentLoadStorage extends MockBucketSnapshotStorage {
         final CompletableFuture<Void> secondSegmentGate = new CompletableFuture<>();
+        CompletableFuture<List<SnapshotSegment>> secondSegmentRead;
 
         @Override
         public CompletableFuture<List<SnapshotSegment>> getBucketSnapshotSegment(long bucketId,
@@ -697,6 +698,7 @@ public class BucketDelayedDeliveryTrackerTest extends AbstractDeliveryTrackerTes
             CompletableFuture<List<SnapshotSegment>> future = super.getBucketSnapshotSegment(bucketId,
                     firstSegmentEntryId, lastSegmentEntryId);
             if (firstSegmentEntryId == 2) {
+                secondSegmentRead = future;
                 return secondSegmentGate.thenCompose(__ -> future);
             }
             return future;
@@ -958,6 +960,58 @@ public class BucketDelayedDeliveryTrackerTest extends AbstractDeliveryTrackerTes
             }
         } finally {
             ts.close();
+        }
+    }
+
+    @DataProvider
+    public Object[][] lateSegmentResults() {
+        return new Object[][] {{false}, {true}};
+    }
+
+    @Test(dataProvider = "lateSegmentResults")
+    public void testSegmentLoadCompletesAfterClose(boolean empty) throws Exception {
+        var testDispatcher = mock(AbstractPersistentDispatcherMultipleConsumers.class);
+        when(testDispatcher.getCursor()).thenReturn(new MockManagedCursor("test-close"));
+        when(testDispatcher.getName()).thenReturn("persistent://public/default/test-close / test-close");
+        Timer testTimer = mock(Timer.class);
+        Clock testClock = mock(Clock.class);
+        @Cleanup
+        GateSecondSegmentLoadStorage storage = new GateSecondSegmentLoadStorage();
+        storage.start();
+        try (var tracker = new BucketDelayedDeliveryTracker(testDispatcher, testTimer, 100000, testClock,
+                true, storage, 5, 10, -1, 50)) {
+            for (int i = 1; i <= 6; i++) {
+                tracker.addMessage(i, i, 10L * i);
+            }
+            ImmutableBucket bucket = tracker.getImmutableBuckets().get(1L);
+            bucket.getSnapshotCreateFuture().orElseThrow().get(3, TimeUnit.SECONDS);
+            when(testClock.millis()).thenReturn(100L);
+            // The first read can finish in the dispatch round or notify the dispatcher afterwards.
+            var delivered = tracker.getScheduledMessages(10);
+            Awaitility.await().untilAsserted(() -> verify(testDispatcher).readMoreEntriesAsync());
+            delivered.addAll(tracker.getScheduledMessages(10));
+            assertThat(delivered).containsExactly(PositionFactory.create(1, 1));
+
+            // Finish the storage read so releasing the gate runs the completion inline.
+            List<SnapshotSegment> segments = storage.secondSegmentRead.get(3, TimeUnit.SECONDS);
+            assertThat(segments.get(0).getIndexesCount()).isPositive();
+            if (empty) {
+                segments.clear();
+            }
+            assertThat(tracker.hasInFlightSegmentLoad()).isTrue();
+            tracker.closeAsync().get(3, TimeUnit.SECONDS);
+            clearInvocations(testDispatcher, testTimer);
+            storage.secondSegmentGate.complete(null);
+
+            assertThat(tracker.hasInFlightSegmentLoad()).isFalse();
+            String failedLoad = BucketDelayedMessageIndexStats.OP_COUNT_NAME
+                    + BucketDelayedMessageIndexStats.joinKey("state", "failed", "type", "load");
+            assertThat(tracker.genTopicMetricMap()).doesNotContainKey(failedLoad);
+            assertThat(bucket.isDeleteStarted()).isFalse();
+            assertThat(tracker.getImmutableBuckets().get(1L)).isSameAs(bucket);
+            assertThat(bucket.getCurrentSegmentEntryId()).isEqualTo(1);
+            verify(testDispatcher, never()).readMoreEntriesAsync();
+            verify(testTimer, never()).newTimeout(any(), anyLong(), any());
         }
     }
 
