@@ -85,6 +85,8 @@ public class DualMetadataStore implements MetadataStoreExtended {
     final MetadataStoreExtended sourceStore;
     volatile MetadataStoreExtended targetStore = null;
     private volatile String targetStoreUrl;
+    // Stays set if the state changes again: other processes may have written to the target store since then
+    private volatile boolean hasSeenCompleted;
     private static final int CHECK_TIMEOUT_SECONDS = 30;
 
     private volatile MigrationState migrationState = MigrationState.NOT_STARTED;
@@ -203,6 +205,7 @@ public class DualMetadataStore implements MetadataStoreExtended {
             initialState.ifPresent(state -> this.migrationState = state);
 
             if (migrationState.getPhase() == MigrationPhase.COMPLETED) {
+                hasSeenCompleted = true;
                 initializeTargetStore(migrationState.getTargetUrl());
             }
 
@@ -234,6 +237,7 @@ public class DualMetadataStore implements MetadataStoreExtended {
                     .thenAccept(state -> {
                         MigrationState newState = state.orElse(MigrationState.NOT_STARTED);
                         synchronized (migrationLock) {
+                            hasSeenCompleted |= newState.getPhase() == MigrationPhase.COMPLETED;
                             this.migrationState = newState;
                         }
 
@@ -317,8 +321,9 @@ public class DualMetadataStore implements MetadataStoreExtended {
      * this answer. This store can have missed the end of a migration, for example because it was disconnected. Then it
      * still reads from the source store, which doesn't have what was created since then.
      *
-     * <p>An answer from the source store is right if the migration isn't completed when the state is read afterwards.
-     * The state is read from the source store itself, because the local phase can be outdated.
+     * <p>An answer from the source store is right if the migration isn't completed when the state is read afterwards,
+     * and if this store hasn't seen it completed before. The state is read from the source store itself, because the
+     * local phase can be outdated.
      *
      * @param fromTargetStore whether the target store gave the answer
      * @return a future that fails if the answer can be outdated, or if that can't be found out
@@ -349,7 +354,7 @@ public class DualMetadataStore implements MetadataStoreExtended {
                     }
                     if (flag.isEmpty()) {
                         // The state is kept after a migration. If it was deleted, the source store may be outdated
-                        return targetStore == null ? CompletableFuture.completedFuture(null)
+                        return targetStore == null && !hasSeenCompleted ? CompletableFuture.completedFuture(null)
                                 : FutureUtil.failedFuture(new MetadataStoreException("The state of the migration was"
                                 + " deleted. A bookie deletes no ledgers and frees no disk space. If the migration had"
                                 + " completed, don't restart this process before it's configured with the new metadata"
@@ -371,6 +376,14 @@ public class DualMetadataStore implements MetadataStoreExtended {
                                         + " store. A bookie deletes no further ledgers in this pass of the garbage"
                                         + " collection. If this is logged again, the process has missed the end of the"
                                         + " migration: restart it, because no disk space is freed until then."));
+                    }
+                    if (hasSeenCompleted) {
+                        return FutureUtil.failedFuture(new MetadataStoreException(
+                                "The metadata migration had completed, but its state has changed to " + phase
+                                        + ". A bookie deletes no ledgers and frees no disk space. Don't restart this"
+                                        + " process, because it would use the old metadata store, and don't start the"
+                                        + " migration again, because it would overwrite newer metadata. The state has"
+                                        + " to be set back to COMPLETED with the same target."));
                     }
                     return CompletableFuture.<Void>completedFuture(null);
                 })

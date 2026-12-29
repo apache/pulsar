@@ -207,6 +207,63 @@ public class MigrationGarbageCollectionTest extends BaseMetadataStoreTest {
         assertThatThrownBy(() -> readAll(ranges)).isInstanceOf(IOException.class).hasMessageContaining("FAILED");
     }
 
+    @DataProvider
+    public Object[][] startedAfterTheEnd() {
+        return new Object[][]{{false}, {true}};
+    }
+
+    /** The coordinator can do this if the answer to its write of COMPLETED is lost. */
+    @Test(dataProvider = "startedAfterTheEnd", timeOut = 60_000)
+    public void testFailedWrittenOverCompleted(boolean startedAfterTheEnd) throws Exception {
+        create(ledgers, 1);
+        migrate();
+        Awaitility.await().until(() -> store.getMigrationPhase() == MigrationPhase.COMPLETED);
+        if (startedAfterTheEnd) {
+            stopBookie();
+            startBookie();
+        }
+        createIn(oxiaUrl, 2);
+        setPhase(MigrationPhase.FAILED, oxiaUrl);
+
+        assertThat(collect(1, 2)).as("Ledger 2 is live in the target store").isEmpty();
+        assertThatThrownBy(() -> ledgers.readLedgerMetadata(3).get()).hasCauseInstanceOf(BKException.ZKException.class);
+        assertThatThrownBy(() -> readAll(ledgers.getLedgerRanges(0))).isInstanceOf(IOException.class)
+                .hasMessageContaining("had completed");
+    }
+
+    /** A ledger manager that is created afterwards reads single ledgers from ZooKeeper too. */
+    @Test(timeOut = 60_000)
+    public void testMetadataAfterFailedWrittenOverCompleted() throws Exception {
+        migrate();
+        Awaitility.await().until(() -> store.getMigrationPhase() == MigrationPhase.COMPLETED);
+        createIn(oxiaUrl, 2);
+        setPhase(MigrationPhase.FAILED, oxiaUrl);
+        @Cleanup
+        LedgerManager created = driver.getLedgerManagerFactory().newLedgerManager();
+        assertThatThrownBy(() -> created.readLedgerMetadata(2).get())
+                .hasCauseInstanceOf(BKException.ZKException.class);
+
+        setPhase(MigrationPhase.COMPLETED, oxiaUrl);
+        Awaitility.await().untilAsserted(() -> assertThat(collect(2, 3)).as("The state was set back")
+                .containsExactly(3L));
+    }
+
+    /** The bookie has a target store after a failed migration, but ZooKeeper is still the right one. */
+    @Test(timeOut = 60_000)
+    public void testFailedMigrationAndSecondAttempt() throws Exception {
+        create(ledgers, 1);
+        setPhase(MigrationPhase.PREPARATION, oxiaUrl);
+        Awaitility.await().until(() ->
+                source.getChildrenFromStore(MigrationState.PARTICIPANTS_PATH).get().isEmpty());
+        setPhase(MigrationPhase.FAILED, oxiaUrl);
+        assertThat(collect(1, 3)).as("After the failed migration").containsExactly(3L);
+
+        migrate();
+        Awaitility.await().until(() -> store.getMigrationPhase() == MigrationPhase.COMPLETED);
+        createIn(oxiaUrl, 2);
+        assertThat(collect(1, 2, 3)).as("After the second attempt").containsExactly(3L);
+    }
+
     /** Without the state, the bookie reads from ZooKeeper again. */
     @Test(timeOut = 60_000)
     public void testStateIsDeletedAfterMigration() throws Exception {
