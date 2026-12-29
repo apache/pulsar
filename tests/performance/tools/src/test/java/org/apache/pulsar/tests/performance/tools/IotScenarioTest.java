@@ -759,8 +759,8 @@ public class IotScenarioTest {
 
     @Test
     public void schedulesTheRestartsInAFractionalMeasurement() {
-        // 45.5 s
-        Object[] settings = {"rate", 100, "measurement", Map.of("messages", 4_550, "seconds", 1),
+        // 50.5 s
+        Object[] settings = {"rate", 100, "measurement", Map.of("messages", 5_050, "seconds", 1),
                 "timeoutSeconds", 600};
         IotScenario scenario = scalable(with(settings, "behaviors.podRestarts",
                 Map.of("startSeconds", 15, "intervalSeconds", 30, "fraction", 0.5)));
@@ -769,10 +769,27 @@ public class IotScenarioTest {
         assertThat(scenario.restartRoundMillis(0)).isEqualTo(15_000);
         assertThat(scenario.restartRoundEndMillis(0)).isEqualTo(45_000);
         assertThat(scenario.restartRoundMillis(1)).isEqualTo(45_000);
-        assertThat(scenario.restartRoundEndMillis(1)).isEqualTo(45_500);
+        assertThat(scenario.restartRoundEndMillis(1)).isEqualTo(50_500);
         assertThat(scalable(with(settings, "behaviors.podRestarts",
                 Map.of("startSeconds", 45, "intervalSeconds", 30, "fraction", 0.5))).scheduledRestartRounds())
                 .isEqualTo(1);
+    }
+
+    @Test
+    public void rejectsALastRestartRoundWithoutTimeForItsPods() {
+        Map<String, Object> restarts = Map.of("startSeconds", 15, "intervalSeconds", 30, "fraction", 0.5);
+        Object[] settings = {"rate", 5_000, "timeoutSeconds", 600, "behaviors.podRestarts", restarts};
+        // The second round, at 45 s, has 1 ms, 1 ms less than 5 s, and 5 s
+        assertThatThrownBy(() -> scalable(with(settings, "measurement", Map.of("messages", 225_001, "seconds", 1))))
+                .hasMessageContaining("last round 45 s after the measurement starts, 0.001 s before its end, but the"
+                        + " round needs 5 s");
+        assertThatThrownBy(() -> scalable(with(settings, "measurement", Map.of("messages", 249_995, "seconds", 1))))
+                .hasMessageContaining("the round needs 5 s");
+        Object[] enough = with(settings, "measurement", Map.of("messages", 250_000, "seconds", 1));
+        assertThat(scalable(enough).scheduledRestartRounds()).isEqualTo(2);
+        // 10 pods, one after the other
+        assertThatThrownBy(() -> scalable(with(enough, "applications.podsPerApplication", 20)))
+                .hasMessageContaining("the round needs 10 s");
     }
 
     @Test
@@ -1044,6 +1061,9 @@ public class IotScenarioTest {
         Object[] late = {"applications.scalableConsumer", "stream", batch, valid, "applications.joinSeconds",
                 List.of(0, 60)};
         assertThat(scalable(late).joinSeconds(1)).isEqualTo(60);
+        assertThatThrownBy(() -> scalable("applications.scalableConsumer", "stream", batch,
+                Map.of("mode", "transaction", "messages", 10), "applications.joinSeconds", List.of(0, 60)))
+                .hasMessageContaining("mode transaction doesn't support applications.joinSeconds above 0");
         assertThatThrownBy(() -> scalable(with(late, "warmup", Map.of("seconds", 5))))
                 .hasMessageContaining("acknowledgmentBatch doesn't support a warmup together with");
         assertThatThrownBy(() -> scalable(with(late, "warmup", Map.of("messages", 500))))

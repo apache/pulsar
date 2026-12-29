@@ -170,7 +170,7 @@ public final class RunReport {
     private static final String DELIVERY_DETAILS_FILE = "delivery-details.csv";
     // The first one is for anything else too
     private static final List<String> DELIVERY_OUTCOMES = List.of("UNKNOWN", "WENT_ON", "CLOSED_LATER", "CLOSING",
-            "ACKNOWLEDGING", "ACKNOWLEDGED_LATER", "NEVER");
+            "ACKNOWLEDGING", "ACKNOWLEDGED_LATER", "NEVER", "CRASHED");
     /** The remote applications' outputs in a run with a remote cluster, laid out as the applications'. */
     public static final String REMOTE_APPLICATIONS_DIRECTORY = "remote-applications";
     /** The remote applications' configuration: the resolved one with their service URL and their settings. */
@@ -903,7 +903,7 @@ public final class RunReport {
                 continue;
             }
             for (String kind : List.of("DUPLICATE", "OUT_OF_ORDER")) {
-                int[] counts = new int[7];
+                int[] counts = new int[DELIVERY_OUTCOMES.size()];
                 int recorded = 0;
                 for (String line : Files.readAllLines(file)) {
                     if (line.startsWith(kind + ",")) {
@@ -913,25 +913,25 @@ public final class RunReport {
                     }
                 }
                 if (recorded > 0) {
-                    rows.append(String.format(Locale.ROOT, "| %s | %s | %d | %d | %d | %d | %d | %d | %d | %d |%n",
+                    rows.append(String.format(Locale.ROOT, "| %s | %s | %d | %d | %d | %d | %d | %d | %d | %d | %d |%n",
                             applicationName(workload, application),
-                            kind.equals("DUPLICATE") ? "Duplicates" : "Out of order", recorded, counts[1], counts[2],
-                            counts[3], counts[4], counts[5], counts[6], counts[0]));
+                            kind.equals("DUPLICATE") ? "Duplicates" : "Out of order", recorded, counts[1], counts[7],
+                            counts[2], counts[3], counts[4], counts[5], counts[6], counts[0]));
                 }
             }
         }
         if (!rows.isEmpty()) {
             report.append("\nUp to 100 of each application, by what the pod that got the delivery before had done"
                     + " when this one came: the same message's, or for one out of order the device's last. It had"
-                    + " called the client to acknowledge it and went on, or closed afterwards; the call ended when it"
-                    + " had begun to close, which may be too late; the call was still going on or had failed; it"
-                    + " acknowledged it only later, or never. Whether an"
+                    + " called the client to acknowledge it and went on, or crashed or closed afterwards; the call"
+                    + " ended when it had begun to close, which may be too late; the call was still going on or had"
+                    + " failed; it acknowledged it only later, or never. Whether an"
                     + " acknowledgment succeeded isn't known. Only the pods of scalable topics keep their last"
                     + " deliveries. Each application's `" + DELIVERY_DETAILS_FILE + "` has the messages, pods and"
                     + " times.\n\n"
-                    + "| Application | Kind | Recorded | Pod went on | Pod closed later | Pod was closing |"
-                    + " Acknowledging | Acknowledged later | Never acknowledged | Unknown |\n"
-                    + "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|\n").append(rows);
+                    + "| Application | Kind | Recorded | Pod went on | Pod crashed | Pod closed later |"
+                    + " Pod was closing | Acknowledging | Acknowledged later | Never acknowledged | Unknown |\n"
+                    + "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n").append(rows);
         }
     }
 

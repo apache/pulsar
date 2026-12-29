@@ -405,7 +405,8 @@ warmup. With `startSeconds`, the first restarts are that long after the measurem
 `intervalSeconds` until the measurement's planned end. Each time, they are different pods of the application, and the
 same ones in every run, so that a scenario and its control restart the same pods in rounds at the same times. The pods of
 a round restart one after the other, so when the later ones do depends on how long the earlier ones take. The run fails
-when a restart didn't happen, or wasn't begun before the next round's time or the measurement's planned end. The report's
+when a restart didn't happen, or wasn't begun before the next round's time or the measurement's planned end. The last
+round has to be at least 5 s before that end, or 1 s for each pod that it restarts when that's more. The report's
 Pod restarts section has their number, how long after its round's time the latest one began, and the longest time that
 closing and opening a pod took, and `pod-restarts.csv` in each
 application's directory every restart.
@@ -640,9 +641,9 @@ interruptions with their times, and `network-events.jsonl` the time of the reset
   Another stall of 100 ms or more is a gap too, and a source can have two gaps after the reset: a message that is
   delivered again, or one that a consumer had received before the reset, ends the first one.
 - The run fails when a message is lost, stays unacknowledged or is found stored twice. That check doesn't see every
-  such message, see [Restarting pods](#restarting-pods). The gateways send again what the broker hadn't confirmed, and
-  the broker's deduplication, which every IoT scenario has on, drops what it had stored. Messages that are delivered
-  again don't fail the run. The report counts them, those after the reset in the warmup included.
+  such message, see [Restarting brokers](#restarting-brokers). The gateways send again what the broker hadn't
+  confirmed, and the broker's deduplication, which every IoT scenario has on, drops what it had stored. Messages that
+  are delivered again don't fail the run. The report counts them, those after the reset in the warmup included.
 - A reset during the warmup comes first, so that the measured one doesn't mostly show code that runs for the first time.
   In production, a client's first reconnection is one of those.
 - The brokers stay up, and the clients can connect again at once. The scenario doesn't show a longer interruption.
@@ -703,7 +704,8 @@ last of the 16 segments or partitions has delivered a recent message. When one s
 says how many caught up, such as "not caught up (15 of 16)"; that doesn't fail the run. `application-summary.json` also
 has when the first one did, `firstCaughtUpEpochMs`. One that falls behind again afterwards still counts, and the
 application may catch up before its last pod is open, which `openedEpochMs` tells. A late application's backlog includes
-the 1,000,000 warmup messages.
+the 1,000,000 warmup messages. It is that of the last sample before the application joined, so both scenarios sample
+every second: it normally lacks at most about the last second's 30,000 messages.
 
 The two sides process messages with a different number of threads: each V5 pod has one that receives, 50 once every
 application has joined, while the control's pods share the 4 listener threads of each of their 10 clients, 40 at most.
@@ -791,7 +793,9 @@ thread has its own share of the rate, so uneven segments take longer.
   is how long the application waited. It includes the acknowledgment, the controller's interval, moving segments between
   the pods, and the messages that were queued before.
 - The run fails when a stream application received a message of a new segment before the last one of the old one, or
-  no measured message of one of them. The receipts are compared in milliseconds. It warns when a late application had read the old segment before the split.
+  no measured message of one of them. The receipts are compared in milliseconds. It warns when a late
+  application received the last message of the old segment within a second of the split, since it then had little or no
+  backlog there.
 - The run also fails when a split fails or is late, when one completes after the measurement's end, or when the topics
   have other segments or states at the end than the splits made. The scenario sets the namespaces' retention, since the
   broker removes a sealed segment that every subscription has read when the retention ends.
@@ -826,8 +830,8 @@ the gateways and queue consumers notice when a topic gets more segments under lo
 - The broker deduplicates within a segment, so a message that a gateway had in flight at a change can be stored twice.
   `republished-segments.csv` of each application has the segments of such messages, and the launcher adds up how many
   further copies the applications received. The run fails when one has a copy in the segment of another copy, or in one
-  of which neither comes from the other by a split or merge. As described in [Restarting pods](#restarting-pods), only
-  another copy of a device's latest message is noticed.
+  of which neither comes from the other by a split or merge. As described in [Restarting brokers](#restarting-brokers),
+  only another copy of a device's latest message is noticed.
 - The launcher makes the changes one after the other, for each topic before the next one. The run fails when a round's
   merges would start more than a second late, since its splits weren't finished. With several rounds,
   `mergeAfterSeconds` has to be shorter than `intervalSeconds`.
@@ -859,8 +863,9 @@ applications:
 
 The pod's thread receives and processes the messages, acknowledges the last one cumulatively, commits, and waits for
 the commit before it receives more. It creates the transaction when the batch is complete, so that none is open while
-it waits for messages. An application with `joinSeconds` needs a scenario without warmup, or its first batches could
-have messages of both the warmup and the measurement. The clients connect to the transaction coordinators in both
+it waits for messages. An application with `joinSeconds` above 0 needs `mode: plain`, since a pod that joins takes
+segments over from pods that may have a transaction open. It also needs a scenario without warmup, or its first batches
+could have messages of both the warmup and the measurement. The clients connect to the transaction coordinators in both
 modes, which needs the broker setting `transactionCoordinatorEnabled: "true"`. The scenario also sets
 `client.acknowledgmentGroupMillis: 0`: the client never groups acknowledgments in a transaction, but by default it
 groups the others for 100 ms, and would send fewer of them. So only the transaction differs from the `plain` control:
@@ -1076,17 +1081,18 @@ a sum that lacks one, rather than count it as 0. With `autoScale` or `splits`, a
 be read, has nothing of the topic. The broker that answers can have an older layout in its cache for a while after a
 split, so the samples just after one can lack the new segments without showing it.
 
-The report's backlog when the gateways finished is that of the first sample afterwards, up to 5 seconds later, by which
-time the applications may have received much of it. The report shows how much later the sample was: compare the backlogs
-of two runs only when their samples are about as old.
+The report's backlog when the gateways finished is that of the first sample afterwards, up to an interval later, by
+which time the applications may have received much of it. The report shows how much later the sample was: compare the
+backlogs of two runs only when their samples are about as old.
 
 The sampler and `messages-per-partition.csv` find a partition by its whole name in the metrics' `topic` label. The broker
 setting `splitTopicAndPartitionLabelInPrometheus=true`, which splits the name into two labels, isn't supported: the values
 would stay empty.
 
 Generating the metrics costs the broker CPU, which grows with the topics, subscriptions and consumers. A scenario and its
-control sample equally often, every 5 seconds, and `topic-stats-sampling.json` and the report show how long the requests
-took. To measure the cost, compare with runs with `--set topicStats.source=none`, which have neither the backlog nor the
+control sample equally often, every 5 seconds or, when catching up, every second, and
+`topic-stats-sampling.json` and the report show how long the requests took. To measure the cost, compare with runs with
+`--set topicStats.source=none`, which have neither the backlog nor the
 charts over time; the metrics collection's own scrapes, every 5 seconds too, are turned off with `--no-metrics`.
 
 `scalable-topics.json` has each topic's layout before and after the workloads, its epoch and segments with their entry

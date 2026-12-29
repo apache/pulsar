@@ -802,8 +802,7 @@ public class PerformanceLauncher implements Callable<Integer> {
                 Set<String> sources = (layouts != null ? layouts.segmentNames() : partitionNames(iotScenario)).values()
                         .stream().flatMap(List::stream).collect(Collectors.toSet());
                 brokerRestarts = new BrokerRestarts(List.copyOf(cluster.getBrokers()), adminToken, iotScenario, sources,
-                        BrokerRestarts.shutdownTimeoutMillis(clusterSettings), runOutput, coordinationDirectory, runId,
-                        PerformanceLauncher::status);
+                        runOutput, coordinationDirectory, runId, PerformanceLauncher::status);
                 brokerRestarts.start();
             }
             startWorkload(producer, ".*CONTROL_READY.*", "The gateways", producerOutput.resolve(CONTAINER_LOG));
@@ -1595,9 +1594,7 @@ public class PerformanceLauncher implements Callable<Integer> {
     private static void recordConsumers(PulsarCluster cluster, String adminToken, ScalableTopicLayouts layouts,
                                         IotScenario scenario) throws InterruptedException {
         try (PulsarAdmin admin = JwtSettings.adminBuilder(cluster.getHttpServiceUrl(), adminToken).build()) {
-            layouts.recordConsumers(admin, IntStream.range(0, scenario.applicationCount())
-                    .filter(application -> scenario.joinSeconds(application) == 0)
-                    .mapToObj(scenario::subscriptionName).toList(), scenario.podsPerApplication());
+            layouts.recordConsumers(admin, scenario);
         } catch (IOException | PulsarAdminException e) {
             status("Couldn't read the consumers' segments: " + e);
         }

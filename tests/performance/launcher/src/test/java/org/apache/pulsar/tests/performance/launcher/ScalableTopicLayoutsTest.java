@@ -24,6 +24,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
@@ -42,6 +43,7 @@ import org.apache.pulsar.client.admin.PulsarAdmin;
 import org.apache.pulsar.client.admin.PulsarAdminException;
 import org.apache.pulsar.client.admin.ScalableTopics;
 import org.apache.pulsar.common.policies.data.AutoScalePolicyOverride;
+import org.apache.pulsar.common.policies.data.ScalableSubscriptionType;
 import org.apache.pulsar.common.policies.data.ScalableTopicMetadata;
 import org.apache.pulsar.common.policies.data.ScalableTopicMetadata.HashRange;
 import org.apache.pulsar.common.policies.data.ScalableTopicMetadata.SegmentInfo;
@@ -50,6 +52,7 @@ import org.apache.pulsar.tests.performance.tools.IotScenario;
 import org.mockito.InOrder;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 public class ScalableTopicLayoutsTest {
@@ -74,14 +77,19 @@ public class ScalableTopicLayoutsTest {
     }
 
     private static IotScenario scenario(boolean autoScale) {
+        return scenario(autoScale, "queue", null);
+    }
+
+    private static IotScenario scenario(boolean autoScale, String consumer, List<Integer> joinSeconds) {
         return new IotScenario("pulsar://localhost:6650", new IotScenario.Warmup(0, 0, 1, 0),
-                new IotScenario.Measurement(120, 1_000), 0, new IotScenario.Payload(64),
+                new IotScenario.Measurement(120, 1_000), joinSeconds != null ? 10 : 0, new IotScenario.Payload(64),
                 new IotScenario.Devices(1_000, "string"),
                 new IotScenario.Gateways(1, new IotScenario.Producer(1, 1, 100, true, true, null), null, 1),
                 new IotScenario.Topics(1, "topic://public/default/iot-", null, null,
                         new IotScenario.Scalable(2, autoScale)),
-                new IotScenario.Applications(1, 1, "app-", new IotScenario.Client(1, 1), null, null, null, null, false,
-                        null, null, null, 1, null, "queue", null), null, 300);
+                new IotScenario.Applications(joinSeconds != null ? joinSeconds.size() : 1, 1, "app-",
+                        new IotScenario.Client(1, 1), null, joinSeconds, null, null, false, null, null, null, 1, null,
+                        consumer, null), null, 300);
     }
 
     private static SegmentInfo segment(long id, int start, int end, String state) {
@@ -187,11 +195,45 @@ public class ScalableTopicLayoutsTest {
         when(scalableTopics.getStats(TOPIC)).thenReturn(stats);
 
         ScalableTopicLayouts layouts = ScalableTopicLayouts.create(admin, scenario(false), run);
-        layouts.recordConsumers(admin, List.of("app-0"), 1);
+        layouts.recordConsumers(admin, scenario(false));
         layouts.recordAfter(admin);
 
         assertThat(recorded().at("/topics/0/before/segments/0/entryBuckets").asInt()).isEqualTo(1);
         assertThat(recorded().at("/topics/0/before/segments/1/entryBuckets").asInt()).isEqualTo(4);
+        assertThat(recorded().at("/topics/0/consumers/app-0/pod-0").toString()).isEqualTo("[0,1]");
+    }
+
+    @DataProvider
+    public static Object[][] consumers() {
+        return new Object[][] {{"queue", ScalableSubscriptionType.QUEUE}, {"stream", ScalableSubscriptionType.STREAM}};
+    }
+
+    @Test(dataProvider = "consumers")
+    public void createsTheSubscriptionsOfLateApplicationsAndDoesNotWaitForTheirPods(String consumer,
+            ScalableSubscriptionType type) throws Exception {
+        when(scalableTopics.getMetadata(TOPIC)).thenReturn(TWO_SEGMENTS);
+        ScalableTopicStats.ConsumerStats pod = new ScalableTopicStats.ConsumerStats();
+        pod.setConsumerName("pod-0");
+        pod.setConnected(true);
+        pod.setSegmentIds(List.of(0L, 1L));
+        ScalableTopicStats.SubscriptionStats early = new ScalableTopicStats.SubscriptionStats();
+        early.setConsumers(List.of(pod));
+        ScalableTopicStats.SubscriptionStats late = new ScalableTopicStats.SubscriptionStats();
+        late.setConsumers(List.of());
+        ScalableTopicStats stats = new ScalableTopicStats();
+        stats.setSubscriptions(Map.of("app-0", early, "app-1", late));
+        when(scalableTopics.getStats(TOPIC)).thenReturn(stats);
+        IotScenario scenario = scenario(false, consumer, List.of(0, 30));
+
+        ScalableTopicLayouts layouts = ScalableTopicLayouts.create(admin, scenario, run);
+        layouts.recordConsumers(admin, scenario);
+
+        InOrder order = inOrder(scalableTopics);
+        order.verify(scalableTopics).createScalableTopic(TOPIC, 2);
+        order.verify(scalableTopics).createSubscription(TOPIC, "app-1", type);
+        verify(scalableTopics, never()).createSubscription(eq(TOPIC), eq("app-0"), any());
+        // It asks again while a consumer that it waits for is missing
+        verify(scalableTopics).getStats(TOPIC);
         assertThat(recorded().at("/topics/0/consumers/app-0/pod-0").toString()).isEqualTo("[0,1]");
     }
 

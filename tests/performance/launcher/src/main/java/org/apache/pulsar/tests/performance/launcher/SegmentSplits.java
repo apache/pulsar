@@ -64,6 +64,7 @@ final class SegmentSplits implements AutoCloseable {
     private static final long LAYOUT_TIMEOUT_SECONDS = 30;
     // How late a round may start
     private static final long LATE_MILLIS = 1_000;
+    private static final long SMALL_BACKLOG_MILLIS = 1_000;
     private static final ObjectMapper MAPPER = new ObjectMapper().enable(SerializationFeature.INDENT_OUTPUT);
 
     /**
@@ -306,8 +307,10 @@ final class SegmentSplits implements AutoCloseable {
     /**
      * Fails when a stream application received a message of a new segment before the last one of the segment that was
      * split, which the broker has to prevent, or no measured message of one of them, which leaves nothing to measure.
-     * Warns when a late application had read the old segment before its split. The receipts are in milliseconds, so
-     * it doesn't notice an overlap within one. A device's messages out of order fail the run in any case.
+     * Warns when a late application had little or no backlog in the old segment when it was split: it received the last
+     * message within {@link #SMALL_BACKLOG_MILLIS} of the change, until which messages still go to the old segment. The
+     * receipts are in milliseconds, so it doesn't notice an overlap within one. A device's messages out of order fail
+     * the run in any case.
      */
     static void verifyReceipts(List<Split> splits, IotScenario scenario, Path applicationsDirectory,
                                Consumer<String> status) throws IOException {
@@ -335,9 +338,11 @@ final class SegmentSplits implements AutoCloseable {
                                 + " comes");
                     }
                 }
-                if (scenario.joinSeconds(application) > 0 && parent.lastEpochMs() < split.requestedEpochMs()) {
-                    status.accept("WARNING: " + name + " had read segment " + split.segmentId() + " of "
-                            + split.topic() + " before its split or merge, so it had no backlog there");
+                long lastMillis = parent.lastEpochMs() - split.completedEpochMs();
+                if (scenario.joinSeconds(application) > 0 && lastMillis < SMALL_BACKLOG_MILLIS) {
+                    status.accept("WARNING: " + name + " received the last message of segment " + split.segmentId()
+                            + " of " + split.topic() + " " + lastMillis + " ms after its split or merge, so it had"
+                            + " little or no backlog there");
                 }
             }
         }

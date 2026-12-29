@@ -120,6 +120,30 @@ public class DeliveryDetailsTest {
     }
 
     @Test
+    public void tellsACrashFromAPodThatWentOnOrClosed() throws Exception {
+        DeliveryDetails details = new DeliveryDetails(2);
+        DeliveryDetails.PodClose close = new DeliveryDetails.PodClose();
+        DeliveryDetails.Recent crashing = details.thread(0, close);
+        DeliveryDetails.Recent next = details.thread(1, new DeliveryDetails.PodClose());
+        for (long sequence = 1; sequence <= 2; sequence++) {
+            receive(crashing, sequence);
+            acknowledge(crashing);
+        }
+        // It has this one without an acknowledgment when it crashes
+        receive(crashing, 3);
+        receiveDuplicate(details, next, 1);
+        close.crash();
+        crashing.ended();
+        receiveDuplicate(details, next, 2);
+        receiveDuplicate(details, next, 3);
+        acknowledge(next);
+        List<List<String>> rows = written(details);
+        assertThat(rows).extracting(row -> row.get(1)).containsExactly("WENT_ON", "CRASHED", "NEVER");
+        // When the pod crashed
+        assertThat(rows).allSatisfy(row -> assertThat(row.get(11)).isNotEmpty());
+    }
+
+    @Test
     public void doesNotTakeAnOlderDeliveryForTheDevicesLast() throws Exception {
         DeliveryDetails details = new DeliveryDetails(100_000);
         DeliveryDetails.Recent closed = details.thread(0, new DeliveryDetails.PodClose());

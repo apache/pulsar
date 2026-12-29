@@ -43,6 +43,9 @@ public record IotScenario(String serviceUrl, Warmup warmup, Measurement measurem
                           Devices devices, Gateways gateways, Topics topics,
                           Applications applications, Behaviors behaviors, int timeoutSeconds,
                           String tlsTrustCertsFilePath, String authTokenFilePath) {
+    // The least time from the last scheduled round of pod restarts to the measurement's end
+    private static final int MIN_RESTART_ROUND_SECONDS = 5;
+
     /**
      * The traffic before the measurement, which the applications receive and check but which the measurement leaves
      * out: {@code rounds} rounds of {@code seconds} at the rate, or of {@code messages} messages, each received by
@@ -944,6 +947,11 @@ public record IotScenario(String serviceUrl, Warmup warmup, Measurement measurem
                         + ", and messages, maxMillis and timeoutSeconds of at least 1");
         require(batch == null || !batch.transactional() || batch.transactionClient(),
                 "applications.acknowledgmentBatch.mode transaction needs transactionClient");
+        // Each pod that joins takes segments over from pods that may have a transaction open, and can get messages that
+        // the transaction has acknowledged
+        require(batch == null || !batch.transactional()
+                        || applications.joinSeconds().stream().allMatch(seconds -> seconds == 0),
+                "applications.acknowledgmentBatch.mode transaction doesn't support applications.joinSeconds above 0");
         // A pod that closes with an uncommitted batch gets its messages delivered again, which the run counts as a
         // failure
         require(batch == null || Applications.STREAM_CONSUMER.equals(applications.scalableConsumer())
@@ -1149,6 +1157,18 @@ public record IotScenario(String serviceUrl, Warmup warmup, Measurement measurem
                 "behaviors.podRestarts.startSeconds needs intervalSeconds and fraction, a rate, applications.mode"
                         + " subscription, and a time from the latest of applications.joinSeconds to before the"
                         + " measurement's end, " + plannedSeconds(measurement, rate) + " s");
+        if (podRestarts.scheduled()) {
+            // A round's pods restart one after the other, in up to about 1 s each
+            long neededSeconds = Math.max(MIN_RESTART_ROUND_SECONDS,
+                    podRestarts.podsPerRestart(applications.podsPerApplication()));
+            long lastSeconds = podRestarts.startSeconds() + (scheduledRestartRounds(podRestarts, measurement, rate)
+                    - 1L) * podRestarts.intervalSeconds();
+            long leftMillis = plannedMeasurementMillis(measurement, rate) - TimeUnit.SECONDS.toMillis(lastSeconds);
+            require(leftMillis >= TimeUnit.SECONDS.toMillis(neededSeconds), String.format(Locale.ROOT,
+                    "behaviors.podRestarts has its last round %d s after the measurement starts, %.3f s before its end,"
+                            + " but the round needs %d s, so change the measurement's length, startSeconds or"
+                            + " intervalSeconds", lastSeconds, leftMillis / 1000.0, neededSeconds));
+        }
         require(!podRestarts.scheduled() && behaviors.podCrash() == null
                         || applications.resetToMillis().stream().noneMatch(resetTo -> resetTo != null && resetTo >= 0),
                 "behaviors.podRestarts.startSeconds and podCrash don't support applications.resetToMillis, with which"
@@ -1464,8 +1484,12 @@ public record IotScenario(String serviceUrl, Warmup warmup, Measurement measurem
     /** With scheduled restarts, how many times each application restarts pods. */
     int scheduledRestartRounds() {
         PodRestarts restarts = behaviors.podRestarts();
-        return restarts.scheduled() ? (int) Math.ceilDiv(plannedSeconds(measurement, rate) - restarts.startSeconds(),
-                (long) restarts.intervalSeconds()) : 0;
+        return restarts.scheduled() ? scheduledRestartRounds(restarts, measurement, rate) : 0;
+    }
+
+    private static int scheduledRestartRounds(PodRestarts restarts, Measurement measurement, int rate) {
+        return (int) Math.ceilDiv(plannedSeconds(measurement, rate) - restarts.startSeconds(),
+                (long) restarts.intervalSeconds());
     }
 
     /** When a round of the scheduled restarts is due, in milliseconds after the measurement starts. */
@@ -1484,6 +1508,10 @@ public record IotScenario(String serviceUrl, Warmup warmup, Measurement measurem
 
     /** How long the measurement takes at the rate, in milliseconds; needs a rate. */
     long plannedMeasurementMillis() {
+        return plannedMeasurementMillis(measurement, rate);
+    }
+
+    private static long plannedMeasurementMillis(Measurement measurement, int rate) {
         return measurement.messages() > 0 ? Math.ceilDiv(TimeUnit.SECONDS.toMillis(measurement.messages()), rate)
                 : TimeUnit.SECONDS.toMillis(measurement.seconds());
     }
