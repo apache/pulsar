@@ -72,14 +72,21 @@ public class NonPersistentSubscriptionTest {
             var subscription = new NonPersistentSubscription(topic, "sub", Map.of());
             topic.getSubscriptions().put(subscription.getName(), subscription);
 
-            // Let the policy update finish after the constructor reads the old filters but before publication.
             doAnswer(invocation -> {
+                // Read the accepting filter from the topic, but delay returning it to the constructor.
                 Object filtersReadDuringConstruction = invocation.callRealMethod();
                 assertThat(filtersReadDuringConstruction).isEqualTo(List.of(oldAcceptingFilter));
+
+                // Wait for the policy thread to install the rejecting filter and finish refreshing subscriptions.
                 policyUpdateExecutor.submit(() -> topic.onUpdate(updatedTopicPolicies)).get(10, TimeUnit.SECONDS);
+                // The dispatcher is still unpublished, so the refresh skipped it.
                 assertThat(subscription.getDispatcher()).isNull();
+
+                // Let the constructor finish with the old list it read before the update.
                 return filtersReadDuringConstruction;
-            }).doCallRealMethod().when(topic).getEntryFilters();
+            })
+                    // Mockito repeats the last answer, so use the real getter for the refresh and all later reads.
+                    .doCallRealMethod().when(topic).getEntryFilters();
 
             Consumer firstConsumer = mock(Consumer.class);
             when(firstConsumer.subType()).thenReturn(SubType.Shared);
