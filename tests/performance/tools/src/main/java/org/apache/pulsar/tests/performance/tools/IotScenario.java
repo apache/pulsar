@@ -130,10 +130,16 @@ public record IotScenario(String serviceUrl, Warmup warmup, Measurement measurem
      * @param keyRouting with partitioned topics and string keys, {@code segmentRanges} routes each key to the partition
      *                   with the index of the segment that a scalable topic with as many segments routes it to, by the
      *                   Murmur3 hash; null for the client's default, the Java string hash modulo the partitions
+     * @param sendThreads the threads that generate and send the messages, which share the gateways evenly. The rate,
+     *                    the numbers of messages and {@code maxOutstanding} are for all of them together; 1, the
+     *                    default, for one thread
+     * @param transactions with scalable topics and {@code stream} consumers, sends the messages in transactions, or in
+     *                     the same groups without them; null to send each on its own
      */
     public record Producer(int ioThreads, int listenerThreads, int maxOutstanding, boolean batchingEnabled,
                            boolean precreate, Integer precreateConcurrency, Integer batchingMaxPublishDelayMillis,
-                           Integer chunkMaxMessageSizeBytes, Integer memoryLimitMb, String keyRouting) {
+                           Integer chunkMaxMessageSizeBytes, Integer memoryLimitMb, String keyRouting,
+                           Integer sendThreads, SendTransactions transactions) {
         /** Routes the keys as a scalable topic with as many segments as the partitions does. */
         public static final String SEGMENT_RANGES = "segmentRanges";
         /** The default of {@code precreateConcurrency}, for scenarios written before it existed. */
@@ -143,13 +149,16 @@ public record IotScenario(String serviceUrl, Warmup warmup, Measurement measurem
             if (precreateConcurrency == null) {
                 precreateConcurrency = DEFAULT_PRECREATE_CONCURRENCY;
             }
+            if (sendThreads == null) {
+                sendThreads = 1;
+            }
         }
 
         public Producer(int ioThreads, int listenerThreads, int maxOutstanding, boolean batchingEnabled,
                         boolean precreate, Integer precreateConcurrency, Integer batchingMaxPublishDelayMillis,
                         Integer chunkMaxMessageSizeBytes) {
             this(ioThreads, listenerThreads, maxOutstanding, batchingEnabled, precreate, precreateConcurrency,
-                    batchingMaxPublishDelayMillis, chunkMaxMessageSizeBytes, null, null);
+                    batchingMaxPublishDelayMillis, chunkMaxMessageSizeBytes, null, null, null, null);
         }
 
         public Producer(int ioThreads, int listenerThreads, int maxOutstanding, boolean batchingEnabled,
@@ -162,6 +171,41 @@ public record IotScenario(String serviceUrl, Warmup warmup, Measurement measurem
         public Producer(int ioThreads, int listenerThreads, int maxOutstanding, boolean batchingEnabled,
                         boolean precreate, Integer precreateConcurrency) {
             this(ioThreads, listenerThreads, maxOutstanding, batchingEnabled, precreate, precreateConcurrency, null);
+        }
+    }
+
+    /**
+     * How the gateways send groups of messages: a sending thread sends a group's messages one after another with the
+     * client's blocking call, through one gateway, and ends the group before it starts the next. So
+     * {@code sendThreads} is the most transactions at the same time. The rate and the numbers of messages count the
+     * committed messages.
+     *
+     * @param mode {@code transaction} sends each group in a transaction and commits it; {@code plain} sends the same
+     *             messages in the same way without one
+     * @param messages the messages of a group; each warmup round and the measurement have whole groups
+     * @param sameDevice whether a group's messages are of one device, and so of one segment; false, the default, for a
+     *                   different device for each message
+     * @param abortEvery every how many groups one is sent twice: first in a transaction that is aborted, and then in
+     *                   one that is committed; 0, the default, for none
+     * @param timeoutSeconds the longest that creating a transaction, sending its messages and ending it may take
+     *                       together, 60 by default, which is also the transactions' timeout; the run fails after it
+     */
+    public record SendTransactions(String mode, int messages, boolean sameDevice, int abortEvery,
+                                   Integer timeoutSeconds) {
+        /** The {@code mode} that sends in transactions. */
+        public static final String TRANSACTION_MODE = "transaction";
+        /** The {@code mode} that sends without transactions. */
+        public static final String PLAIN_MODE = "plain";
+        static final List<String> MODES = List.of(TRANSACTION_MODE, PLAIN_MODE);
+
+        public SendTransactions {
+            if (timeoutSeconds == null) {
+                timeoutSeconds = 60;
+            }
+        }
+
+        public boolean transactional() {
+            return TRANSACTION_MODE.equals(mode);
         }
     }
 
@@ -768,6 +812,15 @@ public record IotScenario(String serviceUrl, Warmup warmup, Measurement measurem
                         && !podRestarts.enabled(),
                 "applications.acknowledgmentBatch needs applications.scalableConsumer stream, and doesn't support"
                         + " behaviors.podRestarts");
+        if (producer.transactions() != null) {
+            requireSendTransactions(producer, topics, devices, applications, podRestarts);
+            int groupMessages = producer.transactions().messages();
+            long roundMessages = warmupMessages > 0 ? warmupMessages : (long) warmupSeconds * rate;
+            long measuredMessages = numberOfMessages > 0 ? numberOfMessages : (long) durationSeconds * rate;
+            require(roundMessages % groupMessages == 0 && measuredMessages % groupMessages == 0,
+                    "gateways.producer.transactions.messages must divide the messages of a warmup round, "
+                            + roundMessages + ", and of the measurement, " + measuredMessages);
+        }
         if (topics.scalable() != null) {
             require(gateways.clientCount() != null && applications.clientCount() != null,
                     "topics.scalable needs gateways.clientCount and applications.clientCount, since the V5 clients"
@@ -903,6 +956,11 @@ public record IotScenario(String serviceUrl, Warmup warmup, Measurement measurem
         require(client.receiverQueueSize() == null || client.receiverQueueSize() >= 1,
                 "applications.client.receiverQueueSize must be at least 1");
         require(producer.precreateConcurrency() >= 1, "gateways.producer.precreateConcurrency must be at least 1");
+        // A thread without a gateway, or one that never gets a message, would only seem to send
+        require(producer.sendThreads() >= 1 && producer.sendThreads() <= Math.min(gateways.count(),
+                        Math.min(producer.maxOutstanding(), devices.count())),
+                "gateways.producer.sendThreads must be at least 1 and at most gateways.count, devices.count and "
+                        + "gateways.producer.maxOutstanding");
         require(producer.batchingMaxPublishDelayMillis() == null || producer.batchingMaxPublishDelayMillis() >= 1,
                 "gateways.producer.batchingMaxPublishDelayMillis must be at least 1");
         if (timeoutSeconds < minimumRuntimeSeconds) {
@@ -962,6 +1020,36 @@ public record IotScenario(String serviceUrl, Warmup warmup, Measurement measurem
                         && Devices.STRING_KEYS.equals(devices.keyType()),
                 "gateways.producer.keyRouting needs topics.partitions, at most " + Topics.MAX_SEGMENTS
                         + ", and devices.keyType string");
+    }
+
+    private static void requireSendTransactions(Producer producer, Topics topics, Devices devices,
+                                                Applications applications, PodRestarts podRestarts) {
+        SendTransactions transactions = producer.transactions();
+        require(transactions.mode() != null && SendTransactions.MODES.contains(transactions.mode())
+                        && transactions.messages() >= 1 && transactions.timeoutSeconds() >= 1,
+                "gateways.producer.transactions needs a mode, one of " + SendTransactions.MODES
+                        + ", and messages and timeoutSeconds of at least 1");
+        require(transactions.abortEvery() == 0 || transactions.abortEvery() > 0 && transactions.transactional(),
+                "gateways.producer.transactions.abortEvery must be at least 0, and 0 in mode plain");
+        // The applications know that they have every message by a marker at the end of each segment, which needs the
+        // segments' order and the same segments during the whole run
+        require(topics.scalable() != null && !topics.scalable().autoScale() && topics.count() == 1
+                        && Applications.STREAM_CONSUMER.equals(applications.scalableConsumer()),
+                "gateways.producer.transactions needs topics.count 1, topics.scalable without autoScale, and"
+                        + " applications.scalableConsumer stream");
+        require(applications.acknowledgmentBatch() == null && !podRestarts.enabled(),
+                "gateways.producer.transactions doesn't support applications.acknowledgmentBatch and"
+                        + " behaviors.podRestarts");
+        // With more pods than segments, pods can share a segment, and one gets the marker before another its messages
+        require(applications.podsPerApplication() <= topics.scalable().initialSegments(),
+                "gateways.producer.transactions needs an applications.podsPerApplication of at most"
+                        + " topics.scalable.initialSegments");
+        // The threads draw free devices at random, so many of them have to be free
+        long devicesInFlight = (long) producer.sendThreads()
+                * (transactions.sameDevice() ? 1 : transactions.messages());
+        require(devices.count() >= 2 * devicesInFlight,
+                "gateways.producer.transactions needs a devices.count of at least " + 2 * devicesInFlight
+                        + ", twice the devices of the groups that are sent at the same time");
     }
 
     // What the V5 client and the launcher support with scalable topics; the rest fails here rather than being ignored

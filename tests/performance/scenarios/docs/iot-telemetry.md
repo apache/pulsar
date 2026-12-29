@@ -20,8 +20,8 @@ cross-connection ordering failures.
 
 Each application owns one sequence tracker shared by its simulated pods. The ordered path uses a bounded
 array indexed by device ID. Sparse pending sets are created only when a gap is observed. Duplicate delivery
-is counted and accepted, except with `applications.acknowledgmentBatch`; a first delivery above the expected
-device sequence is an ordering violation.
+is counted and accepted, except with `applications.acknowledgmentBatch` or `gateways.producer.transactions`; a
+first delivery above the expected device sequence is an ordering violation.
 The gateways' and the applications' state arrays are persisted at the end, so the launcher also detects missing tail
 messages that never expose a gap. The tracker remains alive while clients are restarted, which validates
 application-visible order across Key_Shared hash-range reassignment.
@@ -210,7 +210,8 @@ gateways that connected one at a time put every data connection on every other I
 I/O threads served the traffic. Concurrent connections spread the data connections over the I/O threads on average,
 not evenly. Runs made before this setting existed created the producers one at a time in the order of the gateways;
 `precreateConcurrency: 1` reproduces that, and a scenario without the setting gets 32. With `precreate: false`, the
-gateways create each producer when they first send to its topic, one at a time, so the pattern remains.
+gateways create each producer when they first send to its topic, one at a time in each sending thread, so with the
+default of one thread the pattern remains.
 
 The gateways' summary, `gateways-summary.json`, reports `messagesPerSecond` only for the post-warmup measurement phase
 and retains `wholeRunMessagesPerSecond` as startup and warmup context.
@@ -250,6 +251,8 @@ workloads:
         batchingEnabled: true
         precreate: false       # open every producer before the first message
         precreateConcurrency: 32  # with precreate, producers created at the same time, in a random order
+        sendThreads: 1         # threads that generate and send the messages, for all the gateways together
+        # transactions:        # send in transactions, see "Sending in transactions"
         # batchingMaxPublishDelayMillis: 10  # how long a batch waits for more messages; the client's default is 1 ms
         # memoryLimitMb: 64    # with clientCount, each client's memory limit; 64 is the client's default
         # keyRouting: segmentRanges  # with topics.partitions, route the keys as a scalable topic does
@@ -481,6 +484,10 @@ comparable, which the scenarios inherit:
   topic, segments have several when there are fewer than 4, and the producers then batch the messages of each bucket
   separately and several stream consumers share a segment, neither of which a partition has.
 - `topicStats` samples both in the same way, see [Stats and layout](#stats-and-layout).
+- Without a rate limit, `gateways.producer.sendThreads: 4` sends from four threads, so that the load doesn't depend
+  on what a single thread can send. That limit can differ between the two clients, and the comparison would then show the
+  load generator's limit. Results of these four scenarios from before they had the setting,
+  with one thread, aren't comparable. The pair at 5,000 msg/s keeps one thread.
 
 Run both with the same segments and
 partitions, consumer type and payload:
@@ -574,13 +581,88 @@ on and off. The launcher checks the setting by the name `transactionCoordinatorE
 - The run report's Committed batches section has the batches' sizes, their rate, and the latencies of creating and
   committing the transactions and from publishing to the commit. Without transactions, a batch counts as committed when
   the client has taken its acknowledgment.
-- With `topicStats.source: metrics`, the section also has the brokers' gets, puts and deletes per second in the metadata
-  store. The brokers' metric counts no other operations, such as the range scan of each commit, so these aren't all of
-  the reads. `metadata-operations.csv` has the samples. Each counts at the middle of its requests to the brokers, so
-  the rates are uncertain by the time that the requests of the first and the last one took. The puts aren't only those
-  of the transactions: with the transaction coordinator on, the broker also stores a segment's watermark after
-  publishes, one write for each published entry or for several at once, in the `plain` control too.
+- With `topicStats.source: metrics`, the section also has the brokers' gets, puts and deletes per second in their
+  metadata stores, summed with those in the configuration metadata store. The brokers' metric counts no other
+  operations, such as the range scan of each commit, so these aren't all of the reads. `metadata-operations.csv` has
+  the samples. Each counts at the middle of its requests to the brokers, so the rates are uncertain by the time that
+  the requests of the first and the last one took. The puts aren't only those of the transactions: with the transaction
+  coordinator on, the broker also stores a segment's watermark after publishes, one write for each published entry or
+  for several at once, in the `plain` control too.
 - `behaviors.podRestarts` isn't supported: a restarted pod would receive its uncommitted messages again.
+
+### Sending in transactions
+
+`gateways.producer.transactions` makes the gateways send groups of messages, in transactions or without them.
+[`iot-scalable-telemetry-transactional-sends.yaml`](../iot-scalable-telemetry-transactional-sends.yaml) uses it, on
+Oxia:
+
+```yaml
+gateways:
+  count: 64
+  producer:
+    sendThreads: 64            # the most transactions at the same time
+    transactions:
+      mode: transaction        # or plain, the same messages and waits without a transaction
+      messages: 10             # of a transaction
+      sameDevice: true         # all of one device, and so of one segment; false, the default: each of another
+      abortEvery: 0            # n: abort every nth transaction once, then commit the same messages; 0 by default
+      timeoutSeconds: 60       # the longest from creating a transaction to its end; 60 by default
+```
+
+A sending thread creates a transaction, sends its messages one after another with the client's blocking `send()`, commits,
+and then starts the next one. An application that sends asynchronously lets the client put a transaction's messages into
+fewer entries; the scenario doesn't have that.
+
+**`sameDevice` changes how many segments a transaction has, so report both.** 10 messages of one device go to one segment.
+10 of different devices go to 7.6 of the 16 segments on average.
+
+```bash
+S=tests/performance/scenarios/iot-scalable-telemetry-transactional-sends.yaml
+T=workloads.iotTelemetry.gateways.producer.transactions
+for sameDevice in true false; do
+  for mode in transaction plain; do
+    ./gradlew :tests:performance:launcher:run --args="--scenario $S --set $T.sameDevice=$sameDevice --set $T.mode=$mode"
+  done
+done
+```
+
+For the most transactions per second, set `rate=0`, `warmup.seconds=0` and the numbers of messages, `warmup.messages` and
+`measurement.messages`. The number of threads limits it too: 64 threads can't reach more than 640 per second when a
+transaction takes 100 ms.
+
+- `rate` and the numbers of messages count the committed messages. An aborted transaction comes on top. `messages` must
+  divide the messages of a warmup round and of the measurement. `abortEvery` counts on from the warmup.
+- The brokers' message counts also have the aborted messages and one marker for each segment, which comes after the
+  measurement.
+- **The first message of a transaction to each segment can wait for `batchingMaxPublishDelayMillis`,** which a message
+  without a transaction doesn't: the client registers the segment with the transaction first, and its blocking `send()`
+  has asked for the flush before. The difference between the modes includes this. Set `batchingEnabled: false` in both to
+  leave it out.
+- After its last transaction, the workload ends each segment with a marker, sent without a transaction. An application is
+  finished when it has the marker of every segment. The run fails when it then misses a message or has one twice, out of
+  order or of an aborted transaction.
+- **A duplicate fails the run although Pulsar may deliver a message again,** for example after a lost connection. The
+  application's summary says how many of a device's latest messages were redelivered.
+- The applications don't notice a message that they receive before its transaction is committed.
+- A transaction that fails or takes longer than `timeoutSeconds` fails the run. The limit is the same for a group in mode
+  `plain` and for each marker. The workload doesn't repeat a commit: without an answer, its outcome is unknown. Closing
+  the clients isn't limited by it.
+- `gateways-summary.json` has the section `transactions`. `committed`, `aborted`, `sentMessages` and `segments`, the sum of
+  the different segments of each transaction, include the warmup. The latencies are the measured transactions' without the
+  aborted ones: `createMillis`, `commitMillis`, `groupMillis` from the creation to the end of the commit, and
+  `scheduledMillis` from when the transaction was due, which only a rate gives and which includes an aborted one before
+  it. The gateways' latency is that of each
+  message's send.
+- With `topicStats.source: metrics`, `metadata-operations.csv` has samples of all the brokers' puts and deletes in their
+  metadata stores, the configuration metadata store included. The brokers write records for the messages of a
+  transaction and delete them after its end, so the deletes over many transactions show about how many there are for
+  each. They can't show that none is left.
+- The gateways' clients connect to the transaction coordinators in both modes, so the broker needs
+  `transactionCoordinatorEnabled: "true"`, and `PULSAR_PREFIX_transactionCoordinatorScalableTopicsEnabled` must not be
+  `"false"`. The launcher doesn't notice when `PULSAR_PREFIX_transactionCoordinatorEnabled` switches them off.
+- It needs one topic with a fixed number of segments, `stream` consumers and at most as many pods for each application as
+  segments. `devices.count` must be at least twice the number of devices of all threads' transactions. It doesn't support
+  `applications.acknowledgmentBatch` and `behaviors.podRestarts`.
 
 ### Running with splits
 
@@ -621,8 +703,9 @@ acknowledgment grouping and each client's 64 MB memory limit. These differences 
   stream control has 64 consumers on its partitions, of which 32 are on standby, and the scalable scenario only the 32.
 - A V5 producer collects a segment's batches by entry bucket, and a v4 one with the client's default batching. With one
   entry bucket per segment, both have a batch for each partition or segment, but not the same code for it.
-- Both runs draw the devices from the same random sequence, but a device that waits for its previous message is drawn
-  again, which depends on the timing. The message streams match statistically, not message by message.
+- Both runs draw the devices from the same random sequences, one for each sending thread. A device that waits for its
+  previous message is drawn again, and how the threads' messages interleave varies, which both depend on the timing. The
+  message streams match statistically, not message by message.
 - The V5 client has threads of its own besides the ones that the settings count.
 - The V5 producer counts 1,024 bytes besides the payload against the client's memory limit for each pending message, and
   the v4 one only the payload. With 64 MB and small payloads, the V5 producers may wait for memory at a
@@ -634,10 +717,18 @@ acknowledgment grouping and each client's 64 MB memory limit. These differences 
 
 These limits are the workload's, for both clients:
 
-- One thread, `main` in the gateways' container, generates and sends all messages. When it's the limit, the scenario
-  measures the client's send path, not the broker: the thread uses close to a whole CPU while the pending messages stay
-  below `maxOutstanding`. `docker exec <gateways' container> top -H` shows its CPU use during a run, and the
-  `cpu-threads.html` flame graph of a run with `--extends configs/profile-gateways` shows its share of the samples.
+- By default, one thread, `main` in the gateways' container, generates and sends all messages. When it's the limit, the
+  scenario measures the client's send path, not the broker: the thread uses close to a whole CPU while the pending
+  messages stay below `maxOutstanding`. `docker exec <gateways' container> top -H` shows its CPU use during a run, named
+  `java` there; on a host whose CPUs are all busy, the thread also waits for one and uses less. The `cpu-threads.html`
+  flame graph of a run with `--extends configs/profile-gateways` shows its share of the samples.
+  With `gateways.producer.transactions`, in both modes, the one thread is `gateway-send-0` instead.
+  With `gateways.producer.sendThreads` above 1, that many threads, `gateway-send-<n>`, share the work. The gateways are
+  divided evenly among them, so each producer is used by one thread only. A device may send through any gateway, as with
+  one thread; its order holds since it has at most one message in flight. The rate, the numbers of messages and
+  `maxOutstanding` are for all the threads together, and each thread takes the next message as soon as it can, so at the
+  maximum rate the gateways of a faster thread send more. The setting can be at most `gateways.count`, `devices.count`
+  and `maxOutstanding`. Compare only runs with the same number of threads.
 - The checks of the received messages share state between an application's pods: the sequence per device, the counters and
   the latency histogram. When they're the limit, the receiving threads, `<pod>-topic-<n>-receive-<n>` for the V5 client
   and `pulsar-external-listener-*` for the v4 one, use close to a whole CPU each or wait for each other's locks, and the
@@ -738,7 +829,8 @@ as SVG and PNG; see [Latency logs](../../docs/run-reports.md#latency-logs) for t
 A successful run sends the configured message count and reports the same number of unique messages for every
 application. It must report zero invalid messages and zero ordering violations. Duplicate deliveries are valid
 for Pulsar's at-least-once delivery model and are counted separately so comparisons can detect changes in their
-frequency. With `applications.acknowledgmentBatch`, a duplicate fails the run, also in mode `plain`. The persisted gateway and application state checks for missing tail messages after all clients stop.
+frequency. With `applications.acknowledgmentBatch` or `gateways.producer.transactions`, a duplicate fails the run,
+also in mode `plain`. The persisted gateway and application state checks for missing tail messages after all clients stop.
 
 Key_Shared scenarios use the key-based producer batcher, which keeps every batch to one key so the broker can route
 all messages for a device through the same Key_Shared hash range; the other subscription types use the default

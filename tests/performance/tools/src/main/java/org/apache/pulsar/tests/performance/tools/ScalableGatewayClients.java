@@ -21,7 +21,11 @@ package org.apache.pulsar.tests.performance.tools;
 import java.time.Duration;
 import java.util.concurrent.CompletableFuture;
 import java.util.function.LongSupplier;
+import org.apache.pulsar.client.api.v5.MessageBuilder;
 import org.apache.pulsar.client.api.v5.Producer;
+import org.apache.pulsar.client.api.v5.PulsarClient;
+import org.apache.pulsar.client.api.v5.PulsarClientException;
+import org.apache.pulsar.client.api.v5.Transaction;
 import org.apache.pulsar.client.api.v5.async.AsyncProducer;
 import org.apache.pulsar.client.api.v5.config.BatchingPolicy;
 import org.apache.pulsar.client.api.v5.schema.Schema;
@@ -42,8 +46,12 @@ final class ScalableGatewayClients implements GatewayClients {
 
     static ScalableGatewayClients open(IotScenario scenario) throws Exception {
         IotScenario.Producer settings = scenario.gateways().producer();
+        // In mode plain too, so that the clients are the same
+        IotScenario.SendTransactions transactions = settings.transactions();
+        Duration transactionTimeout = transactions != null ? Duration.ofSeconds(transactions.timeoutSeconds()) : null;
         return new ScalableGatewayClients(scenario, ScalableClients.open(scenario, scenario.gateways().clientCount(),
-                settings.ioThreads(), settings.listenerThreads(), settings.memoryLimitMb(), null));
+                settings.ioThreads(), settings.listenerThreads(), settings.memoryLimitMb(),
+                transactionTimeout));
     }
 
     @Override
@@ -53,14 +61,15 @@ final class ScalableGatewayClients implements GatewayClients {
         if (settings.batchingMaxPublishDelayMillis() != null) {
             batching.maxPublishDelay(Duration.ofMillis(settings.batchingMaxPublishDelayMillis()));
         }
-        return clients.client(gateway).newProducer(Schema.bytes())
+        PulsarClient client = clients.client(gateway);
+        return client.newProducer(Schema.bytes())
                 .topic(scenario.topicName(topic))
                 .producerName("iot-gateway-" + gateway + "-topic-" + topic)
                 .batchingPolicy(batching.build())
                 .blockIfQueueFull(true)
                 .sendTimeout(Duration.ZERO)
                 .createAsync()
-                .thenApply(producer -> new ScalableGatewayProducer(producer, producer.async()));
+                .thenApply(producer -> new ScalableGatewayProducer(client, producer, producer.async()));
     }
 
     @Override
@@ -68,8 +77,8 @@ final class ScalableGatewayClients implements GatewayClients {
         clients.close();
     }
 
-    private record ScalableGatewayProducer(Producer<byte[]> producer, AsyncProducer<byte[]> async)
-            implements GatewayProducer {
+    record ScalableGatewayProducer(PulsarClient client, Producer<byte[]> producer,
+                                           AsyncProducer<byte[]> async) implements GatewayProducer {
         @Override
         public CompletableFuture<?> send(long deviceId, long sequenceId, byte[] payload, LongSupplier deliverAt) {
             // The scenario rejects scheduled delivery with scalable topics, so deliverAt is always null
@@ -78,6 +87,24 @@ final class ScalableGatewayClients implements GatewayClients {
                     .sequenceId(sequenceId)
                     .value(payload)
                     .send();
+        }
+
+        @Override
+        public Transaction newTransaction() throws PulsarClientException {
+            return client.newTransaction();
+        }
+
+        @Override
+        public void sendAndWait(long deviceId, long sequenceId, byte[] payload, Transaction transaction)
+                throws PulsarClientException {
+            MessageBuilder<byte[]> message = producer.newMessage()
+                    .key(TelemetryMessage.stringKey(deviceId))
+                    .sequenceId(sequenceId)
+                    .value(payload);
+            if (transaction != null) {
+                message.transaction(transaction);
+            }
+            message.send();
         }
 
         @Override

@@ -268,7 +268,14 @@ public class FunctionsImpl extends ComponentImpl implements Functions<PulsarWork
                                final FunctionConfig functionConfig,
                                final AuthenticationParameters authParams,
                                UpdateOptionsImpl updateOptions) {
+        updateFunction(tenant, namespace, functionName, uploadedInputStream, fileDetail, functionPkgUrl,
+                functionConfig, authParams, updateOptions, false);
+    }
 
+    void updateFunction(String tenant, String namespace, String functionName, InputStream uploadedInputStream,
+                        FormDataContentDisposition fileDetail, String functionPkgUrl, FunctionConfig functionConfig,
+                        AuthenticationParameters authParams, UpdateOptionsImpl updateOptions,
+                        boolean preserveBatchingEnabled) {
         if (!isWorkerServiceAvailable()) {
             throwUnavailableException();
         }
@@ -313,6 +320,11 @@ public class FunctionsImpl extends ComponentImpl implements Functions<PulsarWork
         // convertFromDetails leaves false unset, which would reapply the registration default on update.
         existingFunctionConfig.setForwardSourceMessageProperty(
                 existingComponent.getFunctionDetails().getSink().isForwardSourceMessageProperty());
+        if (preserveBatchingEnabled) {
+            var existingBatching = existingFunctionConfig.getProducerConfig().getBatchingConfig();
+            functionConfig.getProducerConfig().getBatchingConfig()
+                    .setEnabled(existingBatching == null || existingBatching.isEnabled());
+        }
         // The rest end points take precedence over whatever is there in function config
         functionConfig.setTenant(tenant);
         functionConfig.setNamespace(namespace);
@@ -382,16 +394,32 @@ public class FunctionsImpl extends ComponentImpl implements Functions<PulsarWork
             // merge from existing metadata
             FunctionMetaData functionMetaDataObj = new FunctionMetaData();
             functionMetaDataObj.copyFrom(existingComponent);
+            var details = functionMetaDataObj.getFunctionDetails();
             if (replacingBuiltin) {
-                functionMetaDataObj.getFunctionDetails().clearBuiltin();
+                details.clearBuiltin();
+            }
+            if (functionConfig.getSecrets() != null) {
+                details.clearSecretsMap();
+            }
+            details.getSource().clearCleanupSubscription();
+            if (functionConfig.getMaxMessageRetries() != null) {
+                details.clearRetryDetails();
+            }
+            prepareProducerUpdate(details, functionDetails, functionConfig.getProducerConfig());
+            if (functionConfig.getUserConfig() != null) {
+                details.clearUserConfig();
+            }
+            if (functionConfig.getPulsarClientMemoryLimit() != null) {
+                details.clearPulsarClientMemoryLimit();
             }
             // LightProto copyFrom merges entries and skips default values. Replace changed specs, including zeros.
             mergedConfig.getInputSpecs().forEach((topic, input) -> {
                 if (!input.equals(existingFunctionConfig.getInputSpecs().get(topic))) {
-                    functionMetaDataObj.getFunctionDetails().getSource().getInputSpecs(topic).clear();
+                    details.getSource().getInputSpecs(topic).clear();
                 }
             });
-            functionMetaDataObj.setFunctionDetails().copyFrom(functionDetails);
+            details.getSource().clearSkipToLatest();
+            details.copyFrom(functionDetails);
 
             // update auth data if need
             if (worker().getWorkerConfig().isAuthenticationEnabled()) {

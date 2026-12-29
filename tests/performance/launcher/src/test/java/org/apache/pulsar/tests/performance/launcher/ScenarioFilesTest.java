@@ -19,6 +19,7 @@
 package org.apache.pulsar.tests.performance.launcher;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.entry;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.io.IOException;
@@ -26,6 +27,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
+import java.util.TreeMap;
 import java.util.stream.Stream;
 import org.apache.pulsar.tests.performance.common.YamlScenarioLoader;
 import org.apache.pulsar.tests.performance.tools.IotScenario;
@@ -173,9 +175,31 @@ public class ScenarioFilesTest {
         assertThat(workload.at("/applications/client/listenerThreads").isInt()).isTrue();
         assertThat(workload.at("/applications/podsPerApplication").asInt())
                 .isEqualTo(workload.at("/topics/scalable/initialSegments").asInt());
-        // The other scenarios keep ZooKeeper
+        // The scenarios without transactions keep ZooKeeper
         assertThat(ClusterSettings.read(loader.mapper(), resolve(SCENARIOS.resolve("iot-scalable-telemetry.yaml"),
                 List.of()).path("cluster")).oxiaImage()).isNull();
+    }
+
+    @Test
+    public void theTransactionalSendsScenarioRunsOnOxiaWithTheTransactionCoordinator() {
+        ObjectNode resolved = resolve(SCENARIOS.resolve("iot-scalable-telemetry-transactional-sends.yaml"),
+                List.of());
+        ClusterSettings cluster = ClusterSettings.read(loader.mapper(), resolved.path("cluster"));
+        assertThat(cluster.oxiaImage()).isEqualTo(ClusterSettings.DEFAULT_OXIA_IMAGE);
+        assertThat(cluster.brokers().env()).containsEntry("transactionCoordinatorEnabled", "true");
+        JsonNode workload = loader.select(resolved, "workloads.iotTelemetry");
+        JsonNode producer = workload.at("/gateways/producer");
+        assertThat(producer.at("/transactions/mode").asText()).isEqualTo("transaction");
+        assertThat(producer.at("/transactions/messages").asInt()).isEqualTo(10);
+        assertThat(producer.at("/transactions/sameDevice").asBoolean()).isTrue();
+        assertThat(producer.at("/transactions/abortEvery").asInt(-1)).isZero();
+        assertThat(cluster.bookies().env()).containsEntry("journalMaxGroupWaitMSec", "1");
+        assertThat(cluster.brokers().env()).containsEntry("PULSAR_PREFIX_scalableTopicEntryBucketBudget", "1");
+        // One transaction for each gateway at a time
+        assertThat(producer.path("sendThreads").asInt()).isEqualTo(workload.at("/gateways/count").asInt());
+        assertThat(workload.at("/applications/acknowledgmentBatch").isMissingNode()).isTrue();
+        assertThat(workload.at("/applications/podsPerApplication").asInt())
+                .isEqualTo(workload.at("/topics/scalable/initialSegments").asInt());
     }
 
     @Test
@@ -281,6 +305,25 @@ public class ScenarioFilesTest {
             ((ObjectNode) workload.path("applications").path("client")).remove("maxTotalReceiverQueueSize");
         }
         assertThat(scalable).isEqualTo(control);
+    }
+
+    @Test
+    public void onlyTheScalableMaxRateAndTransactionalSendsScenariosSendFromSeveralThreads() throws IOException {
+        Map<String, Integer> several = new TreeMap<>();
+        try (Stream<Path> files = Files.list(SCENARIOS)) {
+            for (Path file : files.filter(path -> path.toString().endsWith(".yaml")).toList()) {
+                int threads = resolve(file, List.of()).at("/workloads/iotTelemetry/gateways/producer/sendThreads")
+                        .asInt(1);
+                if (threads != 1) {
+                    several.put(file.getFileName().toString(), threads);
+                }
+            }
+        }
+        assertThat(several).containsOnly(entry("iot-scalable-telemetry-max-rate.yaml", 4),
+                entry("iot-scalable-telemetry-max-rate-control.yaml", 4),
+                entry("iot-scalable-telemetry-stream-max-rate.yaml", 4),
+                entry("iot-scalable-telemetry-stream-max-rate-control.yaml", 4),
+                entry("iot-scalable-telemetry-transactional-sends.yaml", 64));
     }
 
     @Test

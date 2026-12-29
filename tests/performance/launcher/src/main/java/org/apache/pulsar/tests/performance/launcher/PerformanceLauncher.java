@@ -482,6 +482,15 @@ public class PerformanceLauncher implements Callable<Integer> {
                     + " cluster.brokers.env.transactionCoordinatorEnabled \"true\", except in mode plain with"
                     + " transactionClient false");
         }
+        if (iotScenario.gateways().producer().transactions() != null
+                && (!"true".equals(clusterSettings.brokers().env().get("transactionCoordinatorEnabled"))
+                // broker.conf doesn't have this setting, so only the prefix sets it
+                || "false".equals(clusterSettings.brokers().env()
+                        .get("PULSAR_PREFIX_transactionCoordinatorScalableTopicsEnabled")))) {
+            throw new IllegalArgumentException("gateways.producer.transactions needs"
+                    + " cluster.brokers.env.transactionCoordinatorEnabled \"true\", also in mode plain, and"
+                    + " PULSAR_PREFIX_transactionCoordinatorScalableTopicsEnabled not \"false\"");
+        }
         // The launcher's topic admin requests go through a proxy, which forwards each to the broker that owns the
         // topic: a broker redirects them to the owner's name in the cluster's network, which the launcher's host
         // can't resolve. Only offloading and the late applications' join preparation send them, which the random

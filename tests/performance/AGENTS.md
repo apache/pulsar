@@ -167,7 +167,7 @@ compare those as if they were the same measure.
 - Use a run's measurement results only when its report shows a valid run, as [Read the report](README.md#2-read-the-report)
   describes: every application received every message, without ordering violations or invalid messages. Duplicates
   are counted and allowed by at-least-once delivery; the report flags them, but they do not alone fail the run,
-  except with `applications.acknowledgmentBatch`.
+  except with `applications.acknowledgmentBatch` or `gateways.producer.transactions`.
   Report and investigate a change in duplicates rather than assuming the warning means a delivery failure.
 - Don't claim a performance change from a single run: compare revisions as
   [Comparing revisions](docs/comparing-revisions.md) describes.
@@ -371,7 +371,7 @@ commit segment can be absent). Use the exact recording names linked from the pro
 | `topic-stats.csv` | The broker's topic stats, sampled once per second, or every topics / 100 seconds with more than 100 topics: backlog, message counters and entries in replay per subscription. With scalable topics, a row per segment, where an empty value couldn't be sampled: don't read it as 0 | DuckDB, or any CSV reader |
 | `scalable-topics.json` | With scalable topics, each topic's epoch and segments before and after the workloads; `changed` tells whether the broker split or merged them; `consumers` has each consumer's segments | jq |
 | `metadata-store.json` | With `cluster.metadataStore: oxia`, Oxia's image, version, revision, shards and write-ahead log syncing, and the disk use of its database and write-ahead log at the workloads' start and end | `jq` |
-| `metadata-operations.csv` | With `topicStats.source: metrics`, all the brokers' gets, puts and deletes in the metadata store since they started, and the puts and deletes that failed; other operations, such as range scans, aren't counted. One row per sample, with the times when its requests started and ended. The columns are `startEpochMillis`, `endEpochMillis`, `gets`, `puts`, `deletes`, `failedPuts` and `failedDeletes` | DuckDB, or any CSV reader |
+| `metadata-operations.csv` | With `topicStats.source: metrics`, all the brokers' gets, puts and deletes in their metadata stores, the configuration metadata store included, since they started, and the puts and deletes that failed; other operations, such as range scans, aren't counted. One row per sample, with the times when its requests started and ended. The columns are `startEpochMillis`, `endEpochMillis`, `gets`, `puts`, `deletes`, `failedPuts` and `failedDeletes` | DuckDB, or any CSV reader |
 | `messages-per-partition.csv` | With `topicStats.source: metrics`, the messages published to each partition or segment, which shows a skew; an empty count is unknown | |
 | `join-preparation.csv` | When the launcher prepared the late applications' join, each skip, reset and unload, and how long it took, see [Offloading](docs/offloading.md) | DuckDB, or any CSV reader |
 | `offload-status.csv` | In a run that offloads to tiered storage, each topic's ledgers, offloaded ledgers and offloaded bytes when the late applications joined and at the run's end | DuckDB, or any CSV reader |
