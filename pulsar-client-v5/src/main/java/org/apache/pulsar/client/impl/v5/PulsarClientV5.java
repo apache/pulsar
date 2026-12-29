@@ -25,7 +25,6 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import org.apache.pulsar.client.api.v5.CheckpointConsumerBuilder;
-import org.apache.pulsar.client.api.v5.ProducerBuilder;
 import org.apache.pulsar.client.api.v5.PulsarClient;
 import org.apache.pulsar.client.api.v5.PulsarClientException;
 import org.apache.pulsar.client.api.v5.QueueConsumerBuilder;
@@ -81,7 +80,7 @@ final class PulsarClientV5 implements PulsarClient {
     }
 
     @Override
-    public <T> ProducerBuilder<T> newProducer(Schema<T> schema) {
+    public <T> ProducerBuilderV5<T> newProducer(Schema<T> schema) {
         return new ProducerBuilderV5<>(this, schema);
     }
 

@@ -643,6 +643,7 @@ final class ScalableQueueConsumer<T> implements QueueConsumerImpl<T>, DagWatchCl
                 // whose forward failed) creates the producer again.
                 dlqProducerFuture = client.newProducer(Schema.bytes())
                         .topic(dlqTopic)
+                        .initialSubscriptionName(dlqPolicy.initialSubscriptionName())
                         // Forwarding runs on the client's own threads, which must not block on the
                         // memory limit: a rejected send is retried on the next redelivery instead.
                         .blockIfQueueFull(false)

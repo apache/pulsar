@@ -19,8 +19,7 @@
 package org.apache.pulsar.client.impl.v5;
 
 import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.anyBoolean;
-import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.RETURNS_SELF;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
@@ -46,7 +45,6 @@ import org.apache.pulsar.client.api.Consumer;
 import org.apache.pulsar.client.api.Message;
 import org.apache.pulsar.client.api.MessageId;
 import org.apache.pulsar.client.api.v5.Producer;
-import org.apache.pulsar.client.api.v5.ProducerBuilder;
 import org.apache.pulsar.client.api.v5.async.AsyncMessageBuilder;
 import org.apache.pulsar.client.api.v5.async.AsyncProducer;
 import org.apache.pulsar.client.api.v5.config.DeadLetterPolicy;
@@ -244,11 +242,9 @@ public class ScalableQueueConsumerDlqCloseTest {
         Producer<byte[]> dlqProducer = mock(Producer.class);
         AsyncProducer<byte[]> asyncProducer = mock(AsyncProducer.class);
         AsyncMessageBuilder<byte[]> msgBuilder = mock(AsyncMessageBuilder.class);
-        ProducerBuilder<byte[]> producerBuilder = mock(ProducerBuilder.class);
+        ProducerBuilderV5<byte[]> producerBuilder = mock(ProducerBuilderV5.class, RETURNS_SELF);
         CompletableFuture<Producer<byte[]>> createFuture = new CompletableFuture<>();
 
-        when(producerBuilder.topic(anyString())).thenReturn(producerBuilder);
-        when(producerBuilder.blockIfQueueFull(anyBoolean())).thenReturn(producerBuilder);
         when(producerBuilder.createAsync()).thenAnswer(invocation -> {
             producerCreated.set(true);
             createStarted.countDown();

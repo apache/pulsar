@@ -19,8 +19,8 @@
 package org.apache.pulsar.client.impl.v5;
 
 import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.RETURNS_SELF;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -45,7 +45,6 @@ import org.apache.pulsar.client.api.Consumer;
 import org.apache.pulsar.client.api.Message;
 import org.apache.pulsar.client.api.MessageId;
 import org.apache.pulsar.client.api.v5.Producer;
-import org.apache.pulsar.client.api.v5.ProducerBuilder;
 import org.apache.pulsar.client.api.v5.PulsarClientException.MemoryBufferIsFullException;
 import org.apache.pulsar.client.api.v5.async.AsyncMessageBuilder;
 import org.apache.pulsar.client.api.v5.async.AsyncProducer;
@@ -106,9 +105,7 @@ public class ScalableQueueConsumerDlqTest {
         // The DLQ producer builder: the first creation attempt fails (transient), a later attempt
         // succeeds and yields a producer that can forward to the dead-letter topic.
         @SuppressWarnings("unchecked")
-        ProducerBuilder<byte[]> builder = mock(ProducerBuilder.class);
-        when(builder.topic(anyString())).thenReturn(builder);
-        when(builder.blockIfQueueFull(anyBoolean())).thenReturn(builder);
+        ProducerBuilderV5<byte[]> builder = mock(ProducerBuilderV5.class, RETURNS_SELF);
         CompletableFuture<Producer<byte[]>> creationFails =
                 CompletableFuture.failedFuture(new RuntimeException("transient lookup timeout"));
 
