@@ -18,10 +18,12 @@
  */
 package org.apache.pulsar.client.impl.v5;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
@@ -48,7 +50,10 @@ import org.apache.pulsar.client.api.Consumer;
 import org.apache.pulsar.client.api.Message;
 import org.apache.pulsar.client.api.MessageId;
 import org.apache.pulsar.client.api.PulsarClientException.AlreadyClosedException;
+import org.apache.pulsar.client.api.PulsarClientException.ConsumerAssignException;
 import org.apache.pulsar.client.api.PulsarClientException.ConsumerBusyException;
+import org.apache.pulsar.client.api.v5.PulsarClientException;
+import org.apache.pulsar.client.api.v5.StreamConsumer;
 import org.apache.pulsar.client.api.v5.schema.Schema;
 import org.apache.pulsar.client.impl.PulsarClientImpl;
 import org.apache.pulsar.client.impl.conf.ClientConfigurationData;
@@ -62,6 +67,7 @@ import org.apache.pulsar.common.scalable.SegmentTopicName;
 import org.mockito.ArgumentMatchers;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 public class ScalableStreamConsumerReconcileTest {
@@ -93,11 +99,10 @@ public class ScalableStreamConsumerReconcileTest {
         delivered.clear();
         externalExecutor = MoreExecutors.newDirectExecutorService();
         v4 = mock(PulsarClientImpl.class);
-        client = mock(PulsarClientV5.class);
+        client = new PulsarClientV5(v4, "test", null);
         ExecutorProvider external = mock(ExecutorProvider.class);
         ScheduledExecutorProvider scheduledProvider = mock(ScheduledExecutorProvider.class);
         ScheduledExecutorService scheduler = mock(ScheduledExecutorService.class);
-        when(client.v4Client()).thenReturn(v4);
         when(v4.externalExecutorProvider()).thenReturn(external);
         when(external.getExecutor()).thenReturn(externalExecutor);
         when(v4.timer()).thenReturn(mock(Timer.class));
@@ -131,6 +136,65 @@ public class ScalableStreamConsumerReconcileTest {
     @AfterMethod(alwaysRun = true)
     public void cleanup() {
         externalExecutor.shutdown();
+    }
+
+    @DataProvider
+    public Object[][] closeModes() {
+        return new Object[][]{{"close"}, {"closeAsync"}, {"shutdown"}};
+    }
+
+    @Test(dataProvider = "closeModes")
+    public void failsInitialSubscribeWhenClientClosesDuringBackoff(String closeMode) throws Exception {
+        AtomicBoolean closed = new AtomicBoolean();
+        subscribeSegments((segmentId, attempt) -> segmentId == 1
+                ? CompletableFuture.failedFuture(new ConsumerBusyException("busy"))
+                : CompletableFuture.completedFuture(consumer(new CompletableFuture<>(), () -> closed.set(true))));
+        var creating = subscribe(List.of(segment(0), segment(1)));
+        assertThat(retries).hasSize(1);
+        assertThat(creating).isNotDone();
+
+        // The v4 scheduler can discard the queued retry when the client closes.
+        switch (closeMode) {
+            case "close" -> client.close();
+            case "closeAsync" -> {
+                when(v4.closeAsync()).thenReturn(CompletableFuture.completedFuture(null));
+                client.closeAsync().get(10, TimeUnit.SECONDS);
+            }
+            case "shutdown" -> client.shutdown();
+            default -> throw new AssertionError(closeMode);
+        }
+        assertThat(creating).isCompletedExceptionally();
+        assertThat(creating).failsWithin(0, TimeUnit.SECONDS).withThrowableThat().havingCause()
+                .isInstanceOf(PulsarClientException.AlreadyClosedException.class);
+        verify(session).close();
+        assertThat(closed).isTrue();
+
+        // A retry already taken off the scheduler's queue must not subscribe again either.
+        retries.remove().run();
+        assertThat(attempts).containsEntry(1L, 1);
+    }
+
+    @Test
+    public void failsInitialSubscribeWhenRejectionArrivesAfterClientClose() throws Exception {
+        var subscribing = new CompletableFuture<Consumer<byte[]>>();
+        subscribeSegments((segmentId, attempt) -> subscribing);
+        var creating = subscribe(List.of(segment(0)));
+
+        client.close();
+        externalExecutor.shutdown();
+        subscribing.completeExceptionally(new ConsumerAssignException("overlapping ranges"));
+
+        assertThat(creating).failsWithin(0, TimeUnit.SECONDS).withThrowableThat().havingCause()
+                .isInstanceOf(PulsarClientException.AlreadyClosedException.class);
+        assertThat(retries).isEmpty();
+        verify(session).close();
+    }
+
+    private CompletableFuture<StreamConsumer<byte[]>> subscribe(List<ActiveSegment> assignment) {
+        when(session.currentAssignment()).thenReturn(assignment);
+        ConsumerConfigurationData<byte[]> conf = new ConsumerConfigurationData<>();
+        conf.setSubscriptionName("test");
+        return ScalableStreamConsumer.createAsync(client, Schema.bytes(), conf, session, TOPIC.toString(), assignment);
     }
 
     @Test
