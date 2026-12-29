@@ -45,7 +45,7 @@ import org.jspecify.annotations.Nullable;
  * <ul>
  *   <li>{@link #completeInitialization}, with the loaded policies;</li>
  *   <li>live updates for both scopes having been received, so the loaded policies are no longer needed;</li>
- *   <li>a live delete ({@code onUpdate(null)}), which supersedes both scopes;</li>
+ *   <li>an unscoped delete ({@code onUpdate(null)}) from a legacy service, which supersedes both scopes;</li>
  *   <li>{@link #completeInitializationUnlessAlreadyCompleted}, the safety net run after every
  *       {@code initTopicPolicy()} outcome, so the wrapper never keeps buffering (and dropping) updates.</li>
  * </ul>
@@ -75,6 +75,15 @@ public class TopicPolicyListenerWrapper implements TopicPolicyListener {
     }
 
     /**
+     * A topic applies a complete snapshot per scope. An empty snapshot clears the deleted scope and, during
+     * initialization, takes precedence over a stale loaded value without discarding the other scope.
+     */
+    @Override
+    public void onDelete(boolean isGlobal) {
+        onUpdate(TopicPolicies.builder().isGlobal(isGlobal).build());
+    }
+
+    /**
      * Handles live updates. A live update supersedes the loaded policy of its scope.
      */
     @Override
@@ -87,8 +96,7 @@ public class TopicPolicyListenerWrapper implements TopicPolicyListener {
         maybeLogWarning();
 
         if (data == null) {
-            // A delete does not carry the scope through the listener interface and removes the topic policies of
-            // both scopes, so it supersedes every buffered and loaded value: forward it and finish initialization.
+            // Preserve the behavior of unscoped deletes from services that still call onUpdate(null).
             initialized = true;
             latestLocalPolicies = null;
             latestGlobalPolicies = null;

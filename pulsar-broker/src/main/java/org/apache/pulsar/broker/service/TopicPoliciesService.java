@@ -110,7 +110,8 @@ public interface TopicPoliciesService extends AutoCloseable {
      *
      * <p>
      * The listener will receive the latest topic policies when they are updated. If the policies are removed, the
-     * listener will receive a null value. Note that not every update is guaranteed to trigger the listener. For
+     * listener will receive {@link TopicPolicyListener#onDelete}, which defaults to a null update.
+     * Note that not every update is guaranteed to trigger the listener. For
      * instance, if the policies change from A -> B -> null -> C in quick succession, only the final state (C) is
      * guaranteed to be received by the listener.
      * In summary, the listener is guaranteed to receive only the latest value.

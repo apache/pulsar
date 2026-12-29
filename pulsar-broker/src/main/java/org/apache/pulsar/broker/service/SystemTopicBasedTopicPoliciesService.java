@@ -675,7 +675,8 @@ public class SystemTopicBasedTopicPoliciesService implements TopicPoliciesServic
         // delete policies
         if (value == null) {
             TopicName topicName = TopicName.get(TopicPoliciesService.unwrapEventKey(key).getPartitionedTopicName());
-            notifyListenersForTopic(topicName, null);
+            boolean global = key.startsWith(GLOBAL_POLICIES_MSG_KEY_PREFIX);
+            notifyListenersForTopic(topicName, listener -> listener.onDelete(global));
             return;
         }
 
@@ -685,13 +686,14 @@ public class SystemTopicBasedTopicPoliciesService implements TopicPoliciesServic
         TopicPoliciesEvent event = value.getTopicPoliciesEvent();
         TopicName topicName = TopicName.get(event.getDomain(), event.getTenant(),
                 event.getNamespace(), event.getTopic());
-        notifyListenersForTopic(topicName, event.getPolicies());
+        TopicPolicies policies = event.getPolicies();
+        notifyListenersForTopic(topicName, listener -> listener.onUpdate(policies));
     }
 
     /**
      * Notifies the topic-policy listeners registered for {@code topicName} of a policy update.
      *
-     * <p>The {@link TopicPolicyListener#onUpdate} calls are dispatched to the per-topic ordered executor
+     * <p>The listener calls are dispatched to the per-topic ordered executor
      * rather than run inline. The reader callbacks that drive notifications (the {@link #initPolicesCache}
      * replay loop and {@link #readMorePoliciesAsync}) run on the broker executor, which is shared with other
      * broker tasks. A listener (e.g.
@@ -700,7 +702,7 @@ public class SystemTopicBasedTopicPoliciesService implements TopicPoliciesServic
      * namespace (issue #26037). Keying {@code executeOrdered} by {@code topicName} preserves per-topic
      * notification ordering.
      */
-    private void notifyListenersForTopic(TopicName topicName, @Nullable TopicPolicies policies) {
+    private void notifyListenersForTopic(TopicName topicName, Consumer<TopicPolicyListener> notification) {
         // The per-topic value is a CopyOnWriteArrayList, so iterating it later on the executor thread stays
         // safe even if a listener is registered/unregistered between dispatch and execution.
         List<TopicPolicyListener> topicListeners = listeners.get(topicName);
@@ -708,17 +710,17 @@ public class SystemTopicBasedTopicPoliciesService implements TopicPoliciesServic
             return;
         }
         pulsarService.getBrokerService().getTopicPoliciesNotifyThread(topicName).execute(() -> {
-            internalNotifyTopicListeners(topicName, policies, topicListeners);
+            internalNotifyTopicListeners(topicName, notification, topicListeners);
         });
     }
 
     // this method should only be called from the topic ordered executor thread
     // use notifyListenersForTopic/notifyListenersForTopicAsync instead
-    private static void internalNotifyTopicListeners(TopicName topicName, @Nullable TopicPolicies policies,
-                                  List<TopicPolicyListener> topicListeners) {
+    private static void internalNotifyTopicListeners(TopicName topicName, Consumer<TopicPolicyListener> notification,
+                                                     List<TopicPolicyListener> topicListeners) {
         for (TopicPolicyListener listener : topicListeners) {
             try {
-                listener.onUpdate(policies);
+                notification.accept(listener);
             } catch (Throwable error) {
                 log.error().attr("topic", topicName).attr("listener", listener).exception(error)
                         .log("Error in notifying listener on topic policy update.");
@@ -737,7 +739,7 @@ public class SystemTopicBasedTopicPoliciesService implements TopicPoliciesServic
         ExecutorService pinnedTopicOrderedExecutor =
                 pulsarService.getBrokerService().getTopicPoliciesNotifyThread(topicName);
         return CompletableFuture.runAsync(() -> {
-            internalNotifyTopicListeners(topicName, policies, topicListeners);
+            internalNotifyTopicListeners(topicName, listener -> listener.onUpdate(policies), topicListeners);
         }, pinnedTopicOrderedExecutor);
     }
 
@@ -1271,15 +1273,17 @@ public class SystemTopicBasedTopicPoliciesService implements TopicPoliciesServic
         return notifyOfCachedPolicies(cachedPoliciesOf(namespace));
     }
 
+    private record PolicyDeletion(TopicName topicName, boolean global) {
+    }
+
     /**
      * What the first pass of an initialization re-notifies the listeners of, as the caches had it while that
      * initialization was current.
      *
-     * @param topicsWithoutPolicies the topics that had policies before the reader was replaced and have none now;
-     *                              a topic that lost its local and its global policies is in it twice
-     * @param cachedPolicies        the cached policies of the namespace, local and global
+     * @param deletions the policy records that disappeared while the reader was replaced, one per scope
+     * @param cachedPolicies the cached policies of the namespace, local and global
      */
-    record ListenerReplay(List<TopicName> topicsWithoutPolicies,
+    record ListenerReplay(List<PolicyDeletion> deletions,
                           List<Map.Entry<TopicName, TopicPolicies>> cachedPolicies) {
     }
 
@@ -1289,20 +1293,20 @@ public class SystemTopicBasedTopicPoliciesService implements TopicPoliciesServic
      */
     private ListenerReplay listenerReplayOf(NamespaceName namespace,
                                             @Nullable TopicsWithPoliciesBeforeReplacement beforeReplacement) {
-        List<TopicName> topicsWithoutPolicies = new ArrayList<>();
+        List<PolicyDeletion> deletions = new ArrayList<>();
         if (beforeReplacement != null) {
-            addTopicsWithoutPolicies(beforeReplacement.localTopics(), policiesCache, topicsWithoutPolicies);
-            addTopicsWithoutPolicies(beforeReplacement.globalTopics(), globalPoliciesCache, topicsWithoutPolicies);
+            addPolicyDeletions(beforeReplacement.localTopics(), policiesCache, false, deletions);
+            addPolicyDeletions(beforeReplacement.globalTopics(), globalPoliciesCache, true, deletions);
         }
-        return new ListenerReplay(topicsWithoutPolicies, cachedPoliciesOf(namespace));
+        return new ListenerReplay(deletions, cachedPoliciesOf(namespace));
     }
 
-    private static void addTopicsWithoutPolicies(Set<TopicName> topicsBeforeReplacement,
-                                                 Map<TopicName, TopicPolicies> cache,
-                                                 List<TopicName> topicsWithoutPolicies) {
+    private static void addPolicyDeletions(Set<TopicName> topicsBeforeReplacement,
+                                           Map<TopicName, TopicPolicies> cache, boolean global,
+                                           List<PolicyDeletion> deletions) {
         for (TopicName topicName : topicsBeforeReplacement) {
             if (!cache.containsKey(topicName)) {
-                topicsWithoutPolicies.add(topicName);
+                deletions.add(new PolicyDeletion(topicName, global));
             }
         }
     }
@@ -1325,13 +1329,12 @@ public class SystemTopicBasedTopicPoliciesService implements TopicPoliciesServic
 
     /**
      * Queues the notifications of {@code replay}, each on the executor of its topic, and returns without waiting
-     * for the listeners. The listeners of a topic whose policies are gone get the {@code null} update that a
-     * delivered deletion gives them; then every topic gets its cached policies.
+     * for the listeners. Deliver deletions in their original scopes before replaying the cached policies.
      */
     @VisibleForTesting
     void queueListenerReplay(ListenerReplay replay) {
-        for (TopicName topicName : replay.topicsWithoutPolicies()) {
-            notifyListenersForTopic(topicName, null);
+        for (PolicyDeletion deletion : replay.deletions()) {
+            notifyListenersForTopic(deletion.topicName(), listener -> listener.onDelete(deletion.global()));
         }
         notifyOfCachedPolicies(replay.cachedPolicies());
     }

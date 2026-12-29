@@ -101,6 +101,19 @@ public class TopicPolicyListenerWrapperTest {
 
 
     @Test
+    public void shouldDiscardOnlyDeletedScopeDuringInitialization() {
+        RecordingListener real = new RecordingListener();
+        TopicPolicyListenerWrapper wrapper = new TopicPolicyListenerWrapper(real, TOPIC);
+        TopicPolicies loadedLocal = TopicPolicies.builder().messageTTLInSeconds(60).build();
+        TopicPolicies staleGlobal = TopicPolicies.builder().isGlobal(true).messageTTLInSeconds(120).build();
+
+        wrapper.onDelete(true);
+        wrapper.completeInitialization(staleGlobal, loadedLocal);
+
+        assertThat(real.updates).containsExactly(loadedLocal, globalPolicies());
+    }
+
+    @Test
     public void shouldForwardDeleteAndSkipLoadedPoliciesWhenDeletedBeforeInitialization() {
         RecordingListener real = new RecordingListener();
         TopicPolicyListenerWrapper wrapper = new TopicPolicyListenerWrapper(real, TOPIC);
