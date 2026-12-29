@@ -57,11 +57,13 @@ import org.apache.pulsar.client.api.Consumer;
 import org.apache.pulsar.client.api.ConsumerInterceptor;
 import org.apache.pulsar.client.api.Message;
 import org.apache.pulsar.client.api.MessageId;
+import org.apache.pulsar.client.api.MessagePayloadProcessor;
 import org.apache.pulsar.client.api.Messages;
 import org.apache.pulsar.client.api.Producer;
 import org.apache.pulsar.client.api.PulsarClient;
 import org.apache.pulsar.client.api.PulsarClientException;
 import org.apache.pulsar.client.api.Schema;
+import org.apache.pulsar.client.api.SubscriptionType;
 import org.apache.pulsar.common.util.FutureUtil;
 import org.awaitility.Awaitility;
 import org.mockito.invocation.InvocationOnMock;
@@ -406,6 +408,86 @@ public class ConsumerAckTest extends SharedPulsarBaseTest {
         // Fails if one of the receipts does
         FutureUtil.waitForAll(acks).get(10, TimeUnit.SECONDS);
         assertEquals(receiveAll(topic), List.of(), "acknowledged messages came again");
+    }
+
+    @DataProvider
+    public Object[][] seekAcknowledgments() {
+        return new Object[][] {
+                // Subscription type, batching, payload processor
+                {SubscriptionType.Exclusive, false, false},
+                {SubscriptionType.Shared, false, false},
+                {SubscriptionType.Shared, false, true},
+                {SubscriptionType.Exclusive, true, false},
+                {SubscriptionType.Shared, true, true}
+        };
+    }
+
+    @Test(timeOut = 60000, dataProvider = "seekAcknowledgments")
+    public void testIndividualAckAfterExclusiveSeek(SubscriptionType type, boolean batch, boolean processor)
+            throws Exception {
+        String topic = newTopicName();
+        var builder = pulsarClient.newConsumer(Schema.INT32).topic(topic).subscriptionName("sub")
+                .subscriptionType(type).isAckReceiptEnabled(true);
+        if (processor) {
+            builder.messagePayloadProcessor(MessagePayloadProcessor.DEFAULT);
+        }
+        @Cleanup
+        Consumer<Integer> consumer = builder.subscribe();
+        List<MessageId> ids = sendAndReceive(topic, consumer, batch);
+        consumer.acknowledge(ids);
+        assertThat(getBacklog(topic)).isZero();
+
+        consumer.seek(ids.get(1));
+        Message<Integer> last = consumer.receive(10, TimeUnit.SECONDS);
+        assertThat(last).isNotNull();
+        assertThat(last.getMessageId()).isEqualTo(ids.get(2));
+        assertThat(getBacklog(topic)).as("the last message still needs an application ack").isPositive();
+        consumer.acknowledge(last);
+
+        var stats = admin.topics().getStats(topic, true).getSubscriptions().get("sub");
+        assertThat(List.of(stats.getMsgBacklog(), stats.getUnackedMessages()))
+                .as("backlog and unacked messages after individually acknowledging the only replayed message")
+                .containsExactly(0L, 0L);
+    }
+
+    @Test(timeOut = 60000, dataProvider = "batchIndexAcks")
+    public void testSeekToLastBatchIndexAcknowledgesWholeEntry(boolean batchIndexAcks) throws Exception {
+        String topic = newTopicName();
+        @Cleanup
+        Consumer<Integer> consumer = subscribeWithReceipts(topic, batchIndexAcks);
+        List<MessageId> ids = sendAndReceive(topic, consumer, true);
+        assertThat(getBacklog(topic)).isOne();
+
+        // There is no later message for the application to acknowledge.
+        consumer.seek(ids.get(2));
+        Awaitility.await().untilAsserted(() -> assertThat(getBacklog(topic)).isZero());
+    }
+
+    @Test(timeOut = 60000)
+    public void testSeekLeavesMessageDispatchedToAnotherSharedConsumerUnacked() throws Exception {
+        String topic = newTopicName();
+        var builder = pulsarClient.newConsumer(Schema.INT32).topic(topic).subscriptionName("sub")
+                .subscriptionType(SubscriptionType.Shared).isAckReceiptEnabled(true);
+        @Cleanup
+        Consumer<Integer> seeker = builder.subscribe();
+        List<MessageId> ids = sendAndReceive(topic, seeker, false);
+        seeker.acknowledge(ids);
+        // Only the other consumer has permits after the seek.
+        seeker.pause();
+        seeker.seek(ids.get(1));
+
+        @Cleanup
+        Consumer<Integer> other = builder.subscribe();
+        Message<Integer> boundary = other.receive(10, TimeUnit.SECONDS);
+        assertThat(boundary).isNotNull();
+        assertThat(boundary.getMessageId()).isEqualTo(ids.get(1));
+        Message<Integer> last = other.receive(10, TimeUnit.SECONDS);
+        assertThat(last).isNotNull();
+        assertThat(last.getMessageId()).isEqualTo(ids.get(2));
+        other.acknowledge(last);
+        assertThat(getBacklog(topic)).as("the other consumer still holds the seek target").isOne();
+        other.acknowledge(boundary);
+        assertThat(getBacklog(topic)).isZero();
     }
 
     /**

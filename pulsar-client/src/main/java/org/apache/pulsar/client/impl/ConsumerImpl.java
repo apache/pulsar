@@ -1692,7 +1692,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                                                   final boolean isEncrypted) {
         return newSingleMessage(index, numMessages, brokerEntryMetadata, msgMetadata, singleMessageMetadata, payload,
                 messageId, schema, containMetadata, ackBitSet, ackSetInMessageId, null, redeliveryCount,
-                consumerEpoch, isEncrypted);
+                consumerEpoch, isEncrypted, cnx());
     }
 
     <V> MessageImpl<V> newSingleMessage(final int index,
@@ -1709,7 +1709,8 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                                         final DiscardedBatchIndexes discardedBatchIndexes,
                                         final int redeliveryCount,
                                         final long consumerEpoch,
-                                        final boolean isEncrypted) {
+                                        final boolean isEncrypted,
+                                        final ClientCnx deliveryCnx) {
         log.debug().attr("index", index)
                 .log("processing message num - in batch");
 
@@ -1726,6 +1727,9 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                 // to the startMessageId
                 log.debug().attr("startMessageId", startMessageId)
                         .log("Ignoring message from before the startMessageId");
+                if (!isSingleMessageAcked(ackBitSet, index)) {
+                    acknowledgeSkippedEntry(messageId, deliveryCnx, null, ackSetInMessageId);
+                }
                 return null;
             }
 
@@ -2117,6 +2121,9 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                 // bits are the still-unacked indexes). An undecryptable batch can also reach this block;
                 // for the plain and chunked cases there is no ackSet and numMessages is 1.
                 increaseAvailablePermits(cnx, chargedPermits);
+                // A batch consumed without decryption can still have indexes after the seek target.
+                acknowledgeSkippedEntry(msgId, cnx, chunkedMessageIds,
+                        numMessages > 1 ? BatchMessageIdImpl.newAckSet(numMessages) : null);
                 return;
             }
 
@@ -2498,7 +2505,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                     message = newSingleMessage(i, batchSize, brokerEntryMetadata, msgMetadata,
                             singleMessageMetadata, uncompressedPayload, batchMessage, schema, true,
                             ackBitSet, ackSetInMessageId, discardedBatchIndexes, redeliveryCount, consumerEpoch,
-                            isEncrypted);
+                            isEncrypted, cnx);
                 } catch (IllegalStateException e) {
                     failed = true;
                     log.warn().attr("messageId", batchMessage).attr("failedIndex", i)
@@ -3196,6 +3203,59 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             increaseAvailablePermits(currentCnx, batchMessages);
         }
         stats.incrementNumReceiveFailed();
+    }
+
+    /**
+     * Only acknowledge a durable seek target when this consumer actually skips it. A Shared subscription
+     * can dispatch it to another consumer. Send the individual ack on the delivery connection so it cannot
+     * be flushed on a later subscription.
+     */
+    void acknowledgeSkippedEntry(MessageIdImpl messageId, ClientCnx deliveryCnx, MessageIdImpl[] chunks,
+                                 BitSet batchAckSet) {
+        if (subscriptionMode != SubscriptionMode.Durable || deliveryCnx != cnx()) {
+            return;
+        }
+        if (chunks != null) {
+            // Leave the mapping of an earlier delivery still held by the application alone.
+            for (MessageIdImpl chunk : chunks) {
+                sendDiscardAck(chunk.getLedgerId(), chunk.getEntryId(), null, deliveryCnx, null);
+            }
+            return;
+        }
+        BitSetRecyclable remaining = null;
+        if (batchAckSet != null) {
+            MessageIdAdv start = startMessageId;
+            if (start == null || start.getLedgerId() != messageId.getLedgerId()
+                    || start.getEntryId() != messageId.getEntryId()) {
+                return;
+            }
+            synchronized (batchAckSet) {
+                // Clear the skipped prefix once in the bitmap shared by the rest of the batch. Even without
+                // batch index acks, the last application ack must be able to complete the entry.
+                int end = batchAckSet.length();
+                if (start.getBatchIndex() >= 0 && start.getBatchIndex() < end) {
+                    end = start.getBatchIndex() + (resetIncludeHead ? 0 : 1);
+                }
+                int firstUnacked = batchAckSet.nextSetBit(0);
+                if (firstUnacked < 0 || firstUnacked >= end) {
+                    return;
+                }
+                batchAckSet.clear(0, end);
+                if (!batchAckSet.isEmpty()) {
+                    if (!conf.isBatchIndexAckEnabled()) {
+                        return;
+                    }
+                    remaining = BitSetRecyclable.valueOf(batchAckSet.toLongArray());
+                }
+            }
+        }
+        try {
+            sendDiscardAck(messageId.getLedgerId(), messageId.getEntryId(), remaining, deliveryCnx, null);
+        } finally {
+            if (remaining != null) {
+                remaining.recycle();
+            }
+        }
     }
 
     private void sendDiscardAck(long ledgerId, long entryId, BitSetRecyclable ackSet,
