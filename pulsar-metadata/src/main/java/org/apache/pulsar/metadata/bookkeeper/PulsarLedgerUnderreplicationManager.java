@@ -40,7 +40,8 @@ import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
-import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicReference;
@@ -65,7 +66,6 @@ import org.apache.bookkeeper.replication.ReplicationException;
 import org.apache.bookkeeper.util.BookKeeperConstants;
 import org.apache.pulsar.common.migration.MigrationPhase;
 import org.apache.pulsar.common.util.FutureUtil;
-import org.apache.pulsar.common.util.PulsarExecutors;
 import org.apache.pulsar.metadata.api.GetResult;
 import org.apache.pulsar.metadata.api.MetadataStoreException;
 import org.apache.pulsar.metadata.api.Notification;
@@ -124,17 +124,29 @@ public class PulsarLedgerUnderreplicationManager implements LedgerUnderreplicati
 
     private final MetadataStoreExtended store;
     private final Runnable cancelListener;
+    private final Runnable cancelSessionListener;
 
     private final List<BookkeeperInternalCallbacks.GenericCallback<Void>> replicationEnabledCallbacks =
             new ArrayList<>();
-    private final List<BookkeeperInternalCallbacks.GenericCallback<Void>> lostBookieRecoveryDelayCallbacks =
-            new ArrayList<>();
+
+    private static final class DelayWatch {
+        final BookkeeperInternalCallbacks.GenericCallback<Void> callback;
+        // Guarded by delayWatches. Null until registration finishes, empty if the node didn't exist.
+        Optional<Long> version;
+
+        DelayWatch(BookkeeperInternalCallbacks.GenericCallback<Void> callback) {
+            this.callback = callback;
+        }
+    }
+
+    private final List<DelayWatch> delayWatches = new ArrayList<>();
+    private long delayCheckGeneration; // Guarded by delayWatches
 
     // Registered callbacks can perform synchronous metadata-store reads, so run them on a dedicated
     // single-threaded executor instead of the metadata-store notification thread (and outside the lock).
-    private final ExecutorService notificationCallbackExecutor =
-            PulsarExecutors.newSingleThreadExecutor(
-                    new DefaultThreadFactory("pulsar-underreplication-notification"), false);
+    private final ScheduledExecutorService notificationCallbackExecutor =
+            Executors.newSingleThreadScheduledExecutor(
+                    new DefaultThreadFactory("pulsar-underreplication-notification"));
 
     private static class PulsarUnderreplicatedLedger extends UnderreplicatedLedger {
         PulsarUnderreplicatedLedger(long ledgerId) {
@@ -170,6 +182,11 @@ public class PulsarLedgerUnderreplicationManager implements LedgerUnderreplicati
         cancelListener = store.registerCancellableListener(this::handleNotification);
 
         checkLayout();
+        cancelSessionListener = store.registerCancellableSessionListener(event -> {
+            if (event.isConnected()) {
+                recheckRecoveryDelay();
+            }
+        });
     }
 
     static String getBasePath(String rootPath) {
@@ -261,20 +278,10 @@ public class PulsarLedgerUnderreplicationManager implements LedgerUnderreplicati
                 // Notify that there were some changes on the under-replicated z-nodes
                 notifyAll();
                 if (lostBookieRecoveryDelayPath.equals(n.getPath())) {
-                    final List<BookkeeperInternalCallbacks.GenericCallback<Void>> callbackList;
-                    synchronized (lostBookieRecoveryDelayCallbacks) {
-                        callbackList = new ArrayList<>(lostBookieRecoveryDelayCallbacks);
-                        lostBookieRecoveryDelayCallbacks.clear();
+                    synchronized (delayWatches) {
+                        delayCheckGeneration++;
+                        notifyDelayWatches(List.copyOf(delayWatches));
                     }
-                    notificationCallbackExecutor.execute(() -> {
-                        for (BookkeeperInternalCallbacks.GenericCallback<Void> callback : callbackList) {
-                            try {
-                                callback.operationComplete(0, null);
-                            } catch (Exception e) {
-                                log.warn().exception(e).log("lostBookieRecoveryDelayCallbacks handle error");
-                            }
-                        }
-                    });
                     return;
                 }
                 if (replicationDisablePath.equals(n.getPath()) && n.getType() == NotificationType.Deleted) {
@@ -788,7 +795,12 @@ public class PulsarLedgerUnderreplicationManager implements LedgerUnderreplicati
     void close(long timeout, TimeUnit timeoutUnit) throws ReplicationException.UnavailableException {
         log.debug("close()");
         cancelListener.run();
-        notificationCallbackExecutor.shutdownNow();
+        cancelSessionListener.run();
+        synchronized (delayWatches) {
+            delayCheckGeneration++;
+            delayWatches.clear();
+            notificationCallbackExecutor.shutdownNow();
+        }
 
         Map<Long, Lock> locks = Map.copyOf(heldLocks);
         List<CompletableFuture<Throwable>> deleteResults = new ArrayList<>(locks.size());
@@ -1012,22 +1024,106 @@ public class PulsarLedgerUnderreplicationManager implements LedgerUnderreplicati
     public void notifyLostBookieRecoveryDelayChanged(BookkeeperInternalCallbacks.GenericCallback<Void> cb) throws
             ReplicationException.UnavailableException {
         log.debug("notifyLostBookieRecoveryDelayChanged()");
-        synchronized (lostBookieRecoveryDelayCallbacks) {
-            lostBookieRecoveryDelayCallbacks.add(cb);
-        }
-        try {
-            if (!store.exists(lostBookieRecoveryDelayPath).get(BLOCKING_CALL_TIMEOUT, MILLISECONDS)) {
-                cb.operationComplete(0, null);
-                return;
+        DelayWatch watch = new DelayWatch(cb);
+        long generation;
+        synchronized (delayWatches) {
+            if (notificationCallbackExecutor.isShutdown()) {
+                throw new ReplicationException.UnavailableException("Underreplication manager is closed");
             }
-
+            generation = delayCheckGeneration;
+            delayWatches.add(watch);
+        }
+        Optional<Long> version = null;
+        try {
+            version = readRecoveryDelayVersion().get(BLOCKING_CALL_TIMEOUT, MILLISECONDS);
         } catch (ExecutionException | TimeoutException ee) {
             log.error().exception(ee).log("Error while checking the state of lostBookieRecoveryDelay");
             throw new ReplicationException.UnavailableException("Error contacting zookeeper", ee);
         } catch (InterruptedException ie) {
             Thread.currentThread().interrupt();
             throw new ReplicationException.UnavailableException("Interrupted while contacting zookeeper", ie);
+        } finally {
+            if (version == null) {
+                synchronized (delayWatches) {
+                    delayWatches.remove(watch);
+                }
+            }
         }
+
+        boolean reconnected;
+        synchronized (delayWatches) {
+            if (!delayWatches.contains(watch)) {
+                return; // A notification already claimed this watch, or the manager closed.
+            }
+            watch.version = version;
+            reconnected = generation != delayCheckGeneration;
+        }
+        if (version.isEmpty()) {
+            cb.operationComplete(0, null);
+        }
+        if (reconnected) {
+            // The registration read might have seen the old version before the disconnect.
+            recheckRecoveryDelay();
+        }
+    }
+
+    private CompletableFuture<Optional<Long>> readRecoveryDelayVersion() {
+        // triggeraudit writes the same delay again, so comparing the value would miss it.
+        return FutureUtil.supplySafely(() -> store.get(lostBookieRecoveryDelayPath))
+                .thenApply(result -> result.map(data -> data.getStat().getVersion()));
+    }
+
+    private void recheckRecoveryDelay() {
+        long generation;
+        List<DelayWatch> registered;
+        synchronized (delayWatches) {
+            generation = ++delayCheckGeneration;
+            // An older read must never fire a callback registered against a newer version.
+            registered = delayWatches.stream().filter(watch -> watch.version != null).toList();
+        }
+        if (!registered.isEmpty()) {
+            recheckRecoveryDelay(generation, registered, 1);
+        }
+    }
+
+    private void recheckRecoveryDelay(long generation, List<DelayWatch> registered, int retrySeconds) {
+        synchronized (delayWatches) {
+            if (generation != delayCheckGeneration) {
+                return;
+            }
+        }
+        readRecoveryDelayVersion().whenComplete((version, error) -> {
+            synchronized (delayWatches) {
+                if (generation != delayCheckGeneration) {
+                    return; // Superseded by another check, a notification or close.
+                }
+                if (error != null) {
+                    log.warn().exception(error).log("Failed to recheck lost bookie recovery delay, retrying");
+                    notificationCallbackExecutor.schedule(
+                            () -> recheckRecoveryDelay(generation, registered, Math.min(30, retrySeconds * 2)),
+                            retrySeconds, TimeUnit.SECONDS);
+                    return;
+                }
+                notifyDelayWatches(registered.stream().filter(watch -> !watch.version.equals(version)).toList());
+            }
+        });
+    }
+
+    // Called with delayWatches locked. Both paths consume the same one-shot registrations.
+    private void notifyDelayWatches(List<DelayWatch> changed) {
+        if (changed.isEmpty()) {
+            return;
+        }
+        delayWatches.removeAll(changed);
+        notificationCallbackExecutor.execute(() -> {
+            for (DelayWatch watch : changed) {
+                try {
+                    watch.callback.operationComplete(0, null);
+                } catch (Exception e) {
+                    log.warn().exception(e).log("lostBookieRecoveryDelayCallbacks handle error");
+                }
+            }
+        });
     }
 
     @Override

@@ -48,6 +48,7 @@ import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 import java.util.function.Supplier;
 import lombok.Cleanup;
 import lombok.CustomLog;
@@ -72,6 +73,7 @@ import org.apache.pulsar.metadata.TestZKServer;
 import org.apache.pulsar.metadata.api.GetResult;
 import org.apache.pulsar.metadata.api.MetadataStoreConfig;
 import org.apache.pulsar.metadata.api.MetadataStoreException;
+import org.apache.pulsar.metadata.api.Notification;
 import org.apache.pulsar.metadata.api.NotificationType;
 import org.apache.pulsar.metadata.api.Option;
 import org.apache.pulsar.metadata.api.Stat;
@@ -79,6 +81,8 @@ import org.apache.pulsar.metadata.api.extended.CreateOption;
 import org.apache.pulsar.metadata.api.extended.MetadataStoreExtended;
 import org.apache.pulsar.metadata.api.extended.SessionEvent;
 import org.apache.pulsar.metadata.impl.DualMetadataStore;
+import org.apache.pulsar.metadata.impl.FaultInjectionMetadataStore;
+import org.apache.pulsar.metadata.impl.LocalMemoryMetadataStore;
 import org.apache.pulsar.metadata.impl.MetadataStoreFactoryImpl;
 import org.apache.pulsar.metadata.impl.ZKMetadataStore;
 import org.apache.pulsar.metadata.impl.batching.MetadataOp;
@@ -2219,6 +2223,101 @@ public class LedgerUnderreplicationManagerTest extends BaseMetadataStoreTest {
         // disabling replication
         lum.setLostBookieRecoveryDelay(10);
         Awaitility.await().until(() -> callbackCount.get() == 2);
+    }
+
+    @DataProvider
+    public Object[][] recoveryDelayWrites() {
+        // Change the delay, trigger an audit by writing the same value, or leave the node untouched.
+        return new Object[][] {{0}, {10}, {null}};
+    }
+
+    @Test(timeOut = 60000, dataProvider = "recoveryDelayWrites")
+    public void testLostBookieRecoveryDelayWhileDisconnected(Integer newDelay) throws Exception {
+        var config = MetadataStoreConfig.builder().build();
+        var reader = new ZKMetadataStore(zks.getConnectionString(), config, true);
+        methodSetup(reader);
+        try (var direct = new ZKMetadataStore(zks.getDirectConnectionString(), config, true);
+             var writer = new PulsarLedgerUnderreplicationManager(new ClientConfiguration(), direct, ledgersRoot)) {
+            String delayPath = basePath + "/" + BookKeeperConstants.LOSTBOOKIERECOVERYDELAY_NODE;
+            CountDownLatch created = new CountDownLatch(1);
+            reader.registerCancellableListener(n -> {
+                if (n.getPath().equals(delayPath) && n.getType() == NotificationType.Created) {
+                    created.countDown();
+                }
+            });
+            writer.setLostBookieRecoveryDelay(10);
+            assertThat(created.await(10, TimeUnit.SECONDS)).isTrue();
+
+            BlockingQueue<Integer> callbacks = new LinkedBlockingQueue<>();
+            lum.notifyLostBookieRecoveryDelayChanged((rc, result) -> callbacks.add(rc));
+            BlockingQueue<SessionEvent> events = new LinkedBlockingQueue<>();
+            reader.registerCancellableSessionListener(events::add);
+            long sessionId = reader.getZkSessionId();
+            zks.setProxyPaused(true);
+            try {
+                assertThat(events.poll(10, TimeUnit.SECONDS)).isEqualTo(SessionEvent.ConnectionLost);
+                if (newDelay != null) {
+                    writer.setLostBookieRecoveryDelay(newDelay);
+                }
+            } finally {
+                zks.setProxyPaused(false);
+            }
+            assertThat(events.poll(10, TimeUnit.SECONDS)).isEqualTo(SessionEvent.Reconnected);
+            assertThat(reader.getZkSessionId()).isEqualTo(sessionId);
+            assertThat(lum.getLostBookieRecoveryDelay()).isEqualTo(newDelay == null ? 10 : newDelay);
+            if (newDelay == null) {
+                assertThat(callbacks.poll(1, TimeUnit.SECONDS)).as("no write must not trigger an audit").isNull();
+                writer.setLostBookieRecoveryDelay(0);
+            }
+            assertThat(callbacks.poll(5, TimeUnit.SECONDS)).as("callback for the delay write").isEqualTo(0);
+        }
+    }
+
+    @Test(timeOut = 30000)
+    public void testRecoveryDelayReconnectDuringRegistration() throws Exception {
+        CompletableFuture<Void> read = new CompletableFuture<>();
+        CompletableFuture<Void> resume = new CompletableFuture<>();
+        var delayed = new FaultInjectionMetadataStore(
+                new LocalMemoryMetadataStore("memory:local", MetadataStoreConfig.builder().build())) {
+            @Override
+            public Runnable registerCancellableListener(Consumer<Notification> listener) {
+                // Only session events reach this manager, as for writes made while disconnected.
+                return () -> { };
+            }
+
+            @Override
+            public CompletableFuture<Optional<GetResult>> get(String path, Set<Option> opts) {
+                var result = super.get(path, opts);
+                if (path.endsWith("/" + BookKeeperConstants.LOSTBOOKIERECOVERYDELAY_NODE) && read.complete(null)) {
+                    return result.thenCombine(resume, (value, ignored) -> value);
+                }
+                return result;
+            }
+        };
+        methodSetup(delayed);
+        lum.setLostBookieRecoveryDelay(10);
+        BlockingQueue<String> callbacks = new LinkedBlockingQueue<>();
+        Future<?> registration = executor.submit(() -> {
+            lum.notifyLostBookieRecoveryDelayChanged((rc, result) -> callbacks.add("before"));
+            return null;
+        });
+        try {
+            read.get(5, TimeUnit.SECONDS);
+            lum.setLostBookieRecoveryDelay(10);
+            delayed.triggerSessionEvent(SessionEvent.SessionReestablished);
+            lum.notifyLostBookieRecoveryDelayChanged((rc, result) -> callbacks.add("after"));
+            delayed.failConditional(new MetadataStoreException("transient read failure"),
+                    (op, path) -> op == FaultInjectionMetadataStore.OperationType.GET);
+        } finally {
+            resume.complete(null);
+        }
+        registration.get(5, TimeUnit.SECONDS);
+        assertThat(callbacks.poll(5, TimeUnit.SECONDS)).as("only the earlier registration missed a write")
+                .isEqualTo("before");
+        assertThat(callbacks.poll(1, TimeUnit.SECONDS)).as("the later registration saw the new version").isNull();
+        lum.setLostBookieRecoveryDelay(0);
+        delayed.triggerSessionEvent(SessionEvent.Reconnected);
+        assertThat(callbacks.poll(5, TimeUnit.SECONDS)).isEqualTo("after");
     }
 
     private void verifyMarkLedgerUnderreplicated(Collection<String> missingReplica) throws Exception {
