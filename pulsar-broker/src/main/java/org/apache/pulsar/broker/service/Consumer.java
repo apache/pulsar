@@ -637,6 +637,8 @@ public class Consumer {
             log.warn().exception(exception).log("Unsubscribe failed");
             cnx.getCommandSender().sendErrorResponse(requestId, BrokerServiceException.getClientErrorCode(exception),
                     exception.getCause().getMessage());
+            // Send the error first. The client ignores a request to reconnect while it is still unsubscribing.
+            cnx.closeConsumerIfRemoved(consumerId);
             return null;
         });
     }

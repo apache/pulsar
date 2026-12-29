@@ -1021,6 +1021,40 @@ public class PersistentTopicTest extends BrokerTestBase {
     }
 
     @Test(dataProvider = "forceDeletion")
+    public void testConsumerReceivesAfterFailedUnsubscribe(boolean force) throws Exception {
+        String topicName = "persistent://prop/ns-abc/failed-unsubscribe-" + UUID.randomUUID();
+        String subscriptionName = "sub";
+        @Cleanup
+        Producer<String> producer = pulsarClient.newProducer(Schema.STRING).topic(topicName).create();
+        @Cleanup
+        Consumer<String> consumer = pulsarClient.newConsumer(Schema.STRING).topic(topicName)
+                .subscriptionName(subscriptionName).isAckReceiptEnabled(true).subscribe();
+        producer.send("before");
+        Message<String> message = consumer.receive(10, TimeUnit.SECONDS);
+        assertThat(message).isNotNull();
+        consumer.acknowledge(message);
+
+        String cursorPath = "/managed-ledgers/" + TopicName.get(topicName).getPersistenceNamingEncoding() + "/"
+                + Codec.encode(subscriptionName);
+        mockZooKeeper.failConditional(KeeperException.Code.BADVERSION,
+                (operation, path) -> operation == MockZooKeeper.Op.DELETE && path.equals(cursorPath));
+        assertThatThrownBy(() -> consumer.unsubscribe(force))
+                .isInstanceOf(PulsarClientException.BrokerPersistenceException.class);
+
+        producer.send("after");
+        message = consumer.receive(10, TimeUnit.SECONDS);
+        assertThat(message).as("the original consumer must receive after a failed unsubscribe").isNotNull();
+        assertThat(message.getValue()).isEqualTo("after");
+        consumer.acknowledge(message);
+
+        admin.topics().unload(topicName);
+        producer.send("after unload");
+        message = consumer.receive(10, TimeUnit.SECONDS);
+        assertThat(message).as("the original consumer must reconnect after the topic is unloaded").isNotNull();
+        assertThat(message.getValue()).isEqualTo("after unload");
+    }
+
+    @Test(dataProvider = "forceDeletion")
     public void testSubscriptionInServiceAfterFailedDeletion(boolean force) throws Exception {
         String topicName = "persistent://prop/ns-abc/failed-subscription-deletion-" + UUID.randomUUID();
         String subscriptionName = "sub";
