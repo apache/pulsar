@@ -22,6 +22,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
@@ -40,9 +42,11 @@ import org.apache.pulsar.client.api.ClientBuilder;
 import org.apache.pulsar.client.api.Consumer;
 import org.apache.pulsar.client.api.Message;
 import org.apache.pulsar.client.api.Schema;
+import org.apache.pulsar.client.api.SubscriptionType;
 import org.apache.pulsar.client.impl.ConsumerBuilderImpl;
 import org.apache.pulsar.client.impl.PulsarClientImpl;
 import org.apache.pulsar.client.impl.conf.ClientConfigurationData;
+import org.apache.pulsar.client.impl.conf.ConsumerConfigurationData;
 import org.eclipse.jetty.websocket.api.Callback;
 import org.eclipse.jetty.websocket.api.Session;
 import org.mockito.ArgumentCaptor;
@@ -149,7 +153,9 @@ public class TestCmdConsume {
         when(clientBuilder.build()).thenReturn(client);
         when(client.newConsumer(Schema.BYTEBUFFER)).thenReturn(builder);
         when(client.getConfiguration()).thenReturn(new ClientConfigurationData());
-        when(client.subscribeAsync(builder.getConf(), Schema.BYTEBUFFER, null))
+        ArgumentCaptor<ConsumerConfigurationData<ByteBuffer>> subscribed =
+                ArgumentCaptor.forClass(ConsumerConfigurationData.class);
+        when(client.subscribeAsync(subscribed.capture(), eq(Schema.BYTEBUFFER), isNull()))
                 .thenReturn(CompletableFuture.completedFuture(consumer));
         when(consumer.receive(5, TimeUnit.SECONDS)).thenReturn(message);
 
@@ -167,15 +173,18 @@ public class TestCmdConsume {
         command.updateV4Config(() -> clientBuilder);
 
         assertThat(command.run()).isZero();
-        assertThat(builder.getConf().isReadCompacted()).isEqualTo(readCompacted);
+        assertThat(subscribed.getAllValues()).hasSize(1);
+        ConsumerConfigurationData<ByteBuffer> conf = subscribed.getValue();
+        assertThat(conf.isReadCompacted()).isEqualTo(readCompacted);
+        assertThat(conf.getSubscriptionName()).isEqualTo("sub");
+        assertThat(conf.getSubscriptionType()).isEqualTo(SubscriptionType.valueOf(subscriptionType));
         if (regex) {
-            assertThat(builder.getConf().getTopicsPattern().pattern()).isEqualTo(topic);
-            assertThat(builder.getConf().getTopicNames()).isEmpty();
+            assertThat(conf.getTopicsPattern().pattern()).isEqualTo(topic);
+            assertThat(conf.getTopicNames()).isEmpty();
         } else {
-            assertThat(builder.getConf().getTopicNames()).containsExactly("persistent://public/default/t");
-            assertThat(builder.getConf().getTopicsPattern()).isNull();
+            assertThat(conf.getTopicNames()).containsExactly("persistent://public/default/t");
+            assertThat(conf.getTopicsPattern()).isNull();
         }
-        verify(client).subscribeAsync(builder.getConf(), Schema.BYTEBUFFER, null);
         verify(consumer).acknowledge(message);
         verify(message).release();
     }

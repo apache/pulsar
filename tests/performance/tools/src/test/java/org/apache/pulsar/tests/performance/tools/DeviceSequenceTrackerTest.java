@@ -163,4 +163,17 @@ public class DeviceSequenceTrackerTest {
                 .contains("redeliveryCount=1 receivedEpochMs=1791000000002");
         Files.delete(samples);
     }
+
+    @Test
+    public void tellsFirstReceiptsFromDuplicates() {
+        DeviceSequenceTracker ordered = new DeviceSequenceTracker(2);
+        assertThat(ordered.received(1, 0)).isTrue();
+        assertThat(ordered.received(1, 0)).isFalse();
+        // after a gap, which is a violation, but still the message's first receipt
+        assertThat(ordered.received(1, 2)).isTrue();
+        assertThat(ordered.received(1, 2)).isFalse();
+        assertThat(ordered.received(1, 1)).isTrue();
+        assertThat(ordered.received(1_000_000, 0)).isFalse();
+        assertThat(ordered.uniqueMessages()).isEqualTo(3);
+    }
 }
