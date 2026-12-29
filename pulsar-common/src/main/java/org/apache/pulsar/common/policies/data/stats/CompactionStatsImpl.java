@@ -38,6 +38,20 @@ public class CompactionStatsImpl implements CompactionStats {
     /** The duration time of last compaction. */
     public long lastCompactionDurationTimeInMills;
 
+    void add(CompactionStatsImpl stats) {
+        // The count and duration describe the same attempt, whether it succeeded or failed.
+        if (stats.lastCompactionTimestamp() > lastCompactionTimestamp()) {
+            lastCompactionRemovedEventCount = stats.lastCompactionRemovedEventCount;
+            lastCompactionDurationTimeInMills = stats.lastCompactionDurationTimeInMills;
+        }
+        lastCompactionSucceedTimestamp = Math.max(lastCompactionSucceedTimestamp, stats.lastCompactionSucceedTimestamp);
+        lastCompactionFailedTimestamp = Math.max(lastCompactionFailedTimestamp, stats.lastCompactionFailedTimestamp);
+    }
+
+    private long lastCompactionTimestamp() {
+        return Math.max(lastCompactionSucceedTimestamp, lastCompactionFailedTimestamp);
+    }
+
     public void reset() {
         this.lastCompactionRemovedEventCount = 0;
         this.lastCompactionSucceedTimestamp = 0;
