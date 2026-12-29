@@ -19,6 +19,7 @@
 package org.apache.pulsar.broker.transaction;
 
 import static org.apache.pulsar.common.naming.SystemTopicNames.TRANSACTION_BUFFER_SNAPSHOT;
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doAnswer;
@@ -550,6 +551,65 @@ public class TopicTransactionBufferRecoverTest extends TransactionTestBase {
         checkSnapshotCount(transactionBufferTopicName, true, snapshotTopic, field);
         admin.topics().delete(topic, true);
         checkSnapshotCount(transactionBufferTopicName, false, snapshotTopic, field);
+    }
+
+    @Test(dataProvider = "enableSnapshotSegment", timeOut = 60_000)
+    public void testDeleteUnloadedTopicClearsTransactionBufferSnapshot(boolean segmented) throws Exception {
+        var pulsar = getPulsarServiceList().get(0);
+        var config = pulsar.getConfig();
+        boolean originalMode = config.isTransactionBufferSegmentedSnapshotEnabled();
+        int originalSize = config.getTransactionBufferSnapshotSegmentSize();
+        String topic = "persistent://" + NAMESPACE1 + "/delete-unloaded-1";
+        String other = "persistent://" + NAMESPACE1 + "/delete-unloaded-2";
+        try {
+            config.setTransactionBufferSegmentedSnapshotEnabled(segmented);
+            // Seal a segment on the first abort.
+            config.setTransactionBufferSnapshotSegmentSize(8 + topic.length() + 3);
+            for (String name : List.of(topic, other)) {
+                try (Producer<byte[]> producer = pulsarClient.newProducer().topic(name).create()) {
+                    Transaction txn = pulsarClient.newTransaction().build().get();
+                    producer.newMessage(txn).value(new byte[]{1}).send();
+                    txn.abort().get();
+                }
+            }
+        } finally {
+            config.setTransactionBufferSegmentedSnapshotEnabled(originalMode);
+            config.setTransactionBufferSnapshotSegmentSize(originalSize);
+        }
+
+        var namespace = TopicName.get(topic).getNamespaceObject();
+        var snapshotTopic = NamespaceEventsSystemTopicFactory.getSystemTopicName(namespace, segmented
+                ? EventType.TRANSACTION_BUFFER_SNAPSHOT_INDEXES : EventType.TRANSACTION_BUFFER_SNAPSHOT);
+        var segmentTopic = NamespaceEventsSystemTopicFactory.getSystemTopicName(namespace,
+                EventType.TRANSACTION_BUFFER_SNAPSHOT_SEGMENTS);
+        try (var snapshots = pulsarClient.newTableView().topic(snapshotTopic.toString()).create();
+             var segments = segmented ? pulsarClient.newTableView().topic(segmentTopic.toString()).create() : null) {
+            if (segmented) {
+                Awaitility.await().untilAsserted(() -> assertThat(segments.keySet())
+                        .contains("multiple-0-" + topic, "multiple-0-" + other));
+            }
+            admin.topics().unload(topic);
+            admin.topics().unload(other);
+            assertThat(pulsar.getBrokerService().getTopicReference(topic)).isEmpty();
+            snapshots.refresh();
+            assertThat(snapshots.keySet()).contains(topic, other);
+
+            admin.topics().delete(topic);
+
+            snapshots.refresh();
+            assertThat(snapshots.keySet()).as("snapshot keys after deletion").contains(other).doesNotContain(topic);
+            if (segmented) {
+                segments.refresh();
+                assertThat(segments.keySet()).contains("multiple-0-" + other).doesNotContain("multiple-0-" + topic);
+
+                // The next scan also sees the first topic's segment tombstone.
+                admin.topics().delete(other);
+                segments.refresh();
+                snapshots.refresh();
+                assertThat(segments.keySet()).doesNotContain("multiple-0-" + other);
+                assertThat(snapshots.keySet()).doesNotContain(other);
+            }
+        }
     }
 
     private void checkSnapshotCount(TopicName topicName, boolean hasSnapshot,
