@@ -25,8 +25,10 @@ import static org.mockito.Mockito.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertTrue;
 import java.io.PrintWriter;
@@ -1136,5 +1138,35 @@ public class CmdFunctionsTest {
         });
         verify(functions, times(1))
                 .downloadFunction(JAR_NAME, TENANT, NAMESPACE, FN_NAME, true);
+    }
+
+    @Test
+    public void restartFunctionWithInvalidInstanceId() throws Exception {
+        String tenant = "sample";
+        String namespace = "ns1";
+        assertFalse(cmd.run(new String[] { "restart", "--tenant", tenant, "--namespace", namespace, "--name", FN_NAME,
+                "--instance-id", "abc"}));
+
+        verifyNoInteractions(functions);
+    }
+
+    @Test
+    public void stopFunctionWithInvalidInstanceId() throws Exception {
+        String tenant = "sample";
+        String namespace = "ns1";
+        assertFalse(cmd.run(new String[] { "stop", "--tenant", tenant, "--namespace", namespace, "--name", FN_NAME,
+                "--instance-id", "abc"}));
+
+        verifyNoInteractions(functions);
+    }
+
+    @Test
+    public void startFunctionWithInvalidInstanceId() throws Exception {
+        String tenant = "sample";
+        String namespace = "ns1";
+        assertFalse(cmd.run(new String[] { "start", "--tenant", tenant, "--namespace", namespace, "--name", FN_NAME,
+                "--instance-id", "abc"}));
+
+        verifyNoInteractions(functions);
     }
 }

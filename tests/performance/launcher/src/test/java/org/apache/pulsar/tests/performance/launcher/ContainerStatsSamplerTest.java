@@ -79,6 +79,16 @@ public class ContainerStatsSamplerTest {
 
             assertThat(sampler.row("broker-0", source.read().get("broker-0"), 3_000))
                     .isEqualTo("3000,broker-0,1.500,30.0,1.0");
+            // A reading that fails isn't a reading of 0, and the next one covers its time
+            Files.delete(cgroup.resolve("cpu.stat"));
+            assertThat(source.read()).isEmpty();
+            Files.writeString(cgroup.resolve("cpu.stat"), "usage_usec 6000000\n");
+            assertThat(sampler.row("broker-0", source.read().get("broker-0"), 5_000))
+                    .startsWith("5000,broker-0,1.000,");
+            // The container restarted
+            Files.writeString(cgroup.resolve("cpu.stat"), "usage_usec 500000\n");
+            assertThat(sampler.row("broker-0", source.read().get("broker-0"), 6_000))
+                    .startsWith("6000,broker-0,0.500,");
         } finally {
             sampler.close();
         }
