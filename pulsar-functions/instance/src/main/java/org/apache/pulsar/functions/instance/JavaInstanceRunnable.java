@@ -519,17 +519,17 @@ public class JavaInstanceRunnable implements AutoCloseable, Runnable {
             if (result.getResult() != null) {
                 sendOutputMessage(srcRecord, result.getResult());
             } else {
-                FunctionDetails functionDetails =
-                        instanceConfig.getFunctionDetails();
-                // When function return null, needs to be acked directly.
-                if (functionDetails.getProcessingGuarantees()
-                        != ProcessingGuarantees.MANUAL) {
-                    // This condition has been automatically acked.
-                    // After waiting to remove the autoAck configuration,can be removing the judgment condition.
-                    if (!functionDetails.isAutoAck() || functionDetails.getProcessingGuarantees()
-                            != ProcessingGuarantees.ATMOST_ONCE) {
-                        srcRecord.ack();
-                    }
+                FunctionDetails functionDetails = instanceConfig.getFunctionDetails();
+                ProcessingGuarantees guarantees = functionDetails.getProcessingGuarantees();
+                if (componentType == FunctionDetails.ComponentType.SINK && !usesClientV5()
+                        && guarantees == ProcessingGuarantees.EFFECTIVELY_ONCE
+                        && srcRecord instanceof PulsarRecord<?> input) {
+                    // Only the connector knows when earlier writes have flushed. Its ack() is cumulative,
+                    // so acknowledge a record filtered out by the transform individually.
+                    input.individualAck();
+                } else if (guarantees != ProcessingGuarantees.MANUAL
+                        && (guarantees != ProcessingGuarantees.ATMOST_ONCE || !functionDetails.isAutoAck())) {
+                    srcRecord.ack();
                 }
             }
             // increment total successfully processed

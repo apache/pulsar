@@ -21,6 +21,7 @@ package org.apache.pulsar.functions.instance;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -45,11 +46,13 @@ import lombok.CustomLog;
 import lombok.Getter;
 import lombok.Setter;
 import org.apache.pulsar.client.api.ClientBuilder;
+import org.apache.pulsar.client.api.Consumer;
 import org.apache.pulsar.client.api.Message;
 import org.apache.pulsar.client.api.PulsarClient;
 import org.apache.pulsar.client.api.PulsarClientException;
 import org.apache.pulsar.client.api.SchemaSerializationException;
 import org.apache.pulsar.client.impl.MessageIdImpl;
+import org.apache.pulsar.common.functions.FunctionConfig;
 import org.apache.pulsar.common.io.ConnectorDefinition;
 import org.apache.pulsar.common.nar.NarClassLoader;
 import org.apache.pulsar.common.schema.SchemaType;
@@ -67,6 +70,8 @@ import org.apache.pulsar.functions.proto.ProcessingGuarantees;
 import org.apache.pulsar.functions.proto.SinkSpec;
 import org.apache.pulsar.functions.proto.SourceSpec;
 import org.apache.pulsar.functions.secretsprovider.EnvironmentBasedSecretsProvider;
+import org.apache.pulsar.functions.source.MultiConsumerPulsarSource;
+import org.apache.pulsar.functions.source.MultiConsumerPulsarSourceConfig;
 import org.apache.pulsar.functions.source.PulsarRecord;
 import org.apache.pulsar.io.core.Sink;
 import org.apache.pulsar.io.core.SinkContext;
@@ -217,6 +222,40 @@ public class JavaInstanceRunnableTest {
         Assert.assertEquals(pending.availablePermits(), 0);
         earlier.complete(null);
         Assert.assertTrue(pending.tryAcquire(5, TimeUnit.SECONDS));
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void testFilteredSinkResultDoesNotAcknowledgeBufferedRecord() throws Exception {
+        FunctionDetails details = new FunctionDetails()
+                .setComponentType(FunctionDetails.ComponentType.SINK)
+                .setProcessingGuarantees(ProcessingGuarantees.EFFECTIVELY_ONCE);
+        JavaInstanceRunnable runnable = registerCloseable(createRunnable(details));
+        runnable.setStats(mock(ComponentStatsManager.class));
+        MultiConsumerPulsarSourceConfig config = new MultiConsumerPulsarSourceConfig();
+        config.setProcessingGuarantees(FunctionConfig.ProcessingGuarantees.EFFECTIVELY_ONCE);
+        var source = registerCloseable(new MultiConsumerPulsarSource<String>(
+                mock(PulsarClient.class), config, Map.of(), getClass().getClassLoader()));
+        Consumer<String> consumer = mock(Consumer.class);
+        Message<String> first = mock(Message.class);
+        Message<String> filtered = mock(Message.class);
+        when(first.getTopicName()).thenReturn("input-partition-0");
+        when(filtered.getTopicName()).thenReturn("input-partition-0");
+        when(consumer.acknowledgeCumulativeAsync(any(Message.class)))
+                .thenReturn(CompletableFuture.completedFuture(null));
+        when(consumer.acknowledgeAsync(filtered)).thenReturn(CompletableFuture.completedFuture(null));
+
+        source.received(consumer, first);
+        SinkRecord<String> buffered = new SinkRecord<>(source.read(), "first");
+        source.received(consumer, filtered);
+        runnable.handleResult(source.read(), new JavaExecutionResult());
+        verify(consumer, never()).acknowledgeCumulativeAsync(any(Message.class));
+        verify(consumer).acknowledgeAsync(filtered);
+        verify(filtered).release();
+
+        buffered.ack();
+        verify(consumer).acknowledgeCumulativeAsync(first);
+        verify(first).release();
     }
 
     @Test
