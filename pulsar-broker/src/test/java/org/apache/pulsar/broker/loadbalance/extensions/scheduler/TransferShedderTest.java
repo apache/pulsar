@@ -1013,6 +1013,34 @@ public class TransferShedderTest {
     }
 
     @Test
+    public void testSkipBundleSwapWithoutNetImprovement() {
+        var ctx = getContext();
+        var high = "broker1:8080";
+        var low = "broker2:8080";
+        var brokerRegistry = ctx.brokerRegistry();
+        doReturn(CompletableFuture.completedFuture(Map.of(
+                high, getMockBrokerLookupData(), low, getMockBrokerLookupData())))
+                .when(brokerRegistry).getAvailableBrokerLookupDataAsync();
+        ctx.topBundleLoadDataStore().pushAsync(high, getTopBundlesLoad("my-tenant/my-namespaceA",
+                17_000_000, 18_000_000, 19_000_000, 46_000_000, 0));
+        ctx.brokerLoadDataStore().pushAsync(high, getCpuLoad(ctx, 100, high));
+
+        // After offloading 35 MB/s, swapping 19 MB/s for 22 or 19 MB/s cannot improve the balance.
+        for (int returnLoad : List.of(22, 19)) {
+            ctx.topBundleLoadDataStore().pushAsync(low,
+                    getTopBundlesLoad("my-tenant/my-namespaceB", returnLoad * 1_000_000));
+            ctx.brokerLoadDataStore().pushAsync(low, getCpuLoad(ctx, returnLoad, low));
+            var shedder = new TransferShedder(new UnloadCounter());
+            Assertions.assertThat(shedder.findBundlesForUnloading(ctx, Map.of(), Map.of()))
+                    .as("return traffic = %d MB/s", returnLoad)
+                    .extracting(UnloadDecision::getUnload)
+                    .containsExactlyInAnyOrder(
+                            new Unload(high, "my-tenant/my-namespaceA/0x00000000_0x1FFFFFFF", Optional.of(low)),
+                            new Unload(high, "my-tenant/my-namespaceA/0x1FFFFFFF_0x2FFFFFFF", Optional.of(low)));
+        }
+    }
+
+    @Test
     public void testUnloadBundlesGreaterThanTargetThroughput() throws IllegalAccessException {
         UnloadCounter counter = new UnloadCounter();
         TransferShedder transferShedder = new TransferShedder(counter);
