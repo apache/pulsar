@@ -19,6 +19,7 @@
 package org.apache.pulsar.common.policies.data.stats;
 
 import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertNull;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
@@ -56,6 +57,31 @@ public class TopicStatsImplTest {
         assertEquals(aggregate.ongoingTxnCount, 5L);
         assertEquals(aggregate.abortedTxnCount, 7L);
         assertEquals(aggregate.committedTxnCount, 9L);
+    }
+
+    @Test
+    public void testAddOldestBacklogMessageAcrossPartitions() {
+        TopicStatsImpl unknown = new TopicStatsImpl();
+        unknown.oldestBacklogMessageAgeSeconds = -1L;
+        PartitionedTopicStatsImpl aggregate = new PartitionedTopicStatsImpl();
+        aggregate.add(unknown);
+        assertEquals(aggregate.getOldestBacklogMessageAgeSeconds(), -1L);
+        assertNull(aggregate.getOldestBacklogMessageSubscriptionName());
+
+        TopicStatsImpl recent = new TopicStatsImpl();
+        recent.oldestBacklogMessageAgeSeconds = 0L;
+        recent.oldestBacklogMessageSubscriptionName = "recent";
+        aggregate.add(recent);
+        assertEquals(aggregate.getOldestBacklogMessageAgeSeconds(), 0L);
+        assertEquals(aggregate.getOldestBacklogMessageSubscriptionName(), "recent");
+
+        TopicStatsImpl older = new TopicStatsImpl();
+        older.oldestBacklogMessageAgeSeconds = 20L;
+        older.oldestBacklogMessageSubscriptionName = "older";
+        aggregate.add(older);
+        aggregate.add(unknown);
+        assertEquals(aggregate.getOldestBacklogMessageAgeSeconds(), 20L);
+        assertEquals(aggregate.getOldestBacklogMessageSubscriptionName(), "older");
     }
 
     @DataProvider
