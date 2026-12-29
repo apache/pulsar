@@ -937,6 +937,104 @@ public class SourceApiV3ResourceTest extends AbstractFunctionsResourceTest {
         updateDefaultSource();
     }
 
+    private FunctionMetaData createBuiltinFunctionMetaData() {
+        registerBuiltinConnector("data-generator", getPulsarIODataGenNar());
+        SourceConfig config = createDefaultSourceConfig();
+        config.setArchive("builtin://data-generator");
+        FunctionMetaData metadata = new FunctionMetaData();
+        metadata.setFunctionDetails().copyFrom(SourceConfigUtils.convert(config,
+                new SourceConfigUtils.ExtractedSourceDetails(null, null)));
+        metadata.setPackageLocation().setPackagePath("builtin://data-generator");
+        return metadata;
+    }
+
+    private void mockBuiltinSource() {
+        when(mockedManager.containsFunction(TENANT, NAMESPACE, source)).thenReturn(true);
+        FunctionMetaData metadata = createBuiltinFunctionMetaData();
+        when(mockedManager.getFunctionMetaData(TENANT, NAMESPACE, source)).thenReturn(metadata);
+    }
+
+    @Test
+    public void testUpdateBuiltinSourceWithUrlAndArchive() throws Exception {
+        mockWorkerUtils();
+        mockBuiltinSource();
+        String packageUrl = getPulsarIODataGenNar().toURI().toString();
+        SourceConfig update = createDefaultSourceConfig();
+        update.setArchive(packageUrl);
+        update.setParallelism(PARALLELISM + 1);
+
+        resource.updateSource(TENANT, NAMESPACE, source, null, null, packageUrl, update, null, null);
+
+        var metadata = ArgumentCaptor.forClass(FunctionMetaData.class);
+        Mockito.verify(mockedManager).updateFunctionOnLeader(metadata.capture(), eq(false));
+        var updated = metadata.getValue();
+        assertTrue(updated.getFunctionDetails().getSource().getBuiltin().isEmpty());
+        assertEquals(updated.getPackageLocation().getPackagePath(), packageUrl);
+        assertEquals(updated.getFunctionDetails().getParallelism(), PARALLELISM + 1);
+    }
+
+    @Test
+    public void testUpdateBuiltinSourceWithUrlAndNoArchive() throws Exception {
+        mockWorkerUtils();
+        mockBuiltinSource();
+        String packageUrl = getPulsarIODataGenNar().toURI().toString();
+        SourceConfig update = createDefaultSourceConfig();
+
+        resource.updateSource(TENANT, NAMESPACE, source, null, null, packageUrl, update, null, null);
+
+        var metadata = ArgumentCaptor.forClass(FunctionMetaData.class);
+        Mockito.verify(mockedManager).updateFunctionOnLeader(metadata.capture(), eq(false));
+        var updated = metadata.getValue();
+        assertTrue(updated.getFunctionDetails().getSource().getBuiltin().isEmpty());
+        assertEquals(updated.getPackageLocation().getPackagePath(), packageUrl);
+    }
+
+    @Test
+    public void testUpdateBuiltinSourceWithUploadedPackageAndNoArchive() throws Exception {
+        mockWorkerUtils();
+        mockBuiltinSource();
+        SourceConfig update = createDefaultSourceConfig();
+
+        try (InputStream inputStream = new FileInputStream(getPulsarIODataGenNar())) {
+            resource.updateSource(TENANT, NAMESPACE, source, inputStream, mockedFormData, null, update, null, null);
+        }
+
+        var metadata = ArgumentCaptor.forClass(FunctionMetaData.class);
+        Mockito.verify(mockedManager).updateFunctionOnLeader(metadata.capture(), eq(false));
+        var updated = metadata.getValue();
+        assertTrue(updated.getFunctionDetails().getSource().getBuiltin().isEmpty());
+        assertTrue(!updated.getPackageLocation().getPackagePath().isEmpty());
+        assertTrue(!updated.getPackageLocation().getPackagePath().startsWith(Utils.BUILTIN));
+    }
+
+    @Test
+    public void testUpdateBuiltinSourceKeepsPackageWithoutReplacement() throws Exception {
+        mockWorkerUtils();
+        mockBuiltinSource();
+        SourceConfig update = createDefaultSourceConfig();
+        update.setParallelism(PARALLELISM + 1);
+
+        resource.updateSource(TENANT, NAMESPACE, source, null, null, null, update, null, null);
+
+        var metadata = ArgumentCaptor.forClass(FunctionMetaData.class);
+        Mockito.verify(mockedManager).updateFunctionOnLeader(metadata.capture(), eq(false));
+        var updated = metadata.getValue();
+        assertEquals(updated.getFunctionDetails().getSource().getBuiltin(), "data-generator");
+        assertEquals(updated.getPackageLocation().getPackagePath(), "builtin://data-generator");
+    }
+
+    @Test(expectedExceptions = RestException.class,
+            expectedExceptionsMessageRegExp = "Source Package is not provided")
+    public void testUpdateBuiltinSourceUploadWithoutFileName() throws Exception {
+        mockWorkerUtils();
+        mockBuiltinSource();
+        SourceConfig update = createDefaultSourceConfig();
+
+        try (InputStream inputStream = new FileInputStream(getPulsarIODataGenNar())) {
+            resource.updateSource(TENANT, NAMESPACE, source, inputStream, null, null, update, null, null);
+        }
+    }
+
     @Test
     public void testUpdateSourceWithOnlyBatchBuilderChange() {
         mockedFunctionMetaData = new FunctionMetaData();

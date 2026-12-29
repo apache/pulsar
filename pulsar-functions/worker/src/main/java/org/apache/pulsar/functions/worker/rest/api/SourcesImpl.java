@@ -311,6 +311,11 @@ public class SourcesImpl extends ComponentImpl implements Sources<PulsarWorkerSe
         sourceConfig.setTenant(tenant);
         sourceConfig.setNamespace(namespace);
         sourceConfig.setName(sourceName);
+        boolean replacingBuiltin = existingComponent.getPackageLocation().getPackagePath().startsWith(Utils.BUILTIN)
+                && (isNotBlank(sourcePkgUrl) || uploadedInputStream != null);
+        if (replacingBuiltin) {
+            existingSourceConfig.setArchive(null);
+        }
         SourceConfig mergedConfig;
         try {
             mergedConfig = SourceConfigUtils.validateUpdate(existingSourceConfig, sourceConfig);
@@ -341,7 +346,7 @@ public class SourcesImpl extends ComponentImpl implements Sources<PulsarWorkerSe
                         mergedConfig, componentPackageFile);
                 if (existingComponent.getPackageLocation().getPackagePath().startsWith(Utils.BUILTIN)
                         && !isFunctionCodeBuiltin(functionDetails)
-                        && (componentPackageFile == null || fileDetail == null)) {
+                        && (componentPackageFile == null || (fileDetail == null && isBlank(sourcePkgUrl)))) {
                     throw new IllegalArgumentException(ComponentTypeUtils.toString(componentType)
                             + " Package is not provided");
                 }
@@ -369,6 +374,9 @@ public class SourcesImpl extends ComponentImpl implements Sources<PulsarWorkerSe
             // merge from existing metadata
             FunctionMetaData functionMetaDataObj = new FunctionMetaData();
             functionMetaDataObj.copyFrom(existingComponent);
+            if (replacingBuiltin) {
+                functionMetaDataObj.getFunctionDetails().getSource().clearBuiltin();
+            }
             functionMetaDataObj.setFunctionDetails().copyFrom(functionDetails);
 
             // update auth data if need

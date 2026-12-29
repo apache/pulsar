@@ -321,6 +321,11 @@ public class SinksImpl extends ComponentImpl implements Sinks<PulsarWorkerServic
         sinkConfig.setTenant(tenant);
         sinkConfig.setNamespace(namespace);
         sinkConfig.setName(sinkName);
+        boolean replacingBuiltin = existingComponent.getPackageLocation().getPackagePath().startsWith(Utils.BUILTIN)
+                && (isNotBlank(sinkPkgUrl) || uploadedInputStream != null);
+        if (replacingBuiltin) {
+            existingSinkConfig.setArchive(null);
+        }
 
         SinkConfig mergedConfig;
         try {
@@ -353,7 +358,7 @@ public class SinksImpl extends ComponentImpl implements Sinks<PulsarWorkerServic
                                 ? existingComponent.getTransformFunctionPackageLocation().getPackagePath() : null);
                 if (existingComponent.getPackageLocation().getPackagePath().startsWith(Utils.BUILTIN)
                         && !isFunctionCodeBuiltin(functionDetails)
-                        && (componentPackageFile == null || fileDetail == null)) {
+                        && (componentPackageFile == null || (fileDetail == null && isBlank(sinkPkgUrl)))) {
                         throw new IllegalArgumentException(
                                 ComponentTypeUtils.toString(componentType) + " Package is not provided");
                     }
@@ -381,6 +386,9 @@ public class SinksImpl extends ComponentImpl implements Sinks<PulsarWorkerServic
             // merge from existing metadata
             FunctionMetaData functionMetaDataObj = new FunctionMetaData();
             functionMetaDataObj.copyFrom(existingComponent);
+            if (replacingBuiltin) {
+                functionMetaDataObj.getFunctionDetails().getSink().clearBuiltin();
+            }
             // LightProto reuses input specs and skips zero values when copying into an existing queue size.
             var source = functionMetaDataObj.getFunctionDetails().getSource();
             functionDetails.getSource().forEachInputSpecs((topic, input) -> {
