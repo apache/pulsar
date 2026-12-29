@@ -1656,7 +1656,15 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         try {
             conf.getPayloadProcessor().process(payload, entryContext, schema, message -> {
                 if (message != null) {
-                    executeNotifyCallback((MessageImpl<T>) message);
+                    MessageImpl<T> msgImpl = (MessageImpl<T>) message;
+                    MessageId deliveredMessageId = msgImpl.getMessageId();
+                    if (deliveredMessageId instanceof BatchMessageIdImpl
+                            && acknowledgmentsGroupingTracker.isDuplicate(deliveredMessageId)) {
+                        msgImpl.release();
+                        skippedMessages.incrementAndGet();
+                        return;
+                    }
+                    executeNotifyCallback(msgImpl);
                 } else {
                     skippedMessages.incrementAndGet();
                 }

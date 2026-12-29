@@ -36,11 +36,15 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.mockito.Mockito.withSettings;
 import static org.testng.Assert.assertTrue;
+import com.google.common.util.concurrent.MoreExecutors;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
 import io.netty.channel.ChannelFuture;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelPromise;
+import io.netty.util.Timeout;
+import io.netty.util.Timer;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.BitSet;
@@ -103,6 +107,7 @@ import org.apache.pulsar.common.api.proto.CommandSubscribe;
 import org.apache.pulsar.common.api.proto.CompressionType;
 import org.apache.pulsar.common.api.proto.MessageIdData;
 import org.apache.pulsar.common.api.proto.MessageMetadata;
+import org.apache.pulsar.common.api.proto.SingleMessageMetadata;
 import org.apache.pulsar.common.compression.CompressionCodecProvider;
 import org.apache.pulsar.common.protocol.Commands;
 import org.apache.pulsar.common.util.Backoff;
@@ -2729,11 +2734,154 @@ public class ConsumerImplTest {
         consumer.setState(HandlerState.State.Ready);
     }
 
+    private void setupDirectSharedConsumer(String topicName, ConsumerConfigurationData<byte[]> conf) {
+        cleanup();
+        ExecutorService directExecutor = MoreExecutors.newDirectExecutorService();
+        ExecutorProvider directExecutorProvider = mock(ExecutorProvider.class);
+        when(directExecutorProvider.getExecutor()).thenReturn(directExecutor);
+        when(directExecutorProvider.getExecutor(any())).thenReturn(directExecutor);
+        when(directExecutorProvider.getExecutor(any(byte[].class))).thenReturn(directExecutor);
+        PulsarClientImpl client = ClientTestFixtures.createPulsarClientMock(directExecutorProvider, directExecutor);
+        Timer timer = mock(Timer.class);
+        when(timer.newTimeout(any(), anyLong(), any())).thenReturn(mock(Timeout.class));
+        when(client.getTimer()).thenReturn(timer);
+        ClientConfigurationData clientConf = client.getConfiguration();
+        clientConf.setOperationTimeoutMs(100);
+        clientConf.setStatsIntervalSeconds(0);
+        consumerConf = conf;
+        consumerConf.setSubscriptionType(SubscriptionType.Shared);
+        consumerConf.setSubscriptionName("test-sub");
+        consumer = ConsumerImpl.newConsumerImpl(client, topicName, consumerConf,
+                directExecutorProvider, -1, false, new CompletableFuture<>(), null, Schema.BYTES, null, true);
+        ClientCnx cnx = ClientTestFixtures.mockClientCnx();
+        doReturn(Commands.getCurrentProtocolVersion()).when(cnx).getRemoteEndpointProtocolVersion();
+        consumer.setClientCnx(cnx);
+        consumer.setState(HandlerState.State.Ready);
+    }
+
     @SuppressWarnings("unchecked")
     private static MessageImpl<byte[]> createQueuedMessage(MessageId messageId) {
         MessageImpl<byte[]> message = mock(MessageImpl.class);
         when(message.getMessageId()).thenReturn(messageId);
         when(message.size()).thenReturn(0);
         return message;
+    }
+
+    private static byte[] serializeSingleBatchEntry(String payloadText) {
+        return serializeSingleBatchEntry(payloadText, false);
+    }
+
+    private static byte[] serializeSingleBatchEntry(String payloadText, boolean compactedOut) {
+        ByteBuf entry = Unpooled.buffer();
+        ByteBuf payload = Unpooled.copiedBuffer(payloadText, StandardCharsets.UTF_8);
+        try {
+            SingleMessageMetadata smm = new SingleMessageMetadata();
+            if (compactedOut) {
+                smm.setCompactedOut(true);
+            }
+            Commands.serializeSingleMessageInBatchWithPayload(smm, payload, entry);
+            byte[] bytes = new byte[entry.readableBytes()];
+            entry.readBytes(bytes);
+            return bytes;
+        } finally {
+            payload.release();
+            entry.release();
+        }
+    }
+
+    private static byte[] concatByteArrays(byte[]... chunks) {
+        int totalLength = 0;
+        for (byte[] chunk : chunks) {
+            totalLength += chunk.length;
+        }
+        byte[] result = new byte[totalLength];
+        int offset = 0;
+        for (byte[] chunk : chunks) {
+            System.arraycopy(chunk, 0, result, offset, chunk.length);
+            offset += chunk.length;
+        }
+        return result;
+    }
+
+    private void deliverBatchFrameAndAssertReleased(ClientCnx cnx, long ledgerId, long entryId,
+                                                    int numMessagesInBatch, byte[] payloadBytes, String description,
+                                                    long... ackSet) {
+        deliverBatchFrameAndAssertReleased(cnx, ledgerId, entryId, numMessagesInBatch, payloadBytes, 0,
+                description, ackSet);
+    }
+
+    private void deliverBatchFrameAndAssertReleased(ClientCnx cnx, long ledgerId, long entryId,
+                                                    int numMessagesInBatch, byte[] payloadBytes, int redeliveryCount,
+                                                    String description, long... ackSet) {
+        MessageMetadata metadata = new MessageMetadata()
+                .setProducerName("test-producer")
+                .setSequenceId(entryId)
+                .setPublishTime(System.currentTimeMillis())
+                .setNumMessagesInBatch(numMessagesInBatch);
+        ByteBuf payloadBuf = Unpooled.wrappedBuffer(payloadBytes);
+        ByteBuf frame;
+        try {
+            frame = Commands.serializeMetadataAndPayload(Commands.ChecksumType.Crc32c, metadata, payloadBuf);
+        } finally {
+            payloadBuf.release();
+        }
+        CommandMessage cmd = new CommandMessage().setConsumerId(consumer.consumerId);
+        cmd.setMessageId().setLedgerId(ledgerId).setEntryId(entryId);
+        if (redeliveryCount > 0) {
+            cmd.setRedeliveryCount(redeliveryCount);
+        }
+        for (long ackWord : ackSet) {
+            cmd.addAckSet(ackWord);
+        }
+        try {
+            consumer.messageReceived(cmd, frame, cnx);
+            assertThat(frame.refCnt())
+                    .as("consumer must leave only the caller's frame reference after discarding corrupted batch (%s)",
+                            description)
+                    .isEqualTo(1);
+        } finally {
+            frame.release();
+        }
+        assertThat(frame.refCnt()).as("frame buffer fully released (%s)", description).isZero();
+    }
+
+    private Message<byte[]> receiveAndAssertPayload(String expectedPayload, String description) throws Exception {
+        Message<byte[]> msg = consumer.receive(5, TimeUnit.SECONDS);
+        assertThat(msg).as("received message (%s)", description).isNotNull();
+        assertThat(new String(msg.getData(), StandardCharsets.UTF_8))
+                .as("received message payload (%s)", description)
+                .isEqualTo(expectedPayload);
+        return msg;
+    }
+
+    @DataProvider
+    public Object[][] payloadProcessorModes() {
+        return new Object[][] {
+                {"standard batch path", null},
+                {"default payload processor", MessagePayloadProcessor.DEFAULT}
+        };
+    }
+
+    @Test(dataProvider = "payloadProcessorModes", timeOut = 10000)
+    public void testSkipRedeliveredBatchWithPendingAcknowledgments(
+            String description, MessagePayloadProcessor payloadProcessor) throws Exception {
+        ConsumerConfigurationData<byte[]> conf = new ConsumerConfigurationData<>();
+        conf.setPayloadProcessor(payloadProcessor);
+        conf.setAcknowledgementsGroupTimeMicros(TimeUnit.MINUTES.toMicros(1));
+        setupDirectSharedConsumer(PERSISTENT_TOPIC, conf);
+        ClientCnx cnx = consumer.getClientCnx();
+        byte[] batch = concatByteArrays(serializeSingleBatchEntry("first"), serializeSingleBatchEntry("second"));
+        deliverBatchFrameAndAssertReleased(cnx, 12L, 30L, 2, batch, description);
+        @Cleanup("release")
+        Message<byte[]> first = receiveAndAssertPayload("first", description);
+        consumer.acknowledge(first);
+        receiveAndAssertPayload("second", description).release();
+
+        int permits = consumer.getAvailablePermits();
+        deliverBatchFrameAndAssertReleased(cnx, 12L, 30L, 2, batch, 1, description);
+        assertThat(consumer.getAvailablePermits() - permits)
+                .as("permit returned for acknowledged duplicate").isEqualTo(1);
+        receiveAndAssertPayload("second", description).release();
+        assertThat(consumer.numMessagesInQueue()).as("unacknowledged message redelivered").isZero();
     }
 }
