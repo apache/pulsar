@@ -18,12 +18,14 @@
  */
 package org.apache.pulsar.functions.worker.rest.api.v3;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertNotEquals;
@@ -54,6 +56,7 @@ import org.apache.pulsar.functions.proto.CompressionType;
 import org.apache.pulsar.functions.proto.FunctionDetails;
 import org.apache.pulsar.functions.proto.FunctionMetaData;
 import org.apache.pulsar.functions.proto.ProcessingGuarantees;
+import org.apache.pulsar.functions.proto.ProducerSpec;
 import org.apache.pulsar.functions.source.TopicSchema;
 import org.apache.pulsar.functions.utils.SourceConfigUtils;
 import org.apache.pulsar.functions.utils.io.ConnectorUtils;
@@ -953,6 +956,27 @@ public class SourceApiV3ResourceTest extends AbstractFunctionsResourceTest {
         when(mockedManager.containsFunction(eq(TENANT), eq(NAMESPACE), eq(source))).thenReturn(true);
 
         updateDefaultSource();
+    }
+
+    @Test
+    public void testUpdateSourceWithOnlyBatchBuilderChange() {
+        mockedFunctionMetaData = new FunctionMetaData();
+        mockedFunctionMetaData.setFunctionDetails().copyFrom(createDefaultFunctionDetails());
+        mockedFunctionMetaData.getFunctionDetails().getSink().setProducerSpec()
+                .setBatchBuilder("DEFAULT").setMaxPendingMessages(100);
+        mockedFunctionMetaData.setPackageLocation().setPackagePath(getPulsarIODataGenNar().toURI().toString());
+        when(mockedManager.getFunctionMetaData(any(), any(), any())).thenReturn(mockedFunctionMetaData);
+        when(mockedManager.containsFunction(eq(TENANT), eq(NAMESPACE), eq(source))).thenReturn(true);
+        SourceConfig update = new SourceConfig();
+        update.setBatchBuilder("KEY_BASED");
+
+        resource.updateSource(TENANT, NAMESPACE, source, null, null, null, update, null, null);
+
+        ArgumentCaptor<FunctionMetaData> metadata = ArgumentCaptor.forClass(FunctionMetaData.class);
+        verify(mockedManager).updateFunctionOnLeader(metadata.capture(), eq(false));
+        ProducerSpec producerSpec = metadata.getValue().getFunctionDetails().getSink().getProducerSpec();
+        assertThat(producerSpec.getBatchBuilder()).isEqualTo("KEY_BASED");
+        assertThat(producerSpec.getMaxPendingMessages()).isEqualTo(100);
     }
 
     @Test

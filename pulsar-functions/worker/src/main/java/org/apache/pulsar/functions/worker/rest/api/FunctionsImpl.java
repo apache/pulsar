@@ -415,6 +415,7 @@ public class FunctionsImpl extends ComponentImpl implements Functions<PulsarWork
                     details.getSource().getInputSpecs(topic).clear();
                 }
             });
+            details.getSource().clearSkipToLatest();
             details.copyFrom(functionDetails);
 
             // update auth data if need
