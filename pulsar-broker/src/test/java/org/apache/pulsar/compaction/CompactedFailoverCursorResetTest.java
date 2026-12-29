@@ -55,13 +55,22 @@ public class CompactedFailoverCursorResetTest extends SharedPulsarBaseTest {
         topic.checkIfTransactionBufferRecoverCompletely().get(10, TimeUnit.SECONDS);
     }
 
+    private enum Reset {
+        EARLIEST, MESSAGE_ID, TIMESTAMP, SEEK_TIMESTAMP
+    }
+
     @DataProvider
     public Object[][] resetPositions() {
-        return new Object[][] {{true}, {false}};
+        return new Object[][] {
+                {Reset.EARLIEST, false},
+                {Reset.MESSAGE_ID, false},
+                {Reset.TIMESTAMP, false},
+                {Reset.SEEK_TIMESTAMP, true}
+        };
     }
 
     @Test(dataProvider = "resetPositions")
-    public void testResetWithStandbyConsumer(boolean resetToEarliest) throws Exception {
+    public void testResetWithStandbyConsumer(Reset reset, boolean trimBothLedgers) throws Exception {
         String topic = newTopicName();
         String subscription = "sub";
         admin.namespaces().setRetention(getNamespace(), new RetentionPolicies(-1, -1));
@@ -72,12 +81,12 @@ public class CompactedFailoverCursorResetTest extends SharedPulsarBaseTest {
         ledger.getConfig().setMinimumRolloverTime(0, TimeUnit.SECONDS);
 
         MessageIdAdv trimmedMessage;
-        MessageIdAdv retainedMessage;
+        MessageIdAdv secondMessage;
         try (var producer = pulsarClient.newProducer(Schema.STRING).topic(topic).enableBatching(false).create()) {
             trimmedMessage = (MessageIdAdv) producer.newMessage().key("old-key").value("old").send();
-            retainedMessage = (MessageIdAdv) producer.newMessage().key("new-key").value("new").send();
+            secondMessage = (MessageIdAdv) producer.newMessage().key("new-key").value("new").send();
         }
-        assertThat(trimmedMessage.getLedgerId()).isNotEqualTo(retainedMessage.getLedgerId());
+        assertThat(trimmedMessage.getLedgerId()).isNotEqualTo(secondMessage.getLedgerId());
         awaitTransactionBufferRecovery(persistentTopic);
         admin.topics().triggerCompaction(topic);
         Awaitility.await().untilAsserted(() -> assertThat(admin.topics().compactionStatus(topic).status)
@@ -91,28 +100,38 @@ public class CompactedFailoverCursorResetTest extends SharedPulsarBaseTest {
              var standby = consumerBuilder.clone().priorityLevel(1).subscribe()) {
             Message<String> old = primary.receiveAsync().get(10, TimeUnit.SECONDS);
             assertThat(old.getMessageId()).isEqualTo(trimmedMessage);
-            assertThat(primary.receiveAsync().get(10, TimeUnit.SECONDS).getMessageId()).isEqualTo(retainedMessage);
-            primary.acknowledgeCumulative(old);
+            assertThat(primary.receiveAsync().get(10, TimeUnit.SECONDS).getMessageId()).isEqualTo(secondMessage);
+            var acked = trimBothLedgers ? secondMessage : trimmedMessage;
+            primary.acknowledgeCumulative(acked);
             var cursor = persistentTopic.getSubscription(subscription).getCursor();
             Awaitility.await().untilAsserted(() -> assertThat(cursor.getPersistentMarkDeletedPosition())
-                    .isGreaterThanOrEqualTo(PositionFactory.create(trimmedMessage.getLedgerId(),
-                            trimmedMessage.getEntryId())));
+                    .isGreaterThanOrEqualTo(PositionFactory.create(acked.getLedgerId(), acked.getEntryId())));
 
             ledger.getConfig().setRetentionTime(0, TimeUnit.SECONDS).setRetentionSizeInMB(0);
             var trimmed = new CompletableFuture<Void>();
             ledger.trimConsumedLedgersInBackground(trimmed);
             trimmed.get(10, TimeUnit.SECONDS);
-            assertThat(ledger.getLedgersInfo()).doesNotContainKey(trimmedMessage.getLedgerId())
-                    .containsKey(retainedMessage.getLedgerId());
+            assertThat(ledger.getLedgersInfo()).doesNotContainKey(trimmedMessage.getLedgerId());
+            assertThat(ledger.getLedgersInfo().containsKey(secondMessage.getLedgerId())).isEqualTo(!trimBothLedgers);
 
-            admin.topics().resetCursor(topic, subscription, resetToEarliest ? MessageId.earliest : retainedMessage);
-            assertThat(standby.isConnected()).isTrue();
-            assertThat(primary.receiveAsync().get(10, TimeUnit.SECONDS).getMessageId())
-                    .isEqualTo(resetToEarliest ? trimmedMessage : retainedMessage);
-            if (resetToEarliest) {
-                assertThat(primary.receiveAsync().get(10, TimeUnit.SECONDS).getMessageId())
-                        .isEqualTo(retainedMessage);
+            switch (reset) {
+                case EARLIEST -> admin.topics().resetCursor(topic, subscription, MessageId.earliest);
+                case MESSAGE_ID -> admin.topics().resetCursor(topic, subscription, secondMessage);
+                case TIMESTAMP -> admin.topics().resetCursor(topic, subscription, 0L);
+                case SEEK_TIMESTAMP -> primary.seek(0L);
             }
+            assertThat(standby.isConnected()).isTrue();
+            if (trimBothLedgers) {
+                // A skipped snapshot would deliver this message first instead of waiting for more data.
+                try (var producer = pulsarClient.newProducer(Schema.STRING).topic(topic).create()) {
+                    producer.newMessage().key("tail").value("tail").send();
+                }
+            }
+            if (reset != Reset.MESSAGE_ID) {
+                assertThat(primary.receiveAsync().get(10, TimeUnit.SECONDS).getMessageId())
+                        .isEqualTo(trimmedMessage);
+            }
+            assertThat(primary.receiveAsync().get(10, TimeUnit.SECONDS).getMessageId()).isEqualTo(secondMessage);
         }
     }
 

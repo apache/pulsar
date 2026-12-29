@@ -54,6 +54,7 @@ import org.apache.bookkeeper.mledger.ManagedLedgerException;
 import org.apache.bookkeeper.mledger.ManagedLedgerException.ConcurrentFindCursorPositionException;
 import org.apache.bookkeeper.mledger.ManagedLedgerException.InvalidCursorPositionException;
 import org.apache.bookkeeper.mledger.Position;
+import org.apache.bookkeeper.mledger.PositionFactory;
 import org.apache.bookkeeper.mledger.ScanOutcome;
 import org.apache.bookkeeper.mledger.impl.NonDurableCursorImpl;
 import org.apache.commons.lang3.tuple.MutablePair;
@@ -1083,6 +1084,12 @@ public class PersistentSubscription extends AbstractSubscription {
         return lastCursorResetFuture;
     }
 
+    private record ResetPosition(Position cursorPosition, Position dispatcherPosition) {
+        private ResetPosition(Position position) {
+            this(position, position);
+        }
+    }
+
     @Override
     public CompletableFuture<Void> resetCursor(long timestamp) {
         return resetCursor(() -> {
@@ -1108,7 +1115,7 @@ public class PersistentSubscription extends AbstractSubscription {
             });
             return found.thenApply(position -> {
                 if (position != null) {
-                    return position.getNext();
+                    return new ResetPosition(position.getNext());
                 }
                 // The requested timestamp can predate the retained messages.
                 Position first = cursor.getFirstPosition();
@@ -1118,17 +1125,19 @@ public class PersistentSubscription extends AbstractSubscription {
                 }
                 log.info().attr("timestamp", timestamp).attr("finalPosition", first)
                         .log("Unable to find position for timestamp. Resetting cursor to first position in ledger");
-                return first;
+                // The cursor starts at the first retained entry, but a compacted read can replay earlier
+                // entries from trimmed ledgers. An explicit reset to that same entry must not replay them.
+                return new ResetPosition(first, PositionFactory.EARLIEST);
             });
         });
     }
 
     @Override
     public CompletableFuture<Void> resetCursor(Position finalPosition) {
-        return resetCursor(() -> CompletableFuture.completedFuture(finalPosition));
+        return resetCursor(() -> CompletableFuture.completedFuture(new ResetPosition(finalPosition)));
     }
 
-    private CompletableFuture<Void> resetCursor(Supplier<CompletableFuture<Position>> findPosition) {
+    private CompletableFuture<Void> resetCursor(Supplier<CompletableFuture<ResetPosition>> findPosition) {
         CompletableFuture<Void> future = new CompletableFuture<>();
         // Publish reset admission atomically with the terminal non-durable cleanup check.
         synchronized (this) {
@@ -1141,7 +1150,7 @@ public class PersistentSubscription extends AbstractSubscription {
         }
 
         // Keep both asynchronous callbacks and their continuations on the same completion path.
-        CompletableFuture<Position> positionLookup = FutureUtil.supplySafely(findPosition);
+        CompletableFuture<ResetPosition> positionLookup = FutureUtil.supplySafely(findPosition);
         positionLookup.thenCompose(this::resetCursorInternal).whenComplete((ignore, error) -> {
             synchronized (this) {
                 inProgressResetCursorFuture = null;
@@ -1175,7 +1184,8 @@ public class PersistentSubscription extends AbstractSubscription {
         return result;
     }
 
-    private CompletableFuture<Void> resetCursorInternal(Position finalPosition) {
+    private CompletableFuture<Void> resetCursorInternal(ResetPosition resetPosition) {
+        Position finalPosition = resetPosition.cursorPosition();
         // Lock the Subscription object before locking the Dispatcher object to avoid deadlocks.
         return FutureUtil.supplySafely(() -> {
             synchronized (this) {
@@ -1256,7 +1266,7 @@ public class PersistentSubscription extends AbstractSubscription {
                     log.debug().attr("finalPosition", finalPosition).log("Successfully reset subscription to position");
                     pendingAckHandle.rebuildIndividualAckPositionsAfterReset();
                     if (dispatcher != null) {
-                        dispatcher.cursorIsReset(finalPosition);
+                        dispatcher.cursorIsReset(resetPosition.dispatcherPosition());
                         dispatcher.afterAckMessages(null, finalPosition);
                     }
                 });
