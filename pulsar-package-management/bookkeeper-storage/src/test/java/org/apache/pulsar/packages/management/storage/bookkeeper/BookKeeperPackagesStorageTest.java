@@ -300,8 +300,9 @@ public class BookKeeperPackagesStorageTest extends BookKeeperClusterTestCase {
         configuration.setProperty("bookkeeperMetadataServiceUri", "metadata-store:zk:" + zkConnect);
         configuration.setProperty("packagesReplicas", "1");
         configuration.setProperty("packagesManagementLedgerRootPath", "/ledgers");
-        storage = provider.getStorage(configuration);
-        storage.initialize();
+        PackagesStorage packagesStorage = provider.getStorage(configuration);
+        packagesStorage.initialize();
+        storage = packagesStorage;
 
         URI dlogUri = URI.create("distributedlog://" + zkConnect + "/pulsar/packages");
         byte[] metadata = zkUtil.getZooKeeperClient().getData("/pulsar/packages", false, null);
@@ -328,8 +329,9 @@ public class BookKeeperPackagesStorageTest extends BookKeeperClusterTestCase {
         configuration.setProperty("bookkeeperMetadataServiceUri", "metadata-store:zk:" + zkConnect + "/ledgers");
         configuration.setProperty("packagesReplicas", "1");
         configuration.setProperty("packagesManagementLedgerRootPath", "/ledgers");
-        storage = provider.getStorage(configuration);
-        storage.initialize();
+        PackagesStorage packagesStorage = provider.getStorage(configuration);
+        packagesStorage.initialize();
+        storage = packagesStorage;
 
         URI dlogUri = URI.create("distributedlog://" + zkConnect + "/pulsar/packages");
         byte[] metadata = zkUtil.getZooKeeperClient().getData("/pulsar/packages", false, null);
