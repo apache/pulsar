@@ -676,13 +676,14 @@ public class LookupProxyHandler {
     }
 
     /**
-     * Maps a broker's GetTopicsOfNamespace failure to the error relayed to the client. The broker rejects a topic
-     * list that is larger than its topic list memory limit with {@link ServerError#NotAllowedError}, which is passed
-     * through so that the client doesn't retry it.
+     * Preserve non-retriable errors for oversized topic lists and invalid subscription patterns.
      */
     private ServerError getTopicListServerError(Throwable error) {
-        if (FutureUtil.unwrapCompletionException(error) instanceof PulsarClientException.NotAllowedException) {
-            return ServerError.NotAllowedError;
+        if (FutureUtil.unwrapCompletionException(error) instanceof PulsarClientException clientException) {
+            ServerError code = ClientCnx.revertClientExToErrorCode(clientException);
+            if (code == ServerError.NotAllowedError || code == ServerError.InvalidTopicName) {
+                return code;
+            }
         }
         return getServerError(error);
     }

@@ -40,6 +40,10 @@ import java.util.function.Supplier;
  */
 public class PendingAcksMap {
     static final int PENDING_ACK_NOT_FOUND = PendingAckValues.NOT_FOUND;
+    /**
+     * Returned by {@link #addPendingAckAndGetReplaced} when the pending ack was not added.
+     */
+    static final int PENDING_ACK_ADD_NOT_ALLOWED = PendingAckValues.NOT_FOUND - 1;
 
     /**
      * Callback interface for handling the addition of pending acknowledgments.
@@ -143,19 +147,33 @@ public class PendingAcksMap {
      * @return true if the pending ack was added, and it's allowed to send a message, false otherwise
      */
     public boolean addPendingAckIfAllowed(long ledgerId, long entryId, int remainingUnacked, int stickyKeyHash) {
+        return addPendingAckAndGetReplaced(ledgerId, entryId, remainingUnacked, stickyKeyHash)
+                != PENDING_ACK_ADD_NOT_ALLOWED;
+    }
+
+    /**
+     * Same as {@link #addPendingAckIfAllowed}, and also tells the caller which entry the new one replaced.
+     * An entry that is already in the map is replaced when the same entry is sent to the consumer again, for example
+     * when it is redelivered after an aborted transaction. The caller has already counted the replaced entry's
+     * remaining unacked messages, so it must not count them twice.
+     *
+     * @return {@link #PENDING_ACK_ADD_NOT_ALLOWED} if the pending ack was not added, {@link #PENDING_ACK_NOT_FOUND}
+     *         if it was added and no entry was replaced, otherwise the remaining unacked count of the replaced entry
+     */
+    int addPendingAckAndGetReplaced(long ledgerId, long entryId, int remainingUnacked, int stickyKeyHash) {
         try {
             writeLock.lock();
             // prevent adding sticky hash to pending acks if the PendingAcksMap has already been closed
             // and there's a race condition between closing the consumer and sending new messages
             if (closed) {
-                return false;
+                return PENDING_ACK_ADD_NOT_ALLOWED;
             }
             // prevent adding sticky hash to pending acks if it's already in draining hashes
             // to avoid any race conditions that would break consistency
             PendingAcksAddHandler pendingAcksAddHandler = pendingAcksAddHandlerSupplier.get();
             if (pendingAcksAddHandler != null
                     && !pendingAcksAddHandler.handleAdding(consumer, ledgerId, entryId, stickyKeyHash)) {
-                return false;
+                return PENDING_ACK_ADD_NOT_ALLOWED;
             }
             PendingAcksLedgerMap ledgerPendingAcks =
                     pendingAcks.computeIfAbsent(ledgerId, k -> takeEmptyLedgerMap());
@@ -163,8 +181,9 @@ public class PendingAcksMap {
             long previous = ledgerPendingAcks.put(entryId, packedValue);
             if (PendingAckValues.isNotFound(previous)) {
                 size++;
+                return PENDING_ACK_NOT_FOUND;
             }
-            return true;
+            return PendingAckValues.remainingUnacked(previous);
         } finally {
             writeLock.unlock();
         }

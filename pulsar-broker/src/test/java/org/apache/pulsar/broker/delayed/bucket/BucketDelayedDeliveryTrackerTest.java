@@ -36,6 +36,7 @@ import static org.testng.Assert.assertNotSame;
 import static org.testng.Assert.assertTrue;
 import static org.testng.AssertJUnit.assertFalse;
 import com.google.common.collect.Range;
+import io.netty.buffer.Unpooled;
 import io.netty.util.Timeout;
 import io.netty.util.Timer;
 import io.netty.util.TimerTask;
@@ -70,11 +71,14 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 import lombok.Cleanup;
+import org.apache.bookkeeper.client.BKException;
+import org.apache.bookkeeper.mledger.AsyncCallbacks.ReadEntryCallback;
 import org.apache.bookkeeper.mledger.ManagedCursor;
 import org.apache.bookkeeper.mledger.ManagedLedger;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
 import org.apache.bookkeeper.mledger.Position;
 import org.apache.bookkeeper.mledger.PositionFactory;
+import org.apache.bookkeeper.mledger.impl.EntryImpl;
 import org.apache.bookkeeper.mledger.proto.ManagedLedgerInfo.LedgerInfo;
 import org.apache.commons.lang3.mutable.MutableLong;
 import org.apache.pulsar.broker.delayed.AbstractDeliveryTrackerTest;
@@ -84,6 +88,8 @@ import org.apache.pulsar.broker.delayed.MockManagedCursor;
 import org.apache.pulsar.broker.delayed.proto.SnapshotMetadata;
 import org.apache.pulsar.broker.delayed.proto.SnapshotSegment;
 import org.apache.pulsar.broker.service.persistent.AbstractPersistentDispatcherMultipleConsumers;
+import org.apache.pulsar.common.api.proto.MessageMetadata;
+import org.apache.pulsar.common.protocol.Commands;
 import org.apache.pulsar.common.util.FutureUtil;
 import org.awaitility.Awaitility;
 import org.roaringbitmap.RoaringBitmap;
@@ -177,7 +183,7 @@ public class BucketDelayedDeliveryTrackerTest extends AbstractDeliveryTrackerTes
                                     true, bucketSnapshotStorage, 5, TimeUnit.MILLISECONDS.toMillis(10), -1, 50)
                     }};
             case "testMergeSnapshot", "testWithBkException", "testWithCreateFailDowngrade",
-                     "testMergePreservesAllSnapshotSegments" -> new Object[][]{{
+                     "testReplayAcrossRecoveredBucket", "testMergePreservesAllSnapshotSegments" -> new Object[][]{{
                     new BucketDelayedDeliveryTracker(dispatcher, timer, 100000, clock,
                             true, bucketSnapshotStorage, 5, TimeUnit.MILLISECONDS.toMillis(10), -1, 10)
             }};
@@ -593,6 +599,42 @@ public class BucketDelayedDeliveryTrackerTest extends AbstractDeliveryTrackerTes
     }
 
     @Test(dataProvider = "delayedTracker")
+    public void testReplayAcrossRecoveredBucket(BucketDelayedDeliveryTracker tracker) throws Exception {
+        // Exhaust the initial create and its retries for ledgers 1-5, then persist ledgers 6-10.
+        for (int i = 0; i < 4; i++) {
+            ((MockBucketSnapshotStorage) bucketSnapshotStorage).injectCreateException(
+                    new BucketSnapshotPersistenceException("Snapshot creation failed"));
+        }
+        try (tracker) {
+            for (int i = 1; i <= 11; i++) {
+                tracker.addMessage(i, 0, i * 1000L);
+            }
+            Awaitility.await().until(() -> tracker.getImmutableBuckets().get(1L) == null
+                    && tracker.getImmutableBuckets().get(6L).getSnapshotCreateFuture().orElseThrow().isDone());
+        }
+
+        // Ledger 1 is due on replay, leaving only four messages before the recovered bucket.
+        clockTime.set(1000);
+        try (var recovered = new BucketDelayedDeliveryTracker(dispatcher, timer, 100000, clock,
+                true, bucketSnapshotStorage, 5, 10, -1, 10)) {
+            assertThat(recovered.getImmutableBuckets().get(6L)).isNotNull();
+            assertFalse(recovered.addMessage(1, 0, 1000));
+            for (int i = 2; i <= 16; i++) {
+                assertTrue(recovered.addMessage(i, 0, i * 1000L));
+            }
+            for (int i = 2; i <= 16; i++) {
+                clockTime.set(i * 1000L);
+                Position expected = PositionFactory.create(i, 0);
+                var delivered = Awaitility.await().alias("delivery of " + expected)
+                        .pollInterval(10, TimeUnit.MILLISECONDS)
+                        .until(() -> recovered.getScheduledMessages(16), positions -> !positions.isEmpty());
+                assertThat(delivered).containsExactly(expected);
+            }
+            assertEquals(recovered.getNumberOfDelayedMessages(), 0L);
+        }
+    }
+
+    @Test(dataProvider = "delayedTracker")
     public void testWithCreateFailDowngrade(BucketDelayedDeliveryTracker tracker) {
         MockBucketSnapshotStorage mockBucketSnapshotStorage = (MockBucketSnapshotStorage) bucketSnapshotStorage;
         mockBucketSnapshotStorage.injectCreateException(
@@ -696,6 +738,185 @@ public class BucketDelayedDeliveryTrackerTest extends AbstractDeliveryTrackerTes
             });
         } finally {
             ts.close();
+        }
+    }
+
+    private static void completeDeliveryRead(Position key, ReadEntryCallback callback) {
+        MessageMetadata metadata = new MessageMetadata().setProducerName("test").setSequenceId(1)
+                .setPublishTime(0).setDeliverAtTime(key.getEntryId() * 10);
+        var buffer = Commands.serializeMetadataAndPayload(Commands.ChecksumType.None, metadata, Unpooled.EMPTY_BUFFER);
+        EntryImpl entry = EntryImpl.create(key.getLedgerId(), key.getEntryId(), buffer);
+        buffer.release();
+        callback.readEntryComplete(entry, null);
+    }
+
+    private void startRebuild(TrackerWithStorage ts) throws Exception {
+        for (int i = 1; i <= 6; i++) {
+            ts.tracker.addMessage(i, i, 10L * i);
+        }
+        ts.tracker.getImmutableBuckets().get(1L).getSnapshotCreateFuture().orElseThrow().get(3, TimeUnit.SECONDS);
+        ts.clockTime.set(10);
+        Awaitility.await().until(() -> {
+            ts.tracker.getScheduledMessages(10);
+            return !ts.tracker.containsMessage(1, 1);
+        });
+        ts.clockTime.set(100);
+        ts.tracker.getScheduledMessages(10);
+    }
+
+    @Test
+    public void testRebuildRetriesOnlyFailedPosition() throws Exception {
+        Timer retryTimer = mock(Timer.class);
+        Map<Long, TimerTask> retries = new HashMap<>();
+        when(retryTimer.newTimeout(any(), anyLong(), any())).thenAnswer(invocation -> {
+            retries.put(invocation.getArgument(1), invocation.getArgument(0));
+            return mock(Timeout.class);
+        });
+        ManagedLedger ledger = mock(ManagedLedger.class);
+        ManagedCursor cursor = spy(new MockManagedCursor("rebuild"));
+        doReturn(ledger).when(cursor).getManagedLedger();
+        doReturn(PositionFactory.create(2, 2)).when(cursor).getMarkDeletedPosition();
+        doReturn(true).when(cursor).isMessageDeleted(PositionFactory.create(2, 2));
+        GateSecondSegmentLoadStorage storage = new GateSecondSegmentLoadStorage();
+        storage.secondSegmentGate.completeExceptionally(new BucketNotExistException("Missing snapshot"));
+        TrackerWithStorage ts = createTrackerWithMockLedger(0L, 50, storage, -1, 5, cursor, retryTimer);
+        try {
+            List<Long> reads = new ArrayList<>();
+            doAnswer(invocation -> {
+                Position key = invocation.getArgument(0);
+                reads.add(key.getEntryId());
+                ReadEntryCallback callback = invocation.getArgument(1);
+                if (key.getEntryId() == 4 && reads.size() <= 3) {
+                    callback.readEntryFailed(new ManagedLedgerException("Read failed"), null);
+                } else {
+                    completeDeliveryRead(key, callback);
+                }
+                return null;
+            }).when(ledger).asyncReadEntry(any(), any(), any());
+            startRebuild(ts);
+            assertEquals(reads, List.of(3L, 4L));
+            assertTrue(ts.tracker.getScheduledMessages(10).isEmpty());
+            retries.remove(1000L).run(null);
+            assertEquals(reads, List.of(3L, 4L, 4L));
+            retries.remove(2000L).run(null);
+            assertEquals(reads, List.of(3L, 4L, 4L, 4L, 5L));
+            assertEquals(ts.tracker.getScheduledMessages(10), Set.of(PositionFactory.create(3, 3),
+                    PositionFactory.create(4, 4), PositionFactory.create(5, 5), PositionFactory.create(6, 6)));
+            assertEquals(ts.tracker.getNumberOfDelayedMessages(), 0L);
+        } finally {
+            ts.close();
+        }
+    }
+
+    @Test
+    public void testCancelRebuildDuringBackoff() throws Exception {
+        for (boolean close : new boolean[]{false, true}) {
+            Timer retryTimer = mock(Timer.class);
+            Timeout retry = mock(Timeout.class);
+            AtomicReference<TimerTask> task = new AtomicReference<>();
+            when(retryTimer.newTimeout(any(), eq(1000L), eq(TimeUnit.MILLISECONDS))).thenAnswer(invocation -> {
+                task.set(invocation.getArgument(0));
+                return retry;
+            });
+            GateSecondSegmentLoadStorage storage = new GateSecondSegmentLoadStorage();
+            storage.secondSegmentGate.completeExceptionally(new BucketNotExistException("Missing snapshot"));
+            TrackerWithStorage ts = createTrackerWithMockLedger(0L, 50, storage, -1, 5, null, retryTimer);
+            try {
+                ManagedLedger ledger = ts.tracker.getCtx().cursor().getManagedLedger();
+                doAnswer(invocation -> {
+                    ReadEntryCallback callback = invocation.getArgument(1);
+                    callback.readEntryFailed(new ManagedLedgerException("Unreadable entry"), null);
+                    return null;
+                }).when(ledger).asyncReadEntry(any(), any(), any());
+                startRebuild(ts);
+                assertTrue(ts.tracker.containsMessage(2, 2));
+                if (close) {
+                    ts.tracker.close();
+                } else {
+                    ts.tracker.clear().get(3, TimeUnit.SECONDS);
+                }
+                verify(retry).cancel();
+                task.get().run(retry);
+                verify(ledger).asyncReadEntry(any(), any(), any());
+            } finally {
+                if (!close) {
+                    ts.tracker.close();
+                }
+                storage.close();
+            }
+        }
+    }
+
+    @Test
+    public void testClearStopsRebuild() throws Exception {
+        GateSecondSegmentLoadStorage storage = new GateSecondSegmentLoadStorage();
+        storage.secondSegmentGate.completeExceptionally(new BucketNotExistException("Missing snapshot"));
+        TrackerWithStorage ts = createTrackerWithMockLedger(0L, 50, storage);
+        try {
+            ManagedLedger ledger = ts.tracker.getCtx().cursor().getManagedLedger();
+            AtomicReference<ReadEntryCallback> read = new AtomicReference<>();
+            doAnswer(invocation -> {
+                read.set(invocation.getArgument(1));
+                return null;
+            }).when(ledger).asyncReadEntry(any(), any(), any());
+            startRebuild(ts);
+            var clear = ts.tracker.clear();
+            var again = ts.tracker.clear();
+            completeDeliveryRead(PositionFactory.create(2, 2), read.get());
+            verify(ledger).asyncReadEntry(any(), any(), any());
+            CompletableFuture.allOf(clear, again).get(3, TimeUnit.SECONDS);
+            assertEquals(ts.tracker.getNumberOfDelayedMessages(), 0L);
+        } finally {
+            ts.close();
+        }
+    }
+
+    @DataProvider
+    public Object[][] missingSnapshots() {
+        return new Object[][] {
+                {new BucketNotExistException("Missing snapshot"), false},
+                {new BucketSnapshotPersistenceException(
+                        BKException.create(BKException.Code.NoSuchEntryException)), true}
+        };
+    }
+
+    @Test(dataProvider = "missingSnapshots")
+    public void testMissingSnapshotSegment(Exception failure, boolean reload) throws Exception {
+        GateSecondSegmentLoadStorage storage = new GateSecondSegmentLoadStorage();
+        storage.secondSegmentGate.completeExceptionally(failure);
+        TrackerWithStorage ts = createTrackerWithMockLedger(0L, 50, storage);
+        TrackerWithStorage active = ts;
+        try {
+            doAnswer(invocation -> {
+                Position key = invocation.getArgument(0);
+                ReadEntryCallback callback = invocation.getArgument(1);
+                completeDeliveryRead(key, callback);
+                return null;
+            }).when(ts.tracker.getCtx().cursor().getManagedLedger()).asyncReadEntry(any(), any(), any());
+            for (int i = 1; i <= 12; i++) {
+                ts.tracker.addMessage(i, i, 10L * i);
+            }
+            Awaitility.await().untilAsserted(() -> {
+                var buckets = ts.tracker.getImmutableBuckets().asMapOfRanges().values();
+                assertEquals(buckets.size(), 2);
+                assertTrue(buckets.stream().allMatch(b -> b.getSnapshotCreateFuture().orElseThrow().isDone()));
+            });
+            if (reload) {
+                ManagedCursor cursor = ts.tracker.getCtx().cursor();
+                ts.tracker.close();
+                active = createTrackerWithMockLedger(0L, 50, storage, -1, cursor);
+            }
+            BucketDelayedDeliveryTracker tracker = active.tracker;
+            for (int i = 1; i <= (reload ? 10 : 12); i++) {
+                active.clockTime.set(10L * i);
+                Position expected = PositionFactory.create(i, i);
+                Awaitility.await().atMost(3, TimeUnit.SECONDS).untilAsserted(() ->
+                        assertEquals(tracker.getScheduledMessages(12), Set.of(expected)));
+                assertTrue(tracker.getScheduledMessages(12).isEmpty());
+            }
+            assertEquals(tracker.getNumberOfDelayedMessages(), 0L);
+        } finally {
+            active.close();
         }
     }
 
@@ -1266,6 +1487,14 @@ public class BucketDelayedDeliveryTrackerTest extends AbstractDeliveryTrackerTes
                                                           int minIndexCountPerBucket,
                                                           ManagedCursor cursor)
             throws Exception {
+        return createTrackerWithMockLedger(firstLedgerId, maxNumBuckets, storage, maxIndexesPerSegment,
+                minIndexCountPerBucket, cursor, mock(Timer.class));
+    }
+
+    private TrackerWithStorage createTrackerWithMockLedger(long firstLedgerId, int maxNumBuckets,
+                                                          MockBucketSnapshotStorage storage,
+                                                          int maxIndexesPerSegment, int minIndexCountPerBucket,
+                                                          ManagedCursor cursor, Timer trackerTimer) throws Exception {
         storage.start();
 
         ManagedLedger mockLedger = mock(ManagedLedger.class);
@@ -1297,7 +1526,7 @@ public class BucketDelayedDeliveryTrackerTest extends AbstractDeliveryTrackerTes
         doReturn(mockCursor).when(disp).getCursor();
         doReturn("persistent://public/default/testDelay" + " / " + mockCursor.getName()).when(disp).getName();
 
-        BucketDelayedDeliveryTracker tracker = new BucketDelayedDeliveryTracker(disp, mock(Timer.class),
+        BucketDelayedDeliveryTracker tracker = new BucketDelayedDeliveryTracker(disp, trackerTimer,
                 100000, mockClock, true, storage, minIndexCountPerBucket, TimeUnit.MILLISECONDS.toMillis(10),
                 maxIndexesPerSegment, maxNumBuckets);
         return new TrackerWithStorage(tracker, storage, mockClockTime);
@@ -1615,6 +1844,51 @@ public class BucketDelayedDeliveryTrackerTest extends AbstractDeliveryTrackerTes
     }
 
     @Test
+    public void testClearDoesNotRetryFailedDeleteWithinSameClear() throws Exception {
+        FailingCountingDeleteStorage storage = new FailingCountingDeleteStorage();
+        TrackerWithStorage ts = createTrackerWithMockLedger(0L, 50, storage, 2);
+        try {
+            for (int i = 1; i <= 6; i++) {
+                assertTrue(ts.tracker.addMessage(i, i, 10L * i));
+            }
+            Awaitility.await().atMost(10, TimeUnit.SECONDS).untilAsserted(() -> {
+                assertEquals(ts.tracker.getImmutableBuckets().asMapOfRanges().size(), 1);
+                assertTrue(ts.tracker.getImmutableBuckets().asMapOfRanges().values().stream()
+                        .allMatch(x -> x.getSnapshotCreateFuture().get().isDone()));
+            });
+
+            // The delete fails immediately, so the failed bucket reaches uncleanedBuckets while clear() is
+            // still starting the deletes. The first attempt plus MaxRetryTimes retries are all it may get.
+            storage.failDeletes = true;
+            assertThat(ts.tracker.clear()).failsWithin(Duration.ofSeconds(3));
+            assertEquals(storage.deleteCalls.get(), 1 + ImmutableBucket.MaxRetryTimes,
+                    "clear() must not delete the bucket again after its delete failed in the same clear()");
+
+            // The failed delete is kept, and the next clear() retries it.
+            storage.failDeletes = false;
+            assertThat(ts.tracker.clear()).succeedsWithin(Duration.ofSeconds(3));
+            assertTrue(ts.tracker.getCtx().cursor().getCursorProperties().keySet().stream()
+                    .noneMatch(key -> key.startsWith(BucketDelayedDeliveryTracker.DELAYED_BUCKET_KEY_PREFIX)));
+        } finally {
+            ts.close();
+        }
+    }
+
+    private static class FailingCountingDeleteStorage extends MockBucketSnapshotStorage {
+        final AtomicLong deleteCalls = new AtomicLong();
+        volatile boolean failDeletes;
+
+        @Override
+        public CompletableFuture<Void> deleteBucketSnapshot(long bucketId) {
+            if (failDeletes) {
+                deleteCalls.incrementAndGet();
+                return FutureUtil.failedFuture(new BucketSnapshotPersistenceException("delete failed"));
+            }
+            return super.deleteBucketSnapshot(bucketId);
+        }
+    }
+
+    @Test
     public void testRecoveryLoadsBucketWhenTerminalDeleteFailed() throws Exception {
         MockBucketSnapshotStorage storage = new MockBucketSnapshotStorage();
         storage.start();
@@ -1780,6 +2054,45 @@ public class BucketDelayedDeliveryTrackerTest extends AbstractDeliveryTrackerTes
             assertEquals(ts.tracker.getImmutableBuckets().asMapOfRanges().size(), 0);
         } finally {
             ts.close();
+        }
+    }
+
+    @DataProvider
+    private Object[][] mergedBucketFirst() {
+        return new Object[][]{{true}, {false}};
+    }
+
+    @Test(dataProvider = "mergedBucketFirst")
+    public void testRecoveryDeletesMergedBucketSource(boolean mergedFirst) throws Exception {
+        ManagedCursor cursor = new MockManagedCursor("test-cursor") {
+            @Override
+            public Map<String, String> getCursorProperties() {
+                // The merged key ends in _1_10 and sorts before the source key ending in _1_5.
+                NavigableMap<String, String> properties = new TreeMap<>(super.getCursorProperties());
+                return mergedFirst ? properties : properties.descendingMap();
+            }
+        };
+        @Cleanup
+        MockBucketSnapshotStorage storage = new MockBucketSnapshotStorage();
+        storage.injectDeleteException(new RuntimeException("Failed to delete the first source snapshot"));
+        try (BucketDelayedDeliveryTracker tracker = createTrackerWithMockLedger(0L, 1, storage, -1, cursor).tracker) {
+            for (int i = 1; i <= 11; i++) {
+                tracker.addMessage(i, i, i * 10L);
+            }
+            assertThat(tracker.getTrimFuture()).failsWithin(5, TimeUnit.SECONDS);
+        }
+
+        String mergedKey = BucketDelayedDeliveryTracker.DELAYED_BUCKET_KEY_PREFIX + "_1_10";
+        String sourceKey = BucketDelayedDeliveryTracker.DELAYED_BUCKET_KEY_PREFIX + "_1_5";
+        assertThat(cursor.getCursorProperties()).containsOnlyKeys(mergedKey, sourceKey);
+        long sourceId = Long.parseLong(cursor.getCursorProperties().get(sourceKey));
+        try (BucketDelayedDeliveryTracker recovered = createTrackerWithMockLedger(0L, 1, storage, -1, cursor).tracker) {
+            assertThat(recovered.getNumberOfDelayedMessages()).isEqualTo(10);
+            Awaitility.await().untilAsserted(() ->
+                    assertThat(cursor.getCursorProperties()).containsOnlyKeys(mergedKey));
+            assertThat(storage.getBucketSnapshotMetadata(sourceId)).failsWithin(5, TimeUnit.SECONDS);
+            assertThat(recovered.clear()).succeedsWithin(5, TimeUnit.SECONDS);
+            assertThat(cursor.getCursorProperties()).isEmpty();
         }
     }
 
@@ -3613,7 +3926,8 @@ public class BucketDelayedDeliveryTrackerTest extends AbstractDeliveryTrackerTes
         // then stops, updateTimer() cancels the due timeout without re-arming it, and no load is
         // in flight to re-trigger the read loop. The round must schedule an immediate timer so the
         // bucket that now owns the boundary gets loaded instead of stalling until an external event.
-        MockBucketSnapshotStorage storage = new MockBucketSnapshotStorage();
+        @Cleanup
+        GatedSegmentReadStorage storage = new GatedSegmentReadStorage();
         storage.start();
         ManagedLedger mockLedger = mock(ManagedLedger.class);
         NavigableMap<Long, LedgerInfo> ledgerInfo = new TreeMap<>();
@@ -3662,10 +3976,15 @@ public class BucketDelayedDeliveryTrackerTest extends AbstractDeliveryTrackerTes
             });
 
             clockTime.set(1000L);
+            // Hold A's first read until this round returns. An inline completion would let
+            // the same round consume the orphan before the test can observe it.
             assertEquals(tracker.getScheduledMessages(10).size(), 0);
-            Awaitility.await().until(() -> tracker.getSharedBucketPriorityQueue().size() == 1);
+            storage.gate.complete(null);
+            Awaitility.await().until(() -> !tracker.hasInFlightSegmentLoad());
+            assertEquals(tracker.getSharedBucketPriorityQueue().size(), 1);
 
             // This round pops A's orphan and returns nothing; B now owns the boundary.
+            clearInvocations(timer);
             assertEquals(tracker.getScheduledMessages(10).size(), 0);
             verify(timer, atLeastOnce()).newTimeout(any(), eq(0L), eq(TimeUnit.MILLISECONDS));
 
@@ -3673,7 +3992,8 @@ public class BucketDelayedDeliveryTrackerTest extends AbstractDeliveryTrackerTes
             NavigableSet<Position> delivered = new TreeSet<>();
             Awaitility.await().atMost(10, TimeUnit.SECONDS).untilAsserted(() -> {
                 delivered.addAll(tracker.getScheduledMessages(10));
-                assertEquals(delivered.size(), 5);
+                assertThat(delivered).containsExactly(PositionFactory.create(60, 1), PositionFactory.create(60, 2),
+                        PositionFactory.create(60, 3), PositionFactory.create(60, 4), PositionFactory.create(60, 5));
             });
         } finally {
             tracker.close();

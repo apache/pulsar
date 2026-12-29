@@ -32,6 +32,8 @@ import java.util.function.LongSupplier;
 import lombok.CustomLog;
 import lombok.Getter;
 import org.apache.pulsar.broker.ServiceConfiguration.RequestFrameMemoryMode;
+import org.apache.pulsar.broker.stats.BrokerPrometheusMetrics;
+import org.apache.pulsar.broker.stats.BrokerPrometheusMetrics.RequestFrameMemorySample;
 import org.apache.pulsar.common.allocator.PulsarByteBufAllocator;
 import org.apache.pulsar.common.allocator.PulsarByteBufAllocator.RequestPool;
 
@@ -41,7 +43,7 @@ final class RequestFrameMemoryController {
     private static final String PREFIX = "pulsar.broker.publish.in.progress.buffer.memory.";
     private static final int ROUNDS_BEFORE_CLEAR = 10;
 
-    record Sample(long usage, long reserved, long nanoTime) { }
+    record Sample(long usage, long reserved, long nanoTime) implements RequestFrameMemorySample { }
 
     @Getter
     private final RequestPool pool;
@@ -53,6 +55,7 @@ final class RequestFrameMemoryController {
     private final Runnable notifyConnections;
     private final Runnable clearCaches;
     private final BatchCallback metrics;
+    private Runnable unregisterPrometheus;
     private ScheduledFuture<?> normalTask;
     private ScheduledFuture<?> recoveryTask;
     private int rounds;
@@ -116,7 +119,8 @@ final class RequestFrameMemoryController {
         }, usage, reserved, decision);
     }
 
-    void start() {
+    void start(BrokerPrometheusMetrics prometheus) {
+        unregisterPrometheus = prometheus.registerRequestFrameMemory(() -> lastSample, this::isThrottled);
         int seconds = mode == RequestFrameMemoryMode.ENABLED ? 1 : 5;
         nextNormalCheckNanos = System.nanoTime();
         normalTask = executor.scheduleWithFixedDelay(() -> {
@@ -237,6 +241,9 @@ final class RequestFrameMemoryController {
                 throttled = false;
                 rounds = 0;
                 metrics.close();
+                if (unregisterPrometheus != null) {
+                    unregisterPrometheus.run();
+                }
             }, executor).whenComplete((__, error) -> executor.shutdown());
         }
         return closeFuture;

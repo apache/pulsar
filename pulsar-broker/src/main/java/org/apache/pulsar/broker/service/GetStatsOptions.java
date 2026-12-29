@@ -56,8 +56,10 @@ public class GetStatsOptions {
      */
     private final boolean excludeLastPublishTime;
 
-    /** Whether to skip collecting draining hash totals and details when only scalar metrics are needed. */
-    private final boolean skipDrainingHashStats;
+    /**
+     * Whether to skip collecting Key_Shared consumer hash ranges and draining hash statistics.
+     */
+    private final boolean skipKeySharedConsumerDetails;
 
     public GetStatsOptions(boolean getPreciseBacklog, boolean subscriptionBacklogSize,
                            boolean getEarliestTimeInBacklog, boolean excludePublishers, boolean excludeConsumers,

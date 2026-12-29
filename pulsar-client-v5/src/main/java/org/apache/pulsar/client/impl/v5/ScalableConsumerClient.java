@@ -233,7 +233,7 @@ final class ScalableConsumerClient implements ScalableConsumerSession, AutoClose
                     cnx.<ScalableConsumerAssignment>sendScalableSessionRequest(
                                     Commands.newScalableTopicSubscribe(
                                             requestId,
-                                            topicName.toString(),
+                                            watch.topicName().toString(),
                                             subscription,
                                             consumerName,
                                             consumerId,

@@ -18,18 +18,25 @@
  */
 package org.apache.pulsar.client.impl;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.any;
+import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.eq;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.fail;
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.TimeUnit;
@@ -42,10 +49,13 @@ import org.apache.pulsar.client.api.PulsarClientException;
 import org.apache.pulsar.client.api.Schema;
 import org.apache.pulsar.client.api.SizeUnit;
 import org.apache.pulsar.client.api.TopicMetadata;
+import org.apache.pulsar.client.api.interceptor.ProducerInterceptor;
 import org.apache.pulsar.client.impl.conf.ClientConfigurationData;
 import org.apache.pulsar.client.impl.conf.ProducerConfigurationData;
 import org.apache.pulsar.client.impl.crypto.MessageCryptoBc;
+import org.mockito.ArgumentCaptor;
 import org.testng.annotations.BeforeClass;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 /**
@@ -75,6 +85,20 @@ public class ProducerBuilderImplTest {
         doReturn(CompletableFuture.completedFuture(producer))
                 .when(client).createProducerAsync(
                 any(ProducerConfigurationData.class), any(), eq(null));
+    }
+
+    @Test
+    public void testClonePreservesInterceptorsIndependently() {
+        ProducerBuilderImpl<byte[]> template = new ProducerBuilderImpl<>(client, Schema.BYTES);
+        ProducerInterceptor shared = mock(ProducerInterceptor.class);
+        ProducerInterceptor additional = mock(ProducerInterceptor.class);
+        template.intercept(shared);
+
+        ProducerBuilderImpl<byte[]> copy = (ProducerBuilderImpl<byte[]>) template.clone();
+        copy.intercept(additional);
+
+        assertThat(copy.getInterceptorList()).containsExactly(shared, additional);
+        assertThat(template.getInterceptorList()).containsExactly(shared);
     }
 
     @Test
@@ -164,6 +188,50 @@ public class ProducerBuilderImplTest {
             assertEquals(resolved.getMaxPendingMessages(), 0);
             assertEquals(resolved.getMaxPendingMessagesAcrossPartitions(), 0);
         }
+    }
+
+    @Test
+    public void testProducerGetsItsOwnConfiguration() throws Exception {
+        ProducerBuilderImpl<byte[]> builder = new ProducerBuilderImpl<>(client, Schema.BYTES);
+        builder.topic(TOPIC_NAME).addEncryptionKey("key").property("name", "value");
+        ProducerConfigurationData before = builder.getConf().clone();
+        clearInvocations(client);
+
+        builder.create();
+
+        ArgumentCaptor<ProducerConfigurationData> created = ArgumentCaptor.forClass(ProducerConfigurationData.class);
+        verify(client).createProducerAsync(created.capture(), any(), eq(null));
+        assertEquals(created.getValue().getMessageRoutingMode(), MessageRoutingMode.RoundRobinPartition);
+        assertEquals(builder.getConf(), before);
+
+        builder.topic("other").addEncryptionKey("other").property("other", "value");
+        assertEquals(created.getValue().getTopicName(), TOPIC_NAME);
+        assertEquals(created.getValue().getEncryptionKeys(), Set.of("key"));
+        assertEquals(created.getValue().getProperties(), Map.of("name", "value"));
+    }
+
+    @Test
+    public void testCreateWithNullEncryptionKeyFromLoadConf() throws Exception {
+        ProducerBuilderImpl<byte[]> builder = new ProducerBuilderImpl<>(client, Schema.BYTES);
+        builder.topic(TOPIC_NAME).loadConf(Map.of("encryptionKeys", Collections.singletonList(null)));
+        // With a mocked client, this covers only that copying the configuration doesn't throw
+        assertThat(builder.createAsync()).isCompleted();
+    }
+
+    @Test
+    public void testOrderOfEncryptionKeys() throws Exception {
+        ProducerBuilderImpl<byte[]> builder = new ProducerBuilderImpl<>(client, Schema.BYTES);
+        builder.topic(TOPIC_NAME).addEncryptionKey("z");
+        ProducerBuilderImpl<byte[]> clone = (ProducerBuilderImpl<byte[]>) builder.clone();
+        clone.addEncryptionKey("a");
+        assertThat(clone.getConf().getEncryptionKeys()).as("a clone sorts keys added later").containsExactly("a", "z");
+
+        builder.getConf().setEncryptionKeys(new LinkedHashSet<>(List.of("z", "a")));
+        clearInvocations(client);
+        builder.create();
+        ArgumentCaptor<ProducerConfigurationData> created = ArgumentCaptor.forClass(ProducerConfigurationData.class);
+        verify(client).createProducerAsync(created.capture(), any(), eq(null));
+        assertThat(created.getValue().getEncryptionKeys()).as("the producer keeps the order").containsExactly("z", "a");
     }
 
     @Test
@@ -415,6 +483,25 @@ public class ProducerBuilderImplTest {
     @Test(expectedExceptions = IllegalArgumentException.class)
     public void testProducerBuilderImplWhenSendTimeoutPropertyIsNegative() {
         producerBuilderImpl.sendTimeout(-1, TimeUnit.SECONDS);
+    }
+
+    @DataProvider
+    public static Object[][] sendTimeoutValues() {
+        return new Object[][] {
+                {0, TimeUnit.MICROSECONDS, 0L},
+                {1, TimeUnit.NANOSECONDS, 1L},
+                {999, TimeUnit.MICROSECONDS, 1L},
+                {1000, TimeUnit.MICROSECONDS, 1L},
+                {1500, TimeUnit.MICROSECONDS, 1L},
+                {2, TimeUnit.SECONDS, 2000L}
+        };
+    }
+
+    @Test(dataProvider = "sendTimeoutValues")
+    public void testSendTimeoutInMilliseconds(int timeout, TimeUnit unit, long expectedMs) {
+        ProducerBuilderImpl<byte[]> builder = new ProducerBuilderImpl<>(client, Schema.BYTES);
+        builder.sendTimeout(timeout, unit);
+        assertThat(builder.getConf().getSendTimeoutMs()).isEqualTo(expectedMs);
     }
 
     @SuppressWarnings("deprecation")

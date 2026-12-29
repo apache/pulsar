@@ -22,8 +22,10 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.AdditionalAnswers.delegatesTo;
 import static org.mockito.Mockito.any;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -33,6 +35,7 @@ import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.fail;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
+import io.netty.channel.Channel;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.EventLoop;
 import io.netty.channel.EventLoopGroup;
@@ -44,6 +47,8 @@ import java.lang.management.ThreadInfo;
 import java.lang.management.ThreadMXBean;
 import java.lang.reflect.Field;
 import java.nio.channels.ClosedChannelException;
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
@@ -55,6 +60,13 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
+import org.apache.logging.log4j.Level;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.core.LogEvent;
+import org.apache.logging.log4j.core.LoggerContext;
+import org.apache.logging.log4j.core.appender.AbstractAppender;
+import org.apache.logging.log4j.core.config.LoggerConfig;
+import org.apache.logging.log4j.core.layout.PatternLayout;
 import org.apache.pulsar.client.api.PulsarClientException;
 import org.apache.pulsar.client.api.PulsarClientException.BrokerMetadataException;
 import org.apache.pulsar.client.impl.BinaryProtoLookupService.LookupDataResult;
@@ -64,6 +76,7 @@ import org.apache.pulsar.common.allocator.PulsarByteBufAllocator;
 import org.apache.pulsar.common.api.proto.CommandCloseConsumer;
 import org.apache.pulsar.common.api.proto.CommandCloseProducer;
 import org.apache.pulsar.common.api.proto.CommandConnected;
+import org.apache.pulsar.common.api.proto.CommandEndTxnResponse;
 import org.apache.pulsar.common.api.proto.CommandError;
 import org.apache.pulsar.common.api.proto.CommandLookupTopicResponse;
 import org.apache.pulsar.common.api.proto.CommandSendReceipt;
@@ -373,6 +386,38 @@ public class ClientCnxTest {
         cnx.registerTopicListWatcher(0, mock(TopicListWatcher.class));
         // idle check should now return false since there's a registered watcher
         assertFalse(cnx.idleCheck());
+    }
+
+    @Test
+    public void testRemoveTransactionMetaStoreHandlerOnlyRemovesTheGivenHandler() {
+        ClientCnx cnx =
+                new ClientCnx(InstrumentProvider.NOOP, new ClientConfigurationData(), mock(EventLoopGroup.class));
+        TransactionMetaStoreHandler handler = mock(TransactionMetaStoreHandler.class);
+        cnx.registerTransactionMetaStoreHandler(1, handler);
+        // A different handler registered under the same id keeps the registration.
+        cnx.removeTransactionMetaStoreHandler(1, mock(TransactionMetaStoreHandler.class));
+        assertFalse(cnx.idleCheck());
+        cnx.removeTransactionMetaStoreHandler(1, handler);
+        assertTrue(cnx.idleCheck());
+    }
+
+    @Test
+    public void testTxnResponseForDeregisteredHandlerDoesNotCloseTheSharedChannel() {
+        ClientCnx cnx = spy(
+                new ClientCnx(InstrumentProvider.NOOP, new ClientConfigurationData(), mock(EventLoopGroup.class)));
+        Channel channel = mock(Channel.class);
+        doReturn(channel).when(cnx).channel();
+        TransactionMetaStoreHandler handler = mock(TransactionMetaStoreHandler.class);
+        cnx.registerTransactionMetaStoreHandler(1, handler);
+        cnx.removeTransactionMetaStoreHandler(1, handler);
+
+        // A response of the old coordinator leader arrives after the handler moved to another leader.
+        CommandEndTxnResponse response = new CommandEndTxnResponse()
+                .setRequestId(1).setTxnidMostBits(1).setTxnidLeastBits(1);
+        cnx.handleEndTxnResponse(response);
+
+        verify(channel, never()).close();
+        verify(handler, never()).handleEndTxnResponse(any());
     }
 
     @Test
@@ -1163,6 +1208,67 @@ public class ClientCnxTest {
             fail("Error using reflection on ClientCnx", e);
         } finally {
             eventLoop.shutdownGracefully();
+        }
+    }
+
+    @Test
+    public void testServiceNotReadyLookupLogsWarnNotError() throws Exception {
+        String loggerName = ClientCnx.class.getName();
+        LoggerContext context = (LoggerContext) LogManager.getContext(false);
+        LoggerConfig loggerConfig = context.getConfiguration().getLoggerConfig(loggerName);
+        List<LogEvent> events = Collections.synchronizedList(new ArrayList<>());
+        AbstractAppender appender = new AbstractAppender(
+                "ClientCnxServiceNotReadyLogCapture", null, PatternLayout.createDefaultLayout(), false, null) {
+            @Override
+            public void append(LogEvent event) {
+                if (loggerName.equals(event.getLoggerName())) {
+                    events.add(event.toImmutable());
+                }
+            }
+        };
+        appender.start();
+        loggerConfig.addAppender(appender, Level.WARN, null);
+        context.updateLoggers();
+
+        EventLoopGroup eventLoop = EventLoopUtil.newEventLoopGroup(1, false,
+                new DefaultThreadFactory("testServiceNotReadyLookupLogsWarnNotError"));
+        try {
+            ClientConfigurationData conf = new ClientConfigurationData();
+            conf.setOperationTimeoutMs(10_000);
+            conf.setKeepAliveIntervalSeconds(0);
+            ClientCnx cnx = new ClientCnx(InstrumentProvider.NOOP, conf, eventLoop);
+            ChannelHandlerContext ctx = mockChannelHandlerContext(eventLoop.next());
+            cnx.channelActive(ctx);
+            cnx.state = ClientCnx.State.Ready;
+
+            CompletableFuture<BinaryProtoLookupService.LookupDataResult> future = cnx.newLookup(null, 1L);
+            CommandLookupTopicResponse lookupResponse = new CommandLookupTopicResponse();
+            lookupResponse.setRequestId(1L);
+            lookupResponse.setResponse(CommandLookupTopicResponse.LookupType.Failed);
+            lookupResponse.setError(ServerError.ServiceNotReady);
+            lookupResponse.setMessage("Failed due to pulsar service is not ready");
+            cnx.handleLookupResponse(lookupResponse);
+
+            assertThat(future).failsWithin(2, TimeUnit.SECONDS);
+            verify(ctx).close();
+
+            List<LogEvent> captured;
+            synchronized (events) {
+                captured = new ArrayList<>(events);
+            }
+            assertThat(captured)
+                    .noneMatch(e -> e.getLevel() == Level.ERROR
+                            && e.getMessage().getFormattedMessage()
+                                    .contains("Close connection because received internal-server error"));
+            assertThat(captured)
+                    .anyMatch(e -> e.getLevel() == Level.WARN
+                            && e.getMessage().getFormattedMessage()
+                                    .contains("Close connection because received internal-server error"));
+        } finally {
+            loggerConfig.removeAppender(appender.getName());
+            context.updateLoggers();
+            appender.stop();
+            eventLoop.shutdownGracefully().sync();
         }
     }
 

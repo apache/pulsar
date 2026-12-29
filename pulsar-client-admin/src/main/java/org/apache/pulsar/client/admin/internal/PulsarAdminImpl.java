@@ -636,8 +636,7 @@ public class PulsarAdminImpl implements PulsarAdmin {
         // constructor.
         this.authHttpClientFactory = new FrameworkHttpClientFactory(
                 () -> null, () -> null, () -> null, () -> authTlsFactory(conf), conf, clientInstanceId);
-        OpenTelemetry openTelemetry = conf.getOpenTelemetry() != null ? conf.getOpenTelemetry()
-                : OpenTelemetry.noop();
+        OpenTelemetry openTelemetry = conf.authAndTlsTelemetry();
         // No scheduler: nothing on the admin path schedules periodic authentication work, and a plugin that
         // does schedule some gets the framework's shared one — binding a scheduled pool per admin to sit idle
         // would cost more than it buys.

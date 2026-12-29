@@ -252,7 +252,7 @@ public class NamespaceStatsAggregator {
                 .getPreciseBacklog(getPreciseBacklog)
                 .subscriptionBacklogSize(subscriptionBacklogSize)
                 .excludeLastPublishTime(true)
-                .skipDrainingHashStats(true)
+                .skipKeySharedConsumerDetails(true)
                 .build());
         if (reuseTopicBacklogSize) {
             stats.managedLedgerStats.backlogSize = tStatus.backlogSize;

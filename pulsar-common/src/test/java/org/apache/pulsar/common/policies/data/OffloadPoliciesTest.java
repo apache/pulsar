@@ -35,6 +35,7 @@ import java.nio.file.Paths;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Properties;
+import org.apache.pulsar.common.util.ObjectMapperFactory;
 import org.testng.Assert;
 import org.testng.annotations.Test;
 
@@ -382,6 +383,62 @@ public class OffloadPoliciesTest {
     }
 
     @Test
+    public void testBrokerConfiguredReadThreadsAreNotShadowedByStoredPolicy() {
+        // broker.conf leaves managedLedgerOffloadDriver empty and sets managedLedgerOffloadReadThreads=16.
+        Properties brokerProperties = new Properties();
+        brokerProperties.setProperty("managedLedgerOffloadReadThreads", "16");
+
+        // A namespace policy stored via `set-offload-policies`, which has no option for read threads,
+        // is built with `new OffloadPoliciesImpl()` and therefore carries the field default (2).
+        OffloadPoliciesImpl nsLevelPolicies = new OffloadPoliciesImpl();
+        nsLevelPolicies.setManagedLedgerOffloadDriver("aws-s3");
+
+        OffloadPoliciesImpl offloadPolicies =
+                OffloadPoliciesImpl.mergeConfiguration(null, nsLevelPolicies, brokerProperties);
+        Assert.assertNotNull(offloadPolicies);
+        // The broker.conf value must win over the default carried by a stored policy.
+        Assert.assertEquals(offloadPolicies.getManagedLedgerOffloadReadThreads(), Integer.valueOf(16));
+
+        // A value set explicitly at the namespace level still wins over broker.conf.
+        nsLevelPolicies.setManagedLedgerOffloadReadThreads(8);
+        offloadPolicies = OffloadPoliciesImpl.mergeConfiguration(null, nsLevelPolicies, brokerProperties);
+        Assert.assertNotNull(offloadPolicies);
+        Assert.assertEquals(offloadPolicies.getManagedLedgerOffloadReadThreads(), Integer.valueOf(8));
+
+        // When no level sets it, the merged (applied) policy reports the default that the broker will use.
+        nsLevelPolicies.setManagedLedgerOffloadReadThreads(null);
+        offloadPolicies = OffloadPoliciesImpl.mergeConfiguration(null, nsLevelPolicies, new Properties());
+        Assert.assertNotNull(offloadPolicies);
+        Assert.assertEquals(offloadPolicies.getManagedLedgerOffloadReadThreads(),
+                Integer.valueOf(OffloadPoliciesImpl.DEFAULT_OFFLOAD_READ_THREADS));
+    }
+
+    @Test
+    public void testMergeConfigurationFallsBackToBrokerPropertiesForFieldsUnsetInStoredPolicy() {
+        // The namespace policies that set-offload-threshold creates.
+        OffloadPoliciesImpl nsLevelPolicies = new OffloadPoliciesImpl();
+        nsLevelPolicies.setManagedLedgerOffloadThresholdInBytes(100L * M);
+
+        Properties brokerProperties = new Properties();
+        brokerProperties.setProperty("offloadersDirectory", "/opt/pulsar/offloaders");
+        brokerProperties.setProperty("s3ManagedLedgerOffloadMaxBlockSizeInBytes", "" + (128 * M));
+        brokerProperties.setProperty("s3ManagedLedgerOffloadReadBufferSizeInBytes", "" + (2 * M));
+        brokerProperties.setProperty("gcsManagedLedgerOffloadMaxBlockSizeInBytes", "" + (256 * M));
+        brokerProperties.setProperty("gcsManagedLedgerOffloadReadBufferSizeInBytes", "" + (2 * M));
+
+        OffloadPoliciesImpl merged =
+                OffloadPoliciesImpl.mergeConfiguration(null, nsLevelPolicies, brokerProperties);
+
+        Assert.assertNotNull(merged);
+        Assert.assertEquals(merged.getManagedLedgerOffloadThresholdInBytes(), Long.valueOf(100L * M));
+        Assert.assertEquals(merged.getOffloadersDirectory(), "/opt/pulsar/offloaders");
+        Assert.assertEquals(merged.getS3ManagedLedgerOffloadMaxBlockSizeInBytes(), Integer.valueOf(128 * M));
+        Assert.assertEquals(merged.getS3ManagedLedgerOffloadReadBufferSizeInBytes(), Integer.valueOf(2 * M));
+        Assert.assertEquals(merged.getGcsManagedLedgerOffloadMaxBlockSizeInBytes(), Integer.valueOf(256 * M));
+        Assert.assertEquals(merged.getGcsManagedLedgerOffloadReadBufferSizeInBytes(), Integer.valueOf(2 * M));
+    }
+
+    @Test
     public void brokerMaxThreadsAndPrefetchRoundsMergeTest() {
         Properties brokerProperties = new Properties();
         brokerProperties.setProperty("managedLedgerOffloadMaxThreads", "20");
@@ -398,6 +455,47 @@ public class OffloadPoliciesTest {
                 .as("managedLedgerOffloadMaxThreads from the broker").isEqualTo(20);
         assertThat(offloadPolicies.getManagedLedgerOffloadPrefetchRounds())
                 .as("managedLedgerOffloadPrefetchRounds from the broker").isEqualTo(10);
+    }
+
+    @Test
+    public void testRoleSessionNameFromBrokerConfigNotShadowedByStoredPolicy() {
+        // broker.conf sets the STS role session name
+        Properties brokerProperties = new Properties();
+        brokerProperties.setProperty("managedLedgerOffloadDriver", "aws-s3");
+        brokerProperties.setProperty("s3ManagedLedgerOffloadRole", "my-role");
+        brokerProperties.setProperty("s3ManagedLedgerOffloadRoleSessionName", "my-session");
+
+        // a stored policy that never set the session name, for example the policy created by
+        // `pulsar-admin namespaces set-offload-threshold`, which stores a new OffloadPoliciesImpl()
+        OffloadPoliciesImpl nsLevelPolicies = new OffloadPoliciesImpl();
+
+        OffloadPoliciesImpl offloadPolicies =
+                OffloadPoliciesImpl.mergeConfiguration(null, nsLevelPolicies, brokerProperties);
+
+        Assert.assertNotNull(offloadPolicies);
+        // the broker-level value must not be shadowed by the default stored in a fresh policy
+        Assert.assertEquals(offloadPolicies.getS3ManagedLedgerOffloadRoleSessionName(), "my-session");
+    }
+
+    @Test
+    public void testRoleSessionNameOfLegacyStoredPolicy() throws Exception {
+        Properties brokerProperties = new Properties();
+        brokerProperties.setProperty("managedLedgerOffloadDriver", "aws-s3");
+        brokerProperties.setProperty("s3ManagedLedgerOffloadRoleSessionName", "my-session");
+
+        // A policy stored before the default was removed carries the previous default as if it was configured.
+        // It cannot be told apart from an explicit value, so it keeps taking precedence over the broker value.
+        OffloadPoliciesImpl legacyPolicies = ObjectMapperFactory.getMapper().reader().readValue(
+                "{\"s3ManagedLedgerOffloadRoleSessionName\":\"pulsar-s3-offload\"}", OffloadPoliciesImpl.class);
+        Assert.assertEquals(OffloadPoliciesImpl.mergeConfiguration(null, legacyPolicies, brokerProperties)
+                .getS3ManagedLedgerOffloadRoleSessionName(), "pulsar-s3-offload");
+
+        // A policy stored without the field, or re-stored after the default was removed, defers to the broker.
+        OffloadPoliciesImpl policiesWithoutSessionName = ObjectMapperFactory.getMapper().reader().readValue(
+                "{\"managedLedgerOffloadThresholdInBytes\":0}", OffloadPoliciesImpl.class);
+        Assert.assertEquals(
+                OffloadPoliciesImpl.mergeConfiguration(null, policiesWithoutSessionName, brokerProperties)
+                        .getS3ManagedLedgerOffloadRoleSessionName(), "my-session");
     }
 
     @Test

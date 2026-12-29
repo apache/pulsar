@@ -890,6 +890,14 @@ public class RGUsageMTAggrWaitForAllMsgsTest extends SharedPulsarBaseTest {
         for (String rgname : rgNames) {
             this.rgservice.resourceGroupDelete(rgname);
         }
+        // Deleting a resource group removes its metric series, so the next round counts from zero again.
+        residualTenantRegs = 0;
+        residualNamespaceRegs = 0;
+        residualSentNumBytes = 0;
+        residualSentNumMessages = 0;
+        residualRecvdNumBytes = 0;
+        residualRecvdNumMessages = 0;
+        numLocalUsageReports = 0;
     }
 
     // Initial set up for transport manager and cluster creation.

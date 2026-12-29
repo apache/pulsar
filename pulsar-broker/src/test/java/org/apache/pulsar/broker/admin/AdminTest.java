@@ -18,6 +18,7 @@
  */
 package org.apache.pulsar.broker.admin;
 
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.doReturn;
@@ -71,6 +72,7 @@ import org.apache.pulsar.broker.loadbalance.LeaderBroker;
 import org.apache.pulsar.broker.namespace.NamespaceService;
 import org.apache.pulsar.broker.web.PulsarWebResource;
 import org.apache.pulsar.broker.web.RestException;
+import org.apache.pulsar.client.admin.PulsarAdminException.NotFoundException;
 import org.apache.pulsar.common.conf.InternalConfigurationData;
 import org.apache.pulsar.common.naming.NamespaceName;
 import org.apache.pulsar.common.naming.TopicName;
@@ -790,26 +792,30 @@ public class AdminTest extends MockedPulsarServiceBaseTest {
         String tenant = "prop-xyz";
         String cluster = "use";
         String namespace = "ns";
+        String namespaceName = tenant + "/" + namespace;
         String bundleRange = "0x00000000_0xffffffff";
-        Policies policies = new Policies();
-        doReturn(policies).when(resourceQuotas).getNamespacePolicies(
-                NamespaceName.get(tenant, namespace));
-        doReturn(CompletableFuture.completedFuture(policies)).when(resourceQuotas)
-                .getNamespacePoliciesAsync(NamespaceName.get(tenant, namespace));
         doReturn("client-id").when(resourceQuotas).clientAppId();
 
         // create policies
-        TenantInfoImpl admin = TenantInfoImpl.builder()
+        TenantInfoImpl tenantInfo = TenantInfoImpl.builder()
                 .allowedClusters(Collections.singleton(cluster))
                 .build();
         ClusterDataImpl clusterData = ClusterDataImpl.builder().serviceUrl("http://example.pulsar").build();
         asyncRequests(ctx -> clusters.createCluster(ctx, cluster, clusterData));
-        asyncRequests(ctx -> tenants.createTenant(ctx, tenant, admin));
+        asyncRequests(ctx -> tenants.createTenant(ctx, tenant, tenantInfo));
 
         // customized bandwidth for this namespace
         double customizeBandwidth = 3000;
         quota.setBandwidthIn(customizeBandwidth);
         quota.setBandwidthOut(customizeBandwidth);
+
+        assertThatThrownBy(() -> admin.resourceQuotas().setNamespaceBundleResourceQuota(
+                namespaceName, bundleRange, quota)).isInstanceOf(NotFoundException.class);
+        assertThatThrownBy(() -> admin.resourceQuotas().resetNamespaceBundleResourceQuota(
+                namespaceName + "-missing", bundleRange)).isInstanceOf(NotFoundException.class);
+        admin.namespaces().createNamespace(namespaceName, 1);
+        assertEquals(defaultBandwidth,
+                admin.resourceQuotas().getNamespaceBundleResourceQuota(namespaceName, bundleRange).getBandwidthIn());
 
         // set and get Resource Quota
         asyncRequests(ctx -> resourceQuotas.setNamespaceBundleResourceQuota(

@@ -27,11 +27,13 @@ import com.google.common.collect.Range;
 import com.google.common.collect.TreeRangeSet;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import org.apache.commons.lang3.mutable.MutableInt;
 import org.apache.pulsar.common.util.collections.LongPairRangeSet.LongPair;
 import org.apache.pulsar.common.util.collections.LongPairRangeSet.LongPairConsumer;
 import org.apache.pulsar.common.util.collections.LongPairRangeSet.RangeBoundConsumer;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 public class OpenLongPairRangeSetTest {
@@ -86,6 +88,29 @@ public class OpenLongPairRangeSetTest {
         assertEquals(ranges.get(count++), (Range.openClosed(new LongPair(1, -1), new LongPair(1, 5))));
         assertEquals(ranges.get(count++), (Range.openClosed(new LongPair(1, 10), new LongPair(1, 15))));
         assertEquals(ranges.get(count++), (Range.openClosed(new LongPair(2, -1), new LongPair(2, 10))));
+    }
+
+    @DataProvider
+    public Object[][] rangesStartingAtZero() {
+        LongPair upper = new LongPair(1, 5);
+        return new Object[][] {
+                {Range.closed(new LongPair(1, -1), upper)},
+                {Range.atMost(upper)}
+        };
+    }
+
+    @Test(dataProvider = "rangesStartingAtZero")
+    public void testAddRangeStartingAtZero(Range<LongPair> range) {
+        OpenLongPairRangeSet<LongPair> set = new OpenLongPairRangeSet<>(CONSUMER);
+        set.add(range);
+        assertOnlyRange(set, Range.openClosed(new LongPair(1, -1), new LongPair(1, 5)));
+    }
+
+    @Test(dataProvider = "rangesStartingAtZero")
+    public void testConcurrentAddRangeStartingAtZero(Range<LongPair> range) {
+        ConcurrentOpenLongPairRangeSet<LongPair> set = new ConcurrentOpenLongPairRangeSet<>(CONSUMER);
+        set.add(range);
+        assertOnlyRange(set, Range.openClosed(new LongPair(1, -1), new LongPair(1, 5)));
     }
 
     @Test
@@ -428,6 +453,29 @@ public class OpenLongPairRangeSetTest {
         assertEquals(set.size(), 2);
     }
 
+    @Test
+    public void testBuildInvalidatesCaches() {
+        assertBuildInvalidatesCaches(new OpenLongPairRangeSet<>(CONSUMER));
+    }
+
+    @Test
+    public void testBuildInvalidatesCachesInConcurrentSet() {
+        assertBuildInvalidatesCaches(new ConcurrentOpenLongPairRangeSet<>(CONSUMER));
+    }
+
+    private static void assertBuildInvalidatesCaches(LongPairRangeSet<LongPair> set) {
+        set.addOpenClosed(7, 1, 7, 4);
+        Map<Long, long[]> snapshot = set.toRanges(Integer.MAX_VALUE);
+        set.clear();
+        assertEquals(set.size(), 0);
+        assertEquals(set.toString(), "[]");
+
+        set.build(snapshot);
+        assertTrue(set.contains(7, 2));
+        assertEquals(set.size(), 1);
+        assertEquals(set.toString(), "[(7:1..7:4]]");
+    }
+
     private List<Range<LongPair>> getConnectedRange(Set<Range<LongPair>> gRanges) {
         List<Range<LongPair>> gRangeConnected = new ArrayList<>();
         Range<LongPair> lastRange = null;
@@ -532,5 +580,71 @@ public class OpenLongPairRangeSetTest {
 
         assertEquals(size.intValue(), set.size());
         assertEquals(size.intValue(), defaultRangeSet.size());
+    }
+
+    @DataProvider
+    public Object[][] longPairRangeSets() {
+        return new Object[][] {
+                {new OpenLongPairRangeSet<LongPair>(CONSUMER)},
+                {new ConcurrentOpenLongPairRangeSet<LongPair>(CONSUMER)}
+        };
+    }
+
+    @Test(dataProvider = "longPairRangeSets")
+    public void testContainsNegativeValue(LongPairRangeSet<LongPair> set) {
+        set.addOpenClosed(1, -1, 1, 5);
+        assertFalse(set.contains(1, -1));
+        assertFalse(set.contains(1, -2));
+        assertTrue(set.contains(1, 0));
+    }
+
+    @Test(dataProvider = "longPairRangeSets")
+    public void testRangeContainingNegativeValue(LongPairRangeSet<LongPair> set) {
+        set.addOpenClosed(1, -1, 1, 5);
+        assertNull(set.rangeContaining(1, -1));
+        assertNull(set.rangeContaining(1, -2));
+        assertEquals(set.rangeContaining(1, 0), Range.closed(new LongPair(1, 0), new LongPair(1, 5)));
+    }
+
+    @Test(dataProvider = "longPairRangeSets")
+    public void testAddEmptyRangeIsNoOp(LongPairRangeSet<LongPair> set) {
+        set.addOpenClosed(1, 5, 1, 5);
+        assertTrue(set.isEmpty());
+        assertEquals(set.size(), 0);
+        assertNull(set.firstRange());
+        assertNull(set.lastRange());
+        assertNull(set.span());
+
+        Range<LongPair> expected = Range.openClosed(new LongPair(2, -1), new LongPair(2, 0));
+        set.addOpenClosed(2, -1, 2, 0);
+        assertOnlyRange(set, expected);
+
+        // empty ranges on a new key after the existing range, and on the key of the existing range
+        set.addOpenClosed(3, 5, 3, 5);
+        set.addOpenClosed(2, 7, 2, 7);
+        assertOnlyRange(set, expected);
+    }
+
+    @Test(dataProvider = "longPairRangeSets")
+    public void testAddRangeWithLowerValueAboveUpperValueIsNoOp(LongPairRangeSet<LongPair> set) {
+        set.addOpenClosed(1, 10, 1, 5);
+        assertTrue(set.isEmpty());
+        assertNull(set.firstRange());
+        assertNull(set.lastRange());
+        assertNull(set.span());
+    }
+
+    @Test(dataProvider = "longPairRangeSets")
+    public void testAddRangeWithEqualValuesOfDifferentKeys(LongPairRangeSet<LongPair> set) {
+        set.addOpenClosed(1, 5, 2, 5);
+        assertOnlyRange(set, Range.openClosed(new LongPair(2, -1), new LongPair(2, 5)));
+    }
+
+    private static void assertOnlyRange(LongPairRangeSet<LongPair> set, Range<LongPair> expected) {
+        assertEquals(set.asRanges(), List.of(expected));
+        assertEquals(set.size(), 1);
+        assertEquals(set.firstRange(), expected);
+        assertEquals(set.lastRange(), expected);
+        assertEquals(set.span(), expected);
     }
 }

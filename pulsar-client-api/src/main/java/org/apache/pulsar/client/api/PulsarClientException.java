@@ -1015,6 +1015,8 @@ public class PulsarClientException extends IOException {
             return new InvalidMessageException(msg);
         } else if (t instanceof InvalidTopicNameException) {
             return new InvalidTopicNameException(msg);
+        } else if (t instanceof FeatureNotSupportedException featureError) {
+            return new FeatureNotSupportedException(msg, featureError.getFailedFeatureCheck());
         } else if (t instanceof NotSupportedException) {
             return new NotSupportedException(msg);
         } else if (t instanceof NotAllowedException) {
@@ -1107,6 +1109,8 @@ public class PulsarClientException extends IOException {
             newException = new InvalidMessageException(msg);
         } else if (cause instanceof InvalidTopicNameException) {
             newException = new InvalidTopicNameException(msg);
+        } else if (cause instanceof FeatureNotSupportedException featureError) {
+            newException = new FeatureNotSupportedException(msg, featureError.getFailedFeatureCheck());
         } else if (cause instanceof NotSupportedException) {
             newException = new NotSupportedException(msg);
         } else if (cause instanceof NotAllowedException) {

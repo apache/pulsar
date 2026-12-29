@@ -20,8 +20,14 @@ package org.apache.bookkeeper.mledger.offload;
 
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.anyMap;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.timeout;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -40,10 +46,22 @@ import org.apache.logging.log4j.core.LogEvent;
 import org.apache.logging.log4j.core.LoggerContext;
 import org.apache.logging.log4j.core.appender.AbstractAppender;
 import org.apache.logging.log4j.core.config.Property;
+import org.apache.pulsar.common.util.FutureUtil;
 import org.testng.Assert;
+import org.testng.annotations.AfterMethod;
 import org.testng.annotations.Test;
 
 public class OffloadUtilsTest {
+
+    private OrderedScheduler scheduler;
+
+    @AfterMethod
+    void tearDown() {
+        if (scheduler != null) {
+            scheduler.shutdownNow();
+            scheduler = null;
+        }
+    }
 
     @Test
     void testOffloadMetadataShouldClearBeforeSet() {
@@ -71,6 +89,130 @@ public class OffloadUtilsTest {
     }
 
     /**
+     * The jcloud and file-system offloaders return {@code promise.whenComplete(...)} from
+     * {@code deleteOffloaded()} to record their stats, so a failed deletion reaches the retry
+     * predicate as a {@code CompletionException} wrapping the cause. The retry wrapper of
+     * {@code OffloadUtils.cleanupOffloaded()} must still retry the deletion.
+     */
+    @Test
+    void testCleanupOffloadedRetriesWhenDeleteOffloadedFailsWithCompletionException() {
+        UUID uuid = UUID.randomUUID();
+        LedgerOffloader offloader = mock(LedgerOffloader.class);
+        when(offloader.deleteOffloaded(anyLong(), any(UUID.class), anyMap())).thenAnswer(invocation ->
+                CompletableFuture.<Void>failedFuture(new IOException("delete failed"))
+                        .whenComplete((v, t) -> { }));
+
+        ManagedLedgerConfig mlConfig = new ManagedLedgerConfig();
+        mlConfig.setLedgerOffloader(offloader);
+        scheduler = OrderedScheduler.newSchedulerBuilder().numThreads(1).name("cleanup-retry").build();
+
+        OffloadUtils.cleanupOffloaded(3L, uuid, mlConfig, new HashMap<>(), "Deletion",
+                "my_test_ledger", scheduler);
+
+        // the first attempt fails with a CompletionException wrapping an IOException;
+        // the deletion must be retried at least once more within the backoff window
+        verify(offloader, timeout(5_000).atLeast(2))
+                .deleteOffloaded(eq(3L), eq(uuid), anyMap());
+    }
+
+    /**
+     * Control for {@link #testCleanupOffloadedRetriesWhenDeleteOffloadedFailsWithCompletionException()}:
+     * when the deletion fails with an unwrapped {@code IOException}, the retry wrapper of
+     * {@code OffloadUtils.cleanupOffloaded()} retries it.
+     */
+    @Test
+    void testCleanupOffloadedRetriesWhenDeleteOffloadedFailsWithIOException() {
+        UUID uuid = UUID.randomUUID();
+        LedgerOffloader offloader = mock(LedgerOffloader.class);
+        when(offloader.deleteOffloaded(anyLong(), any(UUID.class), anyMap())).thenAnswer(invocation ->
+                CompletableFuture.<Void>failedFuture(new IOException("delete failed")));
+
+        ManagedLedgerConfig mlConfig = new ManagedLedgerConfig();
+        mlConfig.setLedgerOffloader(offloader);
+        scheduler = OrderedScheduler.newSchedulerBuilder().numThreads(1).name("cleanup-retry").build();
+
+        OffloadUtils.cleanupOffloaded(3L, uuid, mlConfig, new HashMap<>(), "Deletion",
+                "my_test_ledger", scheduler);
+
+        verify(offloader, timeout(5_000).atLeast(2))
+                .deleteOffloaded(eq(3L), eq(uuid), anyMap());
+    }
+
+    /**
+     * The jcloud offloader reports a failed deletion of the blob store as a {@code RuntimeException}
+     * (for example jclouds' {@code HttpResponseException}), wrapped in a {@code CompletionException} by its
+     * {@code whenComplete} stage. The retry wrapper of {@code OffloadUtils.cleanupOffloaded()} must retry it.
+     */
+    @Test
+    void testCleanupOffloadedRetriesWhenDeleteOffloadedFailsWithRuntimeException() {
+        UUID uuid = UUID.randomUUID();
+        LedgerOffloader offloader = mock(LedgerOffloader.class);
+        when(offloader.deleteOffloaded(anyLong(), any(UUID.class), anyMap())).thenAnswer(invocation ->
+                CompletableFuture.<Void>failedFuture(new RuntimeException("delete failed"))
+                        .whenComplete((v, t) -> { }));
+
+        ManagedLedgerConfig mlConfig = new ManagedLedgerConfig();
+        mlConfig.setLedgerOffloader(offloader);
+        scheduler = OrderedScheduler.newSchedulerBuilder().numThreads(1).name("cleanup-retry").build();
+
+        OffloadUtils.cleanupOffloaded(3L, uuid, mlConfig, new HashMap<>(), "Deletion",
+                "my_test_ledger", scheduler);
+
+        verify(offloader, timeout(5_000).atLeast(2))
+                .deleteOffloaded(eq(3L), eq(uuid), anyMap());
+    }
+
+    /**
+     * An offloader that does not support deletion fails with an {@code UnsupportedOperationException},
+     * which a retry cannot fix, so {@code OffloadUtils.cleanupOffloaded()} fails after the first attempt.
+     */
+    @Test
+    void testCleanupOffloadedDoesNotRetryUnsupportedOperation() throws Exception {
+        UUID uuid = UUID.randomUUID();
+        LedgerOffloader offloader = mock(LedgerOffloader.class);
+        when(offloader.deleteOffloaded(anyLong(), any(UUID.class), anyMap())).thenAnswer(invocation ->
+                CompletableFuture.<Void>failedFuture(new UnsupportedOperationException())
+                        .whenComplete((v, t) -> { }));
+
+        ManagedLedgerConfig mlConfig = new ManagedLedgerConfig();
+        mlConfig.setLedgerOffloader(offloader);
+        scheduler = OrderedScheduler.newSchedulerBuilder().numThreads(1).name("cleanup-retry").build();
+
+        CompletableFuture<Void> future = OffloadUtils.cleanupOffloaded(3L, uuid, mlConfig, new HashMap<>(),
+                "Deletion", "my_test_ledger", scheduler);
+
+        Throwable failure = future.handle((v, t) -> t).get(5, TimeUnit.SECONDS);
+        Assert.assertTrue(FutureUtil.unwrapCompletionException(failure) instanceof UnsupportedOperationException,
+                "unexpected failure " + failure);
+        verify(offloader, times(1)).deleteOffloaded(eq(3L), eq(uuid), anyMap());
+    }
+
+    /**
+     * {@code NullLedgerOffloader} returns a failed future with an {@code UnsupportedOperationException} without
+     * a {@code whenComplete} stage, so the retry predicate sees the exception unwrapped. It must not be retried
+     * either.
+     */
+    @Test
+    void testCleanupOffloadedDoesNotRetryUnwrappedUnsupportedOperation() throws Exception {
+        UUID uuid = UUID.randomUUID();
+        LedgerOffloader offloader = mock(LedgerOffloader.class);
+        when(offloader.deleteOffloaded(anyLong(), any(UUID.class), anyMap())).thenAnswer(invocation ->
+                FutureUtil.failedFuture(new UnsupportedOperationException()));
+
+        ManagedLedgerConfig mlConfig = new ManagedLedgerConfig();
+        mlConfig.setLedgerOffloader(offloader);
+        scheduler = OrderedScheduler.newSchedulerBuilder().numThreads(1).name("cleanup-retry").build();
+
+        CompletableFuture<Void> future = OffloadUtils.cleanupOffloaded(3L, uuid, mlConfig, new HashMap<>(),
+                "Deletion", "my_test_ledger", scheduler);
+
+        Throwable failure = future.handle((v, t) -> t).get(5, TimeUnit.SECONDS);
+        Assert.assertTrue(FutureUtil.unwrapCompletionException(failure) instanceof UnsupportedOperationException,
+                "unexpected failure " + failure);
+        verify(offloader, times(1)).deleteOffloaded(eq(3L), eq(uuid), anyMap());
+    }
+
+    /**
      * The cleanup deletes the objects one offload attempt stored under its UUID. When the deletion
      * still fails, the warning that reports the objects left behind must name that UUID, as the
      * "Cleanup offload" line before it does, so that an operator can find the leftovers.
@@ -79,9 +221,10 @@ public class OffloadUtilsTest {
     public void testCleanupFailureWarningCarriesTheOffloadUuid() throws Exception {
         UUID uuid = UUID.randomUUID();
         LedgerOffloader offloader = mock(LedgerOffloader.class);
-        // A runtime failure is not retried by Retries, so the cleanup fails right away
+        // An offloader that does not support deletion is not retried, so the cleanup fails right away
         when(offloader.deleteOffloaded(anyLong(), any(UUID.class), any()))
-                .thenReturn(CompletableFuture.failedFuture(new RuntimeException("the storage is unavailable")));
+                .thenReturn(CompletableFuture.failedFuture(
+                        new UnsupportedOperationException("the storage is unavailable")));
 
         ManagedLedgerConfig config = new ManagedLedgerConfig();
         config.setLedgerOffloader(offloader);

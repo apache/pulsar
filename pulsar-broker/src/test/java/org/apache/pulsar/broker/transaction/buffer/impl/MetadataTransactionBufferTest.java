@@ -24,6 +24,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
@@ -53,10 +54,12 @@ import org.apache.bookkeeper.mledger.ManagedLedger;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
 import org.apache.bookkeeper.mledger.Position;
 import org.apache.bookkeeper.mledger.PositionFactory;
+import org.apache.bookkeeper.mledger.PublishTrace;
 import org.apache.pulsar.broker.PulsarService;
 import org.apache.pulsar.broker.ServiceConfiguration;
 import org.apache.pulsar.broker.service.BrokerService;
 import org.apache.pulsar.broker.service.BrokerServiceException;
+import org.apache.pulsar.broker.service.Topic.PublishContext;
 import org.apache.pulsar.broker.service.persistent.PersistentTopic;
 import org.apache.pulsar.broker.transaction.metadata.AbortedTxnRecord;
 import org.apache.pulsar.broker.transaction.metadata.SegmentWatermark;
@@ -129,6 +132,31 @@ public class MetadataTransactionBufferTest {
     }
 
     @Test
+    public void trackPosition_advancesMaxReadPosition_refreshesDispatchablePosition() throws Exception {
+        TxnID txnId = new TxnID(1, 1);
+        createOpenHeader(txnId);
+        MetadataTransactionBuffer tb = new MetadataTransactionBuffer(topic, txnStore);
+        tb.checkIfTBRecoverCompletely().get();
+
+        AtomicReference<AsyncCallbacks.AddEntryCallback> txnAdd = new AtomicReference<>();
+        doAnswer(inv -> {
+            txnAdd.set(inv.getArgument(1));
+            return null;
+        }).when(ledger).asyncAddEntry(any(ByteBuf.class), any(AsyncCallbacks.AddEntryCallback.class), any());
+        CompletableFuture<Position> txnAppend = tb.appendBufferToTxn(txnId, 0, payload("txn"));
+        Awaitility.await().until(() -> txnAdd.get() != null);
+
+        // The plain publish completes while the transaction's first write is still in flight.
+        tb.syncMaxReadPositionForNormalPublish(PositionFactory.create(10, 2), false);
+        assertThat(tb.getMaxReadPosition()).isEqualTo(PositionFactory.create(10, 0));
+
+        txnAdd.get().addComplete(PositionFactory.create(10, 3), null, null);
+        txnAppend.get();
+        assertThat(tb.getMaxReadPosition()).isEqualTo(PositionFactory.create(10, 2));
+        verify(topic).updateLastDispatchablePosition(null);
+    }
+
+    @Test
     public void concurrentOpenTxns_minPositionPins() throws Exception {
         TxnID t1 = new TxnID(1, 1);
         TxnID t2 = new TxnID(1, 2);
@@ -159,6 +187,7 @@ public class MetadataTransactionBufferTest {
             assertThat(tb.getOngoingTxnCount()).isZero();
             assertThat(tb.getCommittedTxnCount()).isOne();
         });
+        verify(topic, atLeastOnce()).updateLastDispatchablePosition(null);
 
         // No OPEN txns pin the read position — should now sit at LAC.
         assertThat(tb.getMaxReadPosition()).isEqualTo(ledger.getLastConfirmedEntry());
@@ -180,6 +209,7 @@ public class MetadataTransactionBufferTest {
             assertThat(tb.getAbortedTxnCount()).isOne();
             assertThat(tb.getOngoingTxnCount()).isZero();
         });
+        verify(topic, atLeastOnce()).updateLastDispatchablePosition(null);
     }
 
     @Test
@@ -614,8 +644,16 @@ public class MetadataTransactionBufferTest {
         MetadataTransactionBuffer tb = new MetadataTransactionBuffer(topic, store);
         tb.checkIfTBRecoverCompletely().get();
 
-        CompletableFuture<Position> first = tb.appendBufferToTxn(txnId, 0, payload("a"));
-        CompletableFuture<Position> second = tb.appendBufferToTxn(txnId, 1, payload("b"));
+        var firstTrace = new PublishTrace(0);
+        var secondTrace = new PublishTrace(0);
+        var firstContext = mock(PublishContext.class);
+        var secondContext = mock(PublishContext.class);
+        when(firstContext.getPublishTrace()).thenReturn(firstTrace);
+        when(secondContext.getPublishTrace()).thenReturn(secondTrace);
+        ByteBuf firstBytes = payload("a");
+        ByteBuf secondBytes = payload("b");
+        CompletableFuture<Position> first = tb.appendBufferToTxn(txnId, 0, firstBytes, firstContext);
+        CompletableFuture<Position> second = tb.appendBufferToTxn(txnId, 1, secondBytes, secondContext);
 
         // The in-memory store has written the second op record, while the first one is held back.
         verify(store, times(2)).appendOp(any(), any());
@@ -624,6 +662,16 @@ public class MetadataTransactionBufferTest {
 
         firstOpRecordHeld.complete(null);
         assertThat(first.get()).isLessThan(second.get());
+        verify(ledger).asyncAddEntry(eq(firstBytes), any(), eq(firstContext));
+        verify(ledger).asyncAddEntry(eq(secondBytes), any(), eq(secondContext));
+        for (var trace : List.of(firstTrace, secondTrace)) {
+            long now = System.nanoTime();
+            assertThat(trace.receipt(SEGMENT, now, now)).contains("topic_v5_txn", "transaction_buffer_write_op_record",
+                    "transaction_buffer_publish_queue", "transaction_buffer_handoff_lock_wait",
+                    "transaction_buffer_track_position");
+        }
+        firstBytes.release();
+        secondBytes.release();
     }
 
     @Test

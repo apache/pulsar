@@ -1143,7 +1143,11 @@ public class KeySharedSubscriptionTest extends ProducerConsumerBase {
         Thread.sleep((defaultTTLSec - 1) * 1000);
         topicRef.get().checkMessageExpiry();
 
-        // The mark delete position is move forward, so the consumers should receive new messages now.
+        PersistentSubscription sub = (PersistentSubscription) topicRef.get().getSubscription(subName);
+        Awaitility.await().untilAsserted(() ->
+                assertThat(sub.getCursor().getNumberOfEntriesInBacklog(true)).isZero());
+        // Expiry advances the cursor, but the old owner must release its in-flight deliveries.
+        consumer1.close();
         for (int i = 0; i < totalMessages; i++) {
             producer.newMessage()
                     .key(String.valueOf(i % numberOfKeys))
@@ -1157,7 +1161,7 @@ public class KeySharedSubscriptionTest extends ProducerConsumerBase {
             receivedMessagesCountByConsumer.computeIfAbsent(consumer.getConsumerName(), id -> new AtomicInteger(0))
                     .incrementAndGet();
             return true;
-        }, Duration.ofSeconds(2), consumer1, consumer2, consumer3);
+        }, Duration.ofSeconds(2), consumer2, consumer3);
 
         assertThat(receivedMessagesCountByConsumer.values().stream().mapToInt(AtomicInteger::intValue)
                 .sum()).isGreaterThanOrEqualTo(totalMessages);

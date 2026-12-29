@@ -40,6 +40,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.function.Function;
 import java.util.stream.Collectors;
 import org.apache.bookkeeper.client.BookKeeper;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
@@ -385,6 +386,39 @@ public abstract class AdminResource extends PulsarWebResource {
         return pulsar().getTopicPoliciesService().getTopicPoliciesAsync(topicName, type);
     }
 
+    /**
+     * Get the topic policy layers that decide the value of a topic policy, in the order of precedence.
+     * For an applied read these are the local and then the global topic policies, whatever {@code isGlobal} says,
+     * the same order the broker resolves a policy with ({@code PolicyHierarchyValue}). Otherwise it is the single
+     * layer selected by {@code isGlobal}.
+     */
+    protected CompletableFuture<List<TopicPolicies>> getTopicPolicyLayersAsyncWithRetry(TopicName topicName,
+                                                                                         boolean applied,
+                                                                                         boolean isGlobal) {
+        if (!applied) {
+            return getTopicPoliciesAsyncWithRetry(topicName, isGlobal)
+                    .thenApply(op -> op.map(List::of).orElseGet(List::of));
+        }
+        return getTopicPoliciesAsyncWithRetry(topicName, false)
+                .thenCombine(getTopicPoliciesAsyncWithRetry(topicName, true), (local, global) -> {
+                    List<TopicPolicies> layers = new ArrayList<>(2);
+                    local.ifPresent(layers::add);
+                    global.ifPresent(layers::add);
+                    return layers;
+                });
+    }
+
+    /**
+     * Get the first value of a topic policy that is set in the layers of
+     * {@link #getTopicPolicyLayersAsyncWithRetry}.
+     */
+    protected <T> CompletableFuture<Optional<T>> getTopicPolicyValueAsyncWithRetry(TopicName topicName,
+                                                                                    boolean applied, boolean isGlobal,
+                                                                                    Function<TopicPolicies, T> getter) {
+        return getTopicPolicyLayersAsyncWithRetry(topicName, applied, isGlobal)
+                .thenApply(layers -> layers.stream().map(getter).filter(Objects::nonNull).findFirst());
+    }
+
     protected boolean checkBacklogQuota(BacklogQuota quota, RetentionPolicies retention) {
         if (retention == null
                 || (retention.getRetentionSizeInMB() <= 0 && retention.getRetentionTimeInMinutes() <= 0)) {
@@ -411,6 +445,7 @@ public abstract class AdminResource extends PulsarWebResource {
                 .dispatchThrottlingRateInMsg(config().getDispatchThrottlingRatePerTopicInMsg())
                 .dispatchThrottlingRateInByte(config().getDispatchThrottlingRatePerTopicInByte())
                 .ratePeriodInSecond(1)
+                .relativeToPublishRate(config().isDispatchThrottlingRateRelativeToPublishRate())
                 .build();
     }
 
@@ -419,6 +454,7 @@ public abstract class AdminResource extends PulsarWebResource {
                 .dispatchThrottlingRateInMsg(config().getDispatchThrottlingRatePerSubscriptionInMsg())
                 .dispatchThrottlingRateInByte(config().getDispatchThrottlingRatePerSubscriptionInByte())
                 .ratePeriodInSecond(1)
+                .relativeToPublishRate(config().isDispatchThrottlingRateRelativeToPublishRate())
                 .build();
     }
 
@@ -427,6 +463,7 @@ public abstract class AdminResource extends PulsarWebResource {
                 .dispatchThrottlingRateInMsg(config().getDispatchThrottlingRatePerReplicatorInMsg())
                 .dispatchThrottlingRateInByte(config().getDispatchThrottlingRatePerReplicatorInByte())
                 .ratePeriodInSecond(1)
+                .relativeToPublishRate(config().isDispatchThrottlingRateRelativeToPublishRate())
                 .build();
     }
 
@@ -697,7 +734,8 @@ public abstract class AdminResource extends PulsarWebResource {
      * Creates the partitioned topic on the other replication clusters of the namespace. Only an existing remote topic
      * with a different number of partitions fails the returned future; other errors are logged and ignored, because
      * the replicator creates the remote topic when it starts. The wait is bounded so that an unreachable remote
-     * cluster does not hold the request until the remote admin client times out.
+     * cluster does not hold the request until the remote admin client times out. When the wait times out, only the
+     * clusters that have answered by then are taken into account.
      */
     private CompletableFuture<Void> internalCreatePartitionedTopicToReplicatedClusters(int numPartitions) {
         return getNamespaceReplicatedClustersAsync(namespaceName)
@@ -715,15 +753,17 @@ public abstract class AdminResource extends PulsarWebResource {
                         })));
                 return FutureUtil.waitForAll(futures)
                         .orTimeout(pulsar().getConfig().getMetadataStoreOperationTimeoutSeconds(), TimeUnit.SECONDS)
-                        .exceptionally(ex -> {
+                        .exceptionallyCompose(ex -> {
                             if (FutureUtil.unwrapCompletionException(ex) instanceof TimeoutException) {
                                 log.warn()
                                         .attr("topic", topicName)
                                         .log("Timed out waiting for the remote clusters to create the partitioned"
                                                 + " topic");
-                                return null;
+                                // Ignore only the clusters that did not answer, not a conflict reported by another one.
+                                return FutureUtil.waitForAll(
+                                        futures.stream().filter(CompletableFuture::isDone).toList());
                             }
-                            throw FutureUtil.wrapToCompletionException(ex);
+                            return CompletableFuture.failedFuture(ex);
                         });
             });
     }
