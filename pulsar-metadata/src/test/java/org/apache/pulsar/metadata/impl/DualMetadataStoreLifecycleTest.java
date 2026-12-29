@@ -19,12 +19,17 @@
 package org.apache.pulsar.metadata.impl;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.SoftAssertions.assertSoftly;
+import static org.mockito.Mockito.mockConstruction;
+import static org.mockito.Mockito.spy;
+import io.opentelemetry.api.OpenTelemetry;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import org.apache.pulsar.common.migration.MigrationPhase;
 import org.apache.pulsar.common.migration.MigrationState;
 import org.apache.pulsar.common.util.ObjectMapperFactory;
@@ -32,6 +37,7 @@ import org.apache.pulsar.metadata.api.MetadataStoreConfig;
 import org.apache.pulsar.metadata.api.MetadataStoreException;
 import org.apache.pulsar.metadata.api.Notification;
 import org.apache.pulsar.metadata.api.extended.SessionEvent;
+import org.apache.pulsar.metadata.impl.oxia.OxiaMetadataStore;
 import org.apache.pulsar.metadata.tableview.impl.MetadataStoreTableViewImpl;
 import org.awaitility.Awaitility;
 import org.testng.annotations.DataProvider;
@@ -39,6 +45,28 @@ import org.testng.annotations.Test;
 
 @Test(groups = "metadata")
 public class DualMetadataStoreLifecycleTest {
+    @Test
+    public void testOxiaTargetInheritsTelemetryAndSerDesThreadsAfterMigration() throws Exception {
+        var config = MetadataStoreConfig.builder()
+                .openTelemetry(spy(OpenTelemetry.noop()))
+                .numSerDesThreads(3)
+                .build();
+        try (var source = new LocalMemoryMetadataStore("memory:local", config)) {
+            setMigrationPhase(source, MigrationPhase.COMPLETED, "oxia://localhost:6648");
+            // Reopen with a completed migration and capture the config before Oxia connects to the server.
+            var targetConfig = new AtomicReference<MetadataStoreConfig>();
+            try (var ignored = mockConstruction(OxiaMetadataStore.class, (store, context) ->
+                    targetConfig.set((MetadataStoreConfig) context.arguments().get(2)));
+                 var dual = new DualMetadataStore(source, config)) {
+                assertThat(dual.getMigrationPhase()).isEqualTo(MigrationPhase.COMPLETED);
+                assertSoftly(softly -> {
+                    softly.assertThat(targetConfig.get().getOpenTelemetry()).isSameAs(config.getOpenTelemetry());
+                    softly.assertThat(targetConfig.get().getNumSerDesThreads()).isEqualTo(config.getNumSerDesThreads());
+                });
+            }
+        }
+    }
+
     @DataProvider
     public Object[][] listenerTypes() {
         return new Object[][] {{false}, {true}};
