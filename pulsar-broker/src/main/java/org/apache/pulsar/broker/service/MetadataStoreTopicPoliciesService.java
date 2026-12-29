@@ -19,6 +19,7 @@
 package org.apache.pulsar.broker.service;
 
 import com.google.common.annotations.VisibleForTesting;
+import com.google.common.collect.Iterables;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -39,7 +40,7 @@ import org.apache.pulsar.metadata.api.MetadataStore;
 import org.apache.pulsar.metadata.api.MetadataStoreException.NotFoundException;
 import org.apache.pulsar.metadata.api.Notification;
 import org.apache.pulsar.metadata.api.NotificationType;
-import org.jspecify.annotations.Nullable;
+import org.apache.pulsar.metadata.api.extended.MetadataStoreExtended;
 
 /**
  * Topic policies service backed by Pulsar metadata stores.
@@ -49,13 +50,14 @@ public class MetadataStoreTopicPoliciesService implements TopicPoliciesService {
 
     public static final String GLOBAL_POLICIES_ROOT = "/admin/topic-policies/global";
     public static final String LOCAL_POLICIES_ROOT = "/admin/topic-policies/local";
+    private static final int REFRESH_BATCH_SIZE = 100;
 
     private final AtomicBoolean closed = new AtomicBoolean(false);
     private final Map<TopicName, List<TopicPolicyListener>> listeners = new ConcurrentHashMap<>();
     private MetadataCache<TopicPolicies> localPoliciesCache;
     private MetadataCache<TopicPolicies> globalPoliciesCache;
-    private volatile Runnable cancelLocalStoreListener;
-    private volatile Runnable cancelConfigurationStoreListener;
+    private final List<Runnable> listenerCleanups = new CopyOnWriteArrayList<>();
+    private final Map<String, Object> pendingRefreshes = new ConcurrentHashMap<>();
 
     @Override
     public void start(PulsarService pulsar) {
@@ -63,10 +65,28 @@ public class MetadataStoreTopicPoliciesService implements TopicPoliciesService {
         MetadataStore configurationStore = pulsar.getConfigurationMetadataStore();
         this.localPoliciesCache = localStore.getMetadataCache(TopicPolicies.class);
         this.globalPoliciesCache = configurationStore.getMetadataCache(TopicPolicies.class);
-        cancelLocalStoreListener =
-                localStore.registerCancellableListener(notification -> handleNotification(notification, false));
-        cancelConfigurationStoreListener =
-                configurationStore.registerCancellableListener(notification -> handleNotification(notification, true));
+        registerStoreListeners(localStore, false);
+        registerStoreListeners(configurationStore, true);
+    }
+
+    private void registerStoreListeners(MetadataStore store, boolean isGlobalPolicy) {
+        listenerCleanups.add(store.registerCancellableListener(n -> handleNotification(n, isGlobalPolicy)));
+        if (store instanceof MetadataStoreExtended extended) {
+            FutureUtil.Sequencer<Void> refreshes = FutureUtil.Sequencer.create();
+            listenerCleanups.add(extended.registerCancellableSessionListener(event -> {
+                if (!event.isConnected() || closed.get()) {
+                    return;
+                }
+                // Watches can miss changes during a disconnect. Bound the number of outstanding reads even
+                // when the broker hosts many topics or the store reconnects again during a refresh.
+                for (var batch : Iterables.partition(listeners.keySet(), REFRESH_BATCH_SIZE)) {
+                    refreshes.sequential(() -> FutureUtil.waitForAll(batch.stream()
+                            .filter(listeners::containsKey)
+                            .map(topic -> refreshPolicies(topic, pathFor(topic, isGlobalPolicy), isGlobalPolicy))
+                            .toList()));
+                }
+            }));
+        }
     }
 
     @Override
@@ -163,12 +183,9 @@ public class MetadataStoreTopicPoliciesService implements TopicPoliciesService {
     @Override
     public void close() {
         if (closed.compareAndSet(false, true)) {
-            if (cancelLocalStoreListener != null) {
-                cancelLocalStoreListener.run();
-            }
-            if (cancelConfigurationStoreListener != null) {
-                cancelConfigurationStoreListener.run();
-            }
+            listenerCleanups.forEach(Runnable::run);
+            listenerCleanups.clear();
+            pendingRefreshes.clear();
             listeners.clear();
             if (localPoliciesCache != null) {
                 localPoliciesCache.invalidateAll();
@@ -215,33 +232,54 @@ public class MetadataStoreTopicPoliciesService implements TopicPoliciesService {
         if (topicName.isEmpty()) {
             return;
         }
-        MetadataCache<TopicPolicies> cache = cache(isGlobalPolicy);
-        cache.invalidate(path);
         if (notification.getType() == NotificationType.Deleted) {
-            notifyListeners(topicName.get(), null);
+            pendingRefreshes.remove(path);
+            cache(isGlobalPolicy).invalidate(path);
+            notifyListeners(topicName.get(), listener -> listener.onUpdate(null));
             return;
         }
-        cache.get(path).whenComplete((policies, error) -> {
+        refreshPolicies(topicName.get(), path, isGlobalPolicy);
+    }
+
+    private CompletableFuture<?> refreshPolicies(TopicName topicName, String path, boolean isGlobalPolicy) {
+        // A later path notification must supersede an outstanding read from before or during recovery.
+        Object refresh = new Object();
+        pendingRefreshes.put(path, refresh);
+        return FutureUtil.supplySafely(() -> {
+            MetadataCache<TopicPolicies> cache = cache(isGlobalPolicy);
+            cache.invalidate(path);
+            return cache.get(path);
+        }).whenComplete((policies, error) -> {
+            if (!pendingRefreshes.remove(path, refresh) || closed.get()) {
+                return;
+            }
             if (error != null) {
                 log.warn()
                         .attr("path", path)
                         .exception(error)
-                        .log("Failed to refresh topic policies after metadata notification");
+                        .log("Failed to refresh topic policies");
                 return;
             }
-            notifyListeners(topicName.get(),
-                    policies.map(policy -> cloneWithScope(policy, isGlobalPolicy)).orElse(null));
+            notifyListeners(topicName, listener -> {
+                // A null update discards both scopes during topic initialization and is ignored by loaded
+                // topics. Clear only the missing scope's overrides, preserving the other store's policies.
+                if (policies.isEmpty() && listener instanceof TopicPolicyListenerWrapper) {
+                    listener.onUpdate(TopicPolicies.builder().isGlobal(isGlobalPolicy).build());
+                } else {
+                    listener.onUpdate(policies.map(policy -> cloneWithScope(policy, isGlobalPolicy)).orElse(null));
+                }
+            });
         });
     }
 
-    private void notifyListeners(TopicName topicName, @Nullable TopicPolicies policies) {
+    private void notifyListeners(TopicName topicName, Consumer<TopicPolicyListener> notify) {
         List<TopicPolicyListener> topicListeners = listeners.get(topicName);
         if (topicListeners == null) {
             return;
         }
         for (TopicPolicyListener listener : topicListeners) {
             try {
-                listener.onUpdate(policies == null ? null : policies.clone());
+                notify.accept(listener);
             } catch (Throwable error) {
                 log.error().attr("topic", topicName).exception(error).log("Call topic policy listener error");
             }
