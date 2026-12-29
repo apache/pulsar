@@ -169,6 +169,7 @@ import org.awaitility.Awaitility;
 import org.glassfish.jersey.client.JerseyClient;
 import org.glassfish.jersey.client.JerseyClientBuilder;
 import org.mockito.Mockito;
+import org.mockito.stubbing.Answer;
 import org.testng.Assert;
 import org.testng.annotations.AfterClass;
 import org.testng.annotations.BeforeClass;
@@ -180,6 +181,7 @@ import org.testng.annotations.Test;
 public class BrokerServiceTest extends BrokerTestBase {
 
     private volatile PulsarResources migrationTestResources;
+    private final Map<TopicName, Answer<?>> ownershipCheckerAnswers = new ConcurrentHashMap<>();
 
     @Test
     public void testTopicLoadTimeoutReason() {
@@ -305,9 +307,8 @@ public class BrokerServiceTest extends BrokerTestBase {
         TopicName topicName = TopicName.get("persistent://prop/ns-abc/ownership-after-insertion-" + UUID.randomUUID());
         BrokerService brokerService = pulsar.getBrokerService();
         admin.lookups().lookupTopic(topicName.toString());
-        NamespaceService namespaceService = pulsar.getNamespaceService();
         CompletableFuture<Void> ownershipCheckStarted = new CompletableFuture<>();
-        doAnswer(invocation -> {
+        ownershipCheckerAnswers.put(topicName, invocation -> {
             Supplier<CompletableFuture<Boolean>> captured =
                     (Supplier<CompletableFuture<Boolean>>) invocation.callRealMethod();
             return (Supplier<CompletableFuture<Boolean>>) () -> {
@@ -318,12 +319,12 @@ public class BrokerServiceTest extends BrokerTestBase {
                 ownershipCheckStarted.complete(null);
                 return captured.get();
             };
-        }).when(namespaceService).newTopicOwnershipChecker(topicName);
+        });
         try {
             assertThat(brokerService.getTopic(topicName, true, null).get(10, TimeUnit.SECONDS)).isPresent();
             ownershipCheckStarted.get(10, TimeUnit.SECONDS);
         } finally {
-            Mockito.doCallRealMethod().when(namespaceService).newTopicOwnershipChecker(topicName);
+            ownershipCheckerAnswers.remove(topicName);
             if (brokerService.getTopicReference(topicName.toString()).isPresent()) {
                 admin.topics().delete(topicName.toString(), true);
             }
@@ -639,6 +640,20 @@ public class BrokerServiceTest extends BrokerTestBase {
     @Override
     protected void beforePulsarStart(PulsarService pulsar) throws Exception {
         super.beforePulsarStart(pulsar);
+        // Install the stub before publishing the NamespaceService spy. The broker still calls getBundleAsync
+        // to update topic stats after getTopic completes.
+        var provider = pulsar.getNamespaceServiceProvider();
+        Supplier<NamespaceService> namespaceServiceProvider = () -> {
+            NamespaceService service = provider.get();
+            doAnswer(invocation -> {
+                TopicName topic = invocation.getArgument(0);
+                Answer<?> answer = ownershipCheckerAnswers.get(topic);
+                return answer != null ? answer.answer(invocation) : invocation.callRealMethod();
+            }).when(service).newTopicOwnershipChecker(any(TopicName.class));
+            return service;
+        };
+        doReturn(namespaceServiceProvider).when(pulsar).getNamespaceServiceProvider();
+
         // Install the stubs before broker threads can call the shared PulsarService spy.
         PolicyFailureTestServices overrides = policyFailureTestServices;
         if (overrides != null) {
@@ -2690,6 +2705,10 @@ public class BrokerServiceTest extends BrokerTestBase {
                 OffloadedReadPriority.TIERED_STORAGE_FIRST
         );
 
+        // The broker caches an offloader only if its policies equal the merged (applied) policies.
+        final OffloadPoliciesImpl appliedOffloadPolicies = OffloadPoliciesImpl.mergeConfiguration(
+                null, offloadPolicies, pulsar.getConfig().getProperties());
+
         var fakeOffloader = new LedgerOffloader() {
             @Override
             public String getOffloadDriverName() {
@@ -2715,7 +2734,7 @@ public class BrokerServiceTest extends BrokerTestBase {
 
             @Override
             public OffloadPolicies getOffloadPolicies() {
-                return offloadPolicies;
+                return appliedOffloadPolicies;
             }
 
             @Override
@@ -2783,6 +2802,31 @@ public class BrokerServiceTest extends BrokerTestBase {
                 assertThat(serviceConfiguration.isManagedLedgerCacheCopyEntries()).isEqualTo(originalCopyEntries);
                 assertThat(factory.getConfig().isCopyEntriesInCache()).isEqualTo(originalCopyEntries);
             });
+        }
+    }
+
+    @Test
+    public void testManagedLedgerRolloverTimesAboveDefaultMaximum() throws Exception {
+        var config = pulsar.getConfiguration();
+        int originalMin = config.getManagedLedgerMinLedgerRolloverTimeMinutes();
+        int originalMax = config.getManagedLedgerMaxLedgerRolloverTimeMinutes();
+        TopicName topic = TopicName.get(newTopicName());
+        BrokerService broker = pulsar.getBrokerService();
+        try {
+            config.setManagedLedgerMinLedgerRolloverTimeMinutes(300);
+            config.setManagedLedgerMaxLedgerRolloverTimeMinutes(600);
+            ManagedLedgerConfig ledgerConfig = broker.getManagedLedgerConfig(topic).get(10, TimeUnit.SECONDS);
+            assertThat(ledgerConfig.getMinimumRolloverTimeMs()).isEqualTo(TimeUnit.MINUTES.toMillis(300));
+            assertThat(ledgerConfig.getMaximumRolloverTimeMs()).isEqualTo(TimeUnit.MINUTES.toMillis(600));
+            pulsarClient.newProducer().topic(topic.toString()).create().close();
+
+            config.setManagedLedgerMinLedgerRolloverTimeMinutes(601);
+            assertThatThrownBy(() -> broker.getManagedLedgerConfig(topic).get(10, TimeUnit.SECONDS))
+                    .hasCauseInstanceOf(ServiceUnitNotReadyException.class)
+                    .hasMessageContaining("Minimum rollover time");
+        } finally {
+            config.setManagedLedgerMinLedgerRolloverTimeMinutes(originalMin);
+            config.setManagedLedgerMaxLedgerRolloverTimeMinutes(originalMax);
         }
     }
 
@@ -3358,6 +3402,55 @@ public class BrokerServiceTest extends BrokerTestBase {
         } finally {
             topic.getProducers().remove("failing-producer");
             topic.close(true, true).get(10, TimeUnit.SECONDS);
+        }
+    }
+
+    @Test
+    public void testCleanFencedTopicsFromCacheDisconnectsHalfClosedTopic() throws Exception {
+        String name = "persistent://prop/ns-abc/transfer-" + UUID.randomUUID();
+        BrokerService broker = pulsar.getBrokerService();
+        try (Producer<byte[]> producer = pulsarClient.newProducer().topic(name).create()) {
+            NamespaceBundle bundle = pulsar.getNamespaceService().getBundle(TopicName.get(name));
+            Topic topic = broker.getTopicReference(name).orElseThrow();
+            var snapshot = broker.getTopicFuturesInBundle(bundle);
+            CompletableFuture<Optional<Topic>> loading = new CompletableFuture<>();
+            snapshot.put(name + "-loading", loading);
+            var unload = broker.unloadServiceUnit(bundle, false, true, 10, TimeUnit.SECONDS, snapshot);
+            loading.completeExceptionally(new BrokerServiceException.PersistenceException("Failed to load"));
+            expectThrows(ExecutionException.class, () -> unload.get(10, TimeUnit.SECONDS));
+            assertTrue(topic.isTransferring());
+            assertThat(topic.getProducers()).containsKey(producer.getProducerName());
+
+            broker.cleanFencedTopicsFromCache(bundle, snapshot);
+
+            Awaitility.await().until(() -> topic.getProducers().isEmpty());
+            producer.send(new byte[1]);
+        }
+    }
+
+    @Test
+    public void testCleanFencedTopicsFromCacheRetriesFailedTransferClose() throws Exception {
+        String name = "persistent://prop/ns-abc/failed-transfer-" + UUID.randomUUID();
+        BrokerService broker = pulsar.getBrokerService();
+        try (Producer<byte[]> producer = pulsarClient.newProducer().topic(name).create()) {
+            NamespaceBundle bundle = pulsar.getNamespaceService().getBundle(TopicName.get(name));
+            PersistentTopic topic = (PersistentTopic) broker.getTopicReference(name).orElseThrow();
+            var snapshot = broker.getTopicFuturesInBundle(bundle);
+            PersistentSubscription sub = mock(PersistentSubscription.class);
+            doReturn(CompletableFuture.failedFuture(new RuntimeException("Failed to close subscription")))
+                    .when(sub).close(false, Optional.empty());
+            doReturn(CompletableFuture.completedFuture(null)).when(sub).disconnect(any());
+            topic.getSubscriptions().put("failing-sub", sub);
+            var unload = broker.unloadServiceUnit(bundle, false, true, 10, TimeUnit.SECONDS, snapshot);
+            expectThrows(ExecutionException.class, () -> unload.get(10, TimeUnit.SECONDS));
+            assertFalse(topic.isFenced());
+            assertTrue(topic.isTransferring());
+
+            broker.cleanFencedTopicsFromCache(bundle, snapshot);
+
+            assertThat(broker.getTopics().get(name)).isNotSameAs(snapshot.get(name));
+            producer.send(new byte[1]);
+            assertNotSame(broker.getTopicReference(name).orElseThrow(), topic);
         }
     }
 

@@ -20,6 +20,7 @@ package org.apache.pulsar.client.impl;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static org.apache.pulsar.client.api.KeySharedPolicy.DEFAULT_HASH_RANGE_SIZE;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
@@ -97,10 +98,6 @@ public class ReaderBuilderImpl<T> implements ReaderBuilder<T> {
                                     + ", rollback seconds =" + conf.getStartMessageFromRollbackDurationInSec()));
         }
 
-        if (conf.getStartMessageFromRollbackDurationInSec() > 0) {
-            conf.setStartMessageId(MessageId.earliest);
-        }
-
         if (conf.getReaderDecryptFailListener() != null && conf.getReaderListener() == null) {
             return FutureUtil.failedFuture(new IllegalArgumentException(
                     "readerDecryptFailListener must be set with readerListener"
@@ -111,7 +108,17 @@ public class ReaderBuilderImpl<T> implements ReaderBuilder<T> {
                     "readerDecryptFailListener cannot set with cryptoFailureAction"
             ));
         }
-        return client.createReaderAsync(conf, schema);
+        // Creating the reader goes on after this method has returned. With a copy, the builder can be changed and used
+        // again meanwhile.
+        ReaderConfigurationData<T> readerConf = conf.clone();
+        // This list is a view of the array that was passed to the builder
+        if (readerConf.getReaderInterceptorList() != null) {
+            readerConf.setReaderInterceptorList(new ArrayList<>(readerConf.getReaderInterceptorList()));
+        }
+        if (readerConf.getStartMessageFromRollbackDurationInSec() > 0) {
+            readerConf.setStartMessageId(MessageId.earliest);
+        }
+        return client.createReaderAsync(readerConf, schema);
     }
 
     @Override
@@ -145,7 +152,9 @@ public class ReaderBuilderImpl<T> implements ReaderBuilder<T> {
 
     @Override
     public ReaderBuilder<T> startMessageFromRollbackDuration(long rollbackDuration, TimeUnit timeunit) {
-        conf.setStartMessageFromRollbackDurationInSec(timeunit.toSeconds(rollbackDuration));
+        // The rollback is sent to the broker in seconds, where 0 means that no rollback is specified.
+        long seconds = timeunit.toSeconds(rollbackDuration);
+        conf.setStartMessageFromRollbackDurationInSec(rollbackDuration > 0 ? Math.max(1L, seconds) : seconds);
         return this;
     }
 
@@ -234,7 +243,7 @@ public class ReaderBuilderImpl<T> implements ReaderBuilder<T> {
                 "Cannot specify a null ofr an empty key hash ranges for a reader");
         for (int i = 0; i < ranges.length; i++) {
             Range range1 = ranges[i];
-            if (range1.getStart() < 0 || range1.getEnd() > DEFAULT_HASH_RANGE_SIZE) {
+            if (range1.getStart() < 0 || range1.getEnd() >= DEFAULT_HASH_RANGE_SIZE) {
                 throw new IllegalArgumentException("Ranges must be [0, 65535] but provided range is " + range1);
             }
             for (int j = 0; j < ranges.length; j++) {
@@ -245,7 +254,7 @@ public class ReaderBuilderImpl<T> implements ReaderBuilder<T> {
                 }
             }
         }
-        conf.setKeyHashRanges(Arrays.asList(ranges));
+        conf.setKeyHashRanges(Arrays.asList(ranges.clone()));
         return this;
     }
 
@@ -292,7 +301,8 @@ public class ReaderBuilderImpl<T> implements ReaderBuilder<T> {
 
     @Override
     public ReaderBuilder<T> expireTimeOfIncompleteChunkedMessage(long duration, TimeUnit unit) {
-        conf.setExpireTimeOfIncompleteChunkedMessageMillis(unit.toMillis(duration));
+        long millis = unit.toMillis(duration);
+        conf.setExpireTimeOfIncompleteChunkedMessageMillis(duration > 0 ? Math.max(1L, millis) : millis);
         return this;
     }
 

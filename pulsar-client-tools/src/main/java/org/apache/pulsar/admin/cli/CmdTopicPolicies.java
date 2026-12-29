@@ -26,13 +26,13 @@ import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
-import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.pulsar.cli.converters.picocli.ByteUnitToLongConverter;
 import org.apache.pulsar.cli.converters.picocli.TimeUnitToMillisConverter;
 import org.apache.pulsar.cli.converters.picocli.TimeUnitToSecondsConverter;
+import org.apache.pulsar.cli.converters.picocli.TimeUnitToSecondsIntegerConverter;
 import org.apache.pulsar.client.admin.PulsarAdmin;
 import org.apache.pulsar.client.admin.PulsarAdminException;
 import org.apache.pulsar.client.admin.TopicPolicies;
@@ -367,8 +367,8 @@ public class CmdTopicPolicies extends CmdBase {
         @Option(names = { "-t", "--ttl" },
                 description = "Message TTL for topic in seconds (or minutes, hours, days, weeks eg: 100m, 3h, 2d, 5w), "
                         + "allowed range from 1 to Integer.MAX_VALUE", required = true,
-                    converter = TimeUnitToSecondsConverter.class)
-        private Long messageTTLInSecond;
+                    converter = TimeUnitToSecondsIntegerConverter.class)
+        private Integer messageTTLInSecond;
 
         @Option(names = { "--global", "-g" }, description = "Whether to set this policy globally. "
                 + "If set to true, broker returned global topic policies")
@@ -377,7 +377,7 @@ public class CmdTopicPolicies extends CmdBase {
         @Override
         void run() throws PulsarAdminException {
             String persistentTopic = validatePersistentOrScalableTopic(topicName);
-            getTopicPolicies(isGlobal).setMessageTTL(persistentTopic, messageTTLInSecond.intValue());
+            getTopicPolicies(isGlobal).setMessageTTL(persistentTopic, messageTTLInSecond);
         }
     }
 
@@ -620,7 +620,7 @@ public class CmdTopicPolicies extends CmdBase {
         void run() throws PulsarAdminException {
             String persistentTopic = validatePersistentOrScalableTopic(topicName);
             final int retentionTimeInMin = retentionTimeInSec != -1
-                    ? (int) TimeUnit.SECONDS.toMinutes(retentionTimeInSec)
+                    ? retentionSecondsToMinutes(retentionTimeInSec)
                     : retentionTimeInSec.intValue();
             final long retentionSizeInMB = sizeLimit != -1
                     ? (sizeLimit / (1024 * 1024))
@@ -1025,8 +1025,8 @@ public class CmdTopicPolicies extends CmdBase {
         @Option(names = { "-lt", "--limitTime" },
                 description = "Time limit in second (or minutes, hours, days, weeks eg: 100m, 3h, 2d, 5w), "
                         + "non-positive number for disabling time limit.",
-                converter = TimeUnitToSecondsConverter.class)
-        private Long limitTimeInSec;
+                converter = TimeUnitToSecondsIntegerConverter.class)
+        private Integer limitTimeInSec;
 
         @Option(names = { "-p", "--policy" }, description = "Retention policy to enforce when the limit is reached. "
                 + "Valid options are: [producer_request_hold, producer_exception, consumer_backlog_eviction]",
@@ -1075,7 +1075,7 @@ public class CmdTopicPolicies extends CmdBase {
                 if (limitTimeInSec == null) {
                     throw new ParameterException("Quota type of 'message_age' needs a time limit");
                 }
-                builder.limitTime(limitTimeInSec.intValue());
+                builder.limitTime(limitTimeInSec);
             }
             getTopicPolicies(isGlobal).setBacklogQuota(persistentTopic,
                     builder.build(),
@@ -1462,8 +1462,8 @@ public class CmdTopicPolicies extends CmdBase {
         @Option(names = {"--max-inactive-duration", "-t"},
                 description = "Max duration of topic inactivity in seconds, topics that are inactive for longer than "
                         + "this value will be deleted (eg: 1s, 10s, 1m, 5h, 3d)", required = true,
-                converter = TimeUnitToSecondsConverter.class)
-        private Long maxInactiveDurationInSeconds;
+                converter = TimeUnitToSecondsIntegerConverter.class)
+        private Integer maxInactiveDurationInSeconds;
 
         @Option(names = { "--delete-mode", "-m" }, description = "Mode of delete inactive topic, Valid options are: "
                 + "[delete_when_no_subscriptions, delete_when_subscriptions_caught_up]", required = true)
@@ -1488,7 +1488,7 @@ public class CmdTopicPolicies extends CmdBase {
                         + "delete_when_subscriptions_caught_up");
             }
             getTopicPolicies(isGlobal).setInactiveTopicPolicies(persistentTopic, new InactiveTopicPolicies(deleteMode,
-                    maxInactiveDurationInSeconds.intValue(), enableDeleteWhileInactive));
+                    maxInactiveDurationInSeconds, enableDeleteWhileInactive));
         }
     }
 

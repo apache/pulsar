@@ -33,8 +33,10 @@ import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import lombok.CustomLog;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.pulsar.broker.ServiceConfiguration;
@@ -135,7 +137,12 @@ public class EntryFilterProvider implements AutoCloseable {
         final List<EntryFilter> loadedFilters = new ArrayList<>();
         try {
             ImmutableMap.Builder<String, EntryFilter> builder = ImmutableMap.builder();
+            Set<String> loadedFilterNames = new HashSet<>();
             for (String filterName : entryFilterNames) {
+                if (!loadedFilterNames.add(filterName)) {
+                    log.warn().attr("filterName", filterName).log("Ignoring duplicate entry filter name");
+                    continue;
+                }
                 EntryFilterMetaData metaData = definitions.get(filterName);
                 if (null == metaData) {
                     throw new RuntimeException("No entry filter is found for name `" + filterName

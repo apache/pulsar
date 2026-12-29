@@ -21,26 +21,33 @@ package org.apache.pulsar.admin.cli;
 import static org.apache.pulsar.common.naming.TopicName.DEFAULT_NAMESPACE;
 import static org.apache.pulsar.common.naming.TopicName.PUBLIC_TENANT;
 import static org.mockito.ArgumentMatchers.anyBoolean;
+import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.any;
 import static org.mockito.Mockito.anyString;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertTrue;
 import com.google.common.collect.Lists;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.PrintStream;
 import java.io.PrintWriter;
 import java.io.StringWriter;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import lombok.Cleanup;
 import org.apache.pulsar.client.admin.ListTopicsOptions;
@@ -49,7 +56,10 @@ import org.apache.pulsar.client.admin.PulsarAdmin;
 import org.apache.pulsar.client.admin.PulsarAdminException;
 import org.apache.pulsar.client.admin.Schemas;
 import org.apache.pulsar.client.admin.Topics;
+import org.apache.pulsar.client.api.Schema;
 import org.apache.pulsar.client.impl.MessageIdImpl;
+import org.apache.pulsar.client.impl.MessageImpl;
+import org.apache.pulsar.common.api.proto.MessageMetadata;
 import org.apache.pulsar.common.naming.TopicDomain;
 import org.apache.pulsar.common.policies.data.ManagedLedgerInternalStats.LedgerInfo;
 import org.apache.pulsar.common.policies.data.PersistencePolicies;
@@ -88,6 +98,27 @@ public class TestCmdTopics {
         cmdTopics = spy(new CmdTopics(() -> pulsarAdmin));
         partitionedLookup = spy(cmdTopics.getPartitionedLookup());
         deleteCmd = spy(cmdTopics.getDeleteCmd());
+    }
+
+    @Test
+    public void testPrintMessagesContinuesAfterNullValue() {
+        var tombstone = new MessageImpl<>("topic", "1:2:0", Map.of(), new byte[0], Schema.BYTES,
+                new MessageMetadata().setNullValue(true));
+        var next = new MessageImpl<>("topic", "1:2:1", Map.of(), new byte[]{65}, Schema.BYTES, new MessageMetadata());
+        PrintStream original = System.out;
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        try (PrintStream output = new PrintStream(bytes, true, StandardCharsets.UTF_8)) {
+            System.setOut(output);
+            CmdTopics.printMessages(List.of(tombstone, next), false, null);
+        } finally {
+            System.setOut(original);
+            tombstone.release();
+            next.release();
+        }
+        String text = bytes.toString(StandardCharsets.UTF_8);
+        assertTrue(text.contains("Null value"));
+        assertTrue(text.indexOf("Batch Message ID: 1:2:1") > text.indexOf("Null value"));
+        assertTrue(text.contains("41"));
     }
 
     @Test
@@ -290,6 +321,35 @@ public class TestCmdTopics {
         cmdTopics.run("set-retention public/default/topic -s 2T -t 200d".split("\\s+"));
         verify(mockTopics, times(1)).setRetention("persistent://public/default/topic",
                 new RetentionPolicies(200 * 24 * 60, 2 * 1024 * 1024));
+    }
+
+    @Test
+    public void testSetMessageTTLRejectsValueThatDoesNotFitInInt() throws Exception {
+        // 4294967296 seconds does not fit in an int; (int) 4294967296L == 0 would silently disable the TTL.
+        cmdTopics.run("set-message-ttl public/default/topic -t 4294967296s".split("\\s+"));
+        verify(mockTopics, never()).setMessageTTL(anyString(), anyInt());
+    }
+
+    @Test
+    public void testSetBacklogQuotaRejectsLimitTimeThatDoesNotFitInInt() throws Exception {
+        cmdTopics.run(("set-backlog-quota public/default/topic -t message_age -p producer_request_hold "
+                + "--limitTime 4294967296s").split("\\s+"));
+        verify(mockTopics, never()).setBacklogQuota(anyString(), any(), any());
+    }
+
+    @Test
+    public void testSetInactiveTopicPoliciesRejectsDurationThatDoesNotFitInInt() throws Exception {
+        cmdTopics.run(("set-inactive-topic-policies public/default/topic -e -m delete_when_no_subscriptions "
+                + "--max-inactive-duration 4294967296s").split("\\s+"));
+        verify(mockTopics, never()).setInactiveTopicPolicies(anyString(), any());
+    }
+
+    @SuppressWarnings("deprecation")
+    @Test
+    public void testSetRetentionRejectsTimeOverflowingIntMinutes() throws Exception {
+        // 4294967296 minutes does not fit in an int; (int) 4294967296L == 0, which means "no retention".
+        assertFalse(cmdTopics.run("set-retention public/default/topic -s 10G -t 4294967296m".split("\\s+")));
+        verify(mockTopics, never()).setRetention(any(), any(RetentionPolicies.class));
     }
 
     @SuppressWarnings("deprecation")

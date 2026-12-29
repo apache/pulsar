@@ -36,10 +36,12 @@ import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import java.time.Duration;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutionException;
@@ -57,6 +59,7 @@ import org.apache.bookkeeper.mledger.AsyncCallbacks.CloseCallback;
 import org.apache.bookkeeper.mledger.AsyncCallbacks.DeleteLedgerCallback;
 import org.apache.bookkeeper.mledger.ManagedLedgerConfig;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
+import org.apache.bookkeeper.mledger.ManagedLedgerException.ManagedLedgerFencedException;
 import org.apache.bookkeeper.mledger.ManagedLedgerFactory;
 import org.apache.bookkeeper.mledger.impl.ManagedLedgerImpl;
 import org.apache.pulsar.broker.BrokerTestUtil;
@@ -1019,6 +1022,90 @@ public class BrokerServiceTopicDeletionTest {
                 .hasCauseInstanceOf(ServiceUnitNotReadyException.class);
         assertThat(metadataDeletes.get()).isEqualTo(1);
         assertThat(broker.getTopics()).doesNotContainKey(name);
+    }
+
+    @Test
+    public void testBundleUnloadWhileCompactionCursorLosesOwnership() throws Exception {
+        context.close();
+        context = null;
+        TopicName topic = TopicName.get("persistent://prop/ns-abc/unload-during-compaction-open-" + UUID.randomUUID());
+        CompletableFuture<Void> checking = new CompletableFuture<>();
+        CompletableFuture<Void> release = new CompletableFuture<>();
+        try (InitializingTopicFixture fixture = new InitializingTopicFixture(release, 30) {
+            @Override
+            protected BrokerService customizeNewBrokerService(BrokerService brokerService) {
+                BrokerService spied = super.customizeNewBrokerService(brokerService);
+                doAnswer(invocation -> {
+                    checking.complete(null);
+                    return release.thenApply(ignored -> false);
+                }).when(spied).isTopicNsOwnedByBrokerAsync(topic);
+                return spied;
+            }
+        }) {
+            fixture.configure(conf -> conf.setBrokerServiceCompactionThresholdInBytes(1));
+            fixture.setup();
+            fixture.acquireOwnership(topic.toString());
+            BrokerService service = fixture.service().getBrokerService();
+            NamespaceBundle bundle = fixture.service().getNamespaceService().getBundle(topic);
+            var loading = service.getTopic(topic.toString(), true);
+            checking.get(10, TimeUnit.SECONDS);
+            var unloading = service.unloadServiceUnit(bundle, true, true, 10, TimeUnit.SECONDS);
+            assertThat(unloading).isNotDone();
+
+            release.complete(null);
+            assertThatThrownBy(() -> loading.get(5, TimeUnit.SECONDS))
+                    .hasRootCauseInstanceOf(ManagedLedgerFencedException.class);
+            unloading.get(5, TimeUnit.SECONDS);
+            assertThat(service.getTopics()).doesNotContainKey(topic.toString());
+        }
+    }
+
+    @Test
+    public void testBundleUnloadPropagatesFenceDuringTopicClose() {
+        Topic topic = mock(Topic.class);
+        ManagedLedgerFencedException failure = new ManagedLedgerFencedException("Fenced during close");
+        when(topic.close(true, true)).thenReturn(CompletableFuture.failedFuture(failure));
+        var unloading = broker.unloadServiceUnit(mock(NamespaceBundle.class), true, true, 10, TimeUnit.SECONDS,
+                Map.of("persistent://public/default/closing", CompletableFuture.completedFuture(Optional.of(topic))));
+        assertThatThrownBy(() -> unloading.get(5, TimeUnit.SECONDS)).hasCause(failure);
+    }
+
+    @Test
+    public void testBundleUnloadClosesRemainingTopicsAfterCancelledLookup() throws Exception {
+        String name = "persistent://public/default/cancelled-lookup";
+        String otherName = "persistent://public/default/other-topic";
+        CompletableFuture<Void> deleting = new CompletableFuture<>();
+        metadataDeletion.set(deleting);
+        CompletableFuture<Void> deletion = broker.deleteTopic(name, true);
+        try {
+            CompletableFuture<Optional<Topic>> lookup = broker.getTopic(name, true);
+            Topic other = mock(Topic.class);
+            CompletableFuture<Void> closing = new CompletableFuture<>();
+            when(other.close(true, true)).thenReturn(closing);
+            broker.getTopics().put(otherName, CompletableFuture.completedFuture(Optional.of(other)));
+
+            NamespaceBundle bundle = mock(NamespaceBundle.class);
+            when(bundle.includes(any(TopicName.class))).thenReturn(true);
+            var cached = broker.getTopicFuturesInBundle(bundle);
+            // Visit the cancelled lookup first, regardless of the cache iteration order.
+            Map<String, CompletableFuture<Optional<Topic>>> snapshot = new LinkedHashMap<>();
+            snapshot.put(name, cached.get(name));
+            snapshot.put(otherName, cached.get(otherName));
+            assertThat(lookup).isSameAs(snapshot.get(name)).isNotDone();
+            assertThat(lookup.cancel(false)).isTrue();
+
+            CompletableFuture<Integer> unloading =
+                    broker.unloadServiceUnit(bundle, true, true, 10, TimeUnit.SECONDS, snapshot);
+
+            verify(other).close(true, true);
+            assertThat(unloading).isNotDone();
+            closing.complete(null);
+            assertThatThrownBy(() -> unloading.get(5, TimeUnit.SECONDS))
+                    .hasCauseInstanceOf(CancellationException.class);
+        } finally {
+            deleting.complete(null);
+            deletion.get(5, TimeUnit.SECONDS);
+        }
     }
 
     @DataProvider

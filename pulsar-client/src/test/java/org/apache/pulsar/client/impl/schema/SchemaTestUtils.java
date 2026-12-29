@@ -18,14 +18,26 @@
  */
 package org.apache.pulsar.client.impl.schema;
 
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.Mockito.any;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
+import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CompletableFuture;
 import lombok.Data;
 import lombok.EqualsAndHashCode;
 import org.apache.avro.reflect.AvroDefault;
 import org.apache.avro.reflect.Nullable;
+import org.apache.pulsar.client.api.Schema;
+import org.apache.pulsar.client.api.schema.GenericRecord;
+import org.apache.pulsar.client.impl.schema.generic.MultiVersionSchemaInfoProvider;
+import org.apache.pulsar.common.schema.KeyValue;
+import org.apache.pulsar.common.schema.LongSchemaVersion;
+import org.apache.pulsar.common.schema.SchemaInfo;
 
 /**
- * Utils for testing avro.
+ * Test fixtures for Avro and JSON schemas.
  */
 public class SchemaTestUtils {
 
@@ -164,4 +176,73 @@ public class SchemaTestUtils {
 
     public static final String TEST_MULTI_VERSION_SCHEMA_DEFAULT_STRING = "defaultValue";
 
+    public static Foo newFoo(int i) {
+        Foo foo = new Foo();
+        foo.setField1("field-1-" + i);
+        foo.setField2("field-2-" + i);
+        foo.setField3(i);
+        Bar bar = new Bar();
+        bar.setField1(i % 2 == 0);
+        foo.setField4(bar);
+        foo.setFieldUnableNull("fieldUnableNull-1-" + i);
+
+        return foo;
+    }
+
+    public static void verifyFooRecord(GenericRecord record, int i) {
+        assertThat(record.getField("field1")).as("field1").isEqualTo("field-1-" + i);
+        assertThat(record.getField("field2")).as("field2").isEqualTo("field-2-" + i);
+        assertThat(record.getField("field3")).as("field3").isEqualTo(i);
+        assertThat(record.getField("field4")).as("field4").isInstanceOfSatisfying(GenericRecord.class,
+                bar -> assertThat(bar.getField("field1")).as("field4.field1").isEqualTo(i % 2 == 0));
+        assertThat(record.getField("fieldUnableNull")).as("fieldUnableNull").isEqualTo("fieldUnableNull-1-" + i);
+    }
+
+    public static void verifyFooKeyValueRoundTrips(LongSchemaVersion version) {
+        List<Schema<Foo>> schemas = List.of(Schema.JSON(Foo.class), Schema.AVRO(Foo.class));
+        List<FooIndices> pairs = fooKeyValueIndices();
+        for (Schema<Foo> keySchema : schemas) {
+            for (Schema<Foo> valueSchema : schemas) {
+                Schema<KeyValue<Foo, Foo>> encoder = KeyValueSchemaImpl.of(keySchema, valueSchema);
+                Schema<KeyValue<GenericRecord, GenericRecord>> decoder = version == null
+                        ? Schema.KeyValue(Schema.generic(keySchema.getSchemaInfo()),
+                                Schema.generic(valueSchema.getSchemaInfo()))
+                        : newKeyValueDecoder(encoder.getSchemaInfo());
+                for (FooIndices indices : pairs) {
+                    byte[] data = encoder.encode(new KeyValue<>(newFoo(indices.key()), newFoo(indices.value())));
+                    KeyValue<GenericRecord, GenericRecord> kv = version == null
+                            ? decoder.decode(data) : decoder.decode(data, version.bytes());
+                    assertThat(kv.getKey().getSchemaType()).isEqualTo(keySchema.getSchemaInfo().getType());
+                    assertThat(kv.getValue().getSchemaType()).isEqualTo(valueSchema.getSchemaInfo().getType());
+                    verifyFooRecord(kv.getKey(), indices.key());
+                    verifyFooRecord(kv.getValue(), indices.value());
+                }
+            }
+        }
+    }
+
+    public static Schema<KeyValue<GenericRecord, GenericRecord>> newKeyValueDecoder(SchemaInfo schemaInfo) {
+        MultiVersionSchemaInfoProvider provider = mock(MultiVersionSchemaInfoProvider.class);
+        when(provider.getSchemaByVersion(any(byte[].class))).thenReturn(CompletableFuture.completedFuture(schemaInfo));
+        Schema<KeyValue<GenericRecord, GenericRecord>> decoder =
+                KeyValueSchemaImpl.of(Schema.AUTO_CONSUME(), Schema.AUTO_CONSUME());
+        decoder.configureSchemaInfo("test-topic", "topic", schemaInfo);
+        decoder.setSchemaInfoProvider(provider);
+        return decoder;
+    }
+
+    private record FooIndices(int key, int value) { }
+
+    private static List<FooIndices> fooKeyValueIndices() {
+        List<FooIndices> pairs = new ArrayList<>();
+        for (int i = 0; i < 10; i++) {
+            // An odd offset makes the nested Bar.field1 values differ.
+            pairs.add(new FooIndices(i, i + 101));
+        }
+
+        // Cover both int limits and the two cases where the nested flags match.
+        pairs.add(new FooIndices(Integer.MIN_VALUE, -2));
+        pairs.add(new FooIndices(-1, Integer.MAX_VALUE));
+        return pairs;
+    }
 }

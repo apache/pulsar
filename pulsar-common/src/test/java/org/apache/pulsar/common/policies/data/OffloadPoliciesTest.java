@@ -383,6 +383,37 @@ public class OffloadPoliciesTest {
     }
 
     @Test
+    public void testBrokerConfiguredReadThreadsAreNotShadowedByStoredPolicy() {
+        // broker.conf leaves managedLedgerOffloadDriver empty and sets managedLedgerOffloadReadThreads=16.
+        Properties brokerProperties = new Properties();
+        brokerProperties.setProperty("managedLedgerOffloadReadThreads", "16");
+
+        // A namespace policy stored via `set-offload-policies`, which has no option for read threads,
+        // is built with `new OffloadPoliciesImpl()` and therefore carries the field default (2).
+        OffloadPoliciesImpl nsLevelPolicies = new OffloadPoliciesImpl();
+        nsLevelPolicies.setManagedLedgerOffloadDriver("aws-s3");
+
+        OffloadPoliciesImpl offloadPolicies =
+                OffloadPoliciesImpl.mergeConfiguration(null, nsLevelPolicies, brokerProperties);
+        Assert.assertNotNull(offloadPolicies);
+        // The broker.conf value must win over the default carried by a stored policy.
+        Assert.assertEquals(offloadPolicies.getManagedLedgerOffloadReadThreads(), Integer.valueOf(16));
+
+        // A value set explicitly at the namespace level still wins over broker.conf.
+        nsLevelPolicies.setManagedLedgerOffloadReadThreads(8);
+        offloadPolicies = OffloadPoliciesImpl.mergeConfiguration(null, nsLevelPolicies, brokerProperties);
+        Assert.assertNotNull(offloadPolicies);
+        Assert.assertEquals(offloadPolicies.getManagedLedgerOffloadReadThreads(), Integer.valueOf(8));
+
+        // When no level sets it, the merged (applied) policy reports the default that the broker will use.
+        nsLevelPolicies.setManagedLedgerOffloadReadThreads(null);
+        offloadPolicies = OffloadPoliciesImpl.mergeConfiguration(null, nsLevelPolicies, new Properties());
+        Assert.assertNotNull(offloadPolicies);
+        Assert.assertEquals(offloadPolicies.getManagedLedgerOffloadReadThreads(),
+                Integer.valueOf(OffloadPoliciesImpl.DEFAULT_OFFLOAD_READ_THREADS));
+    }
+
+    @Test
     public void testMergeConfigurationFallsBackToBrokerPropertiesForFieldsUnsetInStoredPolicy() {
         // The namespace policies that set-offload-threshold creates.
         OffloadPoliciesImpl nsLevelPolicies = new OffloadPoliciesImpl();

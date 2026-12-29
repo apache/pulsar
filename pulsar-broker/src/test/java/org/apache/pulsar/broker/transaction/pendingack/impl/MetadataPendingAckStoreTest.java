@@ -26,6 +26,7 @@ import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
@@ -37,7 +38,10 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import org.apache.bookkeeper.mledger.Position;
@@ -51,6 +55,7 @@ import org.apache.pulsar.broker.transaction.metadata.TxnOp;
 import org.apache.pulsar.broker.transaction.metadata.TxnOpKind;
 import org.apache.pulsar.broker.transaction.metadata.TxnState;
 import org.apache.pulsar.client.api.transaction.TxnID;
+import org.apache.pulsar.client.util.ExecutorProvider;
 import org.apache.pulsar.metadata.api.MetadataStore;
 import org.apache.pulsar.metadata.api.MetadataStoreConfig;
 import org.apache.pulsar.metadata.api.MetadataStoreException;
@@ -180,6 +185,48 @@ public class MetadataPendingAckStoreTest {
         closed.get(5, TimeUnit.SECONDS);
         assertThatThrownBy(() -> ack.get(5, TimeUnit.SECONDS))
                 .hasCauseInstanceOf(MetadataStoreException.class);
+    }
+
+    @Test
+    public void replayAsync_failsTheHandleWhenTheExecutorIsShutDown() throws Exception {
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        executor.shutdownNow();
+        MetadataPendingAckStore ackStore = new MetadataPendingAckStore(subscription, txnStore);
+        ackStore.replayAsync(handle, executor);
+        ackStore.recoveryFuture().get(5, TimeUnit.SECONDS);
+
+        // The handle future must not stay pending: the hand-off to the shut down executor is rejected.
+        Awaitility.await().atMost(Duration.ofSeconds(5)).ignoreExceptions().untilAsserted(() ->
+                verify(handle).exceptionHandleFuture(any(RejectedExecutionException.class)));
+        verify(handle, never()).completeHandleFuture();
+    }
+
+    @Test
+    public void replayAsync_completesTheHandleWhenShutdownNowDiscardsTheQueuedHandOff() throws Exception {
+        when(handle.changeToReadyState()).thenReturn(true);
+        ExecutorProvider provider = new ExecutorProvider(1, "pending-ack-test");
+        ExecutorService executor = provider.getExecutor();
+        CountDownLatch blockerStarted = new CountDownLatch(1);
+        executor.execute(() -> {
+            blockerStarted.countDown();
+            try {
+                new CountDownLatch(1).await();
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        });
+        assertThat(blockerStarted.await(5, TimeUnit.SECONDS)).isTrue();
+
+        // The executor is busy, so the hand-off of the replay completion stays queued.
+        MetadataPendingAckStore ackStore = new MetadataPendingAckStore(subscription, txnStore);
+        ackStore.replayAsync(handle, executor);
+        ackStore.recoveryFuture().get(5, TimeUnit.SECONDS);
+        verify(handle, never()).completeHandleFuture();
+
+        // shutdownNow() must not discard the queued hand-off, otherwise the handle future stays pending.
+        provider.shutdownNow();
+        Awaitility.await().atMost(Duration.ofSeconds(5)).ignoreExceptions().untilAsserted(() ->
+                verify(handle).completeHandleFuture());
     }
 
     @Test
