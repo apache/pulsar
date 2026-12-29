@@ -19,6 +19,7 @@
 package org.apache.pulsar.client.admin.internal;
 
 import static com.google.common.base.Preconditions.checkArgument;
+import static java.nio.charset.StandardCharsets.UTF_8;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.google.gson.Gson;
 import io.netty.buffer.ByteBuf;
@@ -38,7 +39,6 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Map.Entry;
 import java.util.Optional;
 import java.util.Set;
 import java.util.TreeMap;
@@ -152,7 +152,6 @@ public class TopicsImpl extends BaseResource implements Topics {
     private static final String PRODUCER_NAME = "X-Pulsar-producer-name";
     private static final String SEQUENCE_ID = "X-Pulsar-sequence-id";
     private static final String REPLICATED_FROM = "X-Pulsar-replicated-from";
-    private static final String PARTITION_KEY = "X-Pulsar-partition-key";
     private static final String COMPRESSION = "X-Pulsar-compression";
     private static final String UNCOMPRESSED_SIZE = "X-Pulsar-uncompressed-size";
     private static final String ENCRYPTION_ALGO = "X-Pulsar-encryption-algo";
@@ -1354,6 +1353,12 @@ public class TopicsImpl extends BaseResource implements Topics {
         return TopicName.get(topic);
     }
 
+    private static String getMessageStringHeader(Response response, String name) {
+        String encoded = response.getHeaderString("X-Pulsar-Base64-" + name);
+        return encoded == null ? response.getHeaderString("X-Pulsar-" + name)
+                : new String(Base64.getDecoder().decode(encoded), UTF_8);
+    }
+
     private List<Message<byte[]>> getMessagesFromHttpResponse(String topic, Response response) throws Exception {
         return getMessagesFromHttpResponse(topic, response, true,
                 TransactionIsolationLevel.READ_UNCOMMITTED);
@@ -1460,9 +1465,9 @@ public class TopicsImpl extends BaseResource implements Topics {
             if (tmp != null) {
                 messageMetadata.setReplicatedFrom(tmp.toString());
             }
-            tmp = headers.getFirst(PARTITION_KEY);
-            if (tmp != null) {
-                messageMetadata.setPartitionKey(tmp.toString());
+            String partitionKey = getMessageStringHeader(response, "partition-key");
+            if (partitionKey != null) {
+                messageMetadata.setPartitionKey(partitionKey);
             }
             tmp = headers.getFirst(COMPRESSION);
             if (tmp != null) {
@@ -1547,13 +1552,9 @@ public class TopicsImpl extends BaseResource implements Topics {
                 properties.put(BATCH_SIZE_HEADER, (String) tmp);
             }
 
-            for (Entry<String, List<Object>> entry : headers.entrySet()) {
-                String header = entry.getKey();
-                if ("X-Pulsar-PROPERTY".equals(header)) {
-                    Map<String, String> msgPropsTmp = new Gson().fromJson((String) entry.getValue().get(0), Map.class);
-                    properties.putAll(msgPropsTmp);
-                    break;
-                }
+            String messageProperties = getMessageStringHeader(response, "PROPERTY");
+            if (messageProperties != null) {
+                properties.putAll(new Gson().fromJson(messageProperties, Map.class));
             }
 
             tmp = headers.getFirst(BATCH_HEADER);
