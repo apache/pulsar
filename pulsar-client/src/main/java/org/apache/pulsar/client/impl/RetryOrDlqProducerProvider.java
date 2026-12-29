@@ -53,4 +53,22 @@ interface RetryOrDlqProducerProvider {
      * @param schemaForSubscription see {@link #getOrCreateRetryLetterProducer}.
      */
     CompletableFuture<Producer<byte[]>> getOrCreateDeadLetterProducer(Schema<?> schemaForSubscription);
+
+    /**
+     * Returns the stats of the currently live shared dead-letter producer, or {@code null} if none
+     * has been created yet. Sub-consumers read this on demand instead of caching a ProducerStats
+     * reference, so replacing a terminal producer never leaves an idle partition with stale stats.
+     */
+    @SuppressWarnings("deprecation")
+    default org.apache.pulsar.client.api.ProducerStats getCurrentDeadLetterProducerStats() {
+        return null;
+    }
+
+    /**
+     * Retry-letter counterpart of {@link #getCurrentDeadLetterProducerStats()}.
+     */
+    @SuppressWarnings("deprecation")
+    default org.apache.pulsar.client.api.ProducerStats getCurrentRetryLetterProducerStats() {
+        return null;
+    }
 }

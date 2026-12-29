@@ -25,9 +25,11 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 import org.apache.commons.lang3.RandomStringUtils;
 import org.apache.pulsar.client.api.DeadLetterPolicy;
@@ -77,6 +79,19 @@ class SharedRetryOrDlqProducerProvider implements RetryOrDlqProducerProvider {
     // created and healthy) stays lock-free via a volatile read.
     private final Object retryProducerInitLock = new Object();
     private final Object deadLetterProducerInitLock = new Object();
+    // Guards close() so that concurrent callers all await the same underlying producer closes
+    // instead of a later caller getting an immediately-completed future.
+    private final Object closeLock = new Object();
+    private CompletableFuture<Void> closeFuture;
+    // Scheduled backoff tasks and their placeholder futures, updated under the corresponding init
+    // lock so close() can cancel a pending backoff and complete the placeholder exceptionally
+    // instead of waiting for the backoff to expire.
+    private final AtomicReference<ScheduledFuture<?>> retryBackoffTask = new AtomicReference<>();
+    private final AtomicReference<CompletableFuture<Producer<byte[]>>> retryBackoffPlaceholder =
+            new AtomicReference<>();
+    private final AtomicReference<ScheduledFuture<?>> deadLetterBackoffTask = new AtomicReference<>();
+    private final AtomicReference<CompletableFuture<Producer<byte[]>>> deadLetterBackoffPlaceholder =
+            new AtomicReference<>();
 
     private volatile CompletableFuture<Producer<byte[]>> retryLetterProducer;
     private final AtomicInteger retryLetterProducerFailureCount = new AtomicInteger();
@@ -188,10 +203,14 @@ class SharedRetryOrDlqProducerProvider implements RetryOrDlqProducerProvider {
             return true;
         }
         Producer<byte[]> producer = future.getNow(null);
-        if (!(producer instanceof ProducerImpl)) {
+        // Both ProducerImpl (non-partitioned topic) and PartitionedProducerImpl (partitioned
+        // retry/DLQ topic) extend ProducerBase, so checking ProducerBase covers both. Using
+        // getState() directly instead of instanceof ProducerImpl ensures a fenced/closed
+        // partitioned shared producer is also replaced rather than handed out forever.
+        if (!(producer instanceof ProducerBase)) {
             return false;
         }
-        HandlerState.State state = ((ProducerImpl<?>) producer).getState();
+        HandlerState.State state = ((ProducerBase<?>) producer).getState();
         return state == HandlerState.State.Closed
                 || state == HandlerState.State.Closing
                 || state == HandlerState.State.Failed
@@ -226,7 +245,8 @@ class SharedRetryOrDlqProducerProvider implements RetryOrDlqProducerProvider {
             });
             return newProducer;
         }, retryLetterProducerFailureCount, () -> "shared retry letter producer (topic: "
-                + deadLetterPolicy.getRetryLetterTopic() + ")");
+                + deadLetterPolicy.getRetryLetterTopic() + ")",
+                retryBackoffTask, retryBackoffPlaceholder);
     }
 
     /**
@@ -317,7 +337,8 @@ class SharedRetryOrDlqProducerProvider implements RetryOrDlqProducerProvider {
             });
             return newProducer;
         }, deadLetterProducerFailureCount, () -> "shared dead letter producer (topic: "
-                + deadLetterPolicy.getDeadLetterTopic() + ")");
+                + deadLetterPolicy.getDeadLetterTopic() + ")",
+                deadLetterBackoffTask, deadLetterBackoffPlaceholder);
     }
 
     private void hookDeadLetterProducerFailureRebuild(CompletableFuture<Producer<byte[]>> future) {
@@ -356,9 +377,13 @@ class SharedRetryOrDlqProducerProvider implements RetryOrDlqProducerProvider {
 
     private CompletableFuture<Producer<byte[]>> createProducerWithBackOff(
             Supplier<CompletableFuture<Producer<byte[]>>> producerSupplier, AtomicInteger failureCount,
-            Supplier<String> logDescription) {
+            Supplier<String> logDescription,
+            AtomicReference<ScheduledFuture<?>> backoffTaskHolder,
+            AtomicReference<CompletableFuture<Producer<byte[]>>> backoffPlaceholderHolder) {
         int snapshot = failureCount.get();
         if (snapshot == 0) {
+            backoffTaskHolder.set(null);
+            backoffPlaceholderHolder.set(null);
             return producerSupplier.get();
         }
         Backoff backoff = Backoff.builder()
@@ -369,12 +394,13 @@ class SharedRetryOrDlqProducerProvider implements RetryOrDlqProducerProvider {
             backoffTimeMillis = backoff.next().toMillis();
         }
         CompletableFuture<Producer<byte[]>> newProducer = new CompletableFuture<>();
+        backoffPlaceholderHolder.set(newProducer);
         ScheduledExecutorService executor =
                 (ScheduledExecutorService) client.getScheduledExecutorProvider().getExecutor(this);
         log.info().attr("creating", logDescription.get())
                 .attr("backoffTimeMillis", backoffTimeMillis)
                 .log("Creating with backoff time of ms");
-        executor.schedule(() -> {
+        ScheduledFuture<?> backoffTask = executor.schedule(() -> {
             // A close() may have run while we were waiting out the backoff. Check it here so we do
             // not run the customizer or connect a producer that nobody will ever reference again.
             if (closed.get()) {
@@ -391,8 +417,27 @@ class SharedRetryOrDlqProducerProvider implements RetryOrDlqProducerProvider {
                 newProducer.completeExceptionally(t);
                 return;
             }
+            attempt.whenComplete((producer, ex) -> {
+                if (ex == null && producer != null && closed.get()) {
+                    // close() raced with this creation and may have already completed the
+                    // placeholder exceptionally, so nobody will call closeAsync() on this producer.
+                    producer.closeAsync().exceptionally(closeEx -> {
+                        log.warn().exception(closeEx)
+                                .log("Exception ignored in closing producer created during provider close");
+                        return null;
+                    });
+                }
+            });
             FutureUtil.completeAfter(newProducer, attempt);
         }, backoffTimeMillis, TimeUnit.MILLISECONDS);
+        backoffTaskHolder.set(backoffTask);
+        // close() may have run between the closed check above and scheduling the task (or while
+        // assigning the task holder). Cancel and complete the placeholder immediately in that case.
+        if (closed.get()) {
+            backoffTask.cancel(false);
+            newProducer.completeExceptionally(new PulsarClientException.AlreadyClosedException(
+                    "Shared retry/DLQ producer provider was closed while waiting for backoff"));
+        }
         return newProducer;
     }
 
@@ -435,6 +480,29 @@ class SharedRetryOrDlqProducerProvider implements RetryOrDlqProducerProvider {
     }
 
     /**
+     * Returns the stats of the currently live shared dead-letter producer, or {@code null} when
+     * no producer has been created yet. Reading this on demand (instead of caching a
+     * {@code ProducerStats} reference in each child) means that when a terminal producer is
+     * replaced, even idle partitions that never send another dead letter immediately report the
+     * live producer's stats; the parent's identity-based dedup then counts that producer once.
+     */
+    @Override
+    @SuppressWarnings("deprecation")
+    public org.apache.pulsar.client.api.ProducerStats getCurrentDeadLetterProducerStats() {
+        CompletableFuture<Producer<byte[]>> f = deadLetterProducer;
+        Producer<byte[]> producer = f == null ? null : f.getNow(null);
+        return producer == null || isTerminal(f) ? null : producer.getStats();
+    }
+
+    @Override
+    @SuppressWarnings("deprecation")
+    public org.apache.pulsar.client.api.ProducerStats getCurrentRetryLetterProducerStats() {
+        CompletableFuture<Producer<byte[]>> f = retryLetterProducer;
+        Producer<byte[]> producer = f == null ? null : f.getNow(null);
+        return producer == null || isTerminal(f) ? null : producer.getStats();
+    }
+
+    /**
      * Close any producers that have been created. After this call returns, subsequent calls to
      * {@link #getOrCreateRetryLetterProducer}/{@link #getOrCreateDeadLetterProducer} will return
      * a failed future rather than hand out a stale, already-closed producer. Safe to call
@@ -443,46 +511,70 @@ class SharedRetryOrDlqProducerProvider implements RetryOrDlqProducerProvider {
      * @return a future completing after all underlying producers are closed.
      */
     CompletableFuture<Void> close() {
-        if (!closed.compareAndSet(false, true)) {
-            // Already closed (or closing) -- do nothing. We intentionally return an immediately
-            // completed future here rather than tracking the first close future for simplicity;
-            // the caller only ever invokes close() once in the normal lifecycle.
-            return CompletableFuture.completedFuture(null);
+        synchronized (closeLock) {
+            if (closeFuture != null) {
+                // Subsequent callers must await the exact same close as the first call, otherwise
+                // a concurrent close (e.g. closeAsync() vs. topic removal / unsubscribe) could
+                // return before the underlying producers are actually disconnected.
+                return closeFuture;
+            }
+            closed.set(true);
+            // Snapshot the futures and null out the volatile slots so that any concurrent
+            // getOrCreate* call will observe the closed state and fail fast instead of using the
+            // producer we are about to close. Cancel any pending backoff and complete its
+            // placeholder exceptionally so close() does not wait for the backoff timer to expire.
+            CompletableFuture<Producer<byte[]>> retrySnapshot;
+            CompletableFuture<Producer<byte[]>> deadLetterSnapshot;
+            synchronized (retryProducerInitLock) {
+                retrySnapshot = retryLetterProducer;
+                retryLetterProducer = null;
+                ScheduledFuture<?> backoffTask = retryBackoffTask.getAndSet(null);
+                CompletableFuture<Producer<byte[]>> placeholder = retryBackoffPlaceholder.getAndSet(null);
+                if (backoffTask != null) {
+                    backoffTask.cancel(false);
+                }
+                if (placeholder != null && placeholder == retrySnapshot && !placeholder.isDone()) {
+                    placeholder.completeExceptionally(new PulsarClientException.AlreadyClosedException(
+                            "Shared retry/DLQ producer provider was closed while waiting for backoff"));
+                }
+            }
+            synchronized (deadLetterProducerInitLock) {
+                deadLetterSnapshot = deadLetterProducer;
+                deadLetterProducer = null;
+                ScheduledFuture<?> backoffTask = deadLetterBackoffTask.getAndSet(null);
+                CompletableFuture<Producer<byte[]>> placeholder = deadLetterBackoffPlaceholder.getAndSet(null);
+                if (backoffTask != null) {
+                    backoffTask.cancel(false);
+                }
+                if (placeholder != null && placeholder == deadLetterSnapshot && !placeholder.isDone()) {
+                    placeholder.completeExceptionally(new PulsarClientException.AlreadyClosedException(
+                            "Shared retry/DLQ producer provider was closed while waiting for backoff"));
+                }
+            }
+            List<CompletableFuture<Void>> closeFutures = new ArrayList<>(2);
+            if (retrySnapshot != null) {
+                closeFutures.add(retrySnapshot.thenCompose(Producer::closeAsync)
+                        .exceptionally(ex -> {
+                            log.warn().exception(ex).log("Exception ignored in closing shared retry letter producer");
+                            return null;
+                        }));
+            }
+            if (deadLetterSnapshot != null) {
+                closeFutures.add(deadLetterSnapshot.thenCompose(Producer::closeAsync)
+                        .exceptionally(ex -> {
+                            log.warn().exception(ex).log("Exception ignored in closing shared dead letter producer");
+                            return null;
+                        }));
+            }
+            // Swallow every failure: an in-flight creation captured above can fail (e.g. a future
+            // that was cancelled while waiting out its backoff), and propagating it would make the
+            // owning consumer's close() abort before it could mark itself Closed / release pending
+            // receives.
+            closeFuture = FutureUtil.waitForAll(closeFutures).exceptionally(ex -> {
+                log.warn().exception(ex).log("Exception ignored in closing shared retry/DLQ producers");
+                return null;
+            });
+            return closeFuture;
         }
-        // Snapshot the futures and null out the volatile slots so that any concurrent getOrCreate*
-        // call will observe the closed state and fail fast instead of using the producer we are
-        // about to close.
-        CompletableFuture<Producer<byte[]>> retrySnapshot;
-        CompletableFuture<Producer<byte[]>> deadLetterSnapshot;
-        synchronized (retryProducerInitLock) {
-            retrySnapshot = retryLetterProducer;
-            retryLetterProducer = null;
-        }
-        synchronized (deadLetterProducerInitLock) {
-            deadLetterSnapshot = deadLetterProducer;
-            deadLetterProducer = null;
-        }
-        List<CompletableFuture<Void>> closeFutures = new ArrayList<>(2);
-        if (retrySnapshot != null) {
-            closeFutures.add(retrySnapshot.thenCompose(Producer::closeAsync)
-                    .exceptionally(ex -> {
-                        log.warn().exception(ex).log("Exception ignored in closing shared retry letter producer");
-                        return null;
-                    }));
-        }
-        if (deadLetterSnapshot != null) {
-            closeFutures.add(deadLetterSnapshot.thenCompose(Producer::closeAsync)
-                    .exceptionally(ex -> {
-                        log.warn().exception(ex).log("Exception ignored in closing shared dead letter producer");
-                        return null;
-                    }));
-        }
-        // Swallow every failure: an in-flight creation captured above can fail (e.g. a future that
-        // was still waiting out its backoff), and propagating it would make the owning consumer's
-        // close() abort before it could mark itself Closed / release pending receives.
-        return FutureUtil.waitForAll(closeFutures).exceptionally(ex -> {
-            log.warn().exception(ex).log("Exception ignored in closing shared retry/DLQ producers");
-            return null;
-        });
     }
 }

@@ -24,6 +24,9 @@ import static org.apache.pulsar.client.impl.ClientTestFixtures.createPulsarClien
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyList;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.Mockito.RETURNS_SELF;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
@@ -48,6 +51,8 @@ import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.TimeUnit;
 import lombok.Cleanup;
@@ -55,11 +60,13 @@ import org.apache.pulsar.client.api.Consumer;
 import org.apache.pulsar.client.api.DeadLetterPolicy;
 import org.apache.pulsar.client.api.Message;
 import org.apache.pulsar.client.api.Messages;
+import org.apache.pulsar.client.api.Producer;
 import org.apache.pulsar.client.api.PulsarClientException;
 import org.apache.pulsar.client.api.Schema;
 import org.apache.pulsar.client.impl.conf.ClientConfigurationData;
 import org.apache.pulsar.client.impl.conf.ConsumerConfigurationData;
 import org.apache.pulsar.client.util.ExecutorProvider;
+import org.apache.pulsar.client.util.ScheduledExecutorProvider;
 import org.apache.pulsar.common.partition.PartitionedTopicMetadata;
 import org.apache.pulsar.common.util.netty.EventLoopUtil;
 import org.awaitility.Awaitility;
@@ -621,9 +628,9 @@ public class MultiTopicsConsumerImplTest {
 
     @Test
     public void testSharedRetryProviderCloseIsIdempotent() throws Exception {
-        // The close() path uses a CAS-based `closed` flag so that only the first invocation
-        // actually drives the underlying producer teardown. Subsequent calls must return
-        // immediately-completed futures and must not throw or NPE.
+        // The close() path tracks a single close future so that only the first invocation
+        // drives the underlying producer teardown, and all subsequent/concurrent calls await
+        // that same future instead of returning an immediately-completed one.
         ConsumerConfigurationData<byte[]> conf = new ConsumerConfigurationData<>();
         conf.setSubscriptionName("subscriptionName");
         conf.setShareRetryAndDeadLetterProducers(true);
@@ -803,6 +810,132 @@ public class MultiTopicsConsumerImplTest {
         // Calling the helper again for a missing key must be a no-op (defensive contract).
         impl.removeSharedRetryOrDlqProducerProviderForTesting(subscriptionTopic);
         impl.removeSharedRetryOrDlqProducerProviderForTesting("persistent://public/default/does-not-exist");
+    }
+
+    @Test
+    public void testFullUnsubscribeAwaitsSharedProviderCloseFuture() throws Exception {
+        // A full unsubscribe must not return while a shared provider's producer closeAsync() is
+        // still pending (e.g. on a slow broker), otherwise the caller can delete the DLQ topic
+        // while the producer is still connected.
+        ConsumerConfigurationData<byte[]> conf = new ConsumerConfigurationData<>();
+        conf.setSubscriptionName("subscriptionName");
+        MultiTopicsConsumerImpl<byte[]> impl = createMultiTopicsConsumer(conf);
+
+        String topicName = "persistent://public/default/my-topic";
+        ConsumerImpl<byte[]> partition0 = mock(ConsumerImpl.class);
+        when(partition0.getTopic()).thenReturn(topicName + "-partition-0");
+        when(partition0.unsubscribeAsync(anyBoolean())).thenReturn(CompletableFuture.completedFuture(null));
+        impl.consumers.put(topicName + "-partition-0", partition0);
+
+        CompletableFuture<Void> delayedProviderClose = new CompletableFuture<>();
+        SharedRetryOrDlqProducerProvider provider = mock(SharedRetryOrDlqProducerProvider.class);
+        when(provider.close()).thenReturn(delayedProviderClose);
+        impl.getSharedRetryOrDlqProducerProvidersForTesting().put(topicName, provider);
+
+        CompletableFuture<Void> unsubscribeFuture = impl.unsubscribeAsync(false);
+        verify(provider, times(1)).close();
+        assertFalse(impl.getSharedRetryOrDlqProducerProvidersForTesting().containsKey(topicName));
+        assertFalse(unsubscribeFuture.isDone(),
+                "full unsubscribe must await the shared provider's close future");
+
+        delayedProviderClose.complete(null);
+        unsubscribeFuture.get(5, TimeUnit.SECONDS);
+        assertTrue(unsubscribeFuture.isDone());
+    }
+
+    @SuppressWarnings("unchecked")
+    private SharedRetryOrDlqProducerProvider newSharedProviderWithMockedClient(
+            PulsarClientImpl clientMock,
+            ScheduledExecutorService scheduler,
+            org.mockito.stubbing.Answer<CompletableFuture<Producer<byte[]>>> createAsyncAnswer) {
+        ScheduledExecutorProvider scheduledExecutorProvider = mock(ScheduledExecutorProvider.class);
+        when(scheduledExecutorProvider.getExecutor(any(Object.class))).thenReturn(scheduler);
+        when(clientMock.getScheduledExecutorProvider()).thenReturn(scheduledExecutorProvider);
+        ProducerBuilderImpl<byte[]> builder = mock(ProducerBuilderImpl.class, RETURNS_SELF);
+        when(builder.createAsync()).thenAnswer(createAsyncAnswer);
+        doReturn(builder).when(clientMock).newProducer(any(Schema.class));
+        return new SharedRetryOrDlqProducerProvider(clientMock,
+                "persistent://public/default/my-topic", "sub", "consumer", sampleDeadLetterPolicy());
+    }
+
+    @Test
+    public void testSharedProviderCloseReturnsSameFutureAcrossCalls() throws Exception {
+        // Concurrent/repeated close() callers must await the exact same close future, otherwise a
+        // later caller can return before the underlying producers are actually disconnected.
+        PulsarClientImpl clientMock = createPulsarClientMockWithMockedClientCnx(executorProvider, internalExecutor);
+        CompletableFuture<Void> delayedProducerClose = new CompletableFuture<>();
+        Producer<byte[]> producer = mock(Producer.class);
+        when(producer.closeAsync()).thenReturn(delayedProducerClose);
+        SharedRetryOrDlqProducerProvider provider = newSharedProviderWithMockedClient(
+                clientMock, (ScheduledExecutorService) internalExecutor,
+                invocation -> CompletableFuture.completedFuture(producer));
+
+        assertSame(provider.getOrCreateDeadLetterProducer(Schema.BYTES).get(5, TimeUnit.SECONDS), producer);
+
+        CompletableFuture<Void> close1 = provider.close();
+        CompletableFuture<Void> close2 = provider.close();
+        assertSame(close1, close2, "all close() callers must await the same underlying producer close");
+        assertFalse(close1.isDone(), "close() must not complete before the underlying producer is closed");
+
+        delayedProducerClose.complete(null);
+        close1.get(5, TimeUnit.SECONDS);
+        assertTrue(close1.isDone());
+    }
+
+    @Test
+    public void testSharedProviderCloseCancelsPendingBackoff() throws Exception {
+        // close() must cancel a pending backoff task and complete its placeholder future instead
+        // of waiting for the backoff timer (up to 2 * operationTimeoutMs) to expire.
+        PulsarClientImpl clientMock = createPulsarClientMockWithMockedClientCnx(executorProvider, internalExecutor);
+        ScheduledExecutorService scheduler = mock(ScheduledExecutorService.class);
+        ScheduledFuture<?> scheduledTask = mock(ScheduledFuture.class);
+        java.util.List<Runnable> capturedRunnables = new java.util.ArrayList<>();
+        when(scheduler.schedule(any(Runnable.class), anyLong(), any(TimeUnit.class))).thenAnswer(invocation -> {
+            capturedRunnables.add(invocation.getArgument(0));
+            return scheduledTask;
+        });
+
+        // First creation fails so failureCount becomes 1 and the next creation schedules a backoff.
+        CompletableFuture<Producer<byte[]>> failed = new CompletableFuture<>();
+        failed.completeExceptionally(new RuntimeException("create failed"));
+        CompletableFuture<Producer<byte[]>> pending = new CompletableFuture<>();
+        java.util.concurrent.atomic.AtomicInteger creations = new java.util.concurrent.atomic.AtomicInteger();
+        SharedRetryOrDlqProducerProvider provider = newSharedProviderWithMockedClient(
+                clientMock, scheduler,
+                invocation -> creations.getAndIncrement() == 0 ? failed : pending);
+
+        assertTrue(provider.getOrCreateDeadLetterProducer(Schema.BYTES).isCompletedExceptionally());
+        CompletableFuture<Producer<byte[]>> placeholder = provider.getOrCreateDeadLetterProducer(Schema.BYTES);
+        assertFalse(placeholder.isDone());
+        assertEquals(capturedRunnables.size(), 1, "a backoff task should have been scheduled");
+
+        CompletableFuture<Void> closeFuture = provider.close();
+        closeFuture.get(5, TimeUnit.SECONDS);
+        verify(scheduledTask).cancel(false);
+        assertTrue(placeholder.isCompletedExceptionally(),
+                "the pending backoff placeholder must be completed so close() does not wait for the timer");
+        assertEquals(capturedRunnables.size(), 1, "the cancelled backoff task must not create a producer");
+    }
+
+    @Test
+    public void testSharedProviderReplacesFencedPartitionedProducer() throws Exception {
+        // A partitioned retry/DLQ topic yields a PartitionedProducerImpl; when it is fenced it must
+        // still be detected as terminal and replaced, just like a non-partitioned ProducerImpl.
+        PulsarClientImpl clientMock = createPulsarClientMockWithMockedClientCnx(executorProvider, internalExecutor);
+        PartitionedProducerImpl<byte[]> fenced = mock(PartitionedProducerImpl.class);
+        doReturn(HandlerState.State.ProducerFenced).when(fenced).getState();
+        Producer<byte[]> healthy = mock(Producer.class);
+        java.util.concurrent.atomic.AtomicInteger creations = new java.util.concurrent.atomic.AtomicInteger();
+        SharedRetryOrDlqProducerProvider provider = newSharedProviderWithMockedClient(
+                clientMock, (ScheduledExecutorService) internalExecutor,
+                invocation -> CompletableFuture.completedFuture(
+                        creations.getAndIncrement() == 0 ? (Producer<byte[]>) fenced : healthy));
+
+        Producer<byte[]> first = provider.getOrCreateDeadLetterProducer(Schema.BYTES).get(5, TimeUnit.SECONDS);
+        assertSame(first, fenced);
+        Producer<byte[]> second = provider.getOrCreateDeadLetterProducer(Schema.BYTES).get(5, TimeUnit.SECONDS);
+        assertSame(second, healthy, "a fenced partitioned producer must be replaced, not handed out again");
+        assertEquals(creations.get(), 2);
     }
 
 }

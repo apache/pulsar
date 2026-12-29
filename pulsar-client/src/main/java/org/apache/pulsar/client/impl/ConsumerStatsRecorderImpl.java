@@ -29,6 +29,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.LongAdder;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import lombok.CustomLog;
 import org.apache.pulsar.client.api.Consumer;
@@ -68,6 +69,13 @@ public class ConsumerStatsRecorderImpl implements ConsumerStatsRecorder {
     volatile ProducerStats deadLetterProducerStats;
 
     volatile ProducerStats retryLetterProducerStats;
+
+    // When a sub-consumer shares retry/DLQ producers through a RetryOrDlqProducerProvider, the
+    // live producer may be replaced underneath it. Reading stats through these suppliers on
+    // demand (instead of caching a ProducerStats reference) ensures idle partitions never report
+    // the stats of a dead producer after a replacement.
+    private volatile Supplier<ProducerStats> deadLetterProducerStatsSupplier;
+    private volatile Supplier<ProducerStats> retryLetterProducerStatsSupplier;
 
     private static final DecimalFormat THROUGHPUT_FORMAT = new DecimalFormat("0.00");
 
@@ -276,12 +284,14 @@ public class ConsumerStatsRecorderImpl implements ConsumerStatsRecorder {
 
     @Override
     public ProducerStats getDeadLetterProducerStats() {
-        return deadLetterProducerStats;
+        Supplier<ProducerStats> supplier = deadLetterProducerStatsSupplier;
+        return supplier != null ? supplier.get() : deadLetterProducerStats;
     }
 
     @Override
     public ProducerStats getRetryLetterProducerStats() {
-        return retryLetterProducerStats;
+        Supplier<ProducerStats> supplier = retryLetterProducerStatsSupplier;
+        return supplier != null ? supplier.get() : retryLetterProducerStats;
     }
 
     @Override
@@ -292,6 +302,14 @@ public class ConsumerStatsRecorderImpl implements ConsumerStatsRecorder {
     @Override
     public void setRetryLetterProducerStats(ProducerStats producerStats) {
         this.retryLetterProducerStats = producerStats;
+    }
+
+    void setDeadLetterProducerStatsSupplier(Supplier<ProducerStats> supplier) {
+        this.deadLetterProducerStatsSupplier = supplier;
+    }
+
+    void setRetryLetterProducerStatsSupplier(Supplier<ProducerStats> supplier) {
+        this.retryLetterProducerStatsSupplier = supplier;
     }
 
     @Override

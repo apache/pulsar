@@ -866,6 +866,77 @@ public class SharedRetryAndDlqProducerIntegrationTest extends ProducerConsumerBa
         });
     }
 
+    /**
+     * When the shared DLQ producer is replaced and only one partition sends in the second round,
+     * idle partitions must still report the live producer's stats (not the dead one's). Otherwise
+     * the parent aggregator sees two different recorders and double-counts stale totals.
+     */
+    @Test(timeOut = 120_000)
+    public void testStatsFollowLiveProducerWhenIdlePartitionDoesNotResend() throws Exception {
+        internalSetupForStatsTest();
+        final String topic = BrokerTestUtil.newUniqueName("persistent://public/default/idle-stats");
+        final String subscription = "idle-stats-sub";
+        admin.topics().createPartitionedTopic(topic, PARTITIONS);
+
+        @Cleanup
+        Consumer<byte[]> consumer = sharedConsumerBuilder()
+                .topic(topic)
+                .subscriptionName(subscription)
+                .subscriptionType(SubscriptionType.Shared)
+                .ackTimeout(1, TimeUnit.SECONDS)
+                .negativeAckRedeliveryDelay(100, TimeUnit.MILLISECONDS)
+                .deadLetterPolicy(sharedPolicy(topic, subscription, 1))
+                .subscribe();
+
+        MultiTopicsConsumerImpl<byte[]> mtConsumer = (MultiTopicsConsumerImpl<byte[]>) consumer;
+        @Cleanup
+        Producer<byte[]> producer = pulsarClient.newProducer(Schema.BYTES)
+                .topic(topic).enableBatching(false).create();
+
+        // Round 1: drive messages across partitions so the shared producer is created.
+        final int firstBatch = PARTITIONS * 2;
+        for (int i = 0; i < firstBatch; i++) {
+            producer.newMessage().key("a-" + i).value(("a-" + i).getBytes()).send();
+        }
+        for (int i = 0; i < firstBatch * 3; i++) {
+            Message<byte[]> msg = consumer.receive(2, TimeUnit.SECONDS);
+            if (msg == null) {
+                break;
+            }
+            consumer.negativeAcknowledge(msg);
+        }
+        Awaitility.await().atMost(Duration.ofSeconds(60)).untilAsserted(() ->
+                assertEquals(collectDlqProducers(mtConsumer).size(), 1));
+        Producer<byte[]> before = mtConsumer.getSharedDeadLetterProducerForTesting(topic);
+        assertNotNull(before);
+        before.close();
+
+        // Round 2: send a single message (one partition only) so only that partition triggers the
+        // replacement; all other partitions remain idle and never call getOrCreate again.
+        producer.newMessage().key("only-one").value("only-one".getBytes()).send();
+        for (int i = 0; i < 6; i++) {
+            Message<byte[]> msg = consumer.receive(2, TimeUnit.SECONDS);
+            if (msg == null) {
+                break;
+            }
+            consumer.negativeAcknowledge(msg);
+        }
+
+        Awaitility.await().atMost(Duration.ofSeconds(60)).untilAsserted(() -> {
+            Producer<byte[]> after = mtConsumer.getSharedDeadLetterProducerForTesting(topic);
+            assertNotNull(after);
+            assertFalse(after == before, "the terminal producer must be replaced");
+            // Every partition, including idle ones, must report the live producer's stats.
+            for (ConsumerImpl<byte[]> child : getPartitionConsumers(mtConsumer)) {
+                assertSame(after.getStats(), child.getStats().getDeadLetterProducerStats(),
+                        "idle partitions must report the live shared producer's stats");
+            }
+            // Parent aggregation must count the live producer exactly once (no stale totals).
+            assertEquals(consumer.getStats().getDeadLetterProducerStats().getTotalMsgsSent(),
+                    after.getStats().getTotalMsgsSent());
+        });
+    }
+
     // ---------------------------------------------------------------------------------------
     // Helpers
     // ---------------------------------------------------------------------------------------

@@ -635,18 +635,33 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
         // A full-topic unsubscribe bypasses unsubscribeAsync(String), so release every shared
         // provider here. close() early-returns once this consumer is Closing/Closed, meaning any
         // provider left in the map at this point would leak its producer for the client lifetime.
-        List<CompletableFuture<Void>> providerCloses = sharedRetryOrDlqProducerProviders.values().stream()
+        // Snapshot and remove the providers up front so no in-flight lookup can attach a new child
+        // to a provider that is about to be closed, but await their close futures inside the
+        // completion chain (same as closeAsync()): unsubscribe() must not return while a retry/DLQ
+        // producer is still connected on a slow broker.
+        List<SharedRetryOrDlqProducerProvider> providersToClose =
+                new ArrayList<>(sharedRetryOrDlqProducerProviders.values());
+        sharedRetryOrDlqProducerProviders.clear();
+        List<CompletableFuture<Void>> providerCloses = providersToClose.stream()
                 .map(SharedRetryOrDlqProducerProvider::close)
                 .collect(Collectors.toList());
-        sharedRetryOrDlqProducerProviders.clear();
-        FutureUtil.waitForAll(providerCloses).exceptionally(ex -> null);
+        CompletableFuture<Void> providerCloseFuture = FutureUtil.waitForAll(providerCloses);
 
         CompletableFuture<Void> unsubscribeFuture = new CompletableFuture<>();
         List<CompletableFuture<Void>> futureList = consumers.values().stream()
             .map(c -> c.unsubscribeAsync(force)).collect(Collectors.toList());
 
+        // Wait for both child unsubscribes and provider closes before completing: awaiting the
+        // provider close futures guarantees the retry/DLQ producers are disconnected even when
+        // their closeAsync() is slow, while handle() ensures they are still awaited if a child
+        // unsubscribe fails (the original child error is preserved and propagated).
         FutureUtil.waitForAll(futureList)
-            .thenComposeAsync((r) -> {
+            .handle((r, ex) -> providerCloseFuture.handle((ignored, closeEx) -> ex))
+            .thenCompose(Function.identity())
+            .thenComposeAsync(unsubEx -> {
+                if (unsubEx != null) {
+                    return FutureUtil.failedFuture(unsubEx);
+                }
                 setState(State.Closed);
                 cleanupMultiConsumer();
                 log.info("Unsubscribed Topics Consumer");
