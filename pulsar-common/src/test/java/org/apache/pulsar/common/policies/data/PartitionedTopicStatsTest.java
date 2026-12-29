@@ -18,9 +18,11 @@
  */
 package org.apache.pulsar.common.policies.data;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertTrue;
+import java.util.Map;
 import org.apache.pulsar.common.policies.data.stats.ConsumerStatsImpl;
 import org.apache.pulsar.common.policies.data.stats.PartitionedTopicStatsImpl;
 import org.apache.pulsar.common.policies.data.stats.PublisherStatsImpl;
@@ -30,6 +32,65 @@ import org.apache.pulsar.common.policies.data.stats.TopicStatsImpl;
 import org.testng.annotations.Test;
 
 public class PartitionedTopicStatsTest {
+
+    private static TopicStatsImpl partitionWithConsumerDetails(String name, String address, String connectedSince) {
+        TopicStatsImpl partition = partitionWithConsumer(name, 0, false);
+        ConsumerStatsImpl consumer = partition.subscriptions.get("sub").consumers.get(0);
+        consumer.setAddress(address);
+        consumer.setConnectedSince(connectedSince);
+        consumer.setClientVersion("Pulsar-Java-v4.0.0");
+        consumer.metadata = Map.of("region", "west");
+        consumer.appId = "reader";
+        return partition;
+    }
+
+    @Test
+    public void testConsumerDetailsWithSinglePartition() {
+        PartitionedTopicStatsImpl aggregate = new PartitionedTopicStatsImpl();
+        aggregate.add(partitionWithConsumerDetails("c", "127.0.0.1:1234", "2026-01-01T00:00:00Z"));
+
+        assertThat(aggregate.subscriptions.get("sub").consumers).singleElement()
+                .extracting(ConsumerStats::getAddress, ConsumerStats::getConnectedSince,
+                        ConsumerStats::getClientVersion, ConsumerStats::getMetadata, ConsumerStats::getAppId)
+                .containsExactly("127.0.0.1:1234", "2026-01-01T00:00:00Z", "Pulsar-Java-v4.0.0",
+                        Map.of("region", "west"), "reader");
+    }
+
+    @Test
+    public void testConsumerDetailsAcrossConnections() {
+        TopicStatsImpl first = partitionWithConsumerDetails("c", "127.0.0.1:1234", "2026-01-01T00:00:00Z");
+        TopicStatsImpl second = partitionWithConsumerDetails("c", "127.0.0.1:5678", "2026-01-02T00:00:00Z");
+        PartitionedTopicStatsImpl aggregate = new PartitionedTopicStatsImpl();
+        aggregate.add(first);
+        aggregate.add(first);
+        ConsumerStats consumer = aggregate.subscriptions.get("sub").consumers.get(0);
+        assertThat(consumer.getAddress()).isEqualTo("127.0.0.1:1234");
+        assertThat(consumer.getConnectedSince()).isEqualTo("2026-01-01T00:00:00Z");
+
+        aggregate.add(second);
+        aggregate.add(first);
+        consumer = aggregate.subscriptions.get("sub").consumers.get(0);
+        assertThat(consumer.getAddress()).isNull();
+        assertThat(consumer.getConnectedSince()).isNull();
+        assertThat(consumer.getClientVersion()).isEqualTo("Pulsar-Java-v4.0.0");
+        assertThat(consumer.getMetadata()).isEqualTo(Map.of("region", "west"));
+        assertThat(consumer.getAppId()).isEqualTo("reader");
+    }
+
+    @Test
+    public void testConsumerDetailsDoNotTransferToAnotherConsumer() {
+        PartitionedTopicStatsImpl aggregate = new PartitionedTopicStatsImpl();
+        aggregate.add(partitionWithConsumerDetails("c", "127.0.0.1:1234", "2026-01-01T00:00:00Z"));
+        TopicStatsImpl other = partitionWithConsumer("other", 0, false);
+        other.subscriptions.get("sub").consumers.get(0).setAddress("127.0.0.1:5678");
+        aggregate.add(other);
+
+        assertThat(aggregate.subscriptions.get("sub").consumers)
+                .filteredOn(consumer -> "other".equals(consumer.getConsumerName())).singleElement()
+                .extracting(ConsumerStats::getAddress, ConsumerStats::getConnectedSince,
+                        ConsumerStats::getClientVersion, ConsumerStats::getMetadata, ConsumerStats::getAppId)
+                .containsExactly("127.0.0.1:5678", null, null, null, null);
+    }
 
     @Test
     public void testConsumerBlockedIfAnyPartitionIsBlocked() {
