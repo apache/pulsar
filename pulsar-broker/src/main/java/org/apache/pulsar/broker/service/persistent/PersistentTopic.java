@@ -57,7 +57,6 @@ import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.atomic.AtomicReferenceFieldUpdater;
@@ -2564,102 +2563,87 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
     }
 
     /**
-     * There are only one cases that will remove local clusters: using global metadata store, which means that
-     * namespaces will share policies cross multi clusters, including "replicated clusters" and "partitioned topic
-     * metadata", we can hardly delete partitioned topic from one cluster and keep it exists in another.
-     * Users removes local cluster "replicated clusters" to delete topic from one of clusters.
+     * With a shared configuration store, removing a cluster deletes its local partitions but leaves the
+     * partitioned topic metadata in place for the other clusters.
      */
     CompletableFuture<Void> deleteSchemaAndPoliciesIfClusterRemoved() {
-        final String localCluster = brokerService.pulsar().getConfiguration().getClusterName();
         TopicName tName = TopicName.get(topic);
         if (!tName.isPartitioned()) {
             return CompletableFuture.completedFuture(null);
         }
-        TopicName partitionedName = TopicName.get(tName.getPartitionedTopicName());
-        return brokerService.getPulsar().getPulsarResources().getNamespaceResources()
-            .getPartitionedTopicResources()
-            .getPartitionedTopicMetadataAsync(partitionedName)
-            .thenApply(metadataOp -> {
-                if (metadataOp.isEmpty()) {
-                    return null;
-                }
-                AtomicInteger checkedCounter = new AtomicInteger(metadataOp.get().partitions);
-                for (int i = 0; i < metadataOp.get().partitions; i++) {
-                    brokerService.getPulsar().getPulsarResources().getTopicResources()
-                        .persistentTopicExists(partitionedName.getPartition(i)).thenAccept(b -> {
-                            if (!b) {
-                                int leftPartitions = checkedCounter.decrementAndGet();
-                                log.info()
-                                        .attr("topic", tName)
-                                        .attr("partitions", metadataOp.get().partitions)
-                                        .attr("leftPartitions", leftPartitions)
-                                        .log("partitions left");
-                                if (leftPartitions == 0) {
-                                    brokerService.getPulsar().getSchemaStorage()
-                                        .delete(partitionedName.getSchemaName())
-                                        .whenComplete((schemaVersion, ex) -> {
-                                            if (ex == null) {
-                                                log.info()
-                                                        .attr("partitionedName", partitionedName)
-                                                        .attr("arg1", metadataOp.get().partitions)
-                                                        .log("Deleted schema after"
-                                                                + " partitions removed"
-                                                                + " from cluster");
-                                            } else {
-                                                log.error()
-                                                        .attr("partitionedName", partitionedName)
-                                                        .attr("arg1", metadataOp.get().partitions)
-                                                        .exception(ex)
-                                                        .log("Failed to delete schema"
-                                                                + " after partitions removed"
-                                                                + " from cluster");
-                                            }
+        // Namespace removal deletes __change_events along with the other topics. For a topic-level removal,
+        // delete only local policies so the global replication policy continues to exclude this cluster.
+        String localCluster = brokerService.pulsar().getConfiguration().getClusterName();
+        boolean deleteLocalPolicies = CollectionUtils.emptyIfNull(topicPolicies.getReplicationClusters()
+                .getNamespaceValue()).contains(localCluster);
+        return cleanupAfterPartitionRemoval(brokerService, TopicName.get(tName.getPartitionedTopicName()),
+                deleteLocalPolicies, getClusterRemovalDeletionRetryDelaySeconds());
+    }
 
-                                    });
+    private static CompletableFuture<Boolean> areAllPartitionsDeleted(PulsarResources resources, TopicName name) {
+        return resources.getNamespaceResources().getPartitionedTopicResources().getPartitionedTopicMetadataAsync(name)
+                .thenCompose(metadata -> {
+                    if (metadata.isEmpty() || metadata.get().partitions <= 0) {
+                        return CompletableFuture.completedFuture(false);
+                    }
+                    int partitions = metadata.get().partitions;
+                    TopicResources topics = resources.getTopicResources();
+                    List<CompletableFuture<Boolean>> checks = new ArrayList<>(partitions);
+                    for (int i = 0; i < partitions; i++) {
+                        checks.add(topics.persistentTopicExists(name.getPartition(i)));
+                    }
+                    return FutureUtil.waitForAll(checks)
+                            .thenApply(__ -> checks.stream().noneMatch(CompletableFuture::resultNow));
+                });
+    }
 
-                                    // Two cases that can run up to here：
-                                    // 1. Namespace level removing local cluster: all topic policies will be removed
-                                    // when the system topic "__change_events" is deleting.
-                                    // 2. Global topic level removing local cluster: we need to remove local topic-level
-                                    // policies here, but leave global topic-level policies there to avoid the namespace
-                                    // level policies take effect, whose policies still contains local cluster.
-                                    boolean changeEventsAlsoBeingDeleted = !topicPolicies.getReplicationClusters()
-                                            .getNamespaceValue().contains(localCluster);
-                                    if (changeEventsAlsoBeingDeleted) {
-                                        log.info()
-                                                .attr("partitionedName", partitionedName)
-                                                .attr("arg1", metadataOp.get().partitions)
-                                                .log("Skip deleting topic policies:"
-                                                        + " __change_events will"
-                                                        + " be removed");
-                                        return;
-                                    }
-                                    brokerService.getPulsar().getTopicPoliciesService()
-                                        .deleteTopicPoliciesAsync(partitionedName, true)
-                                            .whenComplete((__, ex) -> {
-                                            if (ex == null) {
-                                                log.info()
-                                                        .attr("partitionedName", partitionedName)
-                                                        .attr("arg1", metadataOp.get().partitions)
-                                                        .log("Deleted topic policies"
-                                                                + " after partitions removed"
-                                                                + " from cluster");
-                                            } else {
-                                                log.error()
-                                                        .attr("partitionedName", partitionedName)
-                                                        .attr("arg1", metadataOp.get().partitions)
-                                                        .exception(ex)
-                                                        .log("Failed to delete"
-                                                                + " topic policies after"
-                                                                + " partitions removed");
-                                            }
-                                    });
-                                }
+    // The partition is already closed. Retry only the reads, without retaining the topic or restarting deletion.
+    private static CompletableFuture<Void> cleanupAfterPartitionRemoval(BrokerService broker, TopicName name,
+                                                                       boolean deleteLocalPolicies,
+                                                                       long retryDelaySeconds) {
+        return FutureUtil.supplySafely(() -> areAllPartitionsDeleted(broker.pulsar().getPulsarResources(), name))
+                .exceptionally(ex -> {
+                    LOG.warn().attr("partitionedName", name).attr("retryDelaySeconds", retryDelaySeconds).exception(ex)
+                            .log("Failed to check partitions after cluster removal");
+                    try {
+                        broker.executor().schedule(() -> {
+                            if (broker.pulsar().isRunning()) {
+                                // Recheck every partition in case one was recreated during the delay.
+                                cleanupAfterPartitionRemoval(broker, name, deleteLocalPolicies, retryDelaySeconds);
                             }
-                        });
-                }
-                return null;
-            });
+                        }, retryDelaySeconds, SECONDS);
+                    } catch (RejectedExecutionException e) {
+                        // The broker is shutting down.
+                    }
+                    return false;
+                }).thenAccept(allDeleted -> {
+                    if (!allDeleted) {
+                        return;
+                    }
+                    FutureUtil.supplySafely(() -> broker.pulsar().getSchemaStorage().delete(name.getSchemaName()))
+                            .whenComplete((__, ex) -> {
+                                if (ex == null) {
+                                    LOG.info().attr("partitionedName", name)
+                                            .log("Deleted schema after partitions removed from cluster");
+                                } else {
+                                    LOG.error().attr("partitionedName", name).exception(ex)
+                                            .log("Failed to delete schema after partitions removed from cluster");
+                                }
+                            });
+                    if (deleteLocalPolicies) {
+                        FutureUtil.supplySafely(() -> broker.pulsar().getTopicPoliciesService()
+                                        .deleteTopicPoliciesAsync(name, true))
+                                .whenComplete((__, ex) -> {
+                                    if (ex == null) {
+                                        LOG.info().attr("partitionedName", name)
+                                                .log("Deleted topic policies after partitions removed from cluster");
+                                    } else {
+                                        LOG.error().attr("partitionedName", name).exception(ex)
+                                                .log("Failed to delete topic policies after partitions removed");
+                                    }
+                                });
+                    }
+                });
     }
 
     /**

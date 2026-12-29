@@ -72,6 +72,7 @@ import org.apache.bookkeeper.mledger.impl.ManagedLedgerImpl;
 import org.apache.pulsar.broker.namespace.NamespaceService;
 import org.apache.pulsar.broker.resources.NamespaceResources;
 import org.apache.pulsar.broker.resources.PulsarResources;
+import org.apache.pulsar.broker.resources.TopicResources;
 import org.apache.pulsar.broker.service.BrokerService;
 import org.apache.pulsar.broker.service.BrokerServiceException;
 import org.apache.pulsar.broker.service.BrokerTestBase;
@@ -103,6 +104,8 @@ import org.apache.pulsar.common.policies.data.TenantInfo;
 import org.apache.pulsar.common.policies.data.TopicPolicies;
 import org.apache.pulsar.common.util.Codec;
 import org.apache.pulsar.common.util.FutureUtil;
+import org.apache.pulsar.metadata.api.MetadataStoreException;
+import org.apache.pulsar.metadata.impl.FaultInjectionMetadataStore;
 import org.apache.pulsar.utils.TestLogAppender;
 import org.assertj.core.api.SoftAssertions;
 import org.awaitility.Awaitility;
@@ -219,6 +222,55 @@ public class PersistentTopicOwnBrokerTest extends BrokerTestBase {
         // Make delete success.
         makeDeletedFailed.set(false);
         persistentTopic.delete().get();
+    }
+
+    @Test
+    public void testRetryPartitionCheckAfterClusterRemoval() throws Exception {
+        TopicName name = TopicName.get(newTopicName());
+        TopicName partition = name.getPartition(0);
+        admin.topics().createPartitionedTopic(name.toString(), 2);
+        pulsarClient.newProducer(Schema.STRING).topic(name.toString()).create().close();
+        admin.topicPolicies().setMaxProducers(name.toString(), 2);
+        TopicPoliciesService policies = pulsar.getTopicPoliciesService();
+        Awaitility.await().untilAsserted(() -> assertThat(policies
+                .getTopicPoliciesAsync(name, TopicPoliciesService.GetType.LOCAL_ONLY).get(5, TimeUnit.SECONDS))
+                .isPresent());
+
+        // The last partition is already closed when cluster removal checks whether all partitions are gone.
+        pulsar.getBrokerService().getTopicIfExists(name.getPartition(1).toString()).get(10, TimeUnit.SECONDS)
+                .orElseThrow().deleteForcefully().get(10, TimeUnit.SECONDS);
+        PersistentTopic topic = (PersistentTopic) pulsar.getBrokerService().getTopicIfExists(partition.toString())
+                .get(10, TimeUnit.SECONDS).orElseThrow();
+        topic.deleteForcefully().get(10, TimeUnit.SECONDS);
+        assertThat(topic.isClosed()).isTrue();
+        assertThat(pulsar.getSchemaRegistryService().getSchema(name.getSchemaName()).get(5, TimeUnit.SECONDS))
+                .isNotNull();
+
+        FaultInjectionMetadataStore store = new FaultInjectionMetadataStore(pulsar.getLocalMetadataStore());
+        MetadataStoreException failure = new MetadataStoreException("Injected partition existence check failure");
+        String path = "/managed-ledgers/" + partition.getPersistenceNamingEncoding();
+        store.failConditional(failure, (op, key) -> op == FaultInjectionMetadataStore.OperationType.EXISTS
+                && path.equals(key));
+        @Cleanup TopicResources topicResources = spy(new TopicResources(store));
+        PulsarResources resources = spy(pulsar.getPulsarResources());
+        doReturn(topicResources).when(resources).getTopicResources();
+        doReturn(resources).when(pulsar).getPulsarResources();
+        PersistentTopic closedTopic = spy(topic);
+        doReturn(1L).when(closedTopic).getClusterRemovalDeletionRetryDelaySeconds();
+        try (TestLogAppender appender = TestLogAppender.create(PersistentTopic.class)) {
+            closedTopic.deleteSchemaAndPoliciesIfClusterRemoved().get(10, TimeUnit.SECONDS);
+            assertThat(appender.getEvents()).as("The failed partition check must be logged")
+                    .anyMatch(event -> FutureUtil.unwrapCompletionException(event.getThrown()) == failure);
+        }
+
+        Awaitility.await().atMost(Duration.ofSeconds(15)).untilAsserted(() -> {
+            assertThat(pulsar.getSchemaRegistryService().getSchema(name.getSchemaName()).get(5, TimeUnit.SECONDS))
+                    .isNull();
+            assertThat(policies.getTopicPoliciesAsync(name, TopicPoliciesService.GetType.LOCAL_ONLY)
+                    .get(5, TimeUnit.SECONDS)).isEmpty();
+        });
+        verify(topicResources, times(2)).persistentTopicExists(partition);
+        verify(topicResources, times(2)).persistentTopicExists(name.getPartition(1));
     }
 
     @DataProvider
