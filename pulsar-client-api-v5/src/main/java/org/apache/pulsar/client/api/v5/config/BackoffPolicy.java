@@ -48,10 +48,10 @@ public final class BackoffPolicy {
     private BackoffPolicy(Duration initialInterval, Duration maxInterval, double multiplier, double jitterPercent) {
         Objects.requireNonNull(initialInterval, "initialInterval must not be null");
         Objects.requireNonNull(maxInterval, "maxInterval must not be null");
-        if (multiplier < 1.0) {
+        if (Double.isNaN(multiplier) || multiplier < 1.0) {
             throw new IllegalArgumentException("multiplier must be >= 1.0");
         }
-        if (jitterPercent < 0 || jitterPercent > 100) {
+        if (Double.isNaN(jitterPercent) || jitterPercent < 0 || jitterPercent > 100) {
             throw new IllegalArgumentException("jitterPercent must be in [0, 100]");
         }
         this.initialInterval = initialInterval;
