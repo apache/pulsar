@@ -88,6 +88,7 @@ import java.util.concurrent.atomic.LongAdder;
 import java.util.concurrent.locks.ReadWriteLock;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.function.Consumer;
+import java.util.function.Function;
 import java.util.function.IntSupplier;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
@@ -178,6 +179,7 @@ import org.apache.pulsar.client.api.PulsarClient;
 import org.apache.pulsar.client.api.PulsarClientException;
 import org.apache.pulsar.client.api.SizeUnit;
 import org.apache.pulsar.client.impl.ClientBuilderImpl;
+import org.apache.pulsar.client.impl.PulsarClientImpl;
 import org.apache.pulsar.client.impl.conf.ClientConfigurationData;
 import org.apache.pulsar.client.internal.PropertiesUtils;
 import org.apache.pulsar.client.util.ExecutorProvider;
@@ -287,6 +289,7 @@ public class BrokerService implements Closeable {
     // Clusters already warned about factory config that names no factory; the WARN fires once.
     private final Set<String> staleClusterFactoryConfigWarned = ConcurrentHashMap.newKeySet();
     private final Map<String, PulsarAdmin> clusterAdmins = new ConcurrentHashMap<>();
+    private final FutureUtil.Sequencer<Void> replicationClientUpdates = FutureUtil.Sequencer.create();
 
     // Multi-layer topics map:
     // Namespace --> Bundle --> topicName --> topic
@@ -2205,6 +2208,61 @@ public class BrokerService implements Closeable {
         return topicFuture;
     }
 
+    private boolean replicationUsesTls(ClusterData data) {
+        return data.isBrokerClientTlsEnabled() || pulsar.getConfiguration().isBrokerClientTlsEnabled();
+    }
+
+    private String replicationServiceUrl(ClusterData data) {
+        String brokerUrl = replicationUsesTls(data) ? data.getBrokerServiceUrlTls() : data.getBrokerServiceUrl();
+        return isNotBlank(brokerUrl) ? brokerUrl : clusterAdminUrl(data);
+    }
+
+    private String clusterAdminUrl(ClusterData data) {
+        return replicationUsesTls(data) ? data.getServiceUrlTls() : data.getServiceUrl();
+    }
+
+    public void updateReplicationClients(String cluster) {
+        // A slow metadata read must not apply an older address after a newer one.
+        replicationClientUpdates.sequential(() -> pulsar.getPulsarResources().getClusterResources()
+                .getClusterAsync(cluster).thenAcceptAsync(metadata ->
+                        metadata.ifPresent(data -> updateReplicationClients(cluster, data)), pulsar.getExecutor()))
+                .exceptionally(ex -> {
+                    log.warn().attr("cluster", cluster).exception(ex).log("Failed to refresh replication clients");
+                    return null;
+                });
+    }
+
+    private void updateReplicationClients(String cluster, ClusterData data) {
+        if (!pulsar.isRunning()) {
+            return;
+        }
+        String url = replicationServiceUrl(data);
+        // Keep the producer and its pending sends. Replacing the replicator could skip entries already
+        // read from the cursor but not yet acknowledged by the remote broker.
+        if (replicationClients.get(cluster) instanceof PulsarClientImpl client && !client.isClosed()
+                && isNotBlank(url) && !url.equals(client.getLookup().getServiceUrl())
+                && replicationUsesTls(data) == client.getConfiguration().isUseTls()) {
+            try {
+                client.updateServiceUrl(url);
+                client.reloadLookUp();
+            } catch (PulsarClientException e) {
+                log.warn().attr("cluster", cluster).exception(e).log("Failed to update replication URL");
+            }
+        }
+
+        // PulsarAdmin has a fixed URL. Publish the replacement before closing the previous client.
+        PulsarAdmin admin = clusterAdmins.get(cluster);
+        String adminUrl = clusterAdminUrl(data);
+        if (admin != null && isNotBlank(adminUrl) && !adminUrl.equals(admin.getServiceUrl())) {
+            PulsarAdmin replacement = clusterAdminFactory(Optional.of(data)).apply(cluster);
+            if (pulsar.isRunning() && clusterAdmins.replace(cluster, admin, replacement)) {
+                admin.close();
+            } else {
+                replacement.close();
+            }
+        }
+    }
+
     public PulsarClient getReplicationClient(String cluster, Optional<ClusterData> clusterDataOp) {
         PulsarClient client = replicationClients.get(cluster);
         if (client != null) {
@@ -2241,10 +2299,9 @@ public class BrokerService implements Closeable {
                     clientBuilder.authentication(pulsar.getConfiguration().getBrokerClientAuthenticationPlugin(),
                             pulsar.getConfiguration().getBrokerClientAuthenticationParameters());
                 }
-                String serviceUrlTls = isNotBlank(data.getBrokerServiceUrlTls()) ? data.getBrokerServiceUrlTls()
-                        : data.getServiceUrlTls();
+                String serviceUrl = replicationServiceUrl(data);
                 if (data.isBrokerClientTlsEnabled()) {
-                    configTlsSettings(clientBuilder, serviceUrlTls,
+                    configTlsSettings(clientBuilder, serviceUrl,
                             data.isBrokerClientTlsEnabledWithKeyStore(),
                             data.isTlsAllowInsecureConnection(),
                             data.getBrokerClientTlsTrustStoreType(),
@@ -2265,7 +2322,7 @@ public class BrokerService implements Closeable {
                                     pulsar.getConfiguration().getBrokerClientTlsFactoryConfig())
                     );
                 } else if (pulsar.getConfiguration().isBrokerClientTlsEnabled()) {
-                    configTlsSettings(clientBuilder, serviceUrlTls,
+                    configTlsSettings(clientBuilder, serviceUrl,
                             pulsar.getConfiguration().isBrokerClientTlsEnabledWithKeyStore(),
                             pulsar.getConfiguration().isTlsAllowInsecureConnection(),
                             pulsar.getConfiguration().getBrokerClientTlsTrustStoreType(),
@@ -2286,8 +2343,7 @@ public class BrokerService implements Closeable {
                                     pulsar.getConfiguration().getBrokerClientTlsFactoryConfig())
                     );
                 } else {
-                    clientBuilder.serviceUrl(
-                            isNotBlank(data.getBrokerServiceUrl()) ? data.getBrokerServiceUrl() : data.getServiceUrl());
+                    clientBuilder.serviceUrl(serviceUrl);
                 }
                 if (data.getProxyProtocol() != null && StringUtils.isNotBlank(data.getProxyServiceUrl())) {
                     clientBuilder.proxyServiceUrl(data.getProxyServiceUrl(), data.getProxyProtocol());
@@ -2497,7 +2553,11 @@ public class BrokerService implements Closeable {
         if (admin != null) {
             return admin;
         }
-        return clusterAdmins.computeIfAbsent(cluster, key -> {
+        return clusterAdmins.computeIfAbsent(cluster, clusterAdminFactory(clusterDataOp));
+    }
+
+    private Function<String, PulsarAdmin> clusterAdminFactory(Optional<ClusterData> clusterDataOp) {
+        return cluster -> {
             try {
                 ClusterData data = clusterDataOp
                         .orElseThrow(() -> new MetadataStoreException.NotFoundException(cluster));
@@ -2517,11 +2577,10 @@ public class BrokerService implements Closeable {
                             pulsar.getConfiguration().getBrokerClientAuthenticationParameters());
                 }
 
-                boolean isTlsEnabled = data.isBrokerClientTlsEnabled() || conf.isBrokerClientTlsEnabled();
-                final String adminApiUrl = isTlsEnabled ? data.getServiceUrlTls() : data.getServiceUrl();
+                final String adminApiUrl = clusterAdminUrl(data);
                 if (StringUtils.isEmpty(adminApiUrl)) {
                     throw new IllegalArgumentException("The adminApiUrl is empty, brokerClientTlsEnabled: "
-                            + isTlsEnabled);
+                            + replicationUsesTls(data));
                 }
                 builder.serviceHttpUrl(adminApiUrl);
                 if (data.isBrokerClientTlsEnabled()) {
@@ -2581,7 +2640,7 @@ public class BrokerService implements Closeable {
             } catch (Exception e) {
                 throw new RuntimeException(e);
             }
-        });
+        };
     }
 
     /**
