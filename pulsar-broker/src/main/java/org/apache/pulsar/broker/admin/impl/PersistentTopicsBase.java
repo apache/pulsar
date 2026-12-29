@@ -4024,7 +4024,7 @@ public class PersistentTopicsBase extends AdminResource {
                     List<CompletableFuture<Void>> futures = new ArrayList<>(replicationClustersSet.size());
                     for (String clusterId : replicationClustersSet) {
                         if (!clusters.contains(clusterId)) {
-                            throw new RestException(Status.FORBIDDEN, "Invalid cluster id: " + clusterId);
+                            throw new RestException(Status.PRECONDITION_FAILED, "Invalid cluster id: " + clusterId);
                         }
                         futures.add(validatePeerClusterConflictAsync(clusterId, replicationClustersSet));
                         futures.add(validateClusterForTenantAsync(namespaceName.getTenant(), clusterId));

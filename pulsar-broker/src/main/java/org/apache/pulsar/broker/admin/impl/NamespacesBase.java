@@ -910,7 +910,7 @@ public abstract class NamespacesBase extends AdminResource {
                             List<CompletableFuture<Void>> futures =
                                     replicationClusterSet.stream().map(clusterId -> {
                                         if (!clusters.contains(clusterId)) {
-                                            throw new RestException(Status.FORBIDDEN,
+                                            throw new RestException(Status.PRECONDITION_FAILED,
                                                     "Invalid cluster id: " + clusterId);
                                         }
                                         return validatePeerClusterConflictAsync(clusterId, replicationClusterSet)
@@ -3623,37 +3623,35 @@ public abstract class NamespacesBase extends AdminResource {
     protected CompletableFuture<Void> internalSetNamespaceAllowedClusters(List<String> clusterIds) {
         return validateNamespacePolicyOperationAsync(namespaceName, PolicyName.ALLOW_CLUSTERS, PolicyOperation.WRITE)
                 .thenCompose(__ -> validatePoliciesReadOnlyAccessAsync())
-                // Allowed clusters in the namespace policy should be included in the allowed clusters in the tenant
-                // policy.
+                .thenCompose(__ -> {
+                    checkNotNull(clusterIds, "ClusterIds should not be null");
+                    return clustersAsync();
+                })
+                // An unknown cluster is invalid even when it is also absent from the tenant's allowed list.
+                .thenAccept(clusters -> {
+                    for (String clusterId : clusterIds) {
+                        if (!clusters.contains(clusterId)) {
+                            throw new RestException(Status.PRECONDITION_FAILED, "Invalid cluster id: " + clusterId);
+                        }
+                    }
+                })
                 .thenCompose(__ -> FutureUtil.waitForAll(clusterIds.stream().map(clusterId ->
                         validateClusterForTenantAsync(namespaceName.getTenant(), clusterId))
                         .collect(Collectors.toList())))
-                .thenCompose(__ -> {
-                    checkNotNull(clusterIds, "ClusterIds should not be null");
-                    return getNamespacePoliciesAsync(this.namespaceName).thenApply(nsPolicies -> {
-                        Set<String> clusterSet = Sets.newHashSet(clusterIds);
-                        if (!Policies.checkNewAllowedClusters(nsPolicies, clusterSet)){
-                            throw new RestException(Status.BAD_REQUEST,
-                                    String.format("Allowed clusters do not contain the replication cluster %s. "
-                                        + "Please remove the replication cluster if the cluster is not allowed "
-                                        + "for this namespace", nsPolicies.replication_clusters));
-                        }
-                        return clusterSet;
-                    });
+                .thenCompose(__ -> getNamespacePoliciesAsync(this.namespaceName))
+                .thenCompose(nsPolicies -> {
+                    Set<String> allowedClusters = Sets.newHashSet(clusterIds);
+                    if (!Policies.checkNewAllowedClusters(nsPolicies, allowedClusters)) {
+                        throw new RestException(Status.BAD_REQUEST,
+                                String.format("Allowed clusters do not contain the replication cluster %s. "
+                                    + "Please remove the replication cluster if the cluster is not allowed "
+                                    + "for this namespace", nsPolicies.replication_clusters));
+                    }
+                    List<CompletableFuture<Void>> futures = allowedClusters.stream()
+                            .map(clusterId -> validatePeerClusterConflictAsync(clusterId, allowedClusters))
+                            .collect(Collectors.toList());
+                    return FutureUtil.waitForAll(futures).thenApply(__ -> allowedClusters);
                 })
-                // Verify the allowed clusters are valid and they do not contain the peer clusters.
-                .thenCompose(allowedClusters -> clustersAsync()
-                        .thenCompose(clusters -> {
-                            List<CompletableFuture<Void>> futures =
-                                    allowedClusters.stream().map(clusterId -> {
-                                        if (!clusters.contains(clusterId)) {
-                                            throw new RestException(Status.FORBIDDEN,
-                                                    "Invalid cluster id: " + clusterId);
-                                        }
-                                        return validatePeerClusterConflictAsync(clusterId, allowedClusters);
-                                    }).collect(Collectors.toList());
-                            return FutureUtil.waitForAll(futures).thenApply(__ -> allowedClusters);
-                        }))
                 // Update allowed clusters into policies.
                 .thenCompose(allowedClusterSet -> updatePoliciesAsync(namespaceName, policies -> {
                     policies.allowed_clusters = allowedClusterSet;
