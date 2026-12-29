@@ -77,6 +77,7 @@ public class PublisherStatsImpl implements PublisherStats {
         this.count++;
         this.msgRateIn += stats.msgRateIn;
         this.msgThroughputIn += stats.msgThroughputIn;
+        this.chunkedMessageRate += stats.chunkedMessageRate;
         double newAverageMsgSize = (this.averageMsgSize * (this.count - 1) + stats.averageMsgSize) / this.count;
         this.averageMsgSize = newAverageMsgSize;
         return this;
