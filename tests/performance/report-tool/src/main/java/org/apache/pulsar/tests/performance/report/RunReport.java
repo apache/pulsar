@@ -166,6 +166,10 @@ public final class RunReport {
      * {@link #applicationDirectory}.
      */
     public static final String APPLICATIONS_DIRECTORY = "applications";
+    private static final String DELIVERY_DETAILS_FILE = "delivery-details.csv";
+    // The first one is for anything else too
+    private static final List<String> DELIVERY_OUTCOMES = List.of("UNKNOWN", "WENT_ON", "CLOSED_LATER", "CLOSING",
+            "ACKNOWLEDGING", "ACKNOWLEDGED_LATER", "NEVER");
     /** The remote applications' outputs in a run with a remote cluster, laid out as the applications'. */
     public static final String REMOTE_APPLICATIONS_DIRECTORY = "remote-applications";
     /** The remote applications' configuration: the resolved one with their service URL and their settings. */
@@ -449,6 +453,7 @@ public final class RunReport {
         appendProfiles(report, runDirectory, mapper);
         NetworkReport.append(report, runDirectory, mapper, measurementStart);
         appendCorrectness(report, "Correctness", run.workload(), consumers);
+        appendDeliveryDetails(report, runDirectory, run.workload(), consumers);
         appendPodRestarts(report, run.workload(), consumers);
         appendPodCrashes(report, run.workload(), consumers, measurementStart);
         Path brokerRestarts = runDirectory.resolve(BROKER_RESTARTS_FILE);
@@ -883,6 +888,52 @@ public final class RunReport {
     }
 
     /**
+     * For the first duplicates and messages out of order of each application, what the pod that had the delivery before
+     * had done with it. Nothing without any, or without the applications' files.
+     */
+    static void appendDeliveryDetails(StringBuilder report, Path runDirectory, JsonNode workload,
+                                      List<JsonNode> consumers) throws IOException {
+        StringBuilder rows = new StringBuilder();
+        for (JsonNode consumer : consumers) {
+            int application = consumer.path("applicationIndex").asInt();
+            Path file = applicationDirectory(runDirectory, workload, application).resolve(DELIVERY_DETAILS_FILE);
+            if (!Files.isRegularFile(file)) {
+                continue;
+            }
+            for (String kind : List.of("DUPLICATE", "OUT_OF_ORDER")) {
+                int[] counts = new int[7];
+                int recorded = 0;
+                for (String line : Files.readAllLines(file)) {
+                    if (line.startsWith(kind + ",")) {
+                        recorded++;
+                        // The outcome is before the topic, whose name can have a comma
+                        counts[Math.max(0, DELIVERY_OUTCOMES.indexOf(line.split(",", 3)[1]))]++;
+                    }
+                }
+                if (recorded > 0) {
+                    rows.append(String.format(Locale.ROOT, "| %s | %s | %d | %d | %d | %d | %d | %d | %d | %d |%n",
+                            applicationName(workload, application),
+                            kind.equals("DUPLICATE") ? "Duplicates" : "Out of order", recorded, counts[1], counts[2],
+                            counts[3], counts[4], counts[5], counts[6], counts[0]));
+                }
+            }
+        }
+        if (!rows.isEmpty()) {
+            report.append("\nUp to 100 of each application, by what the pod that got the delivery before had done"
+                    + " when this one came: the same message's, or for one out of order the device's last. It had"
+                    + " called the client to acknowledge it and went on, or closed afterwards; the call ended when it"
+                    + " had begun to close, which may be too late; the call was still going on or had failed; it"
+                    + " acknowledged it only later, or never. Whether an"
+                    + " acknowledgment succeeded isn't known. Only the pods of scalable topics keep their last"
+                    + " deliveries. Each application's `" + DELIVERY_DETAILS_FILE + "` has the messages, pods and"
+                    + " times.\n\n"
+                    + "| Application | Kind | Recorded | Pod went on | Pod closed later | Pod was closing |"
+                    + " Acknowledging | Acknowledged later | Never acknowledged | Unknown |\n"
+                    + "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|\n").append(rows);
+        }
+    }
+
+    /**
      * With pod restarts: how many pods each application closed and opened again, and the longest that either took.
      * Nothing when none was restarted and none was scheduled.
      */
@@ -894,8 +945,9 @@ public final class RunReport {
             return;
         }
         report.append("\n## Pod restarts\n\nThe applications closed some of their pods' consumers and opened them"
-                + " again. A message that a pod had received but whose acknowledgment the broker didn't have yet is"
-                + " delivered again, so duplicates are expected here. The times are those of the client's calls, not"
+                + " again, after the pods had acknowledged what they worked on. A message whose acknowledgment the"
+                + " broker didn't have yet is delivered again, so duplicates can occur here. The times are those of the"
+                + " client's calls, not"
                 + " of the other pods taking over. The pods of a scheduled round restart one after the other;"
                 + " `pod-restarts.csv` of each application has every restart.\n\n"
                 + "| Application | Restarted pods | Scheduled | Latest after its time | Longest close"

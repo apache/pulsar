@@ -39,6 +39,16 @@ import org.apache.pulsar.client.api.MessageIdAdv;
  */
 final class DeviceSequenceTracker {
     static final int STATE_VERSION = 1;
+
+    /** What a received message was: its first receipt, in order or ahead of an earlier one, or not. */
+    enum Receipt {
+        IN_ORDER, OUT_OF_ORDER, DUPLICATE, INVALID;
+
+        boolean first() {
+            return this == IN_ORDER || this == OUT_OF_ORDER;
+        }
+    }
+
     private static final int LOCK_COUNT = 1024;
     private static final int MAX_VIOLATION_SAMPLES = 100;
     // Whether a device's messages must arrive in order; without it, a message after a gap waits for the gap like an
@@ -89,19 +99,18 @@ final class DeviceSequenceTracker {
     }
 
     boolean received(long deviceId, long sequence) {
-        return received(deviceId, sequence, null, 0, null, null, -1, 0);
+        return received(deviceId, sequence, null, 0, null, null, -1, 0).first();
     }
 
     /**
      * Counts a received message. The message's ID, send time, topic, receiving thread, redelivery count and receipt
-     * time go into the samples of ordering violations and republished duplicates. Returns whether it is the message's
-     * first receipt, rather than a duplicate or an invalid message.
+     * time go into the samples of ordering violations and republished duplicates.
      */
-    boolean received(long deviceId, long sequence, Object messageId, long sentNanos, String topic, String thread,
+    Receipt received(long deviceId, long sequence, Object messageId, long sentNanos, String topic, String thread,
                   int redeliveryCount, long receivedEpochMs) {
         if (deviceId < 0 || deviceId >= nextExpected.length || sequence < 0) {
             invalidMessages.incrementAndGet();
-            return false;
+            return Receipt.INVALID;
         }
         int index = Math.toIntExact(deviceId);
         synchronized (locks[index & (locks.length - 1)]) {
@@ -112,7 +121,7 @@ final class DeviceSequenceTracker {
             long expected = nextExpected[index];
             if (sequence < expected) {
                 countDuplicate(index, sequence, messageId, sentNanos, topic, thread, redeliveryCount, receivedEpochMs);
-                return false;
+                return Receipt.DUPLICATE;
             }
             if (sequence > expected) {
                 Set<Long> devicePending = pending.computeIfAbsent(index, ignored -> new HashSet<>());
@@ -121,7 +130,7 @@ final class DeviceSequenceTracker {
                     uniqueMessages.incrementAndGet();
                     keepLatest(index, sequence, messageId);
                     if (!checkOrdering) {
-                        return true;
+                        return Receipt.IN_ORDER;
                     }
                     long violationNumber = orderingViolations.incrementAndGet();
                     if (violationNumber <= MAX_VIOLATION_SAMPLES) {
@@ -132,7 +141,7 @@ final class DeviceSequenceTracker {
                     countDuplicate(index, sequence, messageId, sentNanos, topic, thread, redeliveryCount,
                             receivedEpochMs);
                 }
-                return first;
+                return first ? Receipt.OUT_OF_ORDER : Receipt.DUPLICATE;
             }
             uniqueMessages.incrementAndGet();
             keepLatest(index, sequence, messageId);
@@ -149,7 +158,7 @@ final class DeviceSequenceTracker {
             if (devicePending != null && devicePending.isEmpty()) {
                 pending.remove(index, devicePending);
             }
-            return true;
+            return Receipt.IN_ORDER;
         }
     }
 
