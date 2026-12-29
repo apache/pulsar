@@ -18,6 +18,8 @@
  */
 package org.apache.pulsar.common.compression;
 
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
@@ -32,6 +34,7 @@ import io.netty.buffer.Unpooled;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import org.apache.pulsar.common.allocator.PulsarByteBufAllocator;
 import org.apache.pulsar.common.api.proto.CompressionType;
@@ -233,22 +236,29 @@ public class CompressorCodecTest {
     }
 
     /**
-     * Each row is an input that the codec must reject: the Airlift codecs reject an output buffer smaller than the
-     * data, ZLib rejects a decoded size that differs from the advertised one and corrupt input. The Airlift codecs
-     * decompress through raw memory addresses when both buffers are direct and through NIO buffers otherwise, so
-     * each of them is exercised with heap and with direct buffers; ZLib has only the heap path.
+     * Each row is an input that the codec must reject after allocating its output buffer: the Airlift codecs
+     * reject an output buffer smaller than the data (LZ4 and ZSTD) and a recorded length that the data does not
+     * decompress to (Snappy), ZLib rejects a decoded size that differs from the advertised one and corrupt input.
+     * The Airlift codecs decompress through raw memory addresses when both buffers are direct and through NIO
+     * buffers otherwise, so each of them is exercised with heap and with direct buffers; ZLib has only the heap
+     * path.
      */
     @DataProvider(name = "decodeFailure")
     public Object[][] decodeFailureProvider() {
+        int length = text.getBytes(StandardCharsets.UTF_8).length;
+        // a Snappy input that records 50 bytes but holds a single literal byte
+        byte[] snappyShortLiteral = {50, 0, 'X'};
+        // a ZSTD frame without a recorded content size that decompresses to 100 bytes
+        byte[] zstdRleFrame = zstdFrameWithoutContentSize(rleBlock(100, (byte) 'X', true));
         return new Object[][] {
-                { CompressionType.LZ4, -1, false, false },
-                { CompressionType.LZ4, -1, false, true },
-                { CompressionType.SNAPPY, -1, false, false },
-                { CompressionType.SNAPPY, -1, false, true },
-                { CompressionType.ZSTD, -1, false, false },
-                { CompressionType.ZSTD, -1, false, true },
-                { CompressionType.ZLIB, +1, false, false },
-                { CompressionType.ZLIB, 0, true, false },
+                { CompressionType.LZ4, encode(CompressionType.LZ4, text), length - 1, false, false },
+                { CompressionType.LZ4, encode(CompressionType.LZ4, text), length - 1, false, true },
+                { CompressionType.SNAPPY, snappyShortLiteral, 50, false, false },
+                { CompressionType.SNAPPY, snappyShortLiteral, 50, false, true },
+                { CompressionType.ZSTD, zstdRleFrame, 99, false, false },
+                { CompressionType.ZSTD, zstdRleFrame, 99, false, true },
+                { CompressionType.ZLIB, encode(CompressionType.ZLIB, text), length + 1, false, false },
+                { CompressionType.ZLIB, encode(CompressionType.ZLIB, text), length, true, false },
         };
     }
 
@@ -257,14 +267,10 @@ public class CompressorCodecTest {
      * built on a recording allocator so the test can hold that buffer without the codec handing it out.
      */
     @Test(dataProvider = "decodeFailure")
-    void testFailedDecodeReleasesOutputBuffer(CompressionType type, int lengthDelta, boolean corruptInput,
-                                              boolean direct) throws IOException {
-        byte[] data = text.getBytes(StandardCharsets.UTF_8);
-        ByteBuf encoded = CompressionCodecProvider.getCompressionCodec(type).encode(Unpooled.wrappedBuffer(data));
-        ByteBuf compressed = direct ? Unpooled.directBuffer(encoded.readableBytes()).writeBytes(encoded) : encoded;
-        if (compressed != encoded) {
-            encoded.release();
-        }
+    void testFailedDecodeReleasesOutputBuffer(CompressionType type, byte[] input, int uncompressedLength,
+                                              boolean corruptInput, boolean direct) throws IOException {
+        ByteBuf compressed = direct ? Unpooled.directBuffer(input.length).writeBytes(input)
+                : Unpooled.buffer(input.length).writeBytes(input);
         if (corruptInput) {
             for (int i = compressed.readerIndex(); i < compressed.writerIndex(); i++) {
                 compressed.setByte(i, ~compressed.getByte(i));
@@ -276,24 +282,10 @@ public class CompressorCodecTest {
         boolean inputHasMemoryAddress = compressed.hasMemoryAddress();
         List<ByteBuf> allocated = new ArrayList<>();
         List<Boolean> allocatedHasMemoryAddress = new ArrayList<>();
-        ByteBufAllocator recordingAllocator = mock(ByteBufAllocator.class);
-        doAnswer(invocation -> record(allocated, allocatedHasMemoryAddress, direct
-                ? Unpooled.directBuffer(invocation.getArgument(0), invocation.getArgument(1))
-                : Unpooled.buffer(invocation.getArgument(0), invocation.getArgument(1))))
-                .when(recordingAllocator).buffer(anyInt(), anyInt());
-        doAnswer(invocation -> record(allocated, allocatedHasMemoryAddress,
-                Unpooled.buffer(invocation.getArgument(0), invocation.getArgument(1))))
-                .when(recordingAllocator).heapBuffer(anyInt(), anyInt());
-        CompressionCodec codec = switch (type) {
-            case LZ4 -> new CompressionCodecLZ4(recordingAllocator);
-            case SNAPPY -> new CompressionCodecSnappy(recordingAllocator);
-            case ZSTD -> new CompressionCodecZstd(recordingAllocator);
-            case ZLIB -> new CompressionCodecZLib(recordingAllocator);
-            default -> throw new IllegalArgumentException("no allocating decode for " + type);
-        };
+        CompressionCodec codec = recordingCodec(type, direct, allocated, allocatedHasMemoryAddress);
 
         try {
-            ByteBuf decoded = codec.decode(compressed, data.length + lengthDelta);
+            ByteBuf decoded = codec.decode(compressed, uncompressedLength);
             decoded.release();
             fail("decode must reject the input");
         } catch (Exception expected) {
@@ -310,9 +302,281 @@ public class CompressorCodecTest {
         assertEquals(allocated.get(0).refCnt(), 0, "the output buffer of a failed decode was not released");
     }
 
+    /**
+     * Builds a codec on an allocator that records the output buffers it hands to the codec.
+     */
+    private static CompressionCodec recordingCodec(CompressionType type, boolean direct, List<ByteBuf> allocated,
+                                                   List<Boolean> allocatedHasMemoryAddress) {
+        ByteBufAllocator recordingAllocator = mock(ByteBufAllocator.class);
+        doAnswer(invocation -> record(allocated, allocatedHasMemoryAddress, direct
+                ? Unpooled.directBuffer(invocation.getArgument(0), invocation.getArgument(1))
+                : Unpooled.buffer(invocation.getArgument(0), invocation.getArgument(1))))
+                .when(recordingAllocator).buffer(anyInt(), anyInt());
+        doAnswer(invocation -> record(allocated, allocatedHasMemoryAddress,
+                Unpooled.buffer(invocation.getArgument(0), invocation.getArgument(1))))
+                .when(recordingAllocator).heapBuffer(anyInt(), anyInt());
+        return switch (type) {
+            case LZ4 -> new CompressionCodecLZ4(recordingAllocator);
+            case SNAPPY -> new CompressionCodecSnappy(recordingAllocator);
+            case ZSTD -> new CompressionCodecZstd(recordingAllocator);
+            case ZLIB -> new CompressionCodecZLib(recordingAllocator);
+            default -> throw new IllegalArgumentException("no allocating decode for " + type);
+        };
+    }
+
     private static ByteBuf record(List<ByteBuf> allocated, List<Boolean> allocatedHasMemoryAddress, ByteBuf buffer) {
         allocated.add(buffer);
         allocatedHasMemoryAddress.add(buffer.hasMemoryAddress());
         return buffer;
+    }
+
+    @DataProvider(name = "allocatingCodec")
+    public Object[][] allocatingCodecProvider() {
+        return new Object[][] {
+                { CompressionType.LZ4, false },
+                { CompressionType.LZ4, true },
+                { CompressionType.SNAPPY, false },
+                { CompressionType.SNAPPY, true },
+                { CompressionType.ZSTD, false },
+                { CompressionType.ZSTD, true },
+                { CompressionType.ZLIB, false },
+        };
+    }
+
+    /**
+     * An uncompressed size larger than the data decompresses to is rejected, and no output buffer reaches the
+     * caller.
+     */
+    @Test(dataProvider = "allocatingCodec")
+    void testDecodeRejectsUncompressedSizeLargerThanDecompressedData(CompressionType type, boolean direct) {
+        byte[] data = text.getBytes(StandardCharsets.UTF_8);
+        assertDecodeRejected(type, direct, encode(type, text), data.length + 1);
+    }
+
+    /**
+     * An uncompressed size that the input cannot decompress to is rejected before an output buffer is allocated.
+     */
+    @Test(dataProvider = "allocatingCodec")
+    void testDecodeRejectsUncompressedSizeTheInputCannotProduce(CompressionType type, boolean direct) {
+        List<ByteBuf> allocated = assertDecodeRejected(type, direct, encode(type, text), 64 * 1024 * 1024);
+        assertThat(allocated).as("output buffers allocated").isEmpty();
+    }
+
+    @Test(dataProvider = "allocatingCodec")
+    void testDecodeRejectsNegativeUncompressedSize(CompressionType type, boolean direct) {
+        List<ByteBuf> allocated = assertDecodeRejected(type, direct, encode(type, text), -1);
+        assertThat(allocated).as("output buffers allocated").isEmpty();
+    }
+
+    /**
+     * An uncompressed size smaller than the data decompresses to is rejected.
+     */
+    @Test(dataProvider = "allocatingCodec")
+    void testDecodeRejectsUncompressedSizeSmallerThanDecompressedData(CompressionType type, boolean direct) {
+        byte[] data = text.getBytes(StandardCharsets.UTF_8);
+        assertDecodeRejected(type, direct, encode(type, text), data.length - 1);
+        assertDecodeRejected(type, direct, encode(type, text), 0);
+    }
+
+    /**
+     * A part of the input, such as a single chunk of a chunked message, is rejected when decoded with the size of
+     * the whole data.
+     */
+    @Test(dataProvider = "allocatingCodec")
+    void testDecodeRejectsTruncatedInput(CompressionType type, boolean direct) {
+        byte[] data = text.getBytes(StandardCharsets.UTF_8);
+        byte[] encoded = encode(type, text);
+        assertDecodeRejected(type, direct, Arrays.copyOf(encoded, encoded.length / 2), data.length);
+    }
+
+    @Test(dataProvider = "allocatingCodec")
+    void testDecodeRejectsUncompressedSizeAboveLimit(CompressionType type, boolean direct) throws IOException {
+        byte[] data = text.getBytes(StandardCharsets.UTF_8);
+        List<ByteBuf> allocated = new ArrayList<>();
+        CompressionCodec codec = recordingCodec(type, direct, allocated, new ArrayList<>());
+        ByteBuf compressed = Unpooled.wrappedBuffer(encode(type, text));
+        try {
+            assertThatThrownBy(() -> codec.decode(compressed, data.length, data.length - 1))
+                    .isInstanceOf(IOException.class).hasMessageContaining("exceeds the limit");
+            assertThat(allocated).as("output buffers allocated").isEmpty();
+
+            for (long maxUncompressedSize : new long[] {data.length, 0, -1}) {
+                ByteBuf decoded = codec.decode(compressed, data.length, maxUncompressedSize);
+                assertThat(decoded.toString(StandardCharsets.UTF_8)).isEqualTo(text);
+                decoded.release();
+            }
+        } finally {
+            compressed.release();
+        }
+    }
+
+    @Test
+    void testNoneCodecIgnoresUncompressedSizeLimit() throws IOException {
+        ByteBuf raw = Unpooled.wrappedBuffer(text.getBytes(StandardCharsets.UTF_8));
+        ByteBuf decoded = CompressionCodecProvider.getCompressionCodec(CompressionType.NONE)
+                .decode(raw, raw.readableBytes(), 1);
+        assertThat(decoded.toString(StandardCharsets.UTF_8)).isEqualTo(text);
+        decoded.release();
+        raw.release();
+    }
+
+    @Test
+    void testZstdFramesWithoutContentSize() throws IOException {
+        CompressionCodec codec = CompressionCodecProvider.getCompressionCodec(CompressionType.ZSTD);
+        byte[] twoFrames = concat(zstdFrameWithoutContentSize(rleBlock(1000, (byte) 'a', false),
+                        rawBlock("bc".getBytes(StandardCharsets.UTF_8), true)),
+                zstdFrameWithoutContentSize(rleBlock(500, (byte) 'd', true)));
+        ByteBuf compressed = Unpooled.wrappedBuffer(twoFrames);
+        ByteBuf decoded = codec.decode(compressed, 1502);
+        assertThat(decoded.toString(StandardCharsets.UTF_8))
+                .isEqualTo("a".repeat(1000) + "bc" + "d".repeat(500));
+        decoded.release();
+        compressed.release();
+
+        // a frame without a content size decompresses to at most the sum of its block sizes
+        List<ByteBuf> allocated = assertDecodeRejected(CompressionType.ZSTD, false, twoFrames, 1503);
+        assertThat(allocated).as("output buffers allocated").isEmpty();
+    }
+
+    @Test(dataProvider = "allocatingDirect")
+    void testZstdCompressedBlockWithoutContentSize(boolean direct) throws IOException {
+        byte[] data = text.getBytes(StandardCharsets.UTF_8);
+        byte[] withoutContentSize = removeZstdContentSize(encode(CompressionType.ZSTD, text));
+        ByteBuf compressed = Unpooled.wrappedBuffer(withoutContentSize);
+        ByteBuf decoded = CompressionCodecProvider.getCompressionCodec(CompressionType.ZSTD)
+                .decode(compressed, data.length);
+        assertThat(decoded.toString(StandardCharsets.UTF_8)).isEqualTo(text);
+        decoded.release();
+        compressed.release();
+
+        assertDecodeRejected(CompressionType.ZSTD, direct, withoutContentSize, data.length + 1);
+        assertDecodeRejected(CompressionType.ZSTD, direct, withoutContentSize, data.length - 1);
+        assertDecodeRejected(CompressionType.ZSTD, direct, withoutContentSize, 0);
+    }
+
+    /**
+     * The window size of a frame bounds the size of its compressed blocks.
+     */
+    @Test
+    void testZstdCompressedBlockSizeIsBoundedByWindowSize() {
+        byte[] withoutContentSize = removeZstdContentSize(encode(CompressionType.ZSTD, text));
+        // window descriptor 0: 1 KiB window
+        withoutContentSize[5] = 0;
+        List<ByteBuf> allocated = assertDecodeRejected(CompressionType.ZSTD, false, withoutContentSize, 1025);
+        assertThat(allocated).as("output buffers allocated").isEmpty();
+    }
+
+    @Test
+    void testZstdRejectsInvalidFrameHeaderAndBlockSize() {
+        byte[] reservedBit = zstdFrameWithoutContentSize(rleBlock(10, (byte) 'a', true));
+        reservedBit[4] |= 0x08;
+        assertThat(assertDecodeRejected(CompressionType.ZSTD, false, reservedBit, 10)).isEmpty();
+
+        byte[] oversizedBlock = zstdFrameWithoutContentSize(rleBlock(128 * 1024 + 1, (byte) 'a', true));
+        assertThat(assertDecodeRejected(CompressionType.ZSTD, false, oversizedBlock, 128 * 1024 + 1)).isEmpty();
+
+        // a block larger than the window: window descriptor 0 is a 1 KiB window
+        byte[] blockLargerThanWindow = zstdFrameWithoutContentSize(rleBlock(1025, (byte) 'a', true));
+        blockLargerThanWindow[5] = 0;
+        assertThat(assertDecodeRejected(CompressionType.ZSTD, false, blockLargerThanWindow, 1025)).isEmpty();
+    }
+
+    /**
+     * A Snappy input whose recorded length matches the uncompressed size, but that is too short to decompress to
+     * it, is rejected before an output buffer is allocated.
+     */
+    @Test(dataProvider = "allocatingDirect")
+    void testSnappyRecordedLengthIsBoundedByInputSize(boolean direct) {
+        // records 1 MiB, then a single literal byte
+        byte[] input = {(byte) 0x80, (byte) 0x80, 0x40, 0, 'X'};
+        assertThat(assertDecodeRejected(CompressionType.SNAPPY, direct, input, 1024 * 1024)).isEmpty();
+    }
+
+    @Test
+    void testZstdEmptyInputDecodesToEmptyPayload() throws IOException {
+        ByteBuf decoded = CompressionCodecProvider.getCompressionCodec(CompressionType.ZSTD)
+                .decode(Unpooled.EMPTY_BUFFER, 0);
+        assertThat(decoded.readableBytes()).isZero();
+        decoded.release();
+        assertThat(assertDecodeRejected(CompressionType.ZSTD, false, new byte[0], 1)).isEmpty();
+    }
+
+    @DataProvider(name = "allocatingDirect")
+    public Object[][] allocatingDirectProvider() {
+        return new Object[][] {{ false }, { true }};
+    }
+
+    /**
+     * Decodes the input with a codec on a recording allocator, expects an IOException and checks that every
+     * output buffer the codec allocated was released.
+     *
+     * @return the output buffers the codec allocated
+     */
+    private static List<ByteBuf> assertDecodeRejected(CompressionType type, boolean direct, byte[] input,
+                                                      int uncompressedLength) {
+        List<ByteBuf> allocated = new ArrayList<>();
+        CompressionCodec codec = recordingCodec(type, direct, allocated, new ArrayList<>());
+        ByteBuf compressed = direct ? Unpooled.directBuffer(input.length).writeBytes(input)
+                : Unpooled.buffer(input.length).writeBytes(input);
+        try {
+            assertThatThrownBy(() -> codec.decode(compressed, uncompressedLength).release())
+                    .isInstanceOf(IOException.class);
+        } finally {
+            compressed.release();
+        }
+        // an empty buffer of a zero size has nothing to release
+        assertThat(allocated).as("output buffers allocated").filteredOn(buffer -> buffer.capacity() > 0)
+                .allSatisfy(buffer -> assertThat(buffer.refCnt()).as("output buffer of a rejected decode").isZero());
+        return allocated;
+    }
+
+    private static byte[] encode(CompressionType type, String source) {
+        ByteBuf encoded = CompressionCodecProvider.getCompressionCodec(type)
+                .encode(Unpooled.wrappedBuffer(source.getBytes(StandardCharsets.UTF_8)));
+        try {
+            return ByteBufUtil.getBytes(encoded);
+        } finally {
+            encoded.release();
+        }
+    }
+
+    // Zstandard frame without a frame content size: magic number, frame header descriptor 0 (no content size, no
+    // single segment, no checksum, no dictionary) and a window descriptor for a 128 KiB window, then the blocks.
+    private static byte[] zstdFrameWithoutContentSize(byte[]... blocks) {
+        return concat(new byte[] {0x28, (byte) 0xb5, 0x2f, (byte) 0xfd, 0x00, 7 << 3}, concat(blocks));
+    }
+
+    private static byte[] rleBlock(int size, byte value, boolean last) {
+        int header = (last ? 1 : 0) | (1 << 1) | (size << 3);
+        return new byte[] {(byte) header, (byte) (header >>> 8), (byte) (header >>> 16), value};
+    }
+
+    private static byte[] rawBlock(byte[] content, boolean last) {
+        int header = (last ? 1 : 0) | (content.length << 3);
+        return concat(new byte[] {(byte) header, (byte) (header >>> 8), (byte) (header >>> 16)}, content);
+    }
+
+    /**
+     * Rewrites a single segment Zstandard frame with a 2-byte content size as a frame without a content size,
+     * keeping its content checksum.
+     */
+    private static byte[] removeZstdContentSize(byte[] frame) {
+        int descriptor = frame[4] & 0xff;
+        assertThat(descriptor & ~0x04).as("frame header descriptor").isEqualTo(0x60);
+        byte[] result = zstdFrameWithoutContentSize(Arrays.copyOfRange(frame, 7, frame.length));
+        result[4] = (byte) (descriptor & 0x04);
+        return result;
+    }
+
+    private static byte[] concat(byte[]... parts) {
+        ByteBuf result = Unpooled.buffer();
+        try {
+            for (byte[] part : parts) {
+                result.writeBytes(part);
+            }
+            return ByteBufUtil.getBytes(result);
+        } finally {
+            result.release();
+        }
     }
 }

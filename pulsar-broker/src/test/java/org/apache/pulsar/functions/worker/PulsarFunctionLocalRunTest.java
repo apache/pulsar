@@ -103,7 +103,7 @@ import org.testng.annotations.Test;
 /**
  * Test Pulsar sink on function.
  */
-@Test(groups = { "flaky" })
+@Test(groups = "functions-worker")
 @CustomLog
 public class PulsarFunctionLocalRunTest {
     LocalBookkeeperEnsemble bkEnsemble;

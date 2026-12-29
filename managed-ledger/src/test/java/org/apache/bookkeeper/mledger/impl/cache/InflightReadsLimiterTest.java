@@ -27,7 +27,9 @@ import io.opentelemetry.sdk.OpenTelemetrySdk;
 import io.opentelemetry.sdk.autoconfigure.AutoConfiguredOpenTelemetrySdk;
 import io.opentelemetry.sdk.metrics.data.MetricData;
 import io.opentelemetry.sdk.testing.exporter.InMemoryMetricReader;
+import java.util.ArrayList;
 import java.util.Collection;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.Executors;
@@ -167,6 +169,53 @@ public class InflightReadsLimiterTest {
     }
 
     @Test
+    public void testTryAcquire() throws Exception {
+        InflightReadsLimiter limiter =
+                new InflightReadsLimiter(100, ACQUIRE_QUEUE_SIZE, ACQUIRE_TIMEOUT_MILLIS,
+                        mock(ScheduledExecutorService.class), OpenTelemetry.noop());
+        Optional<InflightReadsLimiter.Handle> optionalHandle = limiter.tryAcquire(60);
+        assertThat(optionalHandle).isPresent();
+        assertThat(optionalHandle.get().success()).isTrue();
+        assertThat(optionalHandle.get().permits()).isEqualTo(60);
+        assertThat(limiter.getRemainingBytes()).isEqualTo(40);
+
+        // Not enough permits: the acquire fails instead of queueing and leaves the limiter untouched.
+        assertThat(limiter.tryAcquire(50)).isNotPresent();
+        assertThat(limiter.getRemainingBytes()).isEqualTo(40);
+
+        limiter.release(optionalHandle.get());
+        assertThat(limiter.getRemainingBytes()).isEqualTo(100);
+    }
+
+    @Test
+    public void testTryAcquireDoesNotOvertakeQueuedAcquires() throws Exception {
+        InflightReadsLimiter limiter =
+                new InflightReadsLimiter(100, ACQUIRE_QUEUE_SIZE, ACQUIRE_TIMEOUT_MILLIS,
+                        mock(ScheduledExecutorService.class), OpenTelemetry.noop());
+        InflightReadsLimiter.Handle handle = limiter.acquire(60, null).get();
+        assertThat(limiter.getRemainingBytes()).isEqualTo(40);
+
+        // 40 permits are available, but an acquire for 50 permits is already queued: a non-queueing
+        // acquire for the 40 permits must not overtake it.
+        AtomicReference<InflightReadsLimiter.Handle> queuedHandle = new AtomicReference<>();
+        assertThat(limiter.acquire(50, queuedHandle::set)).isNotPresent();
+        assertThat(limiter.tryAcquire(40)).isNotPresent();
+        assertThat(limiter.getRemainingBytes()).isEqualTo(40);
+
+        // Once the queued acquire has been served, the permits it left are granted without queueing.
+        limiter.release(handle);
+        assertThat(queuedHandle).hasValueSatisfying(h -> assertThat(h.success()).isTrue());
+        assertThat(limiter.getRemainingBytes()).isEqualTo(50);
+        Optional<InflightReadsLimiter.Handle> optionalHandle = limiter.tryAcquire(40);
+        assertThat(optionalHandle).isPresent();
+        assertThat(limiter.getRemainingBytes()).isEqualTo(10);
+
+        limiter.release(optionalHandle.get());
+        limiter.release(queuedHandle.get());
+        assertThat(limiter.getRemainingBytes()).isEqualTo(100);
+    }
+
+    @Test
     public void testAcquireTimeout() throws Exception {
         @Cleanup("shutdownNow")
         ScheduledExecutorService executor = Executors.newSingleThreadScheduledExecutor();
@@ -187,11 +236,8 @@ public class InflightReadsLimiterTest {
 
     @Test
     public void testMultipleQueuedEntriesWithExceptionInFirstCallback() throws Exception {
-        @Cleanup("shutdownNow")
-        ScheduledExecutorService executor = Executors.newSingleThreadScheduledExecutor();
-        InflightReadsLimiter limiter =
-                new InflightReadsLimiter(100, ACQUIRE_QUEUE_SIZE, ACQUIRE_TIMEOUT_MILLIS,
-                        executor, OpenTelemetry.noop());
+        InflightReadsLimiter limiter = new InflightReadsLimiter(100, ACQUIRE_QUEUE_SIZE, 0,
+                mock(ScheduledExecutorService.class), OpenTelemetry.noop());
         assertThat(limiter.getRemainingBytes())
                 .as("Initial remaining bytes should be 100")
                 .isEqualTo(100);
@@ -205,9 +251,12 @@ public class InflightReadsLimiterTest {
                 .as("Remaining bytes should be 0 after acquiring 100 permits")
                 .isEqualTo(0);
 
+        List<Long> callbackPermits = new ArrayList<>();
+
         // Queue the first handle with a callback that throws an exception
         AtomicReference<InflightReadsLimiter.Handle> handle2Reference = new AtomicReference<>();
-        Optional<InflightReadsLimiter.Handle> handle2 = limiter.acquire(50, handle -> {
+        Optional<InflightReadsLimiter.Handle> handle2 = limiter.acquire(37, handle -> {
+            callbackPermits.add(handle.permits());
             handle2Reference.set(handle);
             throw new RuntimeException("Callback exception");
         });
@@ -220,9 +269,12 @@ public class InflightReadsLimiterTest {
 
         // Queue the second handle with a successful callback
         AtomicReference<InflightReadsLimiter.Handle> handle3Reference = new AtomicReference<>();
-        Optional<InflightReadsLimiter.Handle> handle3 = limiter.acquire(50, handle3Reference::set);
+        Optional<InflightReadsLimiter.Handle> handle3 = limiter.acquire(63, handle -> {
+            callbackPermits.add(handle.permits());
+            handle3Reference.set(handle);
+        });
         assertThat(handle3)
-                .as("Third handle should not be present as queue is full")
+                .as("Third request is queued while capacity is exhausted")
                 .isNotPresent();
         assertThat(limiter.getRemainingBytes())
                 .as("Remaining bytes should still be 0")
@@ -231,7 +283,9 @@ public class InflightReadsLimiterTest {
         // Release the initial handle to trigger the queued callbacks
         limiter.release(handle1.get());
 
-        // Verify the first callback threw an exception but the second callback was handled successfully
+        assertThat(callbackPermits)
+                .as("Each queued callback should run once in order even if the first one throws")
+                .containsExactly(37L, 63L);
         assertThat(handle2Reference)
                 .as("Handle2 should have been set in the callback despite the exception")
                 .hasValueSatisfying(handle -> assertThat(handle.success())
@@ -246,11 +300,12 @@ public class InflightReadsLimiterTest {
                 .as("Remaining bytes should still be 0 after first releases are acquired")
                 .isEqualTo(0);
 
-        // Release the second handle
-        limiter.release(handle3Reference.get());
+        assertThat(handle2Reference.get().permits()).isEqualTo(37);
+        assertThat(handle3Reference.get().permits()).isEqualTo(63);
+        limiter.release(handle2Reference.get());
         assertThat(limiter.getRemainingBytes())
-                .as("Remaining bytes should be 50 after releasing handle3")
-                .isEqualTo(50);
+                .as("Remaining bytes should be 37 after releasing handle2")
+                .isEqualTo(37);
 
         // Release the third handle
         limiter.release(handle3Reference.get());

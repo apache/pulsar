@@ -20,6 +20,7 @@ package org.apache.pulsar.broker.loadbalance.extensions.channel;
 
 import java.io.Closeable;
 import java.io.IOException;
+import java.time.Duration;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
@@ -27,7 +28,9 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeoutException;
 import java.util.function.BiConsumer;
 import org.apache.pulsar.broker.PulsarService;
+import org.apache.pulsar.client.api.PulsarClient;
 import org.apache.pulsar.common.naming.NamespaceBundle;
+import org.apache.pulsar.common.util.FutureUtil;
 
 /**
  * Given that the ServiceUnitStateChannel event-sources service unit (bundle) ownership states via a persistent store
@@ -60,6 +63,17 @@ public interface ServiceUnitStateTableView extends Closeable {
                BiConsumer<String, ServiceUnitStateData> existingItemListener,
                BiConsumer<String, ServiceUnitStateData> itemOutdatedListeners) throws IOException;
 
+    /**
+     * Starts the tableview with a client owned by the caller. Implementations must not close the client.
+     * The default delegates to the original entry point for compatibility with custom tableviews.
+     */
+    default void start(PulsarService pulsar, PulsarClient client,
+                       BiConsumer<String, ServiceUnitStateData> tailItemListener,
+                       BiConsumer<String, ServiceUnitStateData> existingItemListener,
+                       BiConsumer<String, ServiceUnitStateData> itemOutdatedListeners) throws IOException {
+        start(pulsar, tailItemListener, existingItemListener, itemOutdatedListeners);
+    }
+
 
     /**
      * Closes the tableview.
@@ -73,6 +87,24 @@ public interface ServiceUnitStateTableView extends Closeable {
      * @return value if exists. Otherwise, null.
      */
     ServiceUnitStateData get(String key);
+
+    /**
+     * Gets one item after catching up with the persistent store, for a caller that must not act on an item that this
+     * tableview has not received yet. The guarantee is only as strong as the one of the store. A tableview on a topic
+     * can skip an item as conflicting or unreadable, and then still returns the previous one, and a compaction can
+     * hide that it has not received the last item yet. It also catches up only with the broker that its reader is
+     * connected to, which can be a former owner of the topic for a short time.
+     *
+     * <p>The default returns the item of the local tableview, without catching up.
+     *
+     * @param key the key to get
+     * @param timeout how long to wait at most
+     * @return a future of the value, or of null if it does not exist. It fails if the tableview could not catch up in
+     *         time. It can complete on a thread that the tableview needs for receiving items.
+     */
+    default CompletableFuture<ServiceUnitStateData> getLatestAsync(String key, Duration timeout) {
+        return FutureUtil.supplySafely(() -> CompletableFuture.completedFuture(get(key)));
+    }
 
     /**
      * Tries to put the item in the persistent store.

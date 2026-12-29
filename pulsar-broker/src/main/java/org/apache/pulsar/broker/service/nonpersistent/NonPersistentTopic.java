@@ -38,6 +38,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLongFieldUpdater;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.atomic.AtomicReferenceFieldUpdater;
 import org.apache.bookkeeper.mledger.Entry;
 import org.apache.bookkeeper.mledger.Position;
@@ -61,6 +62,7 @@ import org.apache.pulsar.broker.service.BrokerServiceException.UnsupportedVersio
 import org.apache.pulsar.broker.service.Consumer;
 import org.apache.pulsar.broker.service.Dispatcher;
 import org.apache.pulsar.broker.service.GetStatsOptions;
+import org.apache.pulsar.broker.service.Producer;
 import org.apache.pulsar.broker.service.Replicator;
 import org.apache.pulsar.broker.service.StreamingStats;
 import org.apache.pulsar.broker.service.Subscription;
@@ -188,13 +190,7 @@ public class NonPersistentTopic extends AbstractTopic implements Topic, TopicPol
                 }, getPoliciesNotifyThread())
                 // Load the topic's initial policies (global and local) and register the policy listener, so a
                 // non-persistent topic applies its own policies on load, the same as a persistent topic does.
-                .thenCompose(ignore -> initTopicPolicy())
-                // a failure to load the initial topic policies must not fail topic loading.
-                .exceptionally(ex -> {
-                    log.warn().attr("topic", topic).exception(ex)
-                            .log("Error loading topic policies during initialization. Ignoring the failure.");
-                    return null;
-                });
+                .thenCompose(ignore -> initTopicPolicy());
     }
 
     @Override
@@ -231,6 +227,17 @@ public class NonPersistentTopic extends AbstractTopic implements Topic, TopicPol
                 replicator.sendMessage(entry);
             });
         }
+    }
+
+    @Override
+    public CompletableFuture<Optional<Long>> addProducer(Producer producer,
+                                                         CompletableFuture<Void> producerQueuedFuture) {
+        return super.addProducer(producer, producerQueuedFuture).thenApply(topicEpoch -> {
+            if (!producer.isRemote()) {
+                replaceTerminatedReplicators();
+            }
+            return topicEpoch;
+        });
     }
 
     protected CompletableFuture<Long> incrementTopicEpoch(Optional<Long> currentEpoch) {
@@ -273,7 +280,7 @@ public class NonPersistentTopic extends AbstractTopic implements Topic, TopicPol
                 option.getStartMessageId(), option.getMetadata(), option.isReadCompacted(),
                 option.getStartMessageRollbackDurationSec(), option.getReplicatedSubscriptionStateArg(),
                 option.getKeySharedMeta(), option.getSubscriptionProperties().orElse(null),
-                option.getSchemaType());
+                option.getSchemaType(), option.getConsumerInstanceId());
     }
 
     @Override
@@ -287,7 +294,7 @@ public class NonPersistentTopic extends AbstractTopic implements Topic, TopicPol
                                                  KeySharedMeta keySharedMeta) {
         return internalSubscribe(cnx, subscriptionName, consumerId, subType, priorityLevel, consumerName,
                 startMessageId, metadata, readCompacted, resetStartMessageBackInSec,
-                replicateSubscriptionState, keySharedMeta, null, null);
+                replicateSubscriptionState, keySharedMeta, null, null, null);
     }
 
     private CompletableFuture<Consumer> internalSubscribe(final TransportCnx cnx, String subscriptionName,
@@ -298,7 +305,7 @@ public class NonPersistentTopic extends AbstractTopic implements Topic, TopicPol
                                                           Boolean replicateSubscriptionState,
                                                           KeySharedMeta keySharedMeta,
                                                           Map<String, String> subscriptionProperties,
-                                                          SchemaType schemaType) {
+                                                          SchemaType schemaType, String consumerInstanceId) {
 
         return brokerService.checkTopicNsOwnership(getName()).thenCompose(__ -> {
             final CompletableFuture<Consumer> future = new CompletableFuture<>();
@@ -311,7 +318,7 @@ public class NonPersistentTopic extends AbstractTopic implements Topic, TopicPol
                 return future;
             }
 
-            if (subscriptionName.startsWith(replicatorPrefix)) {
+            if (AbstractReplicator.isReplicatorCursor(replicatorPrefix, subscriptionName)) {
                 log.warn()
                         .attr("subscription", subscriptionName)
                         .log("Failed to create subscription");
@@ -344,6 +351,7 @@ public class NonPersistentTopic extends AbstractTopic implements Topic, TopicPol
             CompletableFuture<Boolean> migrationCheck = subscription.isSubscriptionMigrated()
                     ? isClusterMigrationEnabled(brokerService.getPulsar(), topic)
                     : CompletableFuture.completedFuture(false);
+            AtomicReference<Consumer> created = new AtomicReference<>();
             migrationCheck.thenCompose(migrated -> {
                 if (migrated) {
                     // Roll back the subscribe usage count through the failure path. ServerCnx redirects the
@@ -352,7 +360,8 @@ public class NonPersistentTopic extends AbstractTopic implements Topic, TopicPol
                 }
                 Consumer consumer = new Consumer(subscription, subType, topic, consumerId, priorityLevel, consumerName,
                         false, cnx, cnx.getAuthRole(), metadata, readCompacted, keySharedMeta, MessageId.latest,
-                        DEFAULT_CONSUMER_EPOCH, schemaType);
+                        DEFAULT_CONSUMER_EPOCH, schemaType, consumerInstanceId);
+                created.set(consumer);
                 return addConsumerToSubscription(subscription, consumer).thenRun(() -> {
                     if (!cnx.isActive()) {
                         try {
@@ -371,7 +380,9 @@ public class NonPersistentTopic extends AbstractTopic implements Topic, TopicPol
                                         .log("Failed to subscribe");
                             }
 
-                            decrementUsageCount();
+                            if (consumer.releaseUsageCount()) {
+                                decrementUsageCount();
+                            }
                             future.completeExceptionally(e);
                             return;
                         }
@@ -406,7 +417,10 @@ public class NonPersistentTopic extends AbstractTopic implements Topic, TopicPol
                             .log("Failed to subscribe");
                 }
 
-                decrementUsageCount();
+                // Its removal from the subscription may have uncounted the consumer already.
+                if (created.get() == null || created.get().releaseUsageCount()) {
+                    decrementUsageCount();
+                }
                 future.completeExceptionally(throwable);
                 return null;
             });
@@ -484,6 +498,8 @@ public class NonPersistentTopic extends AbstractTopic implements Topic, TopicPol
                         subscriptions.forEach((s, sub) -> futures.add(sub.delete()));
                     }
 
+                    // A producer that connected and left again may have brought back the replicators.
+                    futures.add(stopReplProducers());
                     futures.add(deleteSchema().thenApply(schemaVersion -> null));
                     futures.add(deleteTopicPolicies());
                     FutureUtil.waitForAll(futures).whenComplete((v, ex) -> {
@@ -497,6 +513,7 @@ public class NonPersistentTopic extends AbstractTopic implements Topic, TopicPol
                             brokerService.executor().execute(() -> {
                                 brokerService.removeTopicFromCache(NonPersistentTopic.this);
                                 unregisterTopicPolicyListener();
+                                closeEntryFilters();
                                 log.info("Topic deleted");
                                 deleteFuture.complete(null);
                             });
@@ -575,15 +592,7 @@ public class NonPersistentTopic extends AbstractTopic implements Topic, TopicPol
             subscriptions.forEach((s, sub) -> futures.add(sub.close(false, Optional.empty())));
         }
 
-        if (entryFilters != null) {
-            entryFilters.getRight().forEach(filter -> {
-                try {
-                    filter.close();
-                } catch (Throwable e) {
-                    log.warn().attr("filter", filter).exception(e).log("Error shutting down entry filter");
-                }
-            });
-        }
+        closeEntryFilters();
 
         CompletableFuture<Void> clientCloseFuture =
                 closeWithoutWaitingClientDisconnect ? CompletableFuture.completedFuture(null)
@@ -640,7 +649,8 @@ public class NonPersistentTopic extends AbstractTopic implements Topic, TopicPol
                 continue;
             }
 
-            if (!replicators.containsKey(cluster)) {
+            NonPersistentReplicator replicator = replicators.get(cluster);
+            if (replicator == null || (replicator.isTerminated() && canReplaceTerminatedReplicators())) {
                 futures.add(startReplicator(cluster));
             }
         }
@@ -654,6 +664,28 @@ public class NonPersistentTopic extends AbstractTopic implements Topic, TopicPol
             }
         });
         return FutureUtil.waitForAll(futures);
+    }
+
+    /**
+     * {@link #checkGC()} terminates the replicators of an inactive topic, so that the remote clusters can delete the
+     * topic as well. They must not come back before a local producer needs them, otherwise the idle topics of two
+     * clusters would keep each other alive.
+     */
+    private boolean canReplaceTerminatedReplicators() {
+        return !isFenced && !migrated && hasLocalProducers();
+    }
+
+    /**
+     * A terminated replicator can't be started again, so let {@link #checkReplication()} create a new one. If that
+     * fails, the next local producer or the periodic replication check tries again.
+     */
+    private void replaceTerminatedReplicators() {
+        if (replicators.values().stream().anyMatch(NonPersistentReplicator::isTerminated)) {
+            checkReplication().exceptionally(ex -> {
+                log.warn().exception(ex).log("Failed to replace the terminated replicators");
+                return null;
+            });
+        }
     }
 
     CompletableFuture<Void> startReplicator(String remoteCluster) {
@@ -670,7 +702,10 @@ public class NonPersistentTopic extends AbstractTopic implements Topic, TopicPol
                 .thenAccept((clusterData) -> {
                     PulsarClient replicationClient = brokerService.getReplicationClient(remoteCluster, clusterData);
                     PulsarAdmin replicationAdmin = brokerService.getClusterPulsarAdmin(remoteCluster, clusterData);
-                    replicators.computeIfAbsent(remoteCluster, r -> {
+                    NonPersistentReplicator replicator = replicators.compute(remoteCluster, (r, existing) -> {
+                        if (existing != null && !existing.isTerminated()) {
+                            return existing;
+                        }
                         try {
                             return new NonPersistentReplicator(NonPersistentTopic.this, localCluster,
                                     remoteCluster, brokerService, (PulsarClientImpl) replicationClient,
@@ -683,6 +718,12 @@ public class NonPersistentTopic extends AbstractTopic implements Topic, TopicPol
                         }
                         return null;
                     });
+
+                    // Closing or deleting the topic fences it before terminating the replicators, and may have missed
+                    // the new one.
+                    if (replicator != null && isFenced) {
+                        replicator.terminate();
+                    }
 
                     // clean up replicator if startup is failed
                     if (replicators.containsKey(remoteCluster) && replicators.get(remoteCluster) == null) {
@@ -697,10 +738,11 @@ public class NonPersistentTopic extends AbstractTopic implements Topic, TopicPol
 
         String name = NonPersistentReplicator.getReplicatorName(replicatorPrefix, remoteCluster);
 
-        replicators.get(remoteCluster).terminate().thenRun(() -> {
+        NonPersistentReplicator replicator = replicators.get(remoteCluster);
+        replicator.terminate().thenRun(() -> {
             log.info().attr("name", name).attr("remoteCluster", remoteCluster).log("Successfully removed replicator");
-            replicators.remove(remoteCluster);
-
+            replicators.remove(remoteCluster, replicator);
+            future.complete(null);
         }).exceptionally(e -> {
             log.error()
                     .attr("name", name)
@@ -1119,7 +1161,7 @@ public class NonPersistentTopic extends AbstractTopic implements Topic, TopicPol
                                     log.debug()
                                             .exceptionMessage(throwable)
                                             .log("Did not close busy topic");
-                                    replicators.forEach((region, replicator) -> replicator.startProducer());
+                                    replaceTerminatedReplicators();
                                 } else {
                                     log.warn().exception(e).log("Inactive topic close failed");
                                 }
@@ -1138,7 +1180,7 @@ public class NonPersistentTopic extends AbstractTopic implements Topic, TopicPol
                                 log.debug()
                                         .exceptionMessage(throwable)
                                         .log("Did not delete busy topic");
-                                replicators.forEach((region, replicator) -> replicator.startProducer());
+                                replaceTerminatedReplicators();
                             } else {
                                 log.warn().exception(e).log("Inactive topic deletion failed");
                             }

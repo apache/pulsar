@@ -184,7 +184,8 @@ public class TopicAutoCreationAuthorizationTest extends ProducerConsumerBase {
 
         assertThatThrownBy(() -> userClient.newProducer().topic(topic).create())
                 .as("a producer of a role that may not create topics")
-                .isInstanceOf(PulsarClientException.TopicDoesNotExistException.class);
+                .isInstanceOf(PulsarClientException.TopicDoesNotExistException.class)
+                .hasMessageContaining(topic);
         assertThat(topicExists(topic)).as("topic created by a refused producer").isFalse();
 
         creatorClient.newProducer().topic(topic).create().close();

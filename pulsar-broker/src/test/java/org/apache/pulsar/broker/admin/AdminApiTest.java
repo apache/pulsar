@@ -77,6 +77,7 @@ import org.apache.pulsar.broker.loadbalance.impl.ModularLoadManagerWrapper;
 import org.apache.pulsar.broker.loadbalance.impl.SimpleLoadManagerImpl;
 import org.apache.pulsar.broker.namespace.NamespaceEphemeralData;
 import org.apache.pulsar.broker.namespace.NamespaceService;
+import org.apache.pulsar.broker.resources.NamespaceResources;
 import org.apache.pulsar.broker.service.persistent.PersistentTopic;
 import org.apache.pulsar.broker.stats.TopicInternalInfo;
 import org.apache.pulsar.broker.testcontext.PulsarTestContext;
@@ -289,6 +290,10 @@ public class AdminApiTest extends MockedPulsarServiceBaseTest {
         if (!nothingElseChanged) {
             return false;
         }
+        // The deletions block, so they don't run on the common pool, which can have a single worker and which the
+        // broker also uses
+        @Cleanup("shutdownNow")
+        ExecutorService namespaceDeletionExecutor = Executors.newCachedThreadPool();
         FutureUtil.waitForAll(namespaces.get().stream()
                 .map(namespace -> CompletableFuture.runAsync(() -> {
                     try {
@@ -296,7 +301,7 @@ public class AdminApiTest extends MockedPulsarServiceBaseTest {
                     } catch (Exception e) {
                         throw new CompletionException(e);
                     }
-                }))
+                }, namespaceDeletionExecutor))
                 .toList())
                 .get();
         admin.namespaces().createNamespace("prop-xyz/ns1", Set.of("test"));
@@ -2261,6 +2266,31 @@ public class AdminApiTest extends MockedPulsarServiceBaseTest {
         admin.topics().delete("persistent://prop-xyz/ns1-bundles/ds2");
     }
 
+    @Test
+    public void testRetriedDeleteSubscriptionOfPartitionedTopicReportsBusyPartition() throws Exception {
+        final String subName = "sub-1";
+        final String topic = "persistent://prop-xyz/ns1/delete-sub-busy-partition";
+        admin.topics().createPartitionedTopic(topic, 3);
+        admin.topics().createSubscription(topic, subName, MessageId.earliest);
+
+        // only partition 1 has a connected consumer
+        @Cleanup
+        Consumer<byte[]> consumer = pulsarClient.newConsumer()
+                .topic(topic + "-partition-1")
+                .subscriptionName(subName)
+                .subscribe();
+
+        // the first delete removes the subscription from the other partitions and is refused by partition 1
+        assertThrows(PreconditionFailedException.class, () -> admin.topics().deleteSubscription(topic, subName));
+        assertEquals(admin.topics().getSubscriptions(topic + "-partition-0"), List.of());
+        assertEquals(admin.topics().getSubscriptions(topic + "-partition-1"), List.of(subName));
+        assertEquals(admin.topics().getSubscriptions(topic + "-partition-2"), List.of());
+
+        // the other partitions answer 404 now, which must not hide that partition 1 refuses the delete again
+        assertThrows(PreconditionFailedException.class, () -> admin.topics().deleteSubscription(topic, subName));
+        assertEquals(admin.topics().getSubscriptions(topic + "-partition-1"), List.of(subName));
+    }
+
     @SuppressWarnings("deprecation")
     @Test
     public void testDeleteSubscription() throws Exception {
@@ -4175,6 +4205,29 @@ public class AdminApiTest extends MockedPulsarServiceBaseTest {
         assertThrows(NotFoundException.class, () -> admin.topics().grantPermission(topic,
                 subject, Set.of(AuthAction.produce)));
         assertThrows(NotFoundException.class, () -> admin.topics().revokePermissions(topic, subject));
+    }
+
+    @Test
+    public void testGetPermissionsWhenPoliciesAreReadOnly() throws Exception {
+        String namespace = "prop-xyz/ns1";
+        String topic = "persistent://" + namespace + "/permissions";
+        admin.topics().createNonPartitionedTopic(topic);
+        admin.namespaces().grantPermissionOnNamespace(namespace, "role", Set.of(AuthAction.consume));
+        admin.namespaces().grantPermissionOnSubscription(namespace, "sub", Set.of("role"));
+        admin.topics().grantPermission(topic, "role", Set.of(AuthAction.produce));
+
+        var store = pulsar.getConfigurationMetadataStore();
+        store.put(NamespaceResources.POLICIES_READONLY_FLAG_PATH, new byte[0], Optional.empty()).join();
+        try {
+            assertThrows(ConflictException.class, () ->
+                    admin.namespaces().grantPermissionOnNamespace(namespace, "role", Set.of(AuthAction.produce)));
+            assertThat(admin.namespaces().getPermissions(namespace)).containsEntry("role", Set.of(AuthAction.consume));
+            assertThat(admin.namespaces().getPermissionOnSubscription(namespace)).containsEntry("sub", Set.of("role"));
+            assertThat(admin.topics().getPermissions(topic))
+                    .containsEntry("role", Set.of(AuthAction.consume, AuthAction.produce));
+        } finally {
+            store.delete(NamespaceResources.POLICIES_READONLY_FLAG_PATH, Optional.empty()).join();
+        }
     }
 
     @Test

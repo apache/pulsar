@@ -31,13 +31,17 @@ import static org.mockito.Mockito.when;
 import io.netty.util.Timeout;
 import io.netty.util.Timer;
 import io.netty.util.concurrent.DefaultThreadFactory;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
+import org.apache.pulsar.client.api.MessageId;
 import org.apache.pulsar.client.api.PulsarClientException;
 import org.apache.pulsar.client.api.transaction.Transaction.State;
 import org.apache.pulsar.client.api.transaction.TransactionCoordinatorClient;
@@ -466,6 +470,173 @@ public class TransactionImplTest {
             releaseAction.countDown();
             executor.shutdownNow();
             assertThat(executor.awaitTermination(5, TimeUnit.SECONDS)).isTrue();
+        }
+    }
+
+    @Test(timeOut = 30000)
+    public void testAbortActionRunsOnlyOnNonCommitTermination() throws Exception {
+        // Committed transaction must discard abort cleanup.
+        Fixture commitFixture = new Fixture();
+        AtomicInteger commitAbortActions = new AtomicInteger();
+        commitFixture.transaction.registerAbortAction(commitAbortActions::incrementAndGet);
+        CompletableFuture<Void> commit = commitFixture.transaction.commit();
+        commitFixture.commitResponse.complete(null);
+        commit.get(1, TimeUnit.SECONDS);
+        assertThat(commitAbortActions).as("commit must not run abort cleanup").hasValue(0);
+
+        // Aborted transaction runs abort cleanup before abort future completes; late registration runs immediately.
+        Fixture abortFixture = new Fixture();
+        AtomicInteger abortActions = new AtomicInteger();
+        abortFixture.transaction.registerAbortAction(() -> {
+            assertThat(abortFixture.transaction.getState()).isEqualTo(State.ABORTED);
+            abortActions.incrementAndGet();
+        });
+        CompletableFuture<Void> abort = abortFixture.transaction.abort();
+        AtomicInteger actionsObservedAtAbort = new AtomicInteger(-1);
+        abort.thenRun(() -> actionsObservedAtAbort.set(abortActions.get()));
+        assertThat(abortActions).hasValue(0);
+        abortFixture.abortResponse.complete(null);
+        abort.get(1, TimeUnit.SECONDS);
+        assertThat(abortActions).as("abort runs abort cleanup").hasValue(1);
+        assertThat(actionsObservedAtAbort).as("abort cleanup completes before abort future").hasValue(1);
+        abortFixture.transaction.registerAbortAction(abortActions::incrementAndGet);
+        assertThat(abortActions).as("late abort action observes already aborted state").hasValue(2);
+
+        // Timed-out transaction runs abort cleanup.
+        Fixture timeoutFixture = new Fixture();
+        AtomicInteger timeoutActions = new AtomicInteger();
+        timeoutFixture.transaction.registerAbortAction(timeoutActions::incrementAndGet);
+        timeoutFixture.transaction.run(timeoutFixture.timeout);
+        assertThat(timeoutActions).as("timeout runs abort cleanup").hasValue(1);
+    }
+
+    @Test(dataProvider = "terminalCoordinatorFailures", timeOut = 30000)
+    public void testAbortActionRunsOnTerminalCoordinatorFailure(
+            boolean commitOperation, TransactionCoordinatorClientException failure) {
+        Fixture fixture = new Fixture();
+        AtomicInteger abortActions = new AtomicInteger();
+        fixture.transaction.registerAbortAction(abortActions::incrementAndGet);
+        CompletableFuture<Void> op = commitOperation ? fixture.transaction.commit() : fixture.transaction.abort();
+        if (commitOperation) {
+            fixture.commitResponse.completeExceptionally(failure);
+        } else {
+            fixture.abortResponse.completeExceptionally(failure);
+        }
+        assertThatThrownBy(() -> op.get(1, TimeUnit.SECONDS)).hasCause(failure);
+        assertThat(fixture.transaction.getState()).isEqualTo(State.ERROR);
+        assertThat(abortActions).as("terminal coordinator failure runs abort cleanup").hasValue(1);
+    }
+
+    @DataProvider
+    public Object[][] pendingOperations() {
+        List<Object[]> cases = new ArrayList<>();
+        for (boolean commit : new boolean[] {true, false}) {
+            for (boolean sendEndsFirst : new boolean[] {true, false}) {
+                cases.add(new Object[] {commit, sendEndsFirst, "success", "success"});
+                for (String outcome : new String[] {"failure", "cancellation"}) {
+                    cases.add(new Object[] {commit, sendEndsFirst, outcome, "success"});
+                    cases.add(new Object[] {commit, sendEndsFirst, "success", outcome});
+                }
+            }
+        }
+        return cases.toArray(new Object[0][]);
+    }
+
+    @Test(timeOut = 30000, dataProvider = "pendingOperations")
+    public void testTerminationWaitsForAllPendingOperations(boolean commit, boolean sendEndsFirst,
+                                                            String firstOutcome, String lastOutcome) {
+        Fixture fixture = new Fixture();
+        fixture.commitResponse.complete(null);
+        fixture.abortResponse.complete(null);
+        CompletableFuture<MessageId> send = new CompletableFuture<>();
+        CompletableFuture<Void> ack = new CompletableFuture<>();
+        fixture.transaction.registerSendOp(send);
+        fixture.transaction.registerAckOp(ack);
+        CompletableFuture<Void> termination = commit ? fixture.transaction.commit() : fixture.transaction.abort();
+
+        end(sendEndsFirst ? send : ack, firstOutcome);
+        verify(fixture.coordinator, never()).commitAsync(any());
+        verify(fixture.coordinator, never()).abortAsync(any());
+        assertThat(termination).isNotDone();
+
+        end(sendEndsFirst ? ack : send, lastOutcome);
+        boolean allSucceeded = firstOutcome.equals("success") && lastOutcome.equals("success");
+        boolean committed = commit && allSucceeded;
+        verify(fixture.coordinator, times(committed ? 1 : 0)).commitAsync(any());
+        verify(fixture.coordinator, times(committed ? 0 : 1)).abortAsync(any());
+        assertThat(fixture.transaction.getState()).isEqualTo(committed ? State.COMMITTED : State.ABORTED);
+        if (commit && !allSucceeded) {
+            assertThat(termination).failsWithin(0, TimeUnit.SECONDS).withThrowableThat()
+                    .havingCause().isInstanceOf(PulsarClientException.TransactionHasOperationFailedException.class);
+        } else {
+            assertThat(termination).isCompleted();
+        }
+    }
+
+    private static void end(CompletableFuture<?> operation, String outcome) {
+        switch (outcome) {
+            case "failure" -> operation.completeExceptionally(new IllegalStateException("Controlled failure"));
+            case "cancellation" -> operation.cancel(false);
+            default -> operation.complete(null);
+        }
+    }
+
+    /**
+     * Two threads use the transaction at the same time, in each round with one operation that ends at once. Whether
+     * their operations overlap is up to chance, so many rounds are needed to notice a future that is never completed.
+     */
+    @Test(timeOut = 60000)
+    public void testAbortAfterConcurrentOperationsHaveEnded() throws Exception {
+        int rounds = 1_000_000;
+        Fixture fixture = new Fixture();
+        fixture.abortResponse.complete(null);
+        // The threads spin, so that their operations overlap often enough.
+        AtomicInteger startedRound = new AtomicInteger();
+        AtomicInteger ackedRound = new AtomicInteger();
+        int unfinishedRounds = 0;
+        ExecutorService executor = Executors.newSingleThreadExecutor(
+                new DefaultThreadFactory("transaction-ack"));
+        try {
+            Future<?> acks = executor.submit(() -> {
+                for (int round = 1; round <= rounds; round++) {
+                    spinUntil(startedRound, round, null);
+                    fixture.transaction.registerAckOp(CompletableFuture.completedFuture(null));
+                    ackedRound.set(round);
+                }
+                return null;
+            });
+            for (int round = 1; round <= rounds; round++) {
+                startedRound.set(round);
+                fixture.transaction.registerSendOp(CompletableFuture.completedFuture(MessageId.earliest));
+                spinUntil(ackedRound, round, acks);
+                // A commit or an abort would now wait for this future.
+                if (!fixture.transaction.getOpFuture().isDone()) {
+                    unfinishedRounds++;
+                }
+            }
+            acks.get(10, TimeUnit.SECONDS);
+        } finally {
+            executor.shutdownNow();
+            assertThat(executor.awaitTermination(10, TimeUnit.SECONDS)).isTrue();
+        }
+        assertThat(unfinishedRounds).isZero();
+        assertThat(fixture.transaction.abort()).succeedsWithin(1, TimeUnit.SECONDS);
+    }
+
+    /** Fails if the other thread has failed, on interruption, and after 10 seconds. */
+    private static void spinUntil(AtomicInteger currentRound, int round, Future<?> otherThread) throws Exception {
+        long start = System.nanoTime();
+        while (currentRound.get() < round) {
+            if (otherThread != null && otherThread.isDone()) {
+                otherThread.get();
+            }
+            if (Thread.interrupted()) {
+                throw new InterruptedException();
+            }
+            if (System.nanoTime() - start > TimeUnit.SECONDS.toNanos(10)) {
+                throw new TimeoutException("Round " + round + " of the other thread");
+            }
+            Thread.onSpinWait();
         }
     }
 

@@ -26,8 +26,10 @@ import io.prometheus.metrics.core.metrics.Summary;
 import io.prometheus.metrics.model.registry.Collector;
 import io.prometheus.metrics.model.registry.PrometheusRegistry;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
@@ -85,19 +87,20 @@ public final class LedgerOffloaderStatsImpl implements LedgerOffloaderStats, Run
         String[] labels = exposeTopicLevelMetrics
                 ? new String[]{NAMESPACE_LABEL, TOPIC_LABEL} : new String[]{NAMESPACE_LABEL};
 
+        // Nothing exports exemplars, so the metrics skip the sampling that 1.x metrics do by default.
         this.offloadError = owned(Counter.builder().name("brk_ledgeroffloader_offload_error").help("-")
-                .labelNames(labels).register());
+                .labelNames(labels).withoutExemplars().register());
         this.offloadRate = owned(Gauge.builder().name("brk_ledgeroffloader_offload_rate").help("-")
-                .labelNames(labels).register());
+                .labelNames(labels).withoutExemplars().register());
 
         this.readOffloadError = owned(Counter.builder().name("brk_ledgeroffloader_read_offload_error").help("-")
-                .labelNames(labels).register());
+                .labelNames(labels).withoutExemplars().register());
         this.readOffloadRate = owned(Gauge.builder().name("brk_ledgeroffloader_read_offload_rate").help("-")
-                .labelNames(labels).register());
+                .labelNames(labels).withoutExemplars().register());
         this.readOffloadBytes = owned(Counter.builder().name("brk_ledgeroffloader_read_bytes").help("-")
-                .labelNames(labels).register());
+                .labelNames(labels).withoutExemplars().register());
         this.writeStorageError = owned(Counter.builder().name("brk_ledgeroffloader_write_storage_error").help("-")
-                .labelNames(labels).register());
+                .labelNames(labels).withoutExemplars().register());
 
         this.readOffloadIndexLatency = latencySummary("brk_ledgeroffloader_read_offload_index_latency", labels);
         this.readOffloadDataLatency = latencySummary("brk_ledgeroffloader_read_offload_data_latency", labels);
@@ -106,7 +109,7 @@ public final class LedgerOffloaderStatsImpl implements LedgerOffloaderStats, Run
         String[] deleteOpsLabels = exposeTopicLevelMetrics
                 ? new String[]{NAMESPACE_LABEL, TOPIC_LABEL, STATUS} : new String[]{NAMESPACE_LABEL, STATUS};
         this.deleteOffloadOps = owned(Counter.builder().name("brk_ledgeroffloader_delete_offload_ops").help("-")
-                .labelNames(deleteOpsLabels).register());
+                .labelNames(deleteOpsLabels).withoutExemplars().register());
     }
 
     private Summary latencySummary(String name, String[] labels) {
@@ -117,6 +120,7 @@ public final class LedgerOffloaderStatsImpl implements LedgerOffloaderStats, Run
                 .quantile(0.99, 0.01)
                 .quantile(1, 0.01)
                 .maxAgeSeconds(QUANTILE_WINDOW_SECONDS)
+                .withoutExemplars()
                 .register());
     }
 
@@ -240,12 +244,26 @@ public final class LedgerOffloaderStatsImpl implements LedgerOffloaderStats, Run
         long now = System.currentTimeMillis();
         long timeout = TimeUnit.MINUTES.toMillis(2);
 
+        // With namespace-only labels all topics of a namespace share the same children, so they can only be
+        // removed once no topic of that namespace is still active.
+        Set<String> activeNamespaces = new HashSet<>();
+        if (!exposeTopicLevelMetrics) {
+            topicAccess.forEach((topic, access) -> {
+                if (now - access < timeout) {
+                    activeNamespaces.add(this.labelValues(topic)[0]);
+                }
+            });
+        }
+
         topicAccess.entrySet().removeIf(entry -> {
             String topic = entry.getKey();
             long access = entry.getValue();
 
             if (now - access >= timeout) {
                 this.offloadAndReadOffloadBytesMap.remove(topic);
+                if (!exposeTopicLevelMetrics && activeNamespaces.contains(this.labelValues(topic)[0])) {
+                    return true;
+                }
                 String[] labelValues = this.labelValues(topic);
                 this.offloadError.remove(labelValues);
                 this.offloadRate.remove(labelValues);
@@ -253,6 +271,7 @@ public final class LedgerOffloaderStatsImpl implements LedgerOffloaderStats, Run
                 this.writeStorageError.remove(labelValues);
                 this.readOffloadError.remove(labelValues);
                 this.readOffloadRate.remove(labelValues);
+                this.readOffloadBytes.remove(labelValues);
                 this.readOffloadIndexLatency.remove(labelValues);
                 this.readOffloadDataLatency.remove(labelValues);
 
@@ -289,6 +308,11 @@ public final class LedgerOffloaderStatsImpl implements LedgerOffloaderStats, Run
             collectors.forEach(PrometheusRegistry.defaultRegistry::unregister);
             instance = null;
         }
+    }
+
+    @VisibleForTesting
+    void setLastAccessTime(String topic, long accessTimeMillis) {
+        this.topicAccess.put(topic, accessTimeMillis);
     }
 
     @VisibleForTesting
@@ -361,5 +385,10 @@ public final class LedgerOffloaderStatsImpl implements LedgerOffloaderStats, Run
     public DistributionDataPoint getReadOffloadDataLatency(String topic) {
         String[] labels = this.labelValues(topic);
         return this.readOffloadDataLatency.labelValues(labels);
+    }
+
+    @VisibleForTesting
+    void setTopicAccessTime(String topic, long accessTimeMillis) {
+        this.topicAccess.put(topic, accessTimeMillis);
     }
 }

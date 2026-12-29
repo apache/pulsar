@@ -1762,7 +1762,7 @@ public class TransactionEndToEndTest extends TransactionTestBase {
         admin.topics().delete(topic, true);
     }
 
-    @Test(groups = "flaky")
+    @Test(groups = "broker-impl")
     public void testDelayedTransactionMessages() throws Exception {
         String topic = NAMESPACE1 + "/testDelayedTransactionMessages";
 

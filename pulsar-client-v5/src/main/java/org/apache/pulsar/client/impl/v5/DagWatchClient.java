@@ -19,6 +19,7 @@
 package org.apache.pulsar.client.impl.v5;
 
 import io.github.merlimat.slog.Logger;
+import io.netty.channel.ChannelFuture;
 import java.time.Duration;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
@@ -77,6 +78,12 @@ final class DagWatchClient implements DagWatchSession, AutoCloseable {
     private final AtomicInteger pendingNotifications = new AtomicInteger();
     private volatile ClientCnx cnx;
     private volatile boolean closed = false;
+    /**
+     * Makes {@link #close} and the registration of the session on a connection in {@link #attach}
+     * mutually exclusive, so that either {@link #attach} sees the close and leaves the connection
+     * alone, or {@link #close} sees the connection and closes the session after the lookup.
+     */
+    private final Object attachLock = new Object();
     private volatile boolean usingProxy = false;
     /** Canonical topic://t/n/x identity returned by the broker. Resolved on the first
      *  update; used as the parent topic when computing segment:// URIs for real DAGs. */
@@ -135,24 +142,32 @@ final class DagWatchClient implements DagWatchSession, AutoCloseable {
             }
             return;
         }
-        this.usingProxy = newCnx.isProxied();
-        this.cnx = newCnx;
-        newCnx.registerDagWatchSession(sessionId, this);
-        newCnx.ctx().writeAndFlush(
-                        Commands.newScalableTopicLookup(sessionId, topicName.toString(), createIfMissing))
-                .addListener(writeFuture -> {
-                    if (!writeFuture.isSuccess()) {
-                        newCnx.removeDagWatchSession(sessionId);
-                        if (!initialLayoutFuture.isDone()) {
-                            initialLayoutFuture.completeExceptionally(
-                                    new PulsarClientException(writeFuture.cause()));
-                        } else {
-                            log.warn().exceptionMessage(writeFuture.cause())
-                                    .log("DAG watch reconnect write failed; will retry");
-                            scheduleReconnect();
-                        }
-                    }
-                });
+        ChannelFuture lookupWrite;
+        synchronized (attachLock) {
+            if (closed) {
+                // close() ran since the check above, when it could not see this connection yet.
+                return;
+            }
+            this.usingProxy = newCnx.isProxied();
+            this.cnx = newCnx;
+            newCnx.registerDagWatchSession(sessionId, this);
+            // Written under the lock so that the ScalableTopicClose of a concurrent close() follows it.
+            lookupWrite = newCnx.ctx().writeAndFlush(
+                    Commands.newScalableTopicLookup(sessionId, topicName.toString(), createIfMissing));
+        }
+        lookupWrite.addListener(writeFuture -> {
+            if (!writeFuture.isSuccess()) {
+                newCnx.removeDagWatchSession(sessionId);
+                if (!initialLayoutFuture.isDone()) {
+                    initialLayoutFuture.completeExceptionally(
+                            new PulsarClientException(writeFuture.cause()));
+                } else {
+                    log.warn().exceptionMessage(writeFuture.cause())
+                            .log("DAG watch reconnect write failed; will retry");
+                    scheduleReconnect();
+                }
+            }
+        });
     }
 
     /**
@@ -328,12 +343,14 @@ final class DagWatchClient implements DagWatchSession, AutoCloseable {
 
     @Override
     public void close() {
-        if (closed) {
-            return;
+        ClientCnx c;
+        synchronized (attachLock) {
+            if (closed) {
+                return;
+            }
+            closed = true;
+            c = cnx;
         }
-        closed = true;
-
-        ClientCnx c = cnx;
         if (c != null) {
             c.removeDagWatchSession(sessionId);
             c.ctx().writeAndFlush(Commands.newScalableTopicClose(sessionId));

@@ -1017,6 +1017,18 @@ public class LongBitmapTest {
     }
 
     @Test
+    public void testRankBeyondIntegerMaxValue() {
+        LongBitmap bitmap = LongBitmaps.create();
+        long uint32Size = 1L << 32;
+        bitmap.add(0, uint32Size);
+
+        assertEquals(bitmap.rank(Integer.MAX_VALUE), (long) Integer.MAX_VALUE);
+        assertEquals(bitmap.rank(1L << 31), 1L << 31);
+        assertEquals(bitmap.rank(uint32Size), uint32Size);
+        assertEquals(bitmap.rank(Long.MAX_VALUE), uint32Size);
+    }
+
+    @Test
     public void testPreviousAbsentValue() {
         LongBitmap bitmap = LongBitmaps.create();
         bitmap.add(5);

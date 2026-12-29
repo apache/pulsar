@@ -26,7 +26,9 @@ import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -42,6 +44,7 @@ import org.apache.bookkeeper.mledger.Entry;
 import org.apache.bookkeeper.mledger.impl.EntryImpl;
 import org.apache.pulsar.broker.PulsarService;
 import org.apache.pulsar.broker.ServiceConfiguration;
+import org.apache.pulsar.broker.intercept.BrokerInterceptor;
 import org.apache.pulsar.broker.service.BrokerService;
 import org.apache.pulsar.broker.service.BrokerServiceException;
 import org.apache.pulsar.broker.service.Consumer;
@@ -49,6 +52,7 @@ import org.apache.pulsar.broker.service.EntryBatchSizes;
 import org.apache.pulsar.broker.service.HashRangeAutoSplitStickyKeyConsumerSelector;
 import org.apache.pulsar.broker.service.RedeliveryTracker;
 import org.apache.pulsar.broker.service.StickyKeyConsumerSelector;
+import org.apache.pulsar.broker.service.Subscription;
 import org.apache.pulsar.common.api.proto.MessageMetadata;
 import org.apache.pulsar.common.policies.data.HierarchyTopicPolicies;
 import org.apache.pulsar.common.protocol.Commands;
@@ -196,6 +200,42 @@ public class NonPersistentStickyKeyDispatcherMultipleConsumersTest {
         }
         verify(consumerMock, times(0)).sendMessages(any(List.class), any(EntryBatchSizes.class),
                 eq(null), anyInt(), anyLong(), anyLong(), any(RedeliveryTracker.class));
+    }
+
+    /**
+     * A {@link BrokerInterceptor} that throws while the entries are filtered must not escape the dispatcher: the
+     * entries are released and counted as dropped, and nothing is sent to the consumer.
+     *
+     * @see <a href="https://github.com/apache/pulsar/issues/28189">pulsar#28189</a>
+     */
+    @Test(timeOut = 10000)
+    @SuppressWarnings("unchecked")
+    public void testSendMessageReleasesEntriesWhenFilteringFails() throws BrokerServiceException {
+        BrokerInterceptor interceptor = mock(BrokerInterceptor.class);
+        doThrow(new RuntimeException("test interceptor exception")).when(interceptor)
+                .beforeSendMessage(any(Subscription.class), any(Entry.class), any(), any(MessageMetadata.class));
+        doReturn(interceptor).when(subscriptionMock).interceptor();
+
+        Consumer consumerMock = mock(Consumer.class);
+        when(consumerMock.getAvailablePermits()).thenReturn(1000);
+        when(consumerMock.isWritable()).thenReturn(true);
+        nonpersistentDispatcher.addConsumer(consumerMock);
+
+        EntryImpl entry1 = EntryImpl.create(1, 1, createMessage("message1", 1));
+        EntryImpl entry2 = EntryImpl.create(1, 2, createMessage("message2", 2));
+        List<Entry> entries = new ArrayList<>();
+        entries.add(entry1);
+        entries.add(entry2);
+
+        // The exception of the interceptor must not reach the caller, which runs on the connection of the producer.
+        nonpersistentDispatcher.sendMessages(entries);
+
+        assertEquals(entry1.refCnt(), 0, "The entry should have been released");
+        assertEquals(entry2.refCnt(), 0, "The entry should have been released");
+        assertEquals(nonpersistentDispatcher.getMessageDropRate().getTotalValue(), 2,
+                "The dropped messages should be counted");
+        verify(consumerMock, never()).sendMessages(any(List.class), any(List.class), any(EntryBatchSizes.class),
+                any(), anyInt(), anyLong(), anyLong(), any(RedeliveryTracker.class), anyLong());
     }
 
     private ByteBuf createMessage(String message, int sequenceId) {

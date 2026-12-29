@@ -43,6 +43,7 @@ import org.apache.pulsar.client.impl.PulsarClientImpl;
 import org.apache.pulsar.common.util.ObjectMapperFactory;
 import org.apache.pulsar.functions.runtime.thread.ThreadRuntimeFactory;
 import org.apache.pulsar.functions.runtime.thread.ThreadRuntimeFactoryConfig;
+import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.Test;
 
@@ -127,6 +128,14 @@ public class LeaderServiceTest {
         leaderService = spy(new LeaderService(workerService, mockClient, functionAssignmentTailer, schedulerManager,
                 functionRuntimeManager, functionMetadataManager, membershipManager, ErrorNotifier.getDefaultImpl()));
         leaderService.start();
+    }
+
+    @AfterMethod(alwaysRun = true)
+    public void cleanup() throws PulsarClientException {
+        if (leaderService != null) {
+            leaderService.close();
+            leaderService = null;
+        }
     }
 
     @Test

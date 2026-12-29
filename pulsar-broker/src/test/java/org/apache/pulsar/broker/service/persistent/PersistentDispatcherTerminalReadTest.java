@@ -18,6 +18,7 @@
  */
 package org.apache.pulsar.broker.service.persistent;
 
+import static org.apache.pulsar.common.protocol.Commands.DEFAULT_CONSUMER_EPOCH;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
@@ -34,7 +35,10 @@ import java.util.concurrent.atomic.AtomicInteger;
 import org.apache.bookkeeper.mledger.Entry;
 import org.apache.bookkeeper.mledger.ManagedCursor;
 import org.apache.bookkeeper.mledger.ManagedLedgerException.NoMoreEntriesToReadException;
+import org.apache.pulsar.broker.service.AbstractBaseDispatcher;
 import org.apache.pulsar.broker.service.Consumer;
+import org.apache.pulsar.broker.service.PulsarCommandSender;
+import org.apache.pulsar.broker.service.ServerCnx;
 import org.apache.pulsar.broker.service.SharedPulsarBaseTest;
 import org.apache.pulsar.broker.service.persistent.PersistentDispatcherMultipleConsumers.ReadType;
 import org.apache.pulsar.client.api.ConsumerBuilder;
@@ -141,8 +145,14 @@ public class PersistentDispatcherTerminalReadTest extends SharedPulsarBaseTest {
     public void testStandbyJoinAndTerminalCallback(boolean standbyJoinsBeforeEof) throws Exception {
         PersistentSubscription subscription = createTerminatedSubscription(false, false, false);
         PersistentDispatcherSingleActiveConsumer dispatcher = newFailoverDispatcher(subscription);
-        Consumer active = newConsumer("active", 0);
-        Consumer standby = newConsumer("standby", 1);
+        ServerCnx cnx = mock(ServerCnx.class);
+        PulsarCommandSender sender = mock(PulsarCommandSender.class);
+        when(cnx.getCommandSender()).thenReturn(sender);
+        String topicName = subscription.getTopic().getName();
+        Consumer active = new Consumer(subscription, SubType.Failover, topicName, 1, 0, "active", true,
+                cnx, "role", null, false, null, MessageId.latest, DEFAULT_CONSUMER_EPOCH);
+        Consumer standby = new Consumer(subscription, SubType.Failover, topicName, 2, 1, "standby", true,
+                cnx, "role", null, false, null, MessageId.latest, DEFAULT_CONSUMER_EPOCH);
         try {
             dispatcher.addConsumer(active).get(10, TimeUnit.SECONDS);
             if (standbyJoinsBeforeEof) {
@@ -152,27 +162,30 @@ public class PersistentDispatcherTerminalReadTest extends SharedPulsarBaseTest {
             if (!standbyJoinsBeforeEof) {
                 dispatcher.addConsumer(standby).get(10, TimeUnit.SECONDS);
             }
+            // The final ack and termination broadcast bypass the dispatcher.
+            AbstractBaseDispatcher.checkAndApplyReachedEndOfTopicOrTopicMigration(
+                    (PersistentTopic) subscription.getTopic(), dispatcher.getConsumers());
             // Adding before the queued EOF callback and adding after it must both notify each consumer once.
-            verify(active).reachedEndOfTopic();
-            verify(standby).reachedEndOfTopic();
+            verify(sender).sendReachedEndOfTopic(1);
+            verify(sender).sendReachedEndOfTopic(2);
 
-            // Removal clears notification state, even when the same Consumer object is reattached.
+            // Reattachment clears notification state, even when the same Consumer object is reattached.
             dispatcher.removeConsumer(standby);
             dispatcher.addConsumer(standby).get(10, TimeUnit.SECONDS);
-            verify(standby, times(2)).reachedEndOfTopic();
-            verify(active).reachedEndOfTopic();
+            verify(sender, times(2)).sendReachedEndOfTopic(2);
+            verify(sender).sendReachedEndOfTopic(1);
 
             // A reset starts another read of the topic; a standby can survive a Failover cursor reset.
-            dispatcher.cursorIsReset();
+            dispatcher.cursorIsReset(subscription.getCursor().getReadPosition());
             dispatcher.readEntriesFailed(new NoMoreEntriesToReadException("Topic was terminated"), active, 0);
-            verify(active, times(2)).reachedEndOfTopic();
-            verify(standby, times(3)).reachedEndOfTopic();
+            verify(sender, times(2)).sendReachedEndOfTopic(1);
+            verify(sender, times(3)).sendReachedEndOfTopic(2);
 
             // An already-notified standby becoming active does not need another notification for the same EOF.
             dispatcher.removeConsumer(active);
             assertThat(dispatcher.getActiveConsumer()).isSameAs(standby);
             dispatcher.readEntriesFailed(new NoMoreEntriesToReadException("Topic was terminated"), standby, 0);
-            verify(standby, times(3)).reachedEndOfTopic();
+            verify(sender, times(3)).sendReachedEndOfTopic(2);
         } finally {
             dispatcher.close(false, Optional.empty()).get(10, TimeUnit.SECONDS);
         }

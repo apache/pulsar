@@ -19,10 +19,12 @@
 package org.apache.pulsar.common.policies.data.stats;
 
 import com.fasterxml.jackson.annotation.JsonIgnore;
+import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.annotation.JsonProperty;
 import java.util.Objects;
 import java.util.concurrent.atomic.LongAdder;
 import lombok.Data;
+import org.apache.pulsar.common.policies.data.ReplicatorHealth;
 import org.apache.pulsar.common.policies.data.ReplicatorStats;
 
 /**
@@ -80,12 +82,34 @@ public class ReplicatorStatsImpl implements ReplicatorStats {
     /** Timestamp of outbound connection establishment time. */
     public String outboundConnectedSince;
 
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    public String replicatorState;
+
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    public String producerState;
+
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    public ReplicatorHealth replicatorHealth;
+
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    public Long lastCursorReadStartedAt;
+
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    public Long lastSendStartedAt;
+
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    public Long lastReplicationSucceededAt;
+
     public ReplicatorStatsImpl add(ReplicatorStatsImpl stats) {
         Objects.requireNonNull(stats);
         this.msgRateIn += stats.msgRateIn;
         this.msgThroughputIn += stats.msgThroughputIn;
         this.msgRateOut += stats.msgRateOut;
         this.msgThroughputOut += stats.msgThroughputOut;
+        this.msgInCount.add(stats.getMsgInCount());
+        this.bytesInCount.add(stats.getBytesInCount());
+        this.msgOutCount.add(stats.getMsgOutCount());
+        this.bytesOutCount.add(stats.getBytesOutCount());
         this.msgRateExpired += stats.msgRateExpired;
         this.replicationBacklog += stats.replicationBacklog;
         this.connected &= stats.connected;
@@ -99,10 +123,22 @@ public class ReplicatorStatsImpl implements ReplicatorStats {
         return msgInCount.sum();
     }
 
+    @JsonProperty
+    private void setMsgInCount(long count) {
+        msgInCount.reset();
+        msgInCount.add(count);
+    }
+
     @Override
     @JsonProperty
     public long getBytesInCount() {
         return bytesInCount.sum();
+    }
+
+    @JsonProperty
+    private void setBytesInCount(long count) {
+        bytesInCount.reset();
+        bytesInCount.add(count);
     }
 
     public void incrementPublishCount(int numOfMessages, long msgSizeInBytes) {
@@ -116,6 +152,12 @@ public class ReplicatorStatsImpl implements ReplicatorStats {
         return msgOutCount.sum();
     }
 
+    @JsonProperty
+    private void setMsgOutCount(long count) {
+        msgOutCount.reset();
+        msgOutCount.add(count);
+    }
+
     public void incrementMsgOutCounter() {
         msgOutCount.increment();
     }
@@ -124,6 +166,12 @@ public class ReplicatorStatsImpl implements ReplicatorStats {
     @JsonProperty
     public long getBytesOutCount() {
         return bytesOutCount.sum();
+    }
+
+    @JsonProperty
+    private void setBytesOutCount(long count) {
+        bytesOutCount.reset();
+        bytesOutCount.add(count);
     }
 
     public void incrementBytesOutCounter(long bytes) {

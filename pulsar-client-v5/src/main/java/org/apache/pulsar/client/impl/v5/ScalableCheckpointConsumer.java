@@ -20,6 +20,7 @@ package org.apache.pulsar.client.impl.v5;
 
 import com.google.common.annotations.VisibleForTesting;
 import io.github.merlimat.slog.Logger;
+import io.netty.util.Timeout;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -33,7 +34,10 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import org.apache.pulsar.client.api.ConsumerCryptoFailureAction;
+import org.apache.pulsar.client.api.CryptoKeyReader;
 import org.apache.pulsar.client.api.MessageId;
+import org.apache.pulsar.client.api.MessageIdAdv;
 import org.apache.pulsar.client.api.PulsarClientException.AlreadyClosedException;
 import org.apache.pulsar.client.api.Reader;
 import org.apache.pulsar.client.api.TopicMessageId;
@@ -43,10 +47,12 @@ import org.apache.pulsar.client.api.v5.Message;
 import org.apache.pulsar.client.api.v5.Messages;
 import org.apache.pulsar.client.api.v5.PulsarClientException;
 import org.apache.pulsar.client.api.v5.async.AsyncCheckpointConsumer;
+import org.apache.pulsar.client.api.v5.config.ConsumerEncryptionPolicy;
 import org.apache.pulsar.client.api.v5.schema.Schema;
 import org.apache.pulsar.client.impl.PulsarClientImpl;
 import org.apache.pulsar.client.impl.conf.ReaderConfigurationData;
 import org.apache.pulsar.client.impl.v5.SegmentRouter.ActiveSegment;
+import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.util.Backoff;
 import org.apache.pulsar.common.util.FutureUtil;
 
@@ -84,6 +90,11 @@ final class ScalableCheckpointConsumer<T> implements CheckpointConsumer<T> {
     private final String topicName;
     private final Checkpoint startPosition;
     private final String consumerName;
+    /** Decrypts the messages of every segment reader; null when no private key provider is configured. */
+    private final CryptoKeyReader cryptoKeyReader;
+    /** The segment readers' crypto failure action; null for the reader's default. */
+    private final ConsumerCryptoFailureAction cryptoFailureAction;
+    private final Map<String, String> properties;
 
     /**
      * Per-segment v4 readers. Stores futures so concurrent operations (seek, close)
@@ -126,7 +137,45 @@ final class ScalableCheckpointConsumer<T> implements CheckpointConsumer<T> {
     private record HeldReader<T>(Reader<T> reader, SegmentReaderFuture<T> readerFuture) {
     }
     /** Sealed segments found read to their end while their read loop waited for a message. */
-    private final Set<Long> exhaustedSegments = ConcurrentHashMap.newKeySet();
+    private final Map<Long, Reader<T>> exhaustedSegments = new ConcurrentHashMap<>();
+    /** Attached reader identities and coalesced sealed-tail probes, guarded by {@code this}. */
+    private final Map<Long, Reader<T>> attachedReaders = new HashMap<>();
+    private final Map<Long, SealedProbe> sealedProbes = new HashMap<>();
+    /** Internal read/offer progress; independent of the application's receive-time checkpoint. */
+    private final Map<Long, ReadPosition> readPositions = new HashMap<>();
+
+    private record ReadPosition(long ledgerId, long entryId, int batchIndex) {
+        private static ReadPosition of(MessageId id) {
+            if (!(id instanceof MessageIdAdv position)) {
+                throw new IllegalArgumentException("Checkpoint reader requires a physical message position");
+            }
+            return position.getLedgerId() < 0 || position.getEntryId() < 0 ? null
+                    : new ReadPosition(position.getLedgerId(), position.getEntryId(), position.getBatchIndex());
+        }
+
+        private boolean covers(ReadPosition position) {
+            int ledger = Long.compare(ledgerId, position.ledgerId);
+            if (ledger != 0) {
+                return ledger > 0;
+            }
+            int entry = Long.compare(entryId, position.entryId);
+            // Mirror the v4 start filter: a plain boundary (-1) excludes the same plain message,
+            // while actual batch members (0 and up) remain readable until their own saved batch index.
+            return entry > 0 || entry == 0 && position.batchIndex <= batchIndex;
+        }
+    }
+
+    private final class SealedProbe {
+        private final Reader<T> reader;
+        private Timeout timeout;
+        private long generation;
+        /** A probe request arrived after the current query started. */
+        private boolean coalesced;
+
+        private SealedProbe(Reader<T> reader) {
+            this.reader = reader;
+        }
+    }
 
     /** A segment assignment, with the layout it comes from for the unmanaged consumer (else null). */
     private record Assignment(List<ActiveSegment> segments, ClientSegmentLayout layout) {
@@ -154,7 +203,9 @@ final class ScalableCheckpointConsumer<T> implements CheckpointConsumer<T> {
                                        String topicName,
                                        AutoCloseable sourceHandle,
                                        Checkpoint startPosition,
-                                       String consumerName) {
+                                       String consumerName,
+                                       ConsumerEncryptionPolicy encryptionPolicy,
+                                       Map<String, String> properties) {
         this.client = client;
         this.v5Schema = v5Schema;
         this.v4Schema = SchemaAdapter.toV4(v5Schema);
@@ -162,9 +213,19 @@ final class ScalableCheckpointConsumer<T> implements CheckpointConsumer<T> {
         this.topicName = topicName;
         this.startPosition = startPosition;
         this.consumerName = consumerName;
+        if (encryptionPolicy != null) {
+            this.cryptoKeyReader = encryptionPolicy.privateKeyProvider() != null
+                    ? CryptoKeyReaderAdapter.forConsumer(encryptionPolicy.privateKeyProvider())
+                    : null;
+            this.cryptoFailureAction = ConsumerCryptoFailureAction.valueOf(encryptionPolicy.failureAction().name());
+        } else {
+            this.cryptoKeyReader = null;
+            this.cryptoFailureAction = null;
+        }
+        this.properties = properties;
         this.receiveQueue = new V5ReceiveQueue<>(
                 client.v4Client().externalExecutorProvider().getExecutor(), client.v4Client().timer(),
-                DEFAULT_RECEIVER_QUEUE_SIZE);
+                DEFAULT_RECEIVER_QUEUE_SIZE, this::advanceCheckpoint);
         this.log = LOG.with().attr("topic", topicName).build();
         this.asyncView = new AsyncCheckpointConsumerV5<>(this);
     }
@@ -176,7 +237,8 @@ final class ScalableCheckpointConsumer<T> implements CheckpointConsumer<T> {
      */
     static <T> CompletableFuture<CheckpointConsumer<T>> createUnmanagedAsync(
             PulsarClientV5 client, Schema<T> v5Schema, DagWatchClient dagWatch,
-            ClientSegmentLayout initialLayout, Checkpoint startPosition, String consumerName) {
+            ClientSegmentLayout initialLayout, Checkpoint startPosition, String consumerName,
+            ConsumerEncryptionPolicy encryptionPolicy, Map<String, String> properties) {
         if (startPosition == CheckpointV5.LATEST) {
             // A segment that a split or merge creates later holds only messages published after the
             // consumer started, so start at the end of the segments in the layout now instead: like
@@ -187,7 +249,8 @@ final class ScalableCheckpointConsumer<T> implements CheckpointConsumer<T> {
                     .toList());
         }
         ScalableCheckpointConsumer<T> consumer = new ScalableCheckpointConsumer<>(
-                client, v5Schema, dagWatch.topicName().toString(), dagWatch, startPosition, consumerName);
+                client, v5Schema, dagWatch.topicName().toString(), dagWatch, startPosition, consumerName,
+                encryptionPolicy, properties);
         return consumer.applyAssignment(allSegmentsOf(initialLayout), initialLayout)
                 .thenApply(__ -> {
                     dagWatch.setListener((newLayout, oldLayout) -> consumer.onAssignmentChange(
@@ -197,6 +260,25 @@ final class ScalableCheckpointConsumer<T> implements CheckpointConsumer<T> {
                 .exceptionallyCompose(ex -> consumer.closeAsync().handle((__, ___) -> {
                     throw ex instanceof CompletionException ce ? ce : new CompletionException(ex);
                 }));
+    }
+
+    /**
+     * {@code startPosition} with {@link CheckpointV5#LATEST} resolved against the topic's current layout, as
+     * {@link #createUnmanagedAsync} does, so that a segment created after it has no position and is read from
+     * the earliest. Any other start position is returned as is, without a lookup.
+     */
+    static CompletableFuture<Checkpoint> resolveStartPositionAsync(
+            PulsarClientV5 client, TopicName topic, Checkpoint startPosition) {
+        if (startPosition != CheckpointV5.LATEST) {
+            return CompletableFuture.completedFuture(startPosition);
+        }
+        DagWatchClient dagWatch = new DagWatchClient(client.v4Client(), topic);
+        return dagWatch.start()
+                .thenApply(layout -> (Checkpoint) CheckpointV5.latestOf(allSegmentsOf(layout).stream()
+                        .map(ActiveSegment::segmentId)
+                        .toList()))
+                // Only the layout is needed here: the controller pushes later assignments itself.
+                .whenComplete((__, ___) -> dagWatch.close());
     }
 
     /**
@@ -221,9 +303,10 @@ final class ScalableCheckpointConsumer<T> implements CheckpointConsumer<T> {
     static <T> CompletableFuture<CheckpointConsumer<T>> createManagedAsync(
             PulsarClientV5 client, Schema<T> v5Schema, String topicName,
             ScalableConsumerClient session, List<ActiveSegment> initialAssignment,
-            Checkpoint startPosition, String consumerName) {
+            Checkpoint startPosition, String consumerName, ConsumerEncryptionPolicy encryptionPolicy,
+            Map<String, String> properties) {
         ScalableCheckpointConsumer<T> consumer = new ScalableCheckpointConsumer<>(
-                client, v5Schema, topicName, session, startPosition, consumerName);
+                client, v5Schema, topicName, session, startPosition, consumerName, encryptionPolicy, properties);
         return consumer.applyAssignment(initialAssignment, null)
                 .thenApply(__ -> {
                     session.setListener((newSegments, oldSegments) ->
@@ -242,31 +325,26 @@ final class ScalableCheckpointConsumer<T> implements CheckpointConsumer<T> {
 
     @Override
     public Message<T> receive() throws PulsarClientException {
-        return advanceCheckpoint(receiveQueue.take());
+        return receiveQueue.take();
     }
 
     @Override
     public Message<T> receive(Duration timeout) throws PulsarClientException {
-        return advanceCheckpoint(receiveQueue.poll(timeout));
+        return receiveQueue.poll(timeout);
     }
 
     @Override
     public Messages<T> receiveMulti(int maxMessages, Duration timeout) throws PulsarClientException {
-        List<Message<T>> batch = receiveQueue.receiveMulti(maxMessages, timeout);
-        batch.forEach(this::advanceCheckpoint);
-        return new MessagesV5<>(batch);
+        return new MessagesV5<>(receiveQueue.receiveMulti(maxMessages, timeout));
     }
 
     /**
-     * Update the checkpoint position for the segment this message belongs to. Called as
+     * Update the checkpoint position for the segment this message belongs to. Called by the receive queue as
      * messages cross the boundary from the wire-buffer to the application — that's the
      * point at which a subsequent {@link #checkpoint()} should reflect "I have processed
-     * this message".
-     *
-     * <p>{@code msg} may be null (timeout or interrupt path); returns it unchanged so the
-     * caller can pass through the receive result without an extra null-check.
+     * this message". A receive that is cancelled takes no message, so it doesn't advance the position either.
      */
-    private Message<T> advanceCheckpoint(Message<T> msg) {
+    private void advanceCheckpoint(Message<T> msg) {
         if (msg instanceof MessageV5<?> message && msg.id() instanceof MessageIdV5 id) {
             lastReceivedPositions.computeIfPresent(id.segmentId(), (__, position) -> {
                 if (position.attachment == message.checkpointAttachment()) {
@@ -275,7 +353,6 @@ final class ScalableCheckpointConsumer<T> implements CheckpointConsumer<T> {
                 return position;
             });
         }
-        return msg;
     }
 
     @Override
@@ -321,18 +398,15 @@ final class ScalableCheckpointConsumer<T> implements CheckpointConsumer<T> {
     // --- Async internals ---
 
     CompletableFuture<Message<T>> receiveAsync() {
-        return receiveQueue.receiveAsync().thenApply(this::advanceCheckpoint);
+        return receiveQueue.receiveAsync();
     }
 
     CompletableFuture<Message<T>> receiveAsync(Duration timeout) {
-        return receiveQueue.receiveAsync(timeout).thenApply(this::advanceCheckpoint);
+        return receiveQueue.receiveAsync(timeout);
     }
 
     CompletableFuture<List<Message<T>>> receiveMultiAsync(int maxMessages, Duration timeout) {
-        return receiveQueue.receiveMultiAsync(maxMessages, timeout).thenApply(batch -> {
-            batch.forEach(this::advanceCheckpoint);
-            return batch;
-        });
+        return receiveQueue.receiveMultiAsync(maxMessages, timeout);
     }
 
     CompletableFuture<Checkpoint> checkpointAsync() {
@@ -340,7 +414,20 @@ final class ScalableCheckpointConsumer<T> implements CheckpointConsumer<T> {
     }
 
     CompletableFuture<Void> closeAsync() {
-        closed = true;
+        List<Timeout> probes = new ArrayList<>();
+        synchronized (this) {
+            closed = true;
+            sealedProbes.values().forEach(probe -> {
+                if (probe.timeout != null) {
+                    probes.add(probe.timeout);
+                }
+            });
+            sealedProbes.clear();
+            attachedReaders.clear();
+            readPositions.clear();
+            exhaustedSegments.clear();
+        }
+        probes.forEach(Timeout::cancel);
         receiveQueue.close();
         try {
             sourceHandle.close();
@@ -460,9 +547,26 @@ final class ScalableCheckpointConsumer<T> implements CheckpointConsumer<T> {
             if (!assignedIds.contains(entry.getKey())) {
                 log.info().attr("segmentId", entry.getKey())
                         .log("Closing reader for segment removed from assignment");
-                entry.getValue().thenAccept(r -> r.closeAsync());
-                segmentReaders.remove(entry.getKey(), entry.getValue());
-                removePosition(entry.getKey(), entry.getValue());
+                Timeout timeout = null;
+                synchronized (this) {
+                    if (segmentReaders.remove(entry.getKey(), entry.getValue())) {
+                        attachedReaders.remove(entry.getKey());
+                        readPositions.remove(entry.getKey());
+                        heldReaders.remove(entry.getKey());
+                        exhaustedSegments.remove(entry.getKey());
+                        SealedProbe probe = sealedProbes.remove(entry.getKey());
+                        timeout = probe != null ? probe.timeout : null;
+                        removePosition(entry.getKey(), entry.getValue());
+                    }
+                }
+                if (timeout != null) {
+                    timeout.cancel();
+                }
+                entry.getValue().thenAccept(reader -> {
+                    if (reader != null) {
+                        reader.closeAsync();
+                    }
+                });
             }
         }
 
@@ -525,74 +629,168 @@ final class ScalableCheckpointConsumer<T> implements CheckpointConsumer<T> {
     }
 
     /**
-     * A segment sealed under its running read loop: once it has nothing left, the loop's pending
-     * read never completes (a reader at the end of a terminated topic just waits). Close the reader
-     * to wake the loop, which then marks the segment drained — after the segment's last message is
-     * in the receive queue, which only the loop knows.
+     * A sealed parent may still contain an OPEN transaction. hasMessageAvailableAsync only sees the dispatchable
+     * frontier, so false is temporary until the broker also reports the physical end of the terminated topic.
+     * Coalesce probes per attached reader while its pending read waits for that final notification.
      */
     private void probeSealedSegment(Reader<T> reader, long segmentId) {
+        SealedProbe probe;
         synchronized (this) {
             HeldReader<T> held = heldReaders.get(segmentId);
-            if ((held != null && held.reader() == reader) || drainedSegments.contains(segmentId)) {
-                // Not started yet (its loop will start on the sealed path), or already done.
+            if (!isAttachedReader(reader, segmentId) || held != null && held.reader() == reader
+                    || drainedSegments.contains(segmentId)) {
                 return;
             }
+            SealedProbe current = sealedProbes.get(segmentId);
+            if (current != null) {
+                // The outstanding query may hold a true snapshot taken before this empty observation:
+                // make that result check again instead of retiring the only probe.
+                current.coalesced = true;
+                return;
+            }
+            probe = new SealedProbe(reader);
+            sealedProbes.put(segmentId, probe);
         }
-        reader.hasMessageAvailableAsync().whenComplete((available, ex) -> {
-            if (ex != null) {
-                Throwable cause = ex instanceof CompletionException ce && ce.getCause() != null
-                        ? ce.getCause() : ex;
-                if (!closed && !(cause instanceof AlreadyClosedException)) {
-                    // E.g. reconnecting: retry, or a waiting loop would never learn it is done.
-                    client.v4Client().timer().newTimeout(__ -> probeSealedSegment(reader, segmentId),
-                            1, TimeUnit.SECONDS);
-                }
+        checkSealedProbe(probe, segmentId, 0);
+    }
+
+    /** Caller holds this consumer's monitor. */
+    private boolean isAttachedReader(Reader<T> reader, long segmentId) {
+        return !closed && attachedReaders.get(segmentId) == reader;
+    }
+
+    private void checkSealedProbe(SealedProbe probe, long segmentId, long expectedGeneration) {
+        final long generation;
+        synchronized (this) {
+            if (sealedProbes.get(segmentId) != probe || probe.generation != expectedGeneration
+                    || !isAttachedReader(probe.reader, segmentId)) {
                 return;
             }
-            if (!available) {
-                exhaustedSegments.add(segmentId);
-                reader.closeAsync();
+            probe.timeout = null;
+            probe.coalesced = false;
+            generation = ++probe.generation;
+        }
+        // A false availability result can be queued on the v4 pinned executor. Do not combine an old empty
+        // snapshot with an end notification that arrived while that query was outstanding.
+        boolean endNotified = probe.reader.hasReachedEndOfTopic();
+        FutureUtil.supplySafely(probe.reader::hasMessageAvailableAsync).whenComplete((available, ex) -> {
+            synchronized (this) {
+                if (sealedProbes.get(segmentId) != probe || probe.generation != generation
+                        || !isAttachedReader(probe.reader, segmentId)) {
+                    return;
+                }
+            }
+            Throwable cause = ex instanceof CompletionException ce && ce.getCause() != null ? ce.getCause() : ex;
+            boolean end = ex == null && endNotified && Boolean.FALSE.equals(available);
+            synchronized (this) {
+                if (sealedProbes.get(segmentId) != probe || probe.generation != generation
+                        || !isAttachedReader(probe.reader, segmentId)) {
+                    return;
+                }
+                if (end) {
+                    sealedProbes.remove(segmentId);
+                    exhaustedSegments.put(segmentId, probe.reader);
+                } else if (cause instanceof AlreadyClosedException
+                        || Boolean.TRUE.equals(available) && !probe.coalesced) {
+                    sealedProbes.remove(segmentId);
+                    return;
+                }
+            }
+            if (end) {
+                // Wake the pending read. Only its loop may release children, after its last message was queued.
+                probe.reader.closeAsync();
+                return;
+            }
+            Timeout timeout = client.v4Client().timer().newTimeout(
+                    __ -> checkSealedProbe(probe, segmentId, generation), 1, TimeUnit.SECONDS);
+            boolean cancel;
+            synchronized (this) {
+                cancel = sealedProbes.get(segmentId) != probe || probe.generation != generation
+                        || !isAttachedReader(probe.reader, segmentId);
+                if (!cancel) {
+                    probe.timeout = timeout;
+                }
+            }
+            if (cancel && timeout != null) {
+                timeout.cancel();
             }
         });
     }
 
-    /**
-     * A sealed segment's last message is in the receive queue: start the segments held back on it.
-     * Its closed reader stays in {@link #segmentReaders} so later layouts don't reopen it, and its
-     * position stays in the checkpoint so a restore doesn't replay it.
-     */
-    private void onSegmentDrained(Reader<T> reader, long segmentId) {
-        reader.closeAsync();
-        exhaustedSegments.remove(segmentId);
-        if (markDrained(segmentId)) {
-            log.info().attr("segmentId", segmentId).log("Sealed segment drained, closing reader");
+    private void cancelSealedProbe(long segmentId, Reader<T> reader) {
+        Timeout timeout = null;
+        synchronized (this) {
+            SealedProbe probe = sealedProbes.get(segmentId);
+            if (probe != null && (reader == null || probe.reader == reader)) {
+                sealedProbes.remove(segmentId);
+                timeout = probe.timeout;
+            }
+        }
+        if (timeout != null) {
+            timeout.cancel();
         }
     }
 
-    /**
-     * Record that nothing more will be read from the segment — it was read to its end, or its
-     * backing topic was deleted — and start the segments held back on it.
-     *
-     * @return false if the segment was already recorded
-     */
-    private boolean markDrained(long segmentId) {
+    /** Release children only after this attached parent's last message has crossed into the receive queue. */
+    private void onSegmentDrained(Reader<T> reader, long segmentId) {
         List<Map.Entry<Long, HeldReader<T>>> released;
         synchronized (this) {
+            if (!isAttachedReader(reader, segmentId)) {
+                return;
+            }
+            exhaustedSegments.remove(segmentId, reader);
             if (!drainedSegments.add(segmentId)) {
-                return false;
+                return;
             }
             released = releaseHeldReaders();
         }
+        cancelSealedProbe(segmentId, reader);
+        reader.closeAsync();
+        log.info().attr("segmentId", segmentId).log("Sealed segment drained, closing reader");
         released.forEach(held -> startReadLoop(held.getValue().reader(), held.getKey(),
                 held.getValue().readerFuture()));
-        return true;
+    }
+
+    /** Remove only this reader's generation when its backing segment no longer exists. */
+    private void onSegmentGone(Reader<T> reader, long segmentId,
+                               SegmentReaderFuture<T> expectedFuture) {
+        List<Map.Entry<Long, HeldReader<T>>> released;
+        Timeout timeout;
+        synchronized (this) {
+            if (reader != null) {
+                if (!isAttachedReader(reader, segmentId)) {
+                    return;
+                }
+                expectedFuture = segmentReaders.get(segmentId);
+            }
+            if (closed || expectedFuture == null || !segmentReaders.remove(segmentId, expectedFuture)) {
+                return;
+            }
+            attachedReaders.remove(segmentId);
+            readPositions.remove(segmentId);
+            heldReaders.remove(segmentId);
+            exhaustedSegments.remove(segmentId);
+            removePosition(segmentId, expectedFuture);
+            SealedProbe probe = sealedProbes.remove(segmentId);
+            timeout = probe != null ? probe.timeout : null;
+            drainedSegments.add(segmentId);
+            released = releaseHeldReaders();
+        }
+        if (timeout != null) {
+            timeout.cancel();
+        }
+        if (reader != null) {
+            reader.closeAsync();
+        }
+        released.forEach(held -> startReadLoop(held.getValue().reader(), held.getKey(),
+                held.getValue().readerFuture()));
     }
 
     private CompletableFuture<Reader<T>> createSegmentReaderAsync(ActiveSegment segment,
                                                                  SegmentReaderFuture<T> readerFuture) {
         SegmentPosition position = readerFuture.position;
         PulsarClientImpl v4Client = client.v4Client();
-        org.apache.pulsar.client.api.MessageId startMsgId = resolveStartPosition(segment.segmentId());
+        MessageId startMsgId = resolveStartPosition(segment.segmentId());
 
         var segConf = new ReaderConfigurationData<T>();
         // Legacy segments wrap an externally managed persistent:// topic; regular ones use the
@@ -602,6 +800,9 @@ final class ScalableCheckpointConsumer<T> implements CheckpointConsumer<T> {
         if (consumerName != null) {
             segConf.setReaderName(consumerName + "-seg-" + segment.segmentId());
         }
+        segConf.setCryptoKeyReader(cryptoKeyReader);
+        segConf.setCryptoFailureAction(cryptoFailureAction);
+        segConf.getProperties().putAll(properties);
 
         // The original attachment is passed in, never looked up again after an asynchronous boundary.
         return resolveLatestStartAsync(segConf)
@@ -615,23 +816,14 @@ final class ScalableCheckpointConsumer<T> implements CheckpointConsumer<T> {
                         }
                         return current;
                     });
-                    return v4Client.createSegmentReaderAsync(segConf, v4Schema);
-                })
-                .thenApply(reader -> {
-                    // The reader attaches now, so its start position is resolved now, even when
-                    // reading waits for the segment's parents to drain.
-                    boolean held;
-                    synchronized (this) {
-                        held = lastReceivedPositions.get(segment.segmentId()) == position
-                                && !parentsDrained(segment.segmentId());
-                        if (held) {
-                            heldReaders.put(segment.segmentId(), new HeldReader<>(reader, readerFuture));
-                        }
-                    }
-                    if (!held) {
-                        startReadLoop(reader, segment.segmentId(), readerFuture);
-                    }
-                    return reader;
+                    // Read the exclusive boundary normally so ReaderImpl auto-acks what the v4 start filter
+                    // would otherwise discard without acking. That ack is required for a sealed parent's EOT.
+                    // Keep the original complete position: an inclusive chunk reader internally starts at its first
+                    // chunk, while the checkpoint's boundary remains the complete message's last chunk.
+                    ReadPosition boundary = ReadPosition.of(segConf.getStartMessageId());
+                    segConf.setResetIncludeHead(true);
+                    return v4Client.createSegmentReaderAsync(segConf, v4Schema)
+                            .thenApply(reader -> attachSegmentReader(reader, segment, readerFuture, boundary));
                 })
                 .exceptionally(ex -> {
                     Throwable cause = ex instanceof CompletionException ce && ce.getCause() != null
@@ -643,15 +835,40 @@ final class ScalableCheckpointConsumer<T> implements CheckpointConsumer<T> {
                         // Either way, the segment's data is gone — skip it silently.
                         log.info().attr("segmentId", segment.segmentId())
                                 .log("Segment backing topic deleted (retention expired); skipping");
-                        segmentReaders.remove(segment.segmentId(), readerFuture);
-                        removePosition(segment.segmentId(), readerFuture);
-                        // Its data is gone: the segments held back on it have nothing to wait for.
-                        markDrained(segment.segmentId());
+                        onSegmentGone(null, segment.segmentId(), readerFuture);
                         return null;
                     }
                     throw ex instanceof CompletionException
                             ? (CompletionException) ex : new CompletionException(ex);
                 });
+    }
+
+    private Reader<T> attachSegmentReader(Reader<T> reader, ActiveSegment segment,
+                                          SegmentReaderFuture<T> readerFuture, ReadPosition boundary) {
+        boolean held;
+        boolean attached;
+        synchronized (this) {
+            attached = !closed && segmentReaders.get(segment.segmentId()) == readerFuture
+                    && lastReceivedPositions.get(segment.segmentId()) == readerFuture.position;
+            held = !parentsDrained(segment.segmentId());
+            if (attached) {
+                attachedReaders.put(segment.segmentId(), reader);
+                if (boundary != null) {
+                    readPositions.put(segment.segmentId(), boundary);
+                } else {
+                    readPositions.remove(segment.segmentId());
+                }
+                if (held) {
+                    heldReaders.put(segment.segmentId(), new HeldReader<>(reader, readerFuture));
+                }
+            }
+        }
+        if (!attached) {
+            reader.closeAsync();
+        } else if (!held) {
+            startReadLoop(reader, segment.segmentId(), readerFuture);
+        }
+        return reader;
     }
 
     /**
@@ -718,60 +935,105 @@ final class ScalableCheckpointConsumer<T> implements CheckpointConsumer<T> {
         if (startPosition == CheckpointV5.EARLIEST) {
             return org.apache.pulsar.client.api.MessageId.earliest;
         }
-        // CheckpointV5.LATEST and anything else: latest. Only a managed consumer still has LATEST
-        // here (createUnmanagedAsync resolves it against the initial layout): its assignment can't
-        // tell a segment created after the consumer started from one moved to it by a rebalance.
+        // CheckpointV5.LATEST and anything else: latest. Both create paths resolve LATEST against the
+        // layout at creation, so this is only reached by a direct construction.
         return org.apache.pulsar.client.api.MessageId.latest;
     }
 
     /**
-     * The segment's next message — or, for a sealed segment, null once it has none left, since a
-     * read past the end of a terminated topic never completes.
+     * The segment's next message, or null only after the broker's physical-end notification and an empty
+     * reader buffer. An OPEN transaction can temporarily hide the tail of an already sealed segment.
      */
     private CompletableFuture<org.apache.pulsar.client.api.Message<T>> readNextAsync(Reader<T> reader,
                                                                                      long segmentId) {
         if (!sealedSegments.contains(segmentId)) {
             return reader.readNextAsync();
         }
-        return reader.hasMessageAvailableAsync().thenCompose(available -> available
-                ? reader.readNextAsync() : CompletableFuture.completedFuture(null));
+        boolean endNotified = reader.hasReachedEndOfTopic();
+        return reader.hasMessageAvailableAsync().thenCompose(available -> {
+            if (available) {
+                return reader.readNextAsync();
+            }
+            if (endNotified) {
+                return CompletableFuture.completedFuture(null);
+            }
+            probeSealedSegment(reader, segmentId);
+            return reader.readNextAsync();
+        });
     }
 
     private void startReadLoop(Reader<T> reader, long segmentId, SegmentReaderFuture<T> readerFuture) {
-        SegmentPosition position = readerFuture.position;
-        if (closed || segmentReaders.get(segmentId) != readerFuture) {
-            reader.closeAsync();
-            return;
+        SegmentPosition checkpointPosition = readerFuture.position;
+        synchronized (this) {
+            if (!isAttachedReader(reader, segmentId) || segmentReaders.get(segmentId) != readerFuture) {
+                return;
+            }
         }
         readNextAsync(reader, segmentId).thenAccept(v4Msg -> {
+            boolean attached;
+            synchronized (this) {
+                attached = isAttachedReader(reader, segmentId) && segmentReaders.get(segmentId) == readerFuture;
+            }
+            if (!attached) {
+                if (v4Msg != null) {
+                    v4Msg.release();
+                }
+                return;
+            }
             if (v4Msg == null) {
                 onSegmentDrained(reader, segmentId);
                 return;
             }
-            // Don't advance the checkpoint here — the read loop pre-fetches into the
-            // queue, so updating per-segment positions on wire-receive would skip
-            // messages that the application hasn't pulled yet (e.g., a checkpoint()
-            // taken right after the app received message N could already point past
-            // N+1 if the read loop got ahead). The advance happens in receive() /
-            // receiveMulti() instead, where the message crosses into application code.
-            // Re-arm only once the buffer has room, so a slow consumer pauses this reader
-            // instead of pre-fetching unboundedly.
-            receiveQueue.offer(new MessageV5<>(v4Msg, segmentId, position.attachment)).thenRun(() -> {
-                if (!closed) {
-                    startReadLoop(reader, segmentId, readerFuture);
+            MessageId messageId = v4Msg.getMessageId();
+            ReadPosition position = ReadPosition.of(messageId);
+            if (position == null) {
+                v4Msg.release();
+                throw new IllegalArgumentException("A checkpoint reader message has no physical position");
+            }
+            // Snapshot the id and construct the wrapper before taking the lifecycle lock: neither a message
+            // getter nor the queue's executor/user completions may run inside that critical section.
+            MessageV5<T> message = new MessageV5<>(v4Msg, segmentId, checkpointPosition.attachment);
+            boolean duplicate = false;
+            boolean enqueued = false;
+            synchronized (this) {
+                attached = isAttachedReader(reader, segmentId) && segmentReaders.get(segmentId) == readerFuture;
+                if (attached) {
+                    ReadPosition previous = readPositions.get(segmentId);
+                    duplicate = previous != null && previous.covers(position);
+                    if (!duplicate) {
+                        enqueued = receiveQueue.enqueueToBuffer(message);
+                        if (enqueued) {
+                            readPositions.put(segmentId, position);
+                        }
+                    }
                 }
-            });
+            }
+            if (!enqueued) {
+                // ReaderImpl already auto-acked this actual message, preserving the real batch mask. Inclusive
+                // readers can repeat the boundary on every reconnect, not only on their initial attachment.
+                v4Msg.release();
+                if (attached && duplicate) {
+                    client.v4Client().getInternalExecutorService()
+                            .execute(() -> startReadLoop(reader, segmentId, readerFuture));
+                }
+                return;
+            }
+            // Internal read progress is bound to the actual enqueue above. The public checkpoint still advances
+            // only in receive/receiveMulti, when the application pulls a message from this buffer.
+            // Capacity merely delays the next read; no lifecycle lock is held when receivers are completed.
+            receiveQueue.afterEnqueue().thenRun(() -> startReadLoop(reader, segmentId, readerFuture));
         }).exceptionally(ex -> {
             Throwable cause = ex instanceof CompletionException ce && ce.getCause() != null
                     ? ce.getCause() : ex;
-            if (closed) {
-                // The whole consumer is shutting down. Stop the loop.
-                return null;
+            synchronized (this) {
+                if (!isAttachedReader(reader, segmentId) || segmentReaders.get(segmentId) != readerFuture) {
+                    return null;
+                }
             }
             if (cause instanceof AlreadyClosedException) {
                 // Closed by probeSealedSegment once the segment was read to its end, or
                 // externally (segment rebalanced away or pruned). Stop the loop.
-                if (exhaustedSegments.remove(segmentId)) {
+                if (exhaustedSegments.remove(segmentId, reader)) {
                     onSegmentDrained(reader, segmentId);
                 }
                 return null;
@@ -793,10 +1055,7 @@ final class ScalableCheckpointConsumer<T> implements CheckpointConsumer<T> {
                 // that no longer exists.
                 log.info().attr("segmentId", segmentId)
                         .log("Segment backing topic deleted (retention expired); closing reader");
-                segmentReaders.remove(segmentId, readerFuture);
-                removePosition(segmentId, readerFuture);
-                reader.closeAsync();
-                markDrained(segmentId);
+                onSegmentGone(reader, segmentId, null);
                 return null;
             }
             log.warn().attr("segmentId", segmentId)

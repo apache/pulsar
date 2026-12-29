@@ -20,11 +20,13 @@ package org.apache.bookkeeper.mledger.impl;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.AdditionalAnswers.delegatesTo;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.after;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.timeout;
@@ -163,7 +165,7 @@ public class ManagedLedgerOfflineBacklogTest extends MockedBookKeeperTestCase {
             writeCursorInfo(topicName, "ledger-cursor-" + i, cursorLedger.getId(), -1, -1);
         }
         bkc.setReadHandleInterceptor((ledgerId, first, last, entries) -> {
-            LedgerEntries observed = spy(entries);
+            LedgerEntries observed = observe(entries);
             observedEntries.add(observed);
             readsReady.countDown();
             return releaseReads.thenApplyAsync(ignored -> observed, cachedExecutor);
@@ -339,7 +341,7 @@ public class ManagedLedgerOfflineBacklogTest extends MockedBookKeeperTestCase {
             if (ledgerId != cursorLedger.getId()) {
                 return CompletableFuture.completedFuture(entries);
             }
-            LedgerEntries observed = spy(entries);
+            LedgerEntries observed = observe(entries);
             observedEntries.complete(observed);
             return releaseRead.thenApply(__ -> observed);
         });
@@ -420,7 +422,7 @@ public class ManagedLedgerOfflineBacklogTest extends MockedBookKeeperTestCase {
                 if (ledgerId != cursorLedger.getId()) {
                     return CompletableFuture.completedFuture(entries);
                 }
-                LedgerEntries observed = spy(entries);
+                LedgerEntries observed = observe(entries);
                 observedEntries.complete(observed);
                 if ("read".equals(failure)) {
                     observed.close();
@@ -536,7 +538,7 @@ public class ManagedLedgerOfflineBacklogTest extends MockedBookKeeperTestCase {
             if (ledgerId != slowCursorLedger.getId()) {
                 return CompletableFuture.completedFuture(entries);
             }
-            LedgerEntries observed = spy(entries);
+            LedgerEntries observed = observe(entries);
             observedEntries.complete(observed);
             return releaseSlowRead.thenApply(__ -> observed);
         });
@@ -730,5 +732,13 @@ public class ManagedLedgerOfflineBacklogTest extends MockedBookKeeperTestCase {
         assertThat(stats.cursorDetails).isEmpty();
         assertThat(stats.dataLedgerDetails).isEmpty();
         assertThat(stats.statGeneratedAt.getTime()).isEqualTo(generatedAt);
+    }
+
+    /**
+     * Observes read entries with a mock that passes every call to them, so that closing it recycles them. A spy
+     * would be a copy of the pooled entries, which their recycler handle rejects when the copy is closed.
+     */
+    private static LedgerEntries observe(LedgerEntries entries) {
+        return mock(LedgerEntries.class, delegatesTo(entries));
     }
 }

@@ -46,6 +46,7 @@ import static org.apache.pulsar.common.naming.NamespaceName.SYSTEM_NAMESPACE;
 import static org.apache.pulsar.metadata.api.extended.SessionEvent.SessionLost;
 import static org.apache.pulsar.metadata.api.extended.SessionEvent.SessionReestablished;
 import com.google.common.annotations.VisibleForTesting;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -55,9 +56,11 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
@@ -86,10 +89,12 @@ import org.apache.pulsar.broker.loadbalance.extensions.models.Unload;
 import org.apache.pulsar.broker.loadbalance.impl.LoadManagerShared;
 import org.apache.pulsar.broker.namespace.LookupOptions;
 import org.apache.pulsar.broker.namespace.NamespaceService;
+import org.apache.pulsar.broker.service.BrokerService;
 import org.apache.pulsar.broker.service.BrokerServiceException;
 import org.apache.pulsar.broker.service.Topic;
 import org.apache.pulsar.client.admin.PulsarAdmin;
 import org.apache.pulsar.client.admin.PulsarAdminException;
+import org.apache.pulsar.client.api.PulsarClient;
 import org.apache.pulsar.client.api.Schema;
 import org.apache.pulsar.common.naming.NamespaceBundle;
 import org.apache.pulsar.common.naming.NamespaceBundleFactory;
@@ -116,6 +121,7 @@ public class ServiceUnitStateChannelImpl implements ServiceUnitStateChannel {
     private static final long MAX_BROKER_HEALTH_CHECK_DELAY_IN_MILLIS = 1000;
 
     private final PulsarService pulsar;
+    private final PulsarClient client;
     private final ServiceConfiguration config;
     private final Schema<ServiceUnitStateData> schema;
     private final Map<String, CompletableFuture<String>> getOwnerRequests;
@@ -199,7 +205,12 @@ public class ServiceUnitStateChannelImpl implements ServiceUnitStateChannel {
 
     @VisibleForTesting
     public ServiceUnitStateChannelImpl(PulsarService pulsar) {
+        this(pulsar, null);
+    }
+
+    public ServiceUnitStateChannelImpl(PulsarService pulsar, PulsarClient client) {
         this.pulsar = pulsar;
+        this.client = client;
         this.config = pulsar.getConfig();
         this.brokerId = pulsar.getBrokerId();
         this.schema = Schema.JSON(ServiceUnitStateData.class);
@@ -353,7 +364,7 @@ public class ServiceUnitStateChannelImpl implements ServiceUnitStateChannel {
                             pulsar.getConfiguration().getDefaultNumberOfSystemNamespaceBundles());
 
             tableview = createServiceUnitStateTableView();
-            tableview.start(pulsar, this::handleEvent, this::handleExisting, this::handleInvalidate);
+            tableview.start(pulsar, client, this::handleEvent, this::handleExisting, this::handleInvalidate);
 
             if (debug) {
                 log.info("Successfully started the channel tableview.");
@@ -502,6 +513,59 @@ public class ServiceUnitStateChannelImpl implements ServiceUnitStateChannel {
     @Override
     public boolean isOwner(String serviceUnit) {
         return isOwner(serviceUnit, brokerId);
+    }
+
+    @Override
+    public boolean isOwnedInLocalView(String serviceUnit) {
+        // The state is volatile, and start() sets it to Started only after the view and the registry are set
+        if (channelState != Started) {
+            return false;
+        }
+        var view = this.tableview;
+        var registry = this.brokerRegistry;
+        if (view == null || registry == null || !registry.isRegistered()) {
+            return false;
+        }
+        try {
+            return isOwnedByThisBroker(view.get(serviceUnit));
+        } catch (RuntimeException e) {
+            if (channelState != Started) {
+                // close() changes the state before it closes the view, and a view can fail while it is being closed
+                return false;
+            }
+            throw e;
+        }
+    }
+
+    private boolean isOwnedByThisBroker(ServiceUnitStateData data) {
+        return state(data) == Owned && isTargetBroker(data.dstBroker());
+    }
+
+    @Override
+    public CompletableFuture<Boolean> isOwnedInLatestStateAsync(String serviceUnit) {
+        return FutureUtil.supplySafely(() -> {
+            if (!isOwnedInLocalView(serviceUnit)) {
+                return CompletableFuture.completedFuture(false);
+            }
+            var view = this.tableview;
+            if (view == null) {
+                return CompletableFuture.failedFuture(new IllegalStateException("The channel is closed"));
+            }
+            // Half of the read timeout of the broker's own admin client.
+            var timeout = Duration.ofSeconds(pulsar.getConfiguration().getMetadataStoreOperationTimeoutSeconds())
+                    .dividedBy(2);
+            // The view can complete it on the thread that receives the channel's events, which must not wait for the
+            // rest. The local view is checked again for the channel's state and the registration, which can change
+            // meanwhile.
+            return view.getLatestAsync(serviceUnit, timeout)
+                    .thenApplyAsync(data -> isOwnedByThisBroker(data) && isOwnedInLocalView(serviceUnit),
+                            pulsar.getExecutor())
+                    // Also bounds the wait for the executor.
+                    .orTimeout(timeout.toMillis(), MILLISECONDS);
+        }).exceptionally(e -> {
+            throw new CompletionException(new BrokerServiceException.ServiceUnitNotReadyException(
+                    "Could not confirm that this broker owns " + serviceUnit, e));
+        });
     }
 
     private CompletableFuture<Optional<String>> getActiveOwnerAsync(
@@ -962,7 +1026,11 @@ public class ServiceUnitStateChannelImpl implements ServiceUnitStateChannel {
                     .onNamespaceBundleOwned(LoadManagerShared.getNamespaceBundle(pulsar, serviceUnit));
             lastOwnEventHandledAt = System.currentTimeMillis();
             stateChangeListeners.notify(serviceUnit, data, null);
-            log(null, serviceUnit, data, null);
+            // The leader leaves out the source broker when it gives the bundle of an unfinished transfer back to it.
+            var isGivenBackToSource = data.force() && StringUtils.isBlank(data.sourceBroker());
+            var future = isGivenBackToSource
+                    ? closeHalfClosedTopics(serviceUnit) : CompletableFuture.completedFuture(null);
+            future.whenComplete((__, e) -> log(e, serviceUnit, data, null));
         } else if (isTargetBroker(data.sourceBroker())) {
             var isOrphanCleanup = data.force();
             var isTransfer = isTransferCommand(data) && pulsar.getConfig().isLoadBalancerMultiPhaseBundleUnload();
@@ -1194,14 +1262,47 @@ public class ServiceUnitStateChannelImpl implements ServiceUnitStateChannel {
                                 .exception(ex)
                                 .log("Failed to close topics under bundle");
                         if (!disconnectClients) {
-                            // The failed transfer leaves the bundle owned by this broker, so a topic whose close
-                            // failed keeps serving its clients until a later close of the bundle closes it.
+                            // The source may regain ownership without another close of the bundle.
                             pulsar.getBrokerService().cleanFencedTopicsFromCache(bundle, topicFutures);
                         }
                     } else {
                         log.info().attr("bundle", bundle).attr("topicCount", unloadedTopics)
                                 .attr("unloadTimeMs", unloadBundleTime)
                                 .log("Unloaded bundle topics");
+                    }
+                });
+    }
+
+    /**
+     * Finishes closing the topics of a bundle that this broker started to transfer and then got back. The first phase
+     * of the transfer left them fenced and their clients connected, so they are unusable until they are closed and
+     * loaded again. That phase has already reported the bundle as unloaded, so this doesn't report it again.
+     */
+    private CompletableFuture<Integer> closeHalfClosedTopics(String serviceUnit) {
+        NamespaceBundle bundle = LoadManagerShared.getNamespaceBundle(pulsar, serviceUnit);
+        // See closeServiceUnit for why the close and the cleanup share one snapshot.
+        Map<String, CompletableFuture<Optional<Topic>>> topicFutures =
+                pulsar.getBrokerService().getTopicFuturesInBundle(bundle);
+        // Leave the loaded topics that are not half-closed alone: the event can also come without a transfer, e.g. when
+        // the table view syncer writes the existing entries again. A topic that is still loading has to be closed,
+        // because the first phase may be waiting to half-close it.
+        topicFutures.values().removeIf(topicFuture ->
+                BrokerService.extractTopic(topicFuture).filter(topic -> !topic.isTransferring()).isPresent());
+        if (topicFutures.isEmpty()) {
+            return CompletableFuture.completedFuture(0);
+        }
+        return pulsar.getBrokerService().unloadServiceUnit(
+                        bundle,
+                        true,
+                        true,
+                        pulsar.getConfig().getNamespaceBundleUnloadingTimeoutMs(),
+                        TimeUnit.MILLISECONDS,
+                        topicFutures)
+                .whenComplete((numClosedTopics, ex) -> {
+                    pulsar.getBrokerService().cleanUnloadedTopicFromCache(bundle, topicFutures);
+                    if (ex == null) {
+                        log.info().attr("bundle", bundle).attr("topicCount", numClosedTopics)
+                                .log("Closed the half-closed topics of a bundle that was given back to this broker");
                     }
                 });
     }
@@ -1276,10 +1377,18 @@ public class ServiceUnitStateChannelImpl implements ServiceUnitStateChannel {
                         log.warn().attr("retry", counter.get())
                                 .attr("retryLimit", NamespaceService.BUNDLE_SPLIT_RETRY_LIMIT).exception(ex)
                                 .log("Failed to update bundle range in metadata store. Retrying");
-                        pulsar.getExecutor().schedule(() -> splitServiceUnitOnceAndRetry(
-                                        namespaceService, bundleFactory, algorithm, parentBundle, childBundles,
-                                        boundaries, parentData, counter, startTime, completionFuture),
-                                100, MILLISECONDS);
+                        try {
+                            pulsar.getExecutor().schedule(() -> splitServiceUnitOnceAndRetry(
+                                            namespaceService, bundleFactory, algorithm, parentBundle, childBundles,
+                                            boundaries, parentData, counter, startTime, completionFuture),
+                                    100, MILLISECONDS);
+                        } catch (RejectedExecutionException e) {
+                            // The executor is shut down (the broker is closing), so the retry can't run.
+                            // Nothing observes this stage, so fail the split here instead of leaving it pending.
+                            log.warn().attr("parentBundle", parentBundle).exception(e)
+                                    .log("Failed to schedule the retry of the bundle split");
+                            completionFuture.completeExceptionally(e);
+                        }
                     } else {
                         // Retry enough, or meet other exception
                         String msg = format("Failed to split bundle %s, Retried %d th / %d limit, reason %s",
@@ -1607,24 +1716,19 @@ public class ServiceUnitStateChannelImpl implements ServiceUnitStateChannel {
                 });
     }
 
-    private void waitForCleanups(String broker, boolean gracefully, int maxWaitTimeInMillis) {
+    private void waitForCleanups(String broker, boolean gracefully, Iterable<String> serviceUnits) {
         long started = System.currentTimeMillis();
-        while (System.currentTimeMillis() - started < maxWaitTimeInMillis) {
+        while (System.currentTimeMillis() - started < OWNERSHIP_CLEAN_UP_MAX_WAIT_TIME_IN_MILLIS) {
             boolean cleaned = true;
             List<CompletableFuture<Void>> overrideFutures = new ArrayList<>();
-            for (var etr : tableview.entrySet()) {
-                var serviceUnit = etr.getKey();
-                var data = etr.getValue();
-
-                if (serviceUnit.startsWith(SYSTEM_NAMESPACE.toString())) {
-                    continue;
-                }
-
-                if (data.state() == Owned && broker.equals(data.dstBroker())) {
+            for (var serviceUnit : serviceUnits) {
+                var data = tableview.get(serviceUnit);
+                if (data != null && broker.equals(data.dstBroker())
+                        && (data.state() == Assigning || data.state() == Owned || data.state() == Releasing)) {
                     cleaned = false;
                     // An in-flight assignment can win against the initial cleanup override at the same
-                    // version. A successful publish does not mean the override was accepted. Retry using
-                    // the current state, keeping version conflict checks so a new owner's state is safe.
+                    // version. The metadata-store view can still show Assigning until the notification arrives.
+                    // Leave a graceful Releasing transfer to its new destination alone.
                     overrideFutures.add(overrideOwnership(serviceUnit, data, broker, gracefully));
                     tryWaitForOverrides(overrideFutures, false);
                 }
@@ -1651,7 +1755,8 @@ public class ServiceUnitStateChannelImpl implements ServiceUnitStateChannel {
                 .log("Finished cleanup waiting for orphan broker: . Elapsed ms");
     }
 
-    private CompletableFuture<Void> healthCheckBrokerAsync(String brokerId) {
+    @VisibleForTesting
+    CompletableFuture<Void> healthCheckBrokerAsync(String brokerId) {
         CompletableFuture<Void> future = new CompletableFuture<>();
         doHealthCheckBrokerAsyncWithRetries(brokerId, 0, future);
         return future;
@@ -1674,10 +1779,17 @@ public class ServiceUnitStateChannelImpl implements ServiceUnitStateChannel {
                         if (retry == MAX_BROKER_HEALTH_CHECK_RETRY) {
                             future.completeExceptionally(FutureUtil.unwrapCompletionException(e));
                         } else {
-                            pulsar.getExecutor()
-                                    .schedule(() -> doHealthCheckBrokerAsyncWithRetries(brokerId, retry + 1, future),
-                                            Math.min(MAX_BROKER_HEALTH_CHECK_DELAY_IN_MILLIS, retry * retry * 50),
-                                            MILLISECONDS);
+                            try {
+                                pulsar.getExecutor()
+                                        .schedule(() -> doHealthCheckBrokerAsyncWithRetries(brokerId, retry + 1,
+                                                        future),
+                                                Math.min(MAX_BROKER_HEALTH_CHECK_DELAY_IN_MILLIS, retry * retry * 50),
+                                                MILLISECONDS);
+                            } catch (RejectedExecutionException re) {
+                                // The executor is shut down (the broker is closing), so the retry can no longer be
+                                // scheduled. Nothing observes this callback, so fail the future here.
+                                future.completeExceptionally(re);
+                            }
                         }
                     });
         } catch (PulsarServerException e) {
@@ -1697,6 +1809,11 @@ public class ServiceUnitStateChannelImpl implements ServiceUnitStateChannel {
                 overrideFutures.clear();
             }
         }
+    }
+
+    private static boolean isOrphanForBroker(ServiceUnitStateData data, String broker) {
+        return data != null && (broker.equals(data.dstBroker()) && isActiveState(data.state())
+                || broker.equals(data.sourceBroker()) && isInFlightState(data.state()));
     }
 
     private void doCleanup(String broker, boolean gracefully) {
@@ -1747,24 +1864,22 @@ public class ServiceUnitStateChannelImpl implements ServiceUnitStateChannel {
             log.error().exception(e).log("Failed to flush");
         }
         List<CompletableFuture<Void>> overrideFutures = new ArrayList<>();
-        Map<String, ServiceUnitStateData> orphanSystemServiceUnits = new HashMap<>();
-        var iter =  tableview.entrySet().iterator();
-        while (iter.hasNext()) {
-            var etr = iter.next();
+        Set<String> orphanSystemServiceUnits = new HashSet<>();
+        String systemBundlePrefix = SYSTEM_NAMESPACE + "/";
+        for (var etr : tableview.entrySet()) {
             var stateData = etr.getValue();
             var serviceUnit = etr.getKey();
-            var state = state(stateData);
-            if (Objects.equals(broker, stateData.dstBroker()) && isActiveState(state)
-                    || Objects.equals(broker, stateData.sourceBroker()) && isInFlightState(state)) {
-                if (serviceUnit.startsWith(SYSTEM_NAMESPACE.toString())) {
-                    orphanSystemServiceUnits.put(serviceUnit, stateData);
+            if (isOrphanForBroker(stateData, broker)) {
+                if (serviceUnit.startsWith(systemBundlePrefix)) {
+                    orphanSystemServiceUnits.add(serviceUnit);
                 } else {
                     overrideFutures.add(overrideOwnership(serviceUnit, stateData, broker, gracefully));
-                    tryWaitForOverrides(overrideFutures, !iter.hasNext());
+                    tryWaitForOverrides(overrideFutures, false);
                 }
                 orphanServiceUnitCleanupCnt++;
             }
         }
+        tryWaitForOverrides(overrideFutures, true);
 
         try {
             tableview.flush(OWNERSHIP_CLEAN_UP_MAX_WAIT_TIME_IN_MILLIS);
@@ -1779,26 +1894,35 @@ public class ServiceUnitStateChannelImpl implements ServiceUnitStateChannel {
             // can cause the cluster to be temporarily unstable.
             // Hence, we clean the non-system bundles first and gracefully wait for them.
             // After that, we clean the system bundles, if any.
-            waitForCleanups(broker, gracefully, OWNERSHIP_CLEAN_UP_MAX_WAIT_TIME_IN_MILLIS);
+            waitForCleanups(broker, gracefully, () -> tableview.entrySet().stream().map(Map.Entry::getKey)
+                    .filter(key -> !key.startsWith(systemBundlePrefix)).iterator());
             this.totalOrphanServiceUnitCleanupCnt += orphanServiceUnitCleanupCnt;
             this.totalInactiveBrokerCleanupCnt++;
         }
 
         // clean system bundles in the end
-        var orphanSystemServiceUnitIter = orphanSystemServiceUnits.entrySet().iterator();
-        while (orphanSystemServiceUnitIter.hasNext()) {
-            var orphanSystemServiceUnit = orphanSystemServiceUnitIter.next();
-            log.info().attr("unit", orphanSystemServiceUnit.getKey()).log("Overriding orphan system service unit");
-            overrideFutures.add(
-                    overrideOwnership(orphanSystemServiceUnit.getKey(), orphanSystemServiceUnit.getValue(), broker,
-                            gracefully));
-            tryWaitForOverrides(overrideFutures, !orphanSystemServiceUnitIter.hasNext());
+        for (var serviceUnit : orphanSystemServiceUnits) {
+            var current = tableview.get(serviceUnit);
+            // Ordinary-bundle cleanup may have taken long enough for this system bundle to change owners.
+            if (!isOrphanForBroker(current, broker)) {
+                continue;
+            }
+            log.info().attr("unit", serviceUnit).log("Overriding orphan system service unit");
+            overrideFutures.add(overrideOwnership(serviceUnit, current, broker, gracefully));
+            tryWaitForOverrides(overrideFutures, false);
         }
+        tryWaitForOverrides(overrideFutures, true);
 
         try {
             tableview.flush(OWNERSHIP_CLEAN_UP_MAX_WAIT_TIME_IN_MILLIS);
         } catch (Exception e) {
             log.error().exception(e).log("Failed to flush the in-flight system bundle override messages");
+        }
+
+        // System bundles must stay last, but their overrides can lose a version conflict just like ordinary
+        // bundles. Re-read ownership and retry only bundles still owned by the broker being cleaned up.
+        if (!orphanSystemServiceUnits.isEmpty()) {
+            waitForCleanups(broker, gracefully, orphanSystemServiceUnits);
         }
 
         double cleanupTime = TimeUnit.NANOSECONDS

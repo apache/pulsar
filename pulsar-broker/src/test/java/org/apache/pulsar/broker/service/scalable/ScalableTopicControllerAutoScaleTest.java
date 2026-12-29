@@ -18,6 +18,7 @@
  */
 package org.apache.pulsar.broker.service.scalable;
 
+import static org.apache.pulsar.broker.service.scalable.TransportCnxMocks.openCnx;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
@@ -42,9 +43,9 @@ import org.apache.pulsar.broker.namespace.NamespaceService;
 import org.apache.pulsar.broker.resources.NamespaceResources;
 import org.apache.pulsar.broker.resources.PulsarResources;
 import org.apache.pulsar.broker.resources.ScalableTopicResources;
+import org.apache.pulsar.broker.resources.TopicResources;
 import org.apache.pulsar.broker.service.BrokerService;
 import org.apache.pulsar.broker.service.TopicPoliciesService;
-import org.apache.pulsar.broker.service.TransportCnx;
 import org.apache.pulsar.client.admin.PulsarAdmin;
 import org.apache.pulsar.client.admin.ScalableTopics;
 import org.apache.pulsar.client.admin.Topics;
@@ -130,7 +131,6 @@ public class ScalableTopicControllerAutoScaleTest {
         when(pulsar.getNamespaceService()).thenReturn(namespaceService);
         when(namespaceService.isServiceUnitOwnedAsync(any()))
                 .thenReturn(CompletableFuture.completedFuture(true));
-
         // Namespace policies feed the per-namespace auto-scale override resolution.
         // Default: no policies → broker config applies. Tests install overrides via
         // namespacePolicies. Reset explicitly — TestNG reuses the test instance.
@@ -139,6 +139,11 @@ public class ScalableTopicControllerAutoScaleTest {
         namespaceResources = mock(NamespaceResources.class);
         when(pulsar.getPulsarResources()).thenReturn(pulsarResources);
         when(pulsarResources.getNamespaceResources()).thenReturn(namespaceResources);
+        // The segments' topics have no managed ledgers either.
+        TopicResources topicResources = mock(TopicResources.class);
+        when(pulsarResources.getTopicResources()).thenReturn(topicResources);
+        when(topicResources.getManagedLedgerCursorsFromStoreAsync(any(TopicName.class)))
+                .thenReturn(CompletableFuture.completedFuture(Optional.empty()));
         when(namespaceResources.getPoliciesAsync(any(NamespaceName.class)))
                 .thenAnswer(__ -> CompletableFuture.completedFuture(
                         Optional.ofNullable(namespacePolicies)));
@@ -250,9 +255,9 @@ public class ScalableTopicControllerAutoScaleTest {
         // Two consumers on one segment → need a second segment. registerConsumer fires an
         // event-driven evaluation (fire-and-forget); await its effect.
         controller.registerConsumer("sub", "c1", 1L, ScalableConsumerType.STREAM,
-                mock(TransportCnx.class)).get();
+                openCnx()).get();
         controller.registerConsumer("sub", "c2", 2L, ScalableConsumerType.STREAM,
-                mock(TransportCnx.class)).get();
+                openCnx()).get();
 
         Awaitility.await().atMost(Duration.ofSeconds(10)).untilAsserted(
                 () -> assertEquals(activeSegmentCount(), 2,
@@ -394,7 +399,7 @@ public class ScalableTopicControllerAutoScaleTest {
         startController(1);
         for (int i = 1; i <= 4; i++) {
             controller.registerConsumer("sub", "c" + i, i, ScalableConsumerType.STREAM,
-                    mock(TransportCnx.class)).get();
+                    openCnx()).get();
         }
         Awaitility.await().atMost(Duration.ofSeconds(20)).untilAsserted(
                 () -> assertEquals(activeSegmentCount(), 4,
@@ -448,7 +453,7 @@ public class ScalableTopicControllerAutoScaleTest {
         config.setScalableTopicAutoScaleEnabled(false);
         for (int i = 1; i <= 9; i++) {
             controller.registerConsumer("sub", "c" + i, i, ScalableConsumerType.STREAM,
-                    mock(TransportCnx.class)).get();
+                    openCnx()).get();
         }
         Awaitility.await().atMost(Duration.ofSeconds(10))
                 .until(() -> !controller.isAutoScaleEvaluationInFlight());
@@ -478,7 +483,7 @@ public class ScalableTopicControllerAutoScaleTest {
 
         for (int i = 1; i <= 5; i++) {
             controller.registerConsumer("sub", "c" + i, i, ScalableConsumerType.STREAM,
-                    mock(TransportCnx.class)).get();
+                    openCnx()).get();
         }
         Awaitility.await().atMost(Duration.ofSeconds(10)).untilAsserted(
                 () -> assertEquals(soleActiveBucketCount(), 8,
@@ -488,7 +493,7 @@ public class ScalableTopicControllerAutoScaleTest {
         // blocked, so only the post-rollover follow-up can serve them.
         for (int i = 6; i <= 9; i++) {
             controller.registerConsumer("sub", "c" + i, i, ScalableConsumerType.STREAM,
-                    mock(TransportCnx.class)).get();
+                    openCnx()).get();
         }
         Awaitility.await().atMost(Duration.ofSeconds(20)).untilAsserted(
                 () -> assertEquals(soleActiveBucketCount(), 16,
@@ -524,7 +529,7 @@ public class ScalableTopicControllerAutoScaleTest {
         // fails once; capacity is then 6 < 7, so the follow-up must retry it.
         for (int i = 1; i <= 7; i++) {
             controller.registerConsumer("sub", "c" + i, i, ScalableConsumerType.STREAM,
-                    mock(TransportCnx.class)).get();
+                    openCnx()).get();
         }
         Awaitility.await().atMost(Duration.ofSeconds(20)).untilAsserted(() -> {
             var active = controller.getLayout().get().getActiveSegments().values();
@@ -549,7 +554,7 @@ public class ScalableTopicControllerAutoScaleTest {
         startController(1); // one segment, N=4
         for (int i = 1; i <= 5; i++) {
             controller.registerConsumer("sub", "c" + i, i, ScalableConsumerType.STREAM,
-                    mock(TransportCnx.class)).get();
+                    openCnx()).get();
         }
         Awaitility.await().atMost(Duration.ofSeconds(10)).untilAsserted(
                 () -> assertEquals(soleActiveBucketCount(), 8));
@@ -563,7 +568,7 @@ public class ScalableTopicControllerAutoScaleTest {
 
         // …so another consumer-driven rollover is blocked by the seeded rebucket cooldown…
         controller.registerConsumer("sub", "c9", 9L, ScalableConsumerType.STREAM,
-                mock(TransportCnx.class)).get();
+                openCnx()).get();
         // registerConsumer fires an asynchronous consumer-change evaluation; a manual one
         // issued while it runs would be coalesced into it and return without evaluating.
         Awaitility.await().atMost(Duration.ofSeconds(10))
@@ -597,7 +602,7 @@ public class ScalableTopicControllerAutoScaleTest {
         // Nine members against 4 buckets; every registration runs the event-driven evaluation.
         for (int i = 1; i <= 9; i++) {
             controller.registerConsumer("group", "m" + i, i, ScalableConsumerType.CHECKPOINT,
-                    mock(TransportCnx.class)).get();
+                    openCnx()).get();
         }
         Awaitility.await().during(Duration.ofSeconds(2)).atMost(Duration.ofSeconds(5))
                 .untilAsserted(() -> assertEquals(soleActiveBucketCount(), 4,
@@ -605,7 +610,7 @@ public class ScalableTopicControllerAutoScaleTest {
 
         for (int i = 1; i <= 5; i++) {
             controller.registerConsumer("sub", "c" + i, 100 + i, ScalableConsumerType.STREAM,
-                    mock(TransportCnx.class)).get();
+                    openCnx()).get();
         }
         Awaitility.await().atMost(Duration.ofSeconds(10)).untilAsserted(
                 () -> assertEquals(soleActiveBucketCount(), 8,
@@ -635,7 +640,7 @@ public class ScalableTopicControllerAutoScaleTest {
                 "a restored subscription of unknown type must not roll the segment over");
 
         controller.registerConsumer("sub", "c1", 1L, ScalableConsumerType.STREAM,
-                mock(TransportCnx.class)).get();
+                openCnx()).get();
         Awaitility.await().atMost(Duration.ofSeconds(10)).untilAsserted(
                 () -> assertEquals(soleActiveBucketCount(), 8,
                         "once a stream member registers, its surplus is served by a rollover"));

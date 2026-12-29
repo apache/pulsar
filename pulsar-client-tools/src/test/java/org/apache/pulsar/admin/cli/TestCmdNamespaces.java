@@ -18,10 +18,16 @@
  */
 package org.apache.pulsar.admin.cli;
 
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
+import static org.testng.Assert.assertFalse;
+import static org.testng.Assert.assertTrue;
 import java.io.IOException;
 import org.apache.pulsar.client.admin.Namespaces;
 import org.apache.pulsar.client.admin.PulsarAdmin;
@@ -52,6 +58,24 @@ public class TestCmdNamespaces {
    }
 
     @Test
+    public void testSetRetentionRejectsTimeOverflowingIntMinutes() throws Exception {
+        Namespaces namespaces = mock(Namespaces.class);
+        PulsarAdmin admin = mock(PulsarAdmin.class);
+        when(admin.namespaces()).thenReturn(namespaces);
+
+        CmdNamespaces cmd = new CmdNamespaces(() -> admin);
+
+        // 4294967296 minutes does not fit in an int; (int) 4294967296L == 0, which means "no retention".
+        assertFalse(cmd.run("set-retention public/default -s 10G -t 4294967296m".split("\\s+")));
+        verify(namespaces, never()).setRetention(any(), any(RetentionPolicies.class));
+
+        // The largest value that fits is still accepted.
+        assertTrue(cmd.run("set-retention public/default -s 10G -t 2147483647m".split("\\s+")));
+        verify(namespaces, times(1)).setRetention("public/default",
+                new RetentionPolicies(Integer.MAX_VALUE, 10 * 1024));
+    }
+
+    @Test
     @SuppressWarnings("deprecation")
     public void testSetIsAllowAutoUpdateSchemaCmd() throws Exception {
         Namespaces namespaces = mock(Namespaces.class);
@@ -75,5 +99,86 @@ public class TestCmdNamespaces {
         cmd.run("set-is-allow-auto-update-schema public/default --enable --enable-for-replicator"
                 .split("\\s+"));
         verify(namespaces, times(1)).setIsAllowAutoUpdateSchema("public/default", true, Boolean.TRUE);
+    }
+
+    @Test
+    public void testSubscriptionPatternEvaluationCmds() throws Exception {
+        Namespaces namespaces = mock(Namespaces.class);
+        PulsarAdmin admin = mock(PulsarAdmin.class);
+        when(admin.namespaces()).thenReturn(namespaces);
+
+        CmdNamespaces cmd = new CmdNamespaces(() -> admin);
+
+        cmd.run("get-broker-side-subscription-pattern-evaluation public/default".split("\\s+"));
+        verify(namespaces, times(1)).getBrokerSideSubscriptionPatternEvaluation("public/default");
+
+        cmd.run("set-broker-side-subscription-pattern-evaluation public/default --enable".split("\\s+"));
+        verify(namespaces, times(1)).setBrokerSideSubscriptionPatternEvaluation("public/default", true);
+
+        cmd.run("set-broker-side-subscription-pattern-evaluation public/default --disable".split("\\s+"));
+        verify(namespaces, times(1)).setBrokerSideSubscriptionPatternEvaluation("public/default", false);
+
+        cmd.run("remove-broker-side-subscription-pattern-evaluation public/default".split("\\s+"));
+        verify(namespaces, times(1)).removeBrokerSideSubscriptionPatternEvaluation("public/default");
+
+        cmd.run("get-subscription-pattern-max-length public/default".split("\\s+"));
+        verify(namespaces, times(1)).getSubscriptionPatternMaxLength("public/default");
+
+        cmd.run("set-subscription-pattern-max-length public/default --max-length 128".split("\\s+"));
+        verify(namespaces, times(1)).setSubscriptionPatternMaxLength("public/default", 128);
+
+        cmd.run("remove-subscription-pattern-max-length public/default".split("\\s+"));
+        verify(namespaces, times(1)).removeSubscriptionPatternMaxLength("public/default");
+    }
+
+    @Test
+    public void testSetMessageTTLRejectsValueThatDoesNotFitInInt() throws Exception {
+        Namespaces namespaces = mock(Namespaces.class);
+        PulsarAdmin admin = mock(PulsarAdmin.class);
+        when(admin.namespaces()).thenReturn(namespaces);
+
+        CmdNamespaces cmd = new CmdNamespaces(() -> admin);
+
+        // 4294967296 seconds does not fit in an int; (int) 4294967296L == 0 would silently disable the TTL.
+        cmd.run("set-message-ttl public/default --messageTTL 4294967296s".split("\\s+"));
+        verify(namespaces, never()).setNamespaceMessageTTL(anyString(), anyInt());
+    }
+
+    @Test
+    public void testSetMessageTTLWithValueThatFitsInInt() throws Exception {
+        Namespaces namespaces = mock(Namespaces.class);
+        PulsarAdmin admin = mock(PulsarAdmin.class);
+        when(admin.namespaces()).thenReturn(namespaces);
+
+        CmdNamespaces cmd = new CmdNamespaces(() -> admin);
+
+        cmd.run("set-message-ttl public/default --messageTTL 2h".split("\\s+"));
+        verify(namespaces, times(1)).setNamespaceMessageTTL("public/default", 7200);
+    }
+
+    @Test
+    public void testSetBacklogQuotaRejectsLimitTimeThatDoesNotFitInInt() throws Exception {
+        Namespaces namespaces = mock(Namespaces.class);
+        PulsarAdmin admin = mock(PulsarAdmin.class);
+        when(admin.namespaces()).thenReturn(namespaces);
+
+        CmdNamespaces cmd = new CmdNamespaces(() -> admin);
+
+        cmd.run("set-backlog-quota public/default -t message_age -p producer_request_hold --limitTime 4294967296s"
+                .split("\\s+"));
+        verify(namespaces, never()).setBacklogQuota(anyString(), any(), any());
+    }
+
+    @Test
+    public void testSetInactiveTopicPoliciesRejectsDurationThatDoesNotFitInInt() throws Exception {
+        Namespaces namespaces = mock(Namespaces.class);
+        PulsarAdmin admin = mock(PulsarAdmin.class);
+        when(admin.namespaces()).thenReturn(namespaces);
+
+        CmdNamespaces cmd = new CmdNamespaces(() -> admin);
+
+        cmd.run(("set-inactive-topic-policies public/default -e -m delete_when_no_subscriptions "
+                + "--max-inactive-duration 4294967296s").split("\\s+"));
+        verify(namespaces, never()).setInactiveTopicPolicies(anyString(), any());
     }
 }

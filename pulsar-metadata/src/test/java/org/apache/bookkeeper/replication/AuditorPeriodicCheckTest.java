@@ -145,6 +145,7 @@ public class AuditorPeriodicCheckTest extends BookKeeperClusterTestCase {
     @Test
     public void testEntryLogCorruption() throws Exception {
         LedgerManagerFactory mFactory = driver.getLedgerManagerFactory();
+        @Cleanup
         LedgerUnderreplicationManager underReplicationManager = mFactory.newLedgerUnderreplicationManager();
         underReplicationManager.disableLedgerReplication();
 
@@ -184,7 +185,6 @@ public class AuditorPeriodicCheckTest extends BookKeeperClusterTestCase {
             Thread.sleep(CHECK_INTERVAL * 1000);
         }
         assertEquals("Ledger should be under replicated", ledgerId, underReplicatedLedger);
-        underReplicationManager.close();
     }
 
     /**
@@ -195,6 +195,7 @@ public class AuditorPeriodicCheckTest extends BookKeeperClusterTestCase {
     public void testIndexCorruption() throws Exception {
         LedgerManagerFactory mFactory = driver.getLedgerManagerFactory();
 
+        @Cleanup
         LedgerUnderreplicationManager underReplicationManager = mFactory.newLedgerUnderreplicationManager();
 
         LedgerHandle lh = bkc.createLedger(3, 3, DigestType.CRC32, "passwd".getBytes());
@@ -233,7 +234,6 @@ public class AuditorPeriodicCheckTest extends BookKeeperClusterTestCase {
             Thread.sleep(CHECK_INTERVAL * 1000);
         }
         assertEquals("Ledger should be under replicated", ledgerToCorrupt, underReplicatedLedger);
-        underReplicationManager.close();
     }
 
     /**
@@ -436,6 +436,7 @@ public class AuditorPeriodicCheckTest extends BookKeeperClusterTestCase {
         }
 
         LedgerManagerFactory mFactory = driver.getLedgerManagerFactory();
+        @Cleanup
         LedgerUnderreplicationManager urm = mFactory.newLedgerUnderreplicationManager();
 
         ServerConfiguration servConf = new ServerConfiguration(confByIndex(0));
@@ -531,6 +532,7 @@ public class AuditorPeriodicCheckTest extends BookKeeperClusterTestCase {
         }
 
         LedgerManagerFactory mFactory = driver.getLedgerManagerFactory();
+        @Cleanup
         LedgerUnderreplicationManager urm = mFactory.newLedgerUnderreplicationManager();
 
         ServerConfiguration servConf = new ServerConfiguration(confByIndex(0));
@@ -637,6 +639,7 @@ public class AuditorPeriodicCheckTest extends BookKeeperClusterTestCase {
         lh.close();
 
         LedgerManagerFactory mFactory = driver.getLedgerManagerFactory();
+        @Cleanup
         LedgerUnderreplicationManager urm = mFactory.newLedgerUnderreplicationManager();
 
         ServerConfiguration servConf = new ServerConfiguration(confByIndex(0));
@@ -731,6 +734,7 @@ public class AuditorPeriodicCheckTest extends BookKeeperClusterTestCase {
         }
 
         LedgerManagerFactory mFactory = driver.getLedgerManagerFactory();
+        @Cleanup
         LedgerUnderreplicationManager urm = mFactory.newLedgerUnderreplicationManager();
 
         ServerConfiguration servConf = new ServerConfiguration(confByIndex(0));
@@ -795,6 +799,7 @@ public class AuditorPeriodicCheckTest extends BookKeeperClusterTestCase {
         }
 
         LedgerManagerFactory mFactory = driver.getLedgerManagerFactory();
+        @Cleanup
         LedgerUnderreplicationManager urm = mFactory.newLedgerUnderreplicationManager();
 
         ServerConfiguration servConf = new ServerConfiguration(confByIndex(0));
@@ -858,6 +863,7 @@ public class AuditorPeriodicCheckTest extends BookKeeperClusterTestCase {
         }
 
         LedgerManagerFactory mFactory = driver.getLedgerManagerFactory();
+        @Cleanup
         LedgerUnderreplicationManager urm = mFactory.newLedgerUnderreplicationManager();
 
         ServerConfiguration servConf = new ServerConfiguration(confByIndex(0));
@@ -1026,6 +1032,7 @@ public class AuditorPeriodicCheckTest extends BookKeeperClusterTestCase {
     @Test
     public void testFailedWriteRecovery() throws Exception {
         LedgerManagerFactory mFactory = driver.getLedgerManagerFactory();
+        @Cleanup
         LedgerUnderreplicationManager underReplicationManager = mFactory.newLedgerUnderreplicationManager();
         underReplicationManager.disableLedgerReplication();
 
