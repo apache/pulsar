@@ -199,8 +199,12 @@ public class CompactedTopicUtils {
         // On redelivery, read only the trimmed prefix from the snapshot. The retained log can contain
         // tombstones that a later compaction removed.
         if (lastTrimmed.getEntryId() == Long.MAX_VALUE) {
-            return firstPosition != null && firstPosition.getLedgerId() > lastTrimmed.getLedgerId()
-                    ? firstPosition.getNext() : null;
+            // A source update can restore all or part of a shadow's locally trimmed prefix.
+            Long retained = cursor.getManagedLedger().getLedgersInfo().ceilingKey(position.getLedgerId());
+            if (retained == null) {
+                return null;
+            }
+            return retained == position.getLedgerId() ? position : PositionFactory.create(retained, 0);
         }
         return lastTrimmed.getNext();
     }

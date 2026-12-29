@@ -21,6 +21,8 @@ package org.apache.pulsar.compaction;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
+import java.util.TreeMap;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.atomic.AtomicReference;
@@ -31,8 +33,10 @@ import org.apache.bookkeeper.mledger.ManagedLedgerException;
 import org.apache.bookkeeper.mledger.Position;
 import org.apache.bookkeeper.mledger.PositionFactory;
 import org.apache.bookkeeper.mledger.impl.ManagedCursorImpl;
+import org.apache.bookkeeper.mledger.proto.ManagedLedgerInfo.LedgerInfo;
 import org.mockito.Mockito;
 import org.testng.Assert;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 public class CompactedTopicUtilsTest {
@@ -189,12 +193,20 @@ public class CompactedTopicUtilsTest {
                 Mockito.any(), Mockito.any(), Mockito.any());
     }
 
-    @Test
-    public void testTrimmedShadowLedgerDoesNotUseStaleEntryCount() throws Exception {
+    @DataProvider
+    public Object[][] shadowTrimBoundaries() {
+        // Ledger 2 was either never trimmed or restored by the source while ledger 1 stayed trimmed.
+        return new Object[][] {{1L}, {2L}};
+    }
+
+    @Test(dataProvider = "shadowTrimBoundaries")
+    public void testTrimmedShadowLedgerDoesNotUseStaleEntryCount(long lastTrimmedId) throws Exception {
         TopicCompactionService service = mockService(PositionFactory.create(3, 0));
         ManagedCursorImpl cursor = mockCursor(PositionFactory.create(1, 2), PositionFactory.create(2, -1));
         Mockito.when(cursor.getManagedLedger().getLastTrimmedPosition())
-                .thenReturn(PositionFactory.create(1, Long.MAX_VALUE));
+                .thenReturn(PositionFactory.create(lastTrimmedId, Long.MAX_VALUE));
+        Mockito.when(cursor.getManagedLedger().getLedgersInfo())
+                .thenReturn(new TreeMap<>(Map.of(2L, new LedgerInfo().setLedgerId(2))));
         Entry missing = mockEntry(PositionFactory.create(1, 2));
         Entry retained = mockEntry(PositionFactory.create(2, 0));
         Mockito.doReturn(CompletableFuture.completedFuture(List.of(missing, retained)))
@@ -207,12 +219,27 @@ public class CompactedTopicUtilsTest {
         Mockito.verify(retained).release();
     }
 
-    @Test
-    public void testOriginalLedgerReaderContinuesAfterFinishingTrimmedLedger() throws Exception {
+    @DataProvider
+    public Object[][] finishedLedgerCases() {
+        return new Object[][] {{false}, {true}};
+    }
+
+    @Test(dataProvider = "finishedLedgerCases")
+    public void testOriginalLedgerReaderContinuesAfterFinishingTrimmedLedger(boolean restoredShadow) throws Exception {
         // The reader switched to the original ledger at 1:91 and read through 1:95 before trim.
         TopicCompactionService service = mockService(PositionFactory.create(3, 0));
-        ManagedCursorImpl cursor = mockCursor(PositionFactory.create(1, 96), PositionFactory.create(2, -1));
-        Mockito.when(cursor.getManagedLedger().getLastTrimmedPosition()).thenReturn(PositionFactory.create(1, 95));
+        ManagedCursorImpl cursor = mockCursor(PositionFactory.create(1, 96),
+                PositionFactory.create(restoredShadow ? 1 : 2, -1));
+        Mockito.when(cursor.getManagedLedger().getLastTrimmedPosition())
+                .thenReturn(PositionFactory.create(1, restoredShadow ? Long.MAX_VALUE : 95));
+        if (restoredShadow) {
+            Mockito.when(cursor.getManagedLedger().getLedgersInfo())
+                    .thenReturn(new TreeMap<>(Map.of(1L, new LedgerInfo().setLedgerId(1).setEntries(96),
+                            2L, new LedgerInfo().setLedgerId(2))));
+            Entry afterTombstone = mockEntry(PositionFactory.create(2, 1));
+            Mockito.doReturn(CompletableFuture.completedFuture(List.of(afterTombstone)))
+                    .when(service).readCompactedEntries(Mockito.any(), Mockito.anyInt());
+        }
         Entry tombstone = mockEntry(PositionFactory.create(2, 0));
         Mockito.doAnswer(invocation -> {
             AsyncCallbacks.ReadEntriesCallback callback = invocation.getArgument(2);
