@@ -686,20 +686,19 @@ public class ScalableTopicControllerTest {
         closeDone.get().get(10, TimeUnit.SECONDS);
     }
 
-    /** Whether the election of a session revalidation makes the controller the leader just before it's closed. */
     @DataProvider
-    public static Object[][] leadingJustBeforeTheClose() {
-        return new Object[][] {{false}, {true}};
+    public static Object[][] failedReElectionClose() {
+        return new Object[][] {{false, false}, {true, false}, {false, true}};
     }
 
     /**
      * A follower's failed re-election is closed, rather than retried by the election, which wouldn't check the topic
      * before taking the lock.
      */
-    @Test(dataProvider = "leadingJustBeforeTheClose")
+    @Test(dataProvider = "failedReElectionClose")
     @SuppressWarnings("unchecked")
-    public void testFollowerClosesItsElectionWhenTheReElectionFails(boolean leadingJustBeforeTheClose)
-            throws Exception {
+    public void testFollowerClosesItsElectionWhenTheReElectionFails(boolean leadingJustBeforeTheClose,
+                                                                   boolean closeFails) throws Exception {
         LeaderElection<String> election = mock(LeaderElection.class);
         when(election.asyncClose()).thenReturn(CompletableFuture.completedFuture(null));
         CoordinationService mockedCoordinationService = mock(CoordinationService.class);
@@ -708,6 +707,7 @@ public class ScalableTopicControllerTest {
             listener.set(inv.getArgument(2));
             return election;
         }).when(mockedCoordinationService).getLeaderElection(any(), anyString(), any());
+        resources = spy(resources);
         ScalableTopicController follower = new ScalableTopicController(topicName, resources, brokerService,
                 mockedCoordinationService);
         doAnswer(__ -> {
@@ -716,22 +716,33 @@ public class ScalableTopicControllerTest {
         }).when(election).elect(any());
         follower.initialize().get(5, TimeUnit.SECONDS);
 
+        // Complete the metadata read inline so initialize() reaches the close before we check its result.
+        doReturn(CompletableFuture.completedFuture(Optional.of(readMetadata()))).doCallRealMethod()
+                .when(resources).getScalableTopicMetadataAsync(topicName, true);
         doReturn(CompletableFuture.failedFuture(new MetadataStoreException("request timed out")))
                 .when(election).elect(any());
-        if (leadingJustBeforeTheClose) {
-            doAnswer(__ -> {
+        // Closing may need to check ownership of a provisional lock. Only the first close waits for that read.
+        CompletableFuture<Void> electionClosed = new CompletableFuture<>();
+        doAnswer(__ -> {
+            if (leadingJustBeforeTheClose) {
                 listener.get().accept(LeaderElectionState.Leading);
-                return CompletableFuture.completedFuture(null);
-            }).doReturn(CompletableFuture.completedFuture(null)).when(election).asyncClose();
-        }
+            }
+            return electionClosed;
+        }).doReturn(CompletableFuture.completedFuture(null)).when(election).asyncClose();
         clearInvocations(election);
-        assertThatThrownBy(() -> follower.initialize().get(5, TimeUnit.SECONDS))
-                .hasRootCauseMessage("request timed out");
+        CompletableFuture<Void> reElection = follower.initialize();
 
         verify(election, atLeastOnce()).asyncClose();
-        // Closing the election released the lock it may have taken: the controller doesn't serve
+        assertThat(reElection).as("reElect must not retry until the previous election finishes closing").isNotDone();
+        // Stop serving immediately, even while the close is in progress.
         assertThat(follower.getLeaderState()).isEqualTo(LeaderElectionState.Following);
         assertThat(follower.takeOverInProgress()).isDone();
+        if (closeFails) {
+            electionClosed.completeExceptionally(new MetadataStoreException("close failed"));
+        } else {
+            electionClosed.complete(null);
+        }
+        assertThatThrownBy(() -> reElection.get(5, TimeUnit.SECONDS)).hasRootCauseMessage("request timed out");
         follower.close().get(5, TimeUnit.SECONDS);
     }
 

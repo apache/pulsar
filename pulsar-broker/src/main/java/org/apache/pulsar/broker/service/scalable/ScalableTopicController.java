@@ -1302,27 +1302,39 @@ public class ScalableTopicController {
                     new IllegalStateException("Controller closed for scalable topic: " + topicName));
         }
         return leaderElection.elect(brokerId)
-                .whenComplete((state, ex) -> {
+                .exceptionallyCompose(ex -> {
+                    if (closing) {
+                        // Close what elect() reopened, or its retry could take the lock after shutdown.
+                        leaderElection.asyncClose();
+                    } else if (isFollowing()) {
+                        // Only reElect() checks for a deleted topic before retrying. Stop the
+                        // election's own retries so they can't take the lock during deletion.
+                        CompletableFuture<Void> electionClosed = leaderElection.asyncClose();
+                        // A session revalidation may have made us leader just before the close.
+                        // Stop serving immediately, even if releasing the lock takes time.
+                        stopServingAsLeader(LeaderElectionState.Following);
+                        // Closing with a provisional lock checks ownership asynchronously. Wait for
+                        // that callback before reElect() reopens the election, or it can clear the new leader.
+                        return electionClosed.handle((__, closeEx) -> {
+                            if (closeEx != null) {
+                                log.warn().exceptionMessage(closeEx).log("Failed to close the leader election");
+                            }
+                            throw FutureUtil.wrapToCompletionException(ex);
+                        });
+                    }
+                    return CompletableFuture.failedFuture(ex);
+                })
+                .thenAccept(state -> {
                     if (state == LeaderElectionState.Following || closing) {
                         // A follower holds no lock. Closing its election keeps the election from
                         // taking the lock over by itself once the lock is deleted, before this
                         // controller can check the topic: onControllerLockDeleted() re-elects.
-                        // Closed while electing, this controller closes what elect() reopened,
-                        // also if it failed: the election would be retried and take the lock.
+                        // Closed while electing, this controller closes what elect() reopened.
                         leaderElection.asyncClose();
-                    } else if (ex != null && isFollowing()) {
-                        // A follower's re-election failed: reElect() retries it, after checking the
-                        // topic. Left open, the election would also retry by itself, without that
-                        // check, and could take the lock of a topic being deleted.
-                        leaderElection.asyncClose();
-                        // Closed, the election reports no further change. A revalidation of the
-                        // session may have made this controller the leader just before, and closing
-                        // releases that lock: follow again.
-                        stopServingAsLeader(LeaderElectionState.Following);
                     }
-                })
-                .thenAccept(state -> log.info().attr("state", state)
-                        .log("Leader election for scalable topic"));
+                    log.info().attr("state", state)
+                            .log("Leader election for scalable topic");
+                });
     }
 
     public boolean isLeader() {
