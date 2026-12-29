@@ -988,7 +988,10 @@ public class PersistentSubscription extends AbstractSubscription {
             handleClearBacklogStartupFailure(future, e);
         }
 
-        return future;
+        // Cancelling the caller's wait must not wake queued clears before the cursor and dispatcher finish.
+        CompletableFuture<Void> result = new CompletableFuture<>();
+        FutureUtil.completeAfter(result, future);
+        return result;
     }
 
     /**

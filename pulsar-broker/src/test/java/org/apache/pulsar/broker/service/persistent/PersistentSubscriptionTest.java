@@ -283,6 +283,28 @@ public class PersistentSubscriptionTest {
     }
 
     @Test
+    public void testCancellingBacklogClearWaitDoesNotFailQueuedClear() {
+        List<AsyncCallbacks.ClearBacklogCallback> callbacks = new CopyOnWriteArrayList<>();
+        doAnswer(invocation -> {
+            callbacks.add(invocation.getArgument(0));
+            return null;
+        }).when(cursorMock).asyncClearBacklog(any(AsyncCallbacks.ClearBacklogCallback.class), any());
+
+        CompletableFuture<Void> firstClear = persistentSubscription.clearBacklog();
+        CompletableFuture<Void> queuedClear = persistentSubscription.clearBacklog();
+        assertThat(firstClear.cancel(false)).isTrue();
+        assertThat(queuedClear).isNotDone();
+        assertThat(callbacks).hasSize(1);
+
+        callbacks.get(0).clearBacklogComplete(null);
+        Awaitility.await().untilAsserted(() -> assertThat(callbacks).hasSize(2));
+        assertThat(queuedClear).isNotDone();
+        callbacks.get(1).clearBacklogComplete(null);
+        assertThat(queuedClear).succeedsWithin(5, TimeUnit.SECONDS);
+        assertThat(firstClear).isCancelled();
+    }
+
+    @Test
     public void testQueuedClearRunsAfterPredecessorFailure() throws Exception {
         List<AsyncCallbacks.ClearBacklogCallback> callbacks = new ArrayList<>();
         doAnswer(invocation -> {
