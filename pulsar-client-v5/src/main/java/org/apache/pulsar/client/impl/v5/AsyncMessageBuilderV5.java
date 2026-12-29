@@ -27,6 +27,7 @@ import java.util.concurrent.CompletableFuture;
 import org.apache.pulsar.client.api.v5.MessageId;
 import org.apache.pulsar.client.api.v5.Transaction;
 import org.apache.pulsar.client.api.v5.async.AsyncMessageBuilder;
+import org.apache.pulsar.common.api.EncryptionContext;
 
 /**
  * V5 async message builder. Accumulates metadata and delegates send
@@ -58,6 +59,13 @@ final class AsyncMessageBuilderV5<T> implements AsyncMessageBuilder<T> {
         return producer.sendInternalAsync(
                 key, value, properties, eventTime, sequenceId,
                 deliverAfter, deliverAt, replicationClusters, txn);
+    }
+
+    /** Forward a still-encrypted DLQ entry without exposing its wire metadata on the public builder. */
+    CompletableFuture<MessageId> sendEncrypted(EncryptionContext context) {
+        return producer.sendInternalAsync(
+                key, value, properties, eventTime, sequenceId,
+                deliverAfter, deliverAt, replicationClusters, txn, context);
     }
 
     @Override
