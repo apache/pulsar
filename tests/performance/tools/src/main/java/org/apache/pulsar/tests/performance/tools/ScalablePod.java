@@ -22,6 +22,7 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 import java.util.function.Predicate;
@@ -96,16 +97,28 @@ final class ScalablePod implements Pod {
             throws PulsarClientException {
         ScalablePod pod = new ScalablePod();
         String name = "iot-application-" + applicationIndex + "-pod-" + podIndex;
+        List<CompletableFuture<Receiver>> opening = new ArrayList<>();
         try {
+            // All at once, as the v4 client's consumer of several topics subscribes
             for (String topic : scenario.topicNames()) {
-                pod.receivers.add(scenario.streamConsumers()
+                opening.add(scenario.streamConsumers()
                         ? streamReceiver(client, scenario, topic, scenario.subscriptionName(applicationIndex), name)
                         : queueReceiver(client, scenario, topic, scenario.subscriptionName(applicationIndex), name));
             }
-        } catch (PulsarClientException | RuntimeException e) {
-            // Uninterruptibly, so that no consumer stays open on the client, which other pods use
-            pod.closeAsync().exceptionally(failure -> null).join();
-            throw e;
+            for (CompletableFuture<Receiver> receiver : opening) {
+                pod.receivers.add(receiver.get());
+            }
+        } catch (InterruptedException | ExecutionException | RuntimeException e) {
+            // Also those that are still opening, whenever that ends, so that no consumer stays open on the client,
+            // which other pods use. It waits for them uninterruptibly, but not longer than a stop may take
+            CompletableFuture.allOf(opening.stream().map(receiver -> receiver.thenCompose(Receiver::closeAsync)
+                            .exceptionally(failure -> null)).toArray(CompletableFuture[]::new))
+                    .completeOnTimeout(null, STOP_TIMEOUT_SECONDS, TimeUnit.SECONDS).join();
+            if (e instanceof InterruptedException) {
+                Thread.currentThread().interrupt();
+            }
+            Throwable cause = e instanceof ExecutionException ? e.getCause() : e;
+            throw cause instanceof PulsarClientException failure ? failure : new PulsarClientException(cause);
         }
         for (int topic = 0; topic < pod.receivers.size(); topic++) {
             Receiver receiver = pod.receivers.get(topic);
@@ -131,9 +144,8 @@ final class ScalablePod implements Pod {
         return pod;
     }
 
-    private static Receiver queueReceiver(PulsarClient client, IotScenario scenario, String topic,
-                                          String subscription, String consumerName)
-            throws PulsarClientException {
+    private static CompletableFuture<Receiver> queueReceiver(PulsarClient client, IotScenario scenario, String topic,
+                                                             String subscription, String consumerName) {
         IotScenario.Client settings = scenario.applications().client();
         QueueConsumerBuilder<byte[]> builder = client.newQueueConsumer(Schema.bytes())
                 .topic(topic)
@@ -146,7 +158,10 @@ final class ScalablePod implements Pod {
         if (settings.acknowledgmentGroupMillis() != null) {
             builder.acknowledgmentGroupTime(Duration.ofMillis(settings.acknowledgmentGroupMillis()));
         }
-        QueueConsumer<byte[]> consumer = builder.subscribe();
+        return builder.subscribeAsync().thenApply(ScalablePod::receiver);
+    }
+
+    private static Receiver receiver(QueueConsumer<byte[]> consumer) {
         return new Receiver() {
             @Override
             public Message<byte[]> receive() throws PulsarClientException {
@@ -170,9 +185,8 @@ final class ScalablePod implements Pod {
         };
     }
 
-    private static Receiver streamReceiver(PulsarClient client, IotScenario scenario, String topic,
-                                           String subscription, String consumerName)
-            throws PulsarClientException {
+    private static CompletableFuture<Receiver> streamReceiver(PulsarClient client, IotScenario scenario, String topic,
+                                                              String subscription, String consumerName) {
         StreamConsumerBuilder<byte[]> builder = client.newStreamConsumer(Schema.bytes())
                 .topic(topic)
                 .subscriptionName(subscription)
@@ -182,7 +196,10 @@ final class ScalablePod implements Pod {
         if (acknowledgmentGroupMillis != null) {
             builder.acknowledgmentGroupTime(Duration.ofMillis(acknowledgmentGroupMillis));
         }
-        StreamConsumer<byte[]> consumer = builder.subscribe();
+        return builder.subscribeAsync().thenApply(ScalablePod::receiver);
+    }
+
+    private static Receiver receiver(StreamConsumer<byte[]> consumer) {
         return new Receiver() {
             @Override
             public Message<byte[]> receive() throws PulsarClientException {

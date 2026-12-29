@@ -156,10 +156,11 @@ The Gradle task builds the server test image and the workload distribution befor
 resolves YAML inheritance and `PULSAR_PERFORMANCE_` environment overrides, writes `resolved-config.yaml`
 to the run directory, and mounts that resolved file and the application distribution into each container.
 The `iot-produce` and `iot-consume` commands accept `--config-path` when a different subtree is desired.
-Without warmup, late applications and `applications.acknowledgmentBatch`, direct tool invocations need only `--config`
+Without warmup, late applications, `behaviors.podRestarts.startSeconds`, `applications.drainCheckSeconds` and
+`applications.acknowledgmentBatch`, direct tool invocations need only `--config`
 and `--output`. `iot-consume` runs every application, each writing into a directory named after its subscription in
-`--output`. With any of the three, pass the same fresh `--run-id` to the `iot-produce` and the `iot-consume`
-process. With `applications.acknowledgmentBatch`, `iot-consume` also waits at its end for the launcher's answer to the
+`--output`. With any of them, pass the same fresh `--run-id` to the `iot-produce` and the `iot-consume`
+process. With the last two, `iot-consume` also waits at its end for the launcher's answer to the
 check of the backlog, so run such a scenario with the launcher. The launcher generates
 this correlation ID automatically and saves it in `run-id.txt`. Barrier markers include the ID so markers left
 by an earlier run cannot release a new run's barrier.
@@ -291,10 +292,13 @@ workloads:
       skipMessages: []         # not set in the base file: the messages of each topic each late application skips
       unloadBeforeJoin: false  # not set in the base file: unload the topics before the late applications join
       resetToMillis: []        # not set in the base file: the publish time each late application resets to, in ms
+      # failOnRepublishedDuplicates: true  # fail the run when a message was persisted twice
+      # drainCheckSeconds: 60  # keep the pods open until no subscription has a backlog, at most this long
     behaviors:
       podRestarts:             # each application restarts this fraction of its pods every intervalSeconds
         intervalSeconds: 0
         fraction: 0.0
+        # startSeconds: 15     # restart on a schedule, from this long after the measurement starts
       podPauses:               # not set in the base file: each application pauses this fraction of its pods
         intervalSeconds: 0     # every intervalSeconds, for pauseMillis
         fraction: 0.0
@@ -382,6 +386,33 @@ evicted messages have left it. The mode needs a subscription type that keeps eac
 end before the first pod pause. It doesn't support pod restarts, whose redeliveries would look like falling states,
 processing failures, scheduled delivery, `joinSeconds`, the join preparation or `warmup.messages`.
 
+`behaviors.podRestarts` closes and reopens some of each application's pods, as a rolling deployment does. Without
+`startSeconds`, each application restarts random pods every `intervalSeconds` from its own start on, also during the
+warmup. With `startSeconds`, the first restarts are that long after the measurement starts, and the others follow every
+`intervalSeconds` until the measurement's planned end. Each time, they are different pods of the application, and the
+same ones in every run, so that a scenario and its control restart the same pods in rounds at the same times. The pods of
+a round restart one after the other, so when the later ones do depends on how long the earlier ones take. The run fails
+when a restart didn't happen, or wasn't begun before the next round's time or the measurement's planned end. The report's
+Pod restarts section has their number, how long after its round's time the latest one began, and the longest time that
+closing and opening a pod took, and `pod-restarts.csv` in each
+application's directory every restart.
+
+A message is delivered again after a restart when its acknowledgment hadn't reached the broker, so duplicates are normal
+then and don't fail a run. A lost message does: an application waits for every message of every device. A message that the
+broker persisted twice is only reported, unless `applications.failOnRepublishedDuplicates` is true: then it fails the run.
+The two kinds of duplicates are told apart only for a repeat of the device's message with the highest sequence so far,
+so an older message that was persisted twice isn't noticed.
+
+`applications.drainCheckSeconds` keeps the pods open after every application has received every message, until the
+launcher has seen no backlog of any subscription on any topic, partition or segment, and on Shared and Key_Shared
+subscriptions and with queue consumers, no unacknowledged message. The check begins once the gateways' sends have
+completed too, since a gateway that lost the answer to one sends it again. The run fails when that takes
+longer. Without the setting, an application closes its pods with its last message, so a message that stays
+unacknowledged, or is delivered again later, goes unnoticed. The rates and latencies aren't affected: they end with the
+last measured message. A late duplicate counts among the duplicates. The brokers count a segment's backlog as in the
+stats, and a partition's precisely. It doesn't support a remote cluster or topics subscribed by pattern, and
+`applications.acknowledgmentBatch` has the same check of its own.
+
 `behaviors.podPauses` stalls pods as a garbage collection, a slow downstream or a debugger would: every
 `intervalSeconds`, each application pauses a random `fraction` of its pods' consumers for `pauseMillis`, shorter than
 the interval, and resumes them. A paused consumer stops asking for messages once it has received the ones it already
@@ -466,6 +497,8 @@ setting, so `receiverQueueSize` is for queue consumers only.
 | `iot-scalable-telemetry.yaml` | `iot-scalable-telemetry-control.yaml` | Queue consumers and Shared subscriptions at 5,000 msg/s: the latency and the cost per message |
 | `iot-scalable-telemetry-max-rate.yaml` | `iot-scalable-telemetry-max-rate-control.yaml` | Queue consumers and Shared subscriptions without a rate limit |
 | `iot-scalable-telemetry-stream-max-rate.yaml` | `iot-scalable-telemetry-stream-max-rate-control.yaml` | Stream consumers and Failover subscriptions with cumulative acknowledgment, without a rate limit |
+| `iot-scalable-telemetry-restarts.yaml` | `iot-scalable-telemetry-restarts-control.yaml` | The first pair, while each application restarts 2 of its 20 pods every 30 s |
+| `iot-scalable-telemetry-stream-restarts.yaml` | `iot-scalable-telemetry-stream-restarts-control.yaml` | Stream consumers and Failover subscriptions at 5,000 msg/s, while each application restarts one of its 4 pods every 30 s |
 
 `iot-scalable-telemetry-transactions.yaml` has its control in its settings, see
 [Acknowledging in transactions](#acknowledging-in-transactions).
@@ -514,8 +547,22 @@ match the two:
 - With `queue`, `applications.receiveThreads` threads receive from each consumer. At the maximum rate it's 4, the
   control's `listenerThreads`, with a client for each pod in both. If throughput grows with more of them, the
   applications' threads, not the client or the broker, were the limit.
-- With `stream`, one thread receives from each consumer, since more would lose the order. Its control has one listener
-  thread per pod.
+- With `stream`, one thread receives from each consumer, since more would lose the order. At the maximum rate, its control
+  has one listener thread per pod.
+
+### Restarting pods
+
+The restarts close a pod's consumers and open them again on the same client, since the pods share clients. They are clean
+closes: the broker hears of them at once, and the connection stays. They don't show what a crash does.
+
+- **Stream consumers and Failover subscriptions wait differently.** When the active consumer of a partition closes, the
+  broker waits `activeConsumerFailoverDelayTimeMillis`, 1 second by default, before the next one gets messages. A stream
+  consumer has its segment alone, without that delay. This is part of what users get with either, so the scenarios keep
+  it. Set it to 0 for both sides with `--set cluster.brokers.env.activeConsumerFailoverDelayTimeMillis=0` to leave it out.
+- **A pod subscribes to its topics at the same time.** A V5 pod has a consumer for each topic and opens them all at once, as
+  the v4 consumer of several topics does. The Pod restarts section's times to open a pod include all of its topics.
+- **More than the restarted pod's segments move.** The topic's controller divides the segments anew over the consumers that
+  are left, and again when the pod is back, as the broker does with the partitions of a Failover subscription.
 
 ### Acknowledging in transactions
 
@@ -694,13 +741,15 @@ acknowledgment grouping and each client's 64 MB memory limit. These differences 
 - A pod has a V5 consumer per topic, but one v4 multi-topics consumer for all topics. With 3 topics, a pod has 3
   receiving threads and queues.
 - At 5,000 msg/s, the V5 applications have 600 receiving threads, one for each pod's consumer of a topic, and the
-  control's 40 listener threads, 4 for each of 10 clients. Most of them wait, but the threads' memory and context
+  control's 40 listener threads, 4 for each of 10 clients. With pod restarts, the stream pair has 120 receiving
+  threads for its 40 pods, and its control the same 40 listener threads. Most of them wait, but the threads' memory and context
   switches are part of the applications' CPU use. Compare the brokers' there.
 - With several threads for a pod, as in the queue pair at the maximum rate, the V5 threads take the messages of all
   segments from one queue, and a v4 listener thread handles the messages of the partitions that it is assigned to. An
   uneven load over the partitions keeps only some of the v4 threads busy.
 - A stream consumer connects only to the segments that it is assigned, and a v4 Failover consumer to every partition. The
-  stream control has 64 consumers on its partitions, of which 32 are on standby, and the scalable scenario only the 32.
+  stream control at the maximum rate has 64 consumers on its partitions, of which 32 are on standby, and the scalable
+  scenario only the 32. The one with pod restarts has 1,920, of which 1,440 are on standby, and the scalable scenario 480.
 - A V5 producer collects a segment's batches by entry bucket, and a v4 one with the client's default batching. With one
   entry bucket per segment, both have a batch for each partition or segment, but not the same code for it.
 - Both runs draw the devices from the same random sequences, one for each sending thread. A device that waits for its
