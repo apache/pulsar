@@ -119,7 +119,7 @@ public class FunctionConfigUtils {
                 sourceSpecBuilder.putInputSpecs(topicName,
                         Function.ConsumerSpec.newBuilder()
                                 .setSerdeClassName(serdeClassName)
-                                .setIsRegexPattern(false)
+                                .setIsRegexPattern(topicName.equals(functionConfig.getTopicsPattern()))
                                 .build());
             });
         }
@@ -132,7 +132,7 @@ public class FunctionConfigUtils {
                                     .setSchemaType(consumerConfig.getSchemaType())
                                     .putAllSchemaProperties(consumerConfig.getSchemaProperties())
                                     .putAllConsumerProperties(consumerConfig.getConsumerProperties())
-                                    .setIsRegexPattern(false)
+                                    .setIsRegexPattern(topicName.equals(functionConfig.getTopicsPattern()))
                                     .build());
                 } catch (JsonProcessingException e) {
                     throw new IllegalArgumentException(
@@ -142,12 +142,15 @@ public class FunctionConfigUtils {
         }
         if (functionConfig.getInputSpecs() != null) {
             functionConfig.getInputSpecs().forEach((topicName, consumerConf) -> {
-                Function.ConsumerSpec.Builder bldr = Function.ConsumerSpec.newBuilder()
-                        .setIsRegexPattern(consumerConf.isRegexPattern());
+                // Keep what the custom serde and schema mappings have set for the same input.
+                Function.ConsumerSpec.Builder bldr = sourceSpecBuilder
+                        .getInputSpecsOrDefault(topicName, Function.ConsumerSpec.getDefaultInstance()).toBuilder()
+                        .setIsRegexPattern(consumerConf.isRegexPattern()
+                                || topicName.equals(functionConfig.getTopicsPattern()));
                 if (isNotBlank(consumerConf.getSchemaType())) {
-                    bldr.setSchemaType(consumerConf.getSchemaType());
+                    bldr.setSchemaType(consumerConf.getSchemaType()).clearSerdeClassName();
                 } else if (isNotBlank(consumerConf.getSerdeClassName())) {
-                    bldr.setSerdeClassName(consumerConf.getSerdeClassName());
+                    bldr.setSerdeClassName(consumerConf.getSerdeClassName()).clearSchemaType();
                 }
                 if (consumerConf.getReceiverQueueSize() != null) {
                     bldr.setReceiverQueueSize(Function.ConsumerSpec.ReceiverQueueSize.newBuilder()
@@ -1016,12 +1019,14 @@ public class FunctionConfigUtils {
         }
         if (newConfig.getCustomSerdeInputs() != null) {
             newConfig.getCustomSerdeInputs().forEach((topicName, serdeClassName) ->
-                    inputSpecs.merge(topicName, ConsumerConfig.builder().serdeClassName(serdeClassName).build(),
+                    inputSpecs.merge(topicName, ConsumerConfig.builder().serdeClassName(serdeClassName)
+                                    .isRegexPattern(preservesTopicsPattern(newConfig, topicName)).build(),
                             FunctionConfigUtils::mergeInputEncoding));
         }
         if (newConfig.getCustomSchemaInputs() != null) {
             newConfig.getCustomSchemaInputs().forEach((topicName, schemaType) ->
-                    inputSpecs.merge(topicName, ConsumerConfig.builder().schemaType(schemaType).build(),
+                    inputSpecs.merge(topicName, ConsumerConfig.builder().schemaType(schemaType)
+                                    .isRegexPattern(preservesTopicsPattern(newConfig, topicName)).build(),
                             FunctionConfigUtils::mergeInputEncoding));
         }
         if (!inputSpecs.isEmpty()) {
@@ -1137,6 +1142,10 @@ public class FunctionConfigUtils {
             mergedConfig.setBatchBuilder(newConfig.getBatchBuilder());
         }
         return mergedConfig;
+    }
+
+    private static boolean preservesTopicsPattern(FunctionConfig config, String topicName) {
+        return topicName.equals(config.getTopicsPattern());
     }
 
     /**
