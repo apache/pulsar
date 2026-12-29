@@ -18,6 +18,9 @@
  */
 package org.apache.pulsar.client.impl.v5;
 
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertFalse;
@@ -107,10 +110,7 @@ public class QueueConsumerBuilderV5DlqNamespaceTest {
                 "error must name the unusable DLQ topic: " + cause.getMessage());
     }
 
-    @Test
-    public void testExplicitDlqOutsideWatchedNamespacePassesGuard() throws Exception {
-        // No broker in this test: creation must get past the DLQ guard and fail only when
-        // the namespace watcher tries to reach a broker.
+    private static PulsarClientV5 clientWithoutBroker() {
         PulsarClientImpl v4 = mock(PulsarClientImpl.class);
         PulsarClientV5 client = mock(PulsarClientV5.class);
         ExecutorProvider external = mock(ExecutorProvider.class);
@@ -120,8 +120,35 @@ public class QueueConsumerBuilderV5DlqNamespaceTest {
         when(v4.timer()).thenReturn(mock(Timer.class));
         when(v4.getAnyBrokerProxyConnection()).thenReturn(
                 CompletableFuture.failedFuture(new RuntimeException("no broker in test")));
+        when(v4.getConnection(anyString())).thenReturn(
+                CompletableFuture.failedFuture(new RuntimeException("no broker in test")));
+        return client;
+    }
 
-        QueueConsumerBuilderV5<byte[]> builder = new QueueConsumerBuilderV5<>(client, Schema.bytes());
+    @Test
+    public void testRejectsRetryLetterTopicAtSubscribe() throws Exception {
+        DeadLetterPolicy policy = DeadLetterPolicy.builder().maxRedeliverCount(3)
+                .deadLetterTopic("topic://tenant/other-ns/orders-DLQ")
+                .retryLetterTopic("topic://tenant/ns/orders-RETRY").build();
+        PulsarClientV5 client = clientWithoutBroker();
+        QueueConsumerBuilderV5<byte[]> singleTopic = new QueueConsumerBuilderV5<>(client, Schema.bytes())
+                .topic("topic://tenant/ns/orders").subscriptionName("sub").deadLetterPolicy(policy);
+        assertThat(subscribeFailure(singleTopic))
+                .isInstanceOf(PulsarClientException.InvalidConfigurationException.class)
+                .hasMessageContaining("retryLetterTopic");
+
+        QueueConsumerBuilderV5<byte[]> namespace = new QueueConsumerBuilderV5<>(client, Schema.bytes())
+                .namespace("tenant/ns").subscriptionName("sub").deadLetterPolicy(policy);
+        assertThatThrownBy(namespace::subscribe)
+                .isInstanceOf(PulsarClientException.InvalidConfigurationException.class)
+                .hasMessageContaining("retryLetterTopic");
+    }
+
+    @Test
+    public void testExplicitDlqOutsideWatchedNamespacePassesGuard() throws Exception {
+        // No broker in this test: creation must get past the DLQ guard and fail only when
+        // the namespace watcher tries to reach a broker.
+        QueueConsumerBuilderV5<byte[]> builder = new QueueConsumerBuilderV5<>(clientWithoutBroker(), Schema.bytes());
         builder.namespace("tenant/ns").subscriptionName("sub")
                 .deadLetterPolicy(DeadLetterPolicy.builder().maxRedeliverCount(3)
                         .deadLetterTopic("topic://tenant/other-ns/orders-DLQ").build());
