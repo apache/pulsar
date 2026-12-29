@@ -85,6 +85,7 @@ import org.apache.pulsar.client.api.CryptoKeyReader;
 import org.apache.pulsar.client.api.MessageCrypto;
 import org.apache.pulsar.client.api.MessageId;
 import org.apache.pulsar.client.api.Producer;
+import org.apache.pulsar.client.api.ProducerAccessMode;
 import org.apache.pulsar.client.api.ProducerCryptoFailureAction;
 import org.apache.pulsar.client.api.PulsarClientException;
 import org.apache.pulsar.client.api.Schema;
@@ -98,6 +99,7 @@ import org.apache.pulsar.client.impl.metrics.LatencyHistogram;
 import org.apache.pulsar.client.impl.schema.AutoProduceBytesSchema;
 import org.apache.pulsar.common.api.proto.BaseCommand;
 import org.apache.pulsar.common.api.proto.MessageMetadata;
+import org.apache.pulsar.common.api.proto.ServerError;
 import org.apache.pulsar.common.protocol.ByteBufPair;
 import org.apache.pulsar.common.protocol.Commands;
 import org.apache.pulsar.common.protocol.schema.SchemaVersion;
@@ -165,6 +167,75 @@ public class ProducerImplTest {
                 CompletableFuture<Void> closed = producer.closeAsync();
                 client.closeChannels();
                 closed.get(5, TimeUnit.SECONDS);
+            }
+        }
+    }
+
+    private enum ExclusiveCloseCase {
+        INITIAL_CREATE, RECONNECT, BEFORE_QUEUE_RESPONSE, PROMOTED_DURING_CLOSE, FENCED_DURING_CLOSE
+    }
+
+    @DataProvider
+    public Object[] queuedExclusiveProducerClose() {
+        return ExclusiveCloseCase.values();
+    }
+
+    @Test(dataProvider = "queuedExclusiveProducerClose", timeOut = 30000)
+    public void testCloseQueuedExclusiveProducer(ExclusiveCloseCase scenario) throws Exception {
+        try (ResendAttemptClient client = new ResendAttemptClient()) {
+            ClientCnx cnx = client.newConnection();
+            EmbeddedChannel channel = (EmbeddedChannel) cnx.channel();
+            client.nextConnection = cnx;
+            ProducerConfigurationData conf = new ProducerConfigurationData();
+            conf.setAccessMode(ProducerAccessMode.WaitForExclusive);
+            CompletableFuture<Producer<byte[]>> created = new CompletableFuture<>();
+            ProducerImpl<byte[]> producer = new ProducerImpl<>(client, "persistent://public/default/queued-exclusive",
+                    conf, created, 0, Schema.BYTES, null, Optional.empty());
+            try {
+                BaseCommand create = readCommand(channel, BaseCommand.Type.PRODUCER);
+                long producerId = create.getProducer().getProducerId();
+                if (scenario != ExclusiveCloseCase.INITIAL_CREATE) {
+                    receiveCommand(channel, Commands.newProducerSuccess(create.getProducer().getRequestId(),
+                            "test-producer", SchemaVersion.Empty));
+                    channel.runPendingTasks();
+                    assertThat(created.get(5, TimeUnit.SECONDS)).isSameAs(producer);
+                    // The broker closes just this producer. Reuse the connection without waiting for backoff.
+                    receiveCommand(channel, Commands.newCloseProducer(producerId, -1));
+                    producer.getConnectionHandler().grabCnx();
+                    create = readCommand(channel, BaseCommand.Type.PRODUCER);
+                }
+                long requestId = create.getProducer().getRequestId();
+                Runnable queued = () -> receiveCommand(channel, Commands.newProducerSuccess(requestId,
+                        "test-producer", -1, SchemaVersion.Empty, Optional.empty(), false));
+                if (scenario != ExclusiveCloseCase.BEFORE_QUEUE_RESPONSE) {
+                    queued.run();
+                }
+                assertThat(producer.getState()).isEqualTo(HandlerState.State.Connecting);
+
+                CompletableFuture<Void> closed = producer.closeAsync();
+                if (scenario == ExclusiveCloseCase.BEFORE_QUEUE_RESPONSE) {
+                    assertThat(channel.outboundMessages()).as("close must follow queued writes").isEmpty();
+                    queued.run();
+                    channel.runPendingTasks();
+                }
+                assertThat(channel.outboundMessages()).as("CloseProducer for the queued request").hasSize(1);
+                BaseCommand close = readCommand(channel, BaseCommand.Type.CLOSE_PRODUCER);
+                assertThat(close.getCloseProducer().getProducerId()).isEqualTo(producerId);
+                if (scenario == ExclusiveCloseCase.PROMOTED_DURING_CLOSE) {
+                    receiveCommand(channel, Commands.newProducerSuccess(requestId, "test-producer",
+                            SchemaVersion.Empty));
+                } else if (scenario == ExclusiveCloseCase.FENCED_DURING_CLOSE) {
+                    receiveCommand(channel, Commands.newError(requestId, ServerError.ProducerFenced, "fenced"));
+                }
+                assertThat(closed).as("wait for the broker to acknowledge CloseProducer").isNotDone();
+                receiveCommand(channel, Commands.newSuccess(close.getCloseProducer().getRequestId()));
+                closed.get(5, TimeUnit.SECONDS);
+                channel.runPendingTasks();
+                assertThat(channel.isActive()).as("other producers can still use the connection").isTrue();
+                assertThat(cnx.idleCheck()).as("no producer or pending create request left on the connection").isTrue();
+            } finally {
+                producer.closeAsync();
+                client.closeChannels();
             }
         }
     }

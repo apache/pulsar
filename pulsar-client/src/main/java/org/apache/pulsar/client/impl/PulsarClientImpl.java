@@ -1766,6 +1766,10 @@ public class PulsarClientImpl implements PulsarClient {
         return currentState == State.Closed || currentState == State.Closing;
     }
 
+    boolean isClosingConnectionPool() {
+        return createdCnxPool && isClosed();
+    }
+
     @Override
     public synchronized void updateServiceUrl(String serviceUrl) throws PulsarClientException {
         log.info().attr("serviceUrl", serviceUrl).log("Updating service URL");

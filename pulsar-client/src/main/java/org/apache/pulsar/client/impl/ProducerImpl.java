@@ -186,6 +186,8 @@ public class ProducerImpl<T> extends ProducerBase<T> implements TimerTask, Conne
     private volatile boolean registeredWithoutSchemaForAutoProduceBytes;
 
     private final ConnectionHandler connectionHandler;
+    // Guarded by the producer lock. A queued WaitForExclusive request stays pending until promotion or close.
+    private long createRequestId;
 
     // A batch flush task is scheduled when one of the following is true:
     // - A message is added to a message batch without also triggering a flush for that batch.
@@ -1523,7 +1525,11 @@ public class ProducerImpl<T> extends ProducerBase<T> implements TimerTask, Conne
         closeProducerTasks();
 
         ClientCnx cnx = cnx();
-        if (cnx == null || (currentState != State.Ready && currentState != State.RegisteringSchema)) {
+        // On client shutdown let disconnect remove the waiter. Older brokers lose track of it on CloseProducer.
+        boolean closePendingProducer = currentState == State.Connecting
+                && conf.getAccessMode() == ProducerAccessMode.WaitForExclusive && !client.isClosingConnectionPool();
+        if (cnx == null || (currentState != State.Ready && currentState != State.RegisteringSchema
+                && !closePendingProducer)) {
             log.info("Closed Producer (not connected)");
             closeAndClearPendingMessages();
             closeInterceptors();
@@ -1531,9 +1537,15 @@ public class ProducerImpl<T> extends ProducerBase<T> implements TimerTask, Conne
         }
 
         long requestId = client.newRequestId();
-        ByteBuf cmd = Commands.newCloseProducer(producerId, requestId);
-
-        cnx.sendRequestWithId(cmd, requestId).handle((v, exception) -> {
+        CompletableFuture<ProducerResponse> close;
+        if (closePendingProducer) {
+            // A racing promotion or failure must not close the shared channel. CloseProducer owns cleanup now.
+            connectionHandler.endAttempt(cnx, connectionHandler.getEpoch());
+            close = cnx.closePendingProducer(producerId, createRequestId, requestId);
+        } else {
+            close = cnx.sendRequestWithId(Commands.newCloseProducer(producerId, requestId), requestId);
+        }
+        close.handle((v, exception) -> {
             cnx.removeProducer(producerId);
             if (exception == null || !cnx.ctx().channel().isActive()) {
                 // Either we've received the success response for the close producer command from the broker, or the
@@ -2267,12 +2279,11 @@ public class ProducerImpl<T> extends ProducerBase<T> implements TimerTask, Conne
             // We set the cnx reference before registering the producer on the cnx, so if the cnx breaks before creating
             // the producer, it will try to grab a new cnx. We also increment and get the epoch value for the producer.
             epoch = connectionHandler.switchClientCnx(cnx);
+            cnx.registerProducer(producerId, this);
+            createRequestId = client.newRequestId();
         }
-        cnx.registerProducer(producerId, this);
 
         log.info("Creating producer");
-
-        long requestId = client.newRequestId();
 
         PRODUCER_DEADLINE_UPDATER
                 .compareAndSet(this, 0, System.currentTimeMillis() + client.getConfiguration().getOperationTimeoutMs());
@@ -2311,26 +2322,28 @@ public class ProducerImpl<T> extends ProducerBase<T> implements TimerTask, Conne
         }
 
         final CompletableFuture<Void> future = new CompletableFuture<>();
-        cnx.sendRequestWithId(
-                Commands.newProducer(topic, producerId, requestId, producerName, conf.isEncryptionEnabled(), metadata,
-                        schemaInfo, epoch, userProvidedProducerName,
-                        conf.getAccessMode(), topicEpoch, client.getConfiguration().isEnableTransaction(),
-                        conf.getInitialSubscriptionName(), schema instanceof AutoProduceBytesSchema),
-                requestId).thenAccept(response -> {
+        final CompletableFuture<ProducerResponse> create;
+        synchronized (this) {
+            // Close or disconnect may have ended the attempt while the schema was being prepared.
+            // As with a superseded response below, don't clear a newer attempt's duringConnect flag.
             if (connectionHandler.isSupersededAttempt(cnx, epoch)) {
-                log.debug().attr("connection", cnx.channel())
-                        .log("Ignoring the response to a superseded create producer attempt");
-                return;
+                return future;
             }
-            String producerName = response.getProducerName();
-            long lastSequenceId = response.getLastSequenceId();
-            schemaVersion = Optional.ofNullable(response.getSchemaVersion());
-            registeredWithoutSchemaForAutoProduceBytes = shouldRegisterWithoutSchemaForAutoProduceBytes;
-            schemaVersion.ifPresent(v -> schemaCache.put(SchemaHash.of(schema), v));
+            create = cnx.sendRequestWithId(Commands.newProducer(topic, producerId, createRequestId, producerName,
+                    conf.isEncryptionEnabled(), metadata, schemaInfo, epoch, userProvidedProducerName,
+                    conf.getAccessMode(), topicEpoch, client.getConfiguration().isEnableTransaction(),
+                    conf.getInitialSubscriptionName(), schema instanceof AutoProduceBytesSchema), createRequestId);
+        }
 
+        create.thenAccept(response -> {
             // We are now reconnected to broker and clear to send messages. Re-send all pending messages and
             // set the cnx pointer so that new messages will be sent immediately
             synchronized (ProducerImpl.this) {
+                if (connectionHandler.isSupersededAttempt(cnx, epoch)) {
+                    log.debug().attr("connection", cnx.channel())
+                            .log("Ignoring the response to a superseded create producer attempt");
+                    return;
+                }
                 State state = getState();
                 if (state == State.Closing || state == State.Closed) {
                     // Producer was closed while reconnecting, close the connection to make sure the broker
@@ -2342,6 +2355,11 @@ public class ProducerImpl<T> extends ProducerBase<T> implements TimerTask, Conne
                     future.complete(null);
                     return;
                 }
+                String producerName = response.getProducerName();
+                long lastSequenceId = response.getLastSequenceId();
+                schemaVersion = Optional.ofNullable(response.getSchemaVersion());
+                registeredWithoutSchemaForAutoProduceBytes = shouldRegisterWithoutSchemaForAutoProduceBytes;
+                schemaVersion.ifPresent(v -> schemaCache.put(SchemaHash.of(schema), v));
                 resetBackoff();
 
                 log.info("Created producer");
