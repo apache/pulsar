@@ -3363,6 +3363,263 @@ public class BrokerServiceTest extends BrokerTestBase {
     }
 
     @Test
+    @SuppressWarnings("unchecked")
+    public void testCleanUnloadedTopicFromCacheEvictsSynchronouslyEvenWhenForceCloseRaces() throws Exception {
+        final String topicName = "persistent://prop/ns-abc/staleCleanupRaceTest-" + UUID.randomUUID();
+        admin.topics().createNonPartitionedTopic(topicName);
+
+        BrokerService brokerService = pulsar.getBrokerService();
+        NamespaceBundle bundle = pulsar.getNamespaceService().getBundle(TopicName.get(topicName));
+        Topic topic = brokerService.getTopic(topicName, true).get(10, TimeUnit.SECONDS).orElseThrow();
+        ManagedLedgerImpl oldLedger = (ManagedLedgerImpl) ((PersistentTopic) topic).getManagedLedger();
+
+        Thread callerThread = Thread.currentThread();
+        CountDownLatch raceStepObserved = new CountDownLatch(1);
+        CountDownLatch releaseAsyncUnload = new CountDownLatch(1);
+        AtomicBoolean asyncUnloadBeforeReached = new AtomicBoolean();
+        AtomicBoolean callerUnloadBeforeObserved = new AtomicBoolean();
+        AtomicBoolean closeDoneAtUnloadBefore = new AtomicBoolean();
+        AtomicBoolean racingRemoveDoneAtUnloadBefore = new AtomicBoolean();
+        AtomicBoolean raceObserved = new AtomicBoolean();
+        AtomicReference<CompletableFuture<Optional<Topic>>> cachedAtForceCloseStart = new AtomicReference<>();
+        AtomicReference<CompletableFuture<Void>> forceCloseFuture = new AtomicReference<>();
+        AtomicReference<CompletableFuture<Void>> racingRemoveFuture = new AtomicReference<>();
+        AtomicReference<Thread> racerThread = new AtomicReference<>();
+        AtomicReference<Throwable> racerError = new AtomicReference<>();
+        AtomicReference<Topic> reloadedTopic = new AtomicReference<>();
+
+        TopicEventsListener listener = (name, event, stage, t) -> {
+            if (topicName.equals(name)
+                    && event == TopicEventsListener.TopicEvent.UNLOAD
+                    && stage == TopicEventsListener.EventStage.BEFORE) {
+                if (Thread.currentThread() != callerThread) {
+                    asyncUnloadBeforeReached.set(true);
+                    raceStepObserved.countDown();
+                    try {
+                        releaseAsyncUnload.await(5, TimeUnit.SECONDS);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                } else {
+                    callerUnloadBeforeObserved.set(true);
+                    CompletableFuture<Void> closeFuture = forceCloseFuture.get();
+                    closeDoneAtUnloadBefore.set(closeFuture != null && closeFuture.isDone());
+                    CompletableFuture<Void> removeFuture = racingRemoveFuture.get();
+                    racingRemoveDoneAtUnloadBefore.set(removeFuture != null && removeFuture.isDone());
+                }
+            }
+        };
+        Topic topicSpy = spy(topic);
+        CompletableFuture<Optional<Topic>> spyFuture = CompletableFuture.completedFuture(Optional.of(topicSpy));
+        // Point the topic's createFuture and the cache at the same future so force-close races with cleanup.
+        ((AbstractTopic) topicSpy).setCreateFuture(spyFuture);
+        brokerService.getTopics().put(topicName, spyFuture);
+        doAnswer(invocation -> {
+            cachedAtForceCloseStart.set(brokerService.getTopics().get(topicName));
+            CompletableFuture<Void> closeFuture = (CompletableFuture<Void>) invocation.callRealMethod();
+            forceCloseFuture.set(closeFuture);
+            Thread racer = new Thread(() -> {
+                try {
+                    racingRemoveFuture.set(brokerService.removeTopicFromCache((AbstractTopic) topicSpy));
+                } catch (Throwable e) {
+                    racerError.set(e);
+                } finally {
+                    raceStepObserved.countDown();
+                }
+            }, "test-force-close-remove-racer");
+            racerThread.set(racer);
+            racer.start();
+            try {
+                raceObserved.set(raceStepObserved.await(5, TimeUnit.SECONDS));
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                racerError.compareAndSet(null, e);
+            }
+            return closeFuture;
+        }).when(topicSpy).close(true, true);
+
+        brokerService.addTopicEventListener(listener);
+        try {
+            Map<String, CompletableFuture<Optional<Topic>>> currentSnapshot = Map.of(topicName, spyFuture);
+            brokerService.cleanUnloadedTopicFromCache(bundle, currentSnapshot);
+
+            assertThat(racerError.get())
+                    .as("concurrent removeTopicFromCache race setup should not fail")
+                    .isNull();
+            assertThat(cachedAtForceCloseStart.get())
+                    .as("topic must remain cached until force-close starts so concurrent loads cannot reuse its ledger")
+                    .isSameAs(spyFuture);
+            assertThat(raceObserved.get())
+                    .as("expected concurrent removeTopicFromCache attempt to run before force-close returned")
+                    .isTrue();
+            assertThat(asyncUnloadBeforeReached.get())
+                    .as("async removal callback must not hijack UNLOAD BEFORE from cleanUnloadedTopicFromCache")
+                    .isFalse();
+            assertThat(callerUnloadBeforeObserved.get())
+                    .as("cleanUnloadedTopicFromCache must emit UNLOAD BEFORE on the claiming thread")
+                    .isTrue();
+            assertThat(closeDoneAtUnloadBefore.get())
+                    .as("force-close future must not complete before cache eviction")
+                    .isFalse();
+            assertThat(racingRemoveDoneAtUnloadBefore.get())
+                    .as("joined removeTopicFromCache future must not complete before cache eviction")
+                    .isFalse();
+            assertThat(brokerService.getTopicReference(topicName))
+                    .as("cleanUnloadedTopicFromCache must evict the matching topic future before returning")
+                    .isEmpty();
+            verify(topicSpy).close(true, true);
+            assertThat(oldLedger.getState()).isEqualTo(ManagedLedgerImpl.State.Closed);
+            assertThat(racingRemoveFuture.get())
+                    .as("joined removeTopicFromCache future must succeed after cache eviction")
+                    .succeedsWithin(5, TimeUnit.SECONDS);
+            assertThat(forceCloseFuture.get())
+                    .as("force-close future must succeed after cache eviction")
+                    .succeedsWithin(5, TimeUnit.SECONDS);
+            Topic reloaded = brokerService.getTopic(topicName, true).get(10, TimeUnit.SECONDS).orElseThrow();
+            reloadedTopic.set(reloaded);
+            assertThat(((PersistentTopic) reloaded).getManagedLedger())
+                    .as("reloaded topic must open a fresh ManagedLedger rather than reusing the closing ledger")
+                    .isNotSameAs(oldLedger);
+        } finally {
+            releaseAsyncUnload.countDown();
+            Thread racer = racerThread.get();
+            if (racer != null) {
+                racer.join(5_000);
+            }
+            brokerService.removeTopicEventListener(listener);
+            brokerService.getTopics().remove(topicName, spyFuture);
+            Topic reloaded = reloadedTopic.get();
+            if (reloaded != null) {
+                reloaded.close(true, true).get(10, TimeUnit.SECONDS);
+            }
+        }
+    }
+
+    @Test
+    public void testCleanFencedTopicsFromCacheCompletesForceCloseFutureAfterEviction() throws Exception {
+        final String topicName = "persistent://prop/ns-abc/transfer-close-order-" + UUID.randomUUID();
+        admin.topics().createNonPartitionedTopic(topicName);
+
+        BrokerService brokerService = pulsar.getBrokerService();
+        NamespaceBundle bundle = pulsar.getNamespaceService().getBundle(TopicName.get(topicName));
+        PersistentTopic topic =
+                (PersistentTopic) brokerService.getTopic(topicName, true).get(10, TimeUnit.SECONDS).orElseThrow();
+        CompletableFuture<Optional<Topic>> topicFuture = brokerService.getTopics().get(topicName);
+        Map<String, CompletableFuture<Optional<Topic>>> snapshot = Map.of(topicName, topicFuture);
+
+        // Leave the topic half-closed (ledger closed, still cached as transferring) so force-close disposes inline.
+        topic.close(false, false).get(10, TimeUnit.SECONDS);
+        assertThat(topic.isTransferring()).isTrue();
+        assertThat(brokerService.getTopics().get(topicName)).isSameAs(topicFuture);
+
+        AtomicBoolean unloadBeforeObserved = new AtomicBoolean();
+        AtomicBoolean closeFutureDoneAtUnloadBefore = new AtomicBoolean();
+        AtomicBoolean cachedAtUnloadBefore = new AtomicBoolean();
+        TopicEventsListener listener = (name, event, stage, t) -> {
+            if (topicName.equals(name)
+                    && event == TopicEventsListener.TopicEvent.UNLOAD
+                    && stage == TopicEventsListener.EventStage.BEFORE) {
+                unloadBeforeObserved.set(true);
+                closeFutureDoneAtUnloadBefore.set(topic.getCloseFuture().isDone());
+                cachedAtUnloadBefore.set(brokerService.getTopics().get(topicName) == topicFuture);
+            }
+        };
+        brokerService.addTopicEventListener(listener);
+        try {
+            brokerService.cleanFencedTopicsFromCache(bundle, snapshot);
+
+            assertThat(unloadBeforeObserved.get())
+                    .as("UNLOAD BEFORE must be emitted during cache eviction")
+                    .isTrue();
+            assertThat(cachedAtUnloadBefore.get())
+                    .as("topic future must still be cached at UNLOAD BEFORE")
+                    .isTrue();
+            assertThat(closeFutureDoneAtUnloadBefore.get())
+                    .as("force-close future must not complete before cache eviction")
+                    .isFalse();
+            assertThat(brokerService.getTopics().get(topicName))
+                    .as("topic future must be removed from cache before cleanFencedTopicsFromCache returns")
+                    .isNull();
+            assertThat(topic.getCloseFuture())
+                    .as("force-close future must complete cleanly after cache eviction")
+                    .succeedsWithin(5, TimeUnit.SECONDS);
+        } finally {
+            brokerService.removeTopicEventListener(listener);
+            brokerService.getTopics().remove(topicName, topicFuture);
+            topic.close(true, true).get(10, TimeUnit.SECONDS);
+        }
+    }
+
+    @Test
+    public void testRemoveTopicFromCacheJoinsInProgressRemovalWithoutBundleLookup() throws Exception {
+        final String topicName = "persistent://prop/ns-abc/join-without-bundle-lookup-" + UUID.randomUUID();
+        admin.topics().createNonPartitionedTopic(topicName);
+
+        BrokerService brokerService = pulsar.getBrokerService();
+        PersistentTopic topic =
+                (PersistentTopic) brokerService.getTopic(topicName, true).get(10, TimeUnit.SECONDS).orElseThrow();
+        CompletableFuture<Optional<Topic>> topicFuture = brokerService.getTopics().get(topicName);
+
+        CountDownLatch unloadBeforeEntered = new CountDownLatch(1);
+        CountDownLatch releaseUnloadBefore = new CountDownLatch(1);
+        TopicEventsListener listener = (name, event, stage, t) -> {
+            if (topicName.equals(name)
+                    && event == TopicEventsListener.TopicEvent.UNLOAD
+                    && stage == TopicEventsListener.EventStage.BEFORE) {
+                unloadBeforeEntered.countDown();
+                try {
+                    releaseUnloadBefore.await(5, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+        };
+        brokerService.addTopicEventListener(listener);
+        CompletableFuture<Void> ownerRemoval = null;
+        try {
+            ownerRemoval = CompletableFuture.runAsync(() ->
+                    brokerService.removeTopicFromCache(topic).join());
+            assertThat(unloadBeforeEntered.await(5, TimeUnit.SECONDS))
+                    .as("owner removal must reach UNLOAD BEFORE")
+                    .isTrue();
+
+            // A topic whose name would fail bundle lookup still joins the in-progress removal directly.
+            AbstractTopic unresolvableTopic = mock(AbstractTopic.class);
+            doReturn(topicFuture).when(unresolvableTopic).getCreateFuture();
+            doReturn("persistent://missing-tenant-" + UUID.randomUUID() + "/missing-ns/topic")
+                    .when(unresolvableTopic).getName();
+
+            CompletableFuture<Void> cancelledJoiner = brokerService.removeTopicFromCache(unresolvableTopic);
+            CompletableFuture<Void> activeJoiner = brokerService.removeTopicFromCache(unresolvableTopic);
+            assertThat(cancelledJoiner.isDone())
+                    .as("joined removal future must wait for in-progress eviction")
+                    .isFalse();
+            assertThat(activeJoiner.isDone())
+                    .as("joined removal future must wait for in-progress eviction")
+                    .isFalse();
+
+            // Cancelling one caller's copy must not cancel or fail the shared in-progress removal.
+            assertThat(cancelledJoiner.cancel(false)).isTrue();
+            assertThat(activeJoiner.isDone()).isFalse();
+
+            releaseUnloadBefore.countDown();
+            assertThat(ownerRemoval).succeedsWithin(5, TimeUnit.SECONDS);
+            assertThat(activeJoiner)
+                    .as("uncancelled joiner must complete cleanly after cache eviction")
+                    .succeedsWithin(5, TimeUnit.SECONDS);
+            assertThat(brokerService.getTopics().get(topicName)).isNull();
+        } finally {
+            releaseUnloadBefore.countDown();
+            brokerService.removeTopicEventListener(listener);
+            if (ownerRemoval != null) {
+                ownerRemoval.join();
+            }
+            brokerService.getTopics().remove(topicName, topicFuture);
+            topic.close(true, true).get(10, TimeUnit.SECONDS);
+        }
+    }
+
+    @Test
     public void testBundleUnloadRemovesTopicWhoseCloseFailed() throws Exception {
         final String namespace = "prop/failedCloseUnload" + UUID.randomUUID().toString().replace("-", "");
         admin.namespaces().createNamespace(namespace);
