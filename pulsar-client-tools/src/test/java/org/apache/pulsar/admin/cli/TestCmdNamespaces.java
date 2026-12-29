@@ -18,6 +18,7 @@
  */
 package org.apache.pulsar.admin.cli;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyString;
@@ -29,9 +30,14 @@ import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertTrue;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
+import java.util.concurrent.TimeUnit;
 import org.apache.pulsar.client.admin.Namespaces;
 import org.apache.pulsar.client.admin.PulsarAdmin;
 import org.apache.pulsar.common.policies.data.RetentionPolicies;
+import org.apache.pulsar.common.policies.data.SchemaAutoUpdateCompatibilityStrategy;
+import org.apache.pulsar.common.policies.data.SchemaCompatibilityStrategy;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.Test;
 
@@ -73,6 +79,50 @@ public class TestCmdNamespaces {
         assertTrue(cmd.run("set-retention public/default -s 10G -t 2147483647m".split("\\s+")));
         verify(namespaces, times(1)).setRetention("public/default",
                 new RetentionPolicies(Integer.MAX_VALUE, 10 * 1024));
+    }
+
+    @Test
+    public void testSchemaStrategiesWithTurkishLocale() throws Exception {
+        // Isolate both the default locale and System.out from other tests.
+        Process process = new ProcessBuilder(Path.of(System.getProperty("java.home"), "bin", "java").toString(),
+                "-Duser.language=tr", "-Duser.country=TR", "-cp", System.getProperty("java.class.path"),
+                SchemaStrategyCommands.class.getName()).redirectError(ProcessBuilder.Redirect.INHERIT).start();
+        try (var output = process.inputReader(StandardCharsets.UTF_8)) {
+            assertTrue(process.waitFor(30, TimeUnit.SECONDS), "Schema strategy commands timed out");
+            assertThat(output.lines()).contains("ALWAYSCOMPATIBLE", "FULL_TRANSITIVE");
+            assertThat(process.exitValue()).isZero();
+        } finally {
+            process.destroyForcibly();
+        }
+    }
+
+    public static class SchemaStrategyCommands {
+        @SuppressWarnings("deprecation")
+        public static void main(String[] args) throws Exception {
+            String namespace = "public/default";
+            Namespaces namespaces = mock(Namespaces.class);
+            PulsarAdmin admin = mock(PulsarAdmin.class);
+            when(admin.namespaces()).thenReturn(namespaces);
+            when(namespaces.getSchemaAutoUpdateCompatibilityStrategy(namespace))
+                    .thenReturn(SchemaAutoUpdateCompatibilityStrategy.AlwaysCompatible);
+            when(namespaces.getSchemaCompatibilityStrategy(namespace))
+                    .thenReturn(SchemaCompatibilityStrategy.FULL_TRANSITIVE);
+            CmdNamespaces cmd = new CmdNamespaces(() -> admin);
+
+            assertTrue(cmd.run(new String[]{"set-schema-autoupdate-strategy", namespace, "-c", "none"}));
+            verify(namespaces).setSchemaAutoUpdateCompatibilityStrategy(namespace,
+                    SchemaAutoUpdateCompatibilityStrategy.AlwaysCompatible);
+            assertTrue(cmd.run(new String[]{"get-schema-autoupdate-strategy", namespace}));
+            assertTrue(cmd.run(new String[]{"get-schema-compatibility-strategy", namespace}));
+
+            String set = "set-schema-compatibility-strategy";
+            assertFalse(cmd.run(new String[]{set, namespace, "-c", "invalid"}));
+            verify(namespaces, never()).setSchemaCompatibilityStrategy(anyString(), any());
+            assertTrue(cmd.run(new String[]{set, namespace, "-c", "full_transitive"}));
+            assertTrue(cmd.run(new String[]{set, namespace, "-c", "FULL_TRANSITIVE"}));
+            verify(namespaces, times(2)).setSchemaCompatibilityStrategy(namespace,
+                    SchemaCompatibilityStrategy.FULL_TRANSITIVE);
+        }
     }
 
     @Test
