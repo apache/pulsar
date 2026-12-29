@@ -19,6 +19,12 @@
 package org.apache.pulsar.client.processor;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockStatic;
 import io.netty.buffer.ByteBuf;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -41,7 +47,9 @@ import org.apache.pulsar.client.api.Schema;
 import org.apache.pulsar.client.api.SubscriptionInitialPosition;
 import org.apache.pulsar.client.api.SubscriptionType;
 import org.apache.pulsar.client.api.TopicMetadata;
+import org.apache.pulsar.common.protocol.Commands;
 import org.awaitility.Awaitility;
+import org.mockito.ArgumentCaptor;
 import org.testng.Assert;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
@@ -234,6 +242,50 @@ public class MessagePayloadProcessorTest extends SharedPulsarBaseTest {
 
             Assert.assertEquals(buf.refCnt(), 1);
             buf.release();
+        }
+    }
+
+    @Test
+    public void testCustomBatchProducerReleasesPublishedBuffer() {
+        var topic = mock(PersistentTopic.class);
+        var published = ArgumentCaptor.forClass(ByteBuf.class);
+        doAnswer(invocation -> {
+            // The ledger retains its own reference before returning from the asynchronous write.
+            published.getValue().retain();
+            return null;
+        }).when(topic).publishMessage(published.capture(), any());
+
+        new CustomBatchProducer(topic, 1).sendAsync("msg");
+
+        @Cleanup("release")
+        ByteBuf pendingWrite = published.getValue();
+        assertThat(pendingWrite.refCnt()).as("only the pending write retains the buffer").isOne();
+    }
+
+    @Test
+    public void testCustomBatchProducerReleasesBufferWhenPublishThrows() {
+        var topic = mock(PersistentTopic.class);
+        var published = ArgumentCaptor.forClass(ByteBuf.class);
+        var failure = new IllegalStateException();
+        doThrow(failure).when(topic).publishMessage(published.capture(), any());
+        var producer = new CustomBatchProducer(topic, 2);
+        producer.sendAsync("msg");
+
+        assertThatThrownBy(producer::flush).isSameAs(failure);
+        assertThat(published.getValue().refCnt()).isZero();
+    }
+
+    @Test
+    public void testCustomBatchProducerReleasesPayloadWhenSerializationThrows() {
+        var payload = ArgumentCaptor.forClass(ByteBuf.class);
+        var failure = new IllegalStateException();
+        var producer = new CustomBatchProducer(mock(PersistentTopic.class), 1);
+        try (var commands = mockStatic(Commands.class)) {
+            commands.when(() -> Commands.serializeMetadataAndPayload(any(), any(), payload.capture()))
+                    .thenThrow(failure);
+
+            assertThatThrownBy(() -> producer.sendAsync("msg")).isSameAs(failure);
+            assertThat(payload.getValue().refCnt()).isZero();
         }
     }
 
