@@ -158,7 +158,8 @@ public class Transactions extends TransactionsBase {
             @ApiResponse(responseCode = "200", description = "Get transaction state in pending ack.",
                     content = @Content(schema = @Schema(implementation = TransactionInPendingAckStats.class))),
             @ApiResponse(responseCode = "403", description = "Don't have admin permission"),
-            @ApiResponse(responseCode = "404", description = "Tenant or cluster or namespace or topic doesn't exist"),
+            @ApiResponse(responseCode = "404", description = "Tenant, cluster, namespace, topic or subscription "
+                    + "doesn't exist"),
             @ApiResponse(responseCode = "503", description = "This Broker is not configured "
                     + "with transactionCoordinatorEnabled=true."),
             @ApiResponse(responseCode = "307", description = "Topic is not owned by this broker!"),
@@ -180,7 +181,8 @@ public class Transactions extends TransactionsBase {
             internalGetTransactionInPendingAckStats(authoritative, parseLongPathParam("mostSigBits", mostSigBits),
                     parseLongPathParam("leastSigBits", leastSigBits), subName)
                     .thenAccept(asyncResponse::resume)
-                    .exceptionally(ex -> {
+                    .exceptionally(error -> {
+                        Throwable ex = mapSubscriptionNotFound(error);
                         if (isNot307And4xxException(ex)) {
                             log.error()
                                     .attr("topic", topicName)
@@ -265,7 +267,8 @@ public class Transactions extends TransactionsBase {
             validateTopicName(tenant, namespace, encodedTopic);
             internalGetPendingAckStats(authoritative, subName, lowWaterMarks)
                     .thenAccept(asyncResponse::resume)
-                    .exceptionally(ex -> {
+                    .exceptionally(error -> {
+                        Throwable ex = mapSubscriptionNotFound(error);
                         if (isNot307And4xxException(ex)) {
                             log.error()
                                     .attr("topic", topicName)
@@ -398,6 +401,12 @@ public class Transactions extends TransactionsBase {
         }
     }
 
+    private static Throwable mapSubscriptionNotFound(Throwable error) {
+        Throwable cause = FutureUtil.unwrapCompletionException(error);
+        return cause instanceof BrokerServiceException.SubscriptionNotFoundException
+                ? new RestException(NOT_FOUND, cause) : error;
+    }
+
     @Nullable
     private Void resumeAsyncResponseWithBrokerException(@Suspended AsyncResponse asyncResponse,
                                                         Throwable ex) {
@@ -509,7 +518,8 @@ public class Transactions extends TransactionsBase {
             Position position = PositionFactory.create(ledgerId, entryId);
             internalGetPositionStatsPendingAckStats(authoritative, subName, position, batchIndex)
                     .thenAccept(asyncResponse::resume)
-                    .exceptionally(ex -> {
+                    .exceptionally(error -> {
+                        Throwable ex = mapSubscriptionNotFound(error);
                         if (isNot307And4xxException(ex)) {
                             log.warn()
                                     .attr("position", position)
