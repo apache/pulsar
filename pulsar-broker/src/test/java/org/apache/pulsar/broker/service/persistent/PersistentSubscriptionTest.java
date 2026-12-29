@@ -1031,6 +1031,39 @@ public class PersistentSubscriptionTest {
     }
 
     @Test
+    public void testResetCursorCompletionPreservesPendingDeleteFence() {
+        pulsarTestContext.getConfig().setTransactionCoordinatorEnabled(false);
+        doReturn(true).when(cursorMock).isDurable();
+        PersistentTopic spiedTopic = spy(topic);
+        var subscription = new PersistentSubscription(spiedTopic, subName, cursorMock, false);
+        CompletableFuture<Void> unsubscribe = new CompletableFuture<>();
+        doReturn(unsubscribe).when(spiedTopic).unsubscribe(subName, subscription);
+        CompletableFuture<Void> persisted = new CompletableFuture<>();
+        doAnswer(invocation -> {
+            AsyncCallbacks.ResetCursorCallback callback = invocation.getArgument(2);
+            persisted.thenRun(() -> callback.resetComplete(null));
+            return null;
+        }).when(cursorMock).asyncResetCursor(any(), anyBoolean(), any());
+
+        Position target = PositionFactory.create(1, 20);
+        CompletableFuture<Void> reset = subscription.resetCursor(target);
+        verify(cursorMock).asyncResetCursor(eq(target), anyBoolean(), any());
+        assertThat(reset).isNotDone();
+        CompletableFuture<Void> delete = subscription.delete();
+        verify(spiedTopic).unsubscribe(subName, subscription);
+
+        persisted.complete(null);
+        assertThat(reset).succeedsWithin(5, TimeUnit.SECONDS);
+        assertThat(delete).isNotDone();
+        assertThat(subscription.resetCursor(target)).failsWithin(5, TimeUnit.SECONDS)
+                .withThrowableThat().withCauseInstanceOf(BrokerServiceException.SubscriptionBusyException.class);
+        verify(cursorMock).asyncResetCursor(any(), anyBoolean(), any());
+
+        unsubscribe.complete(null);
+        assertThat(delete).succeedsWithin(5, TimeUnit.SECONDS);
+    }
+
+    @Test
     public void testResetCursorWhenPendingAckRebuildFails() {
         CompletableFuture<Void> persisted = new CompletableFuture<>();
         doAnswer(invocation -> {
