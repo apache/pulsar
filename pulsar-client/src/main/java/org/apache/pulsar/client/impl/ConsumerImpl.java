@@ -663,7 +663,10 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
     protected CompletableFuture<Message<T>> internalReceiveAsync() {
         CompletableFutureCancellationHandler cancellationHandler = new CompletableFutureCancellationHandler();
         CompletableFuture<Message<T>> result = cancellationHandler.createFuture();
-        internalPinnedExecutor.execute(() -> {
+        executeCleanupTask(internalPinnedExecutor, () -> {
+            if (failReceiveIfClosed(result)) {
+                return;
+            }
             Message<T> message;
             while ((message = incomingMessages.poll()) != null && discardStaleQueuedMessage(message)) {
                 // Drop stale messages and keep looking for a valid one.
@@ -733,7 +736,10 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
     protected CompletableFuture<Messages<T>> internalBatchReceiveAsync() {
         CompletableFutureCancellationHandler cancellationHandler = new CompletableFutureCancellationHandler();
         CompletableFuture<Messages<T>> result = cancellationHandler.createFuture();
-        internalPinnedExecutor.execute(() -> {
+        executeCleanupTask(internalPinnedExecutor, () -> {
+            if (failReceiveIfClosed(result)) {
+                return;
+            }
             if (hasEnoughMessagesForBatchReceive()) {
                 notifyPendingBatchReceivedCallBack(result);
             } else {
@@ -2426,13 +2432,13 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         }
 
         if (exception != null) {
-            internalPinnedExecutor.execute(() -> receivedFuture.completeExceptionally(exception));
+            executeCleanupTask(internalPinnedExecutor, () -> receivedFuture.completeExceptionally(exception));
             return;
         }
 
         if (message == null) {
             IllegalStateException e = new IllegalStateException("received message can't be null");
-            internalPinnedExecutor.execute(() -> receivedFuture.completeExceptionally(e));
+            executeCleanupTask(internalPinnedExecutor, () -> receivedFuture.completeExceptionally(e));
             return;
         }
 

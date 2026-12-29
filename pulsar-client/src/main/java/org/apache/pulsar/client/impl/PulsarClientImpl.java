@@ -1448,6 +1448,23 @@ public class PulsarClientImpl implements PulsarClient {
         });
     }
 
+    private CompletableFuture<Void> closeProducersAndConsumers() {
+        List<CompletableFuture<Void>> futures = new ArrayList<>();
+        producers.forEach(p -> futures.add(FutureUtil.supplySafely(p::closeAsync).handle((__, t) -> {
+            if (t != null) {
+                log.error().attr("producer", p).exception(t).log("Error closing producer");
+            }
+            return null;
+        })));
+        consumers.forEach(c -> futures.add(FutureUtil.supplySafely(c::closeAsync).handle((__, t) -> {
+            if (t != null) {
+                log.error().attr("consumer", c).exception(t).log("Error closing consumer");
+            }
+            return null;
+        })));
+        return FutureUtil.waitForAll(futures);
+    }
+
     @Override
     public CompletableFuture<Void> closeAsync() {
         log.info().attr("url", lookup.getServiceUrl()).log("Client closing. URL");
@@ -1456,28 +1473,13 @@ public class PulsarClientImpl implements PulsarClient {
         }
 
         final CompletableFuture<Void> closeFuture = new CompletableFuture<>();
-        List<CompletableFuture<Void>> futures = new ArrayList<>();
-
         closeUrlLookupMap();
-
-        producers.forEach(p -> futures.add(p.closeAsync().handle((__, t) -> {
-            if (t != null) {
-                log.error().attr("producer", p).exception(t).log("Error closing producer");
-            }
-            return null;
-        })));
-        consumers.forEach(c -> futures.add(c.closeAsync().handle((__, t) -> {
-            if (t != null) {
-                log.error().attr("consumer", c).exception(t).log("Error closing consumer");
-            }
-            return null;
-        })));
 
         // Need to run the shutdown sequence in a separate thread to prevent deadlocks
         // If there are consumers or producers that need to be shutdown we cannot use the same thread
         // to shutdown the EventLoopGroup as well as that would be trying to shutdown itself thus a deadlock
         // would happen
-        CompletableFuture<Void> combinedFuture = FutureUtil.waitForAll(futures);
+        CompletableFuture<Void> combinedFuture = closeProducersAndConsumers();
         ScheduledExecutorService shutdownExecutor = Executors.newSingleThreadScheduledExecutor(
                 new ExecutorProvider.ExtendedThreadFactory("pulsar-client-shutdown-timeout-scheduler"));
         FutureUtil.addTimeoutHandling(combinedFuture, Duration.ofSeconds(CLOSE_TIMEOUT_SECONDS),
@@ -1505,9 +1507,11 @@ public class PulsarClientImpl implements PulsarClient {
 
     @Override
     public void shutdown() throws PulsarClientException {
-        // Fail the producers, consumers and readers created from now on, as closeAsync() does before it gets here:
-        // they would wait for ever on the resources released below.
-        state.compareAndSet(State.Open, State.Closing);
+        // A direct shutdown must start closing the producers and consumers (including readers) before
+        // disconnecting them, or they will wait for a reconnect that never comes. Only closeAsync waits.
+        if (state.compareAndSet(State.Open, State.Closing)) {
+            closeProducersAndConsumers();
+        }
         try {
             // We will throw the last thrown exception only, though logging all of them.
             Throwable throwable = null;
