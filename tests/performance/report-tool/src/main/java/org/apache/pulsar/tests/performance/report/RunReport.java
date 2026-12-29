@@ -77,6 +77,7 @@ public final class RunReport {
             "epochMillis,topic,subscription,msgBacklog,msgInCounter,msgOutCounter,msgInReplay";
     /** With scalable topics, each topic's epoch and segments before and after the workloads. */
     public static final String SCALABLE_TOPICS_FILE = "scalable-topics.json";
+    private static final String SEGMENT_SPLITS_FILE = "segment-splits.json";
     /** With Oxia as the cluster's metadata store, its version, settings and disk use. */
     public static final String METADATA_STORE_FILE = "metadata-store.json";
     /** The messages published to each partition of the partitioned topics, or segment of the scalable ones. */
@@ -479,6 +480,7 @@ public final class RunReport {
         appendSeeks(report, runDirectory.resolve(SEEKS_FILE), storageRequests);
         appendLatency(report, runDirectory, run, consumerHistograms, measurementStart);
         appendRemoteApplications(report, runDirectory, run.workload(), mapper);
+        appendSegmentSplits(report, runDirectory, run.workload(), mapper, measurementStart);
         appendScalableTopics(report, runDirectory, mapper);
         appendMessagesPerPartition(report, runDirectory);
         if (samples != null) {
@@ -1704,6 +1706,87 @@ public final class RunReport {
                     .append(link(runDirectory, HdrHistogramRenderer.writePercentileDistribution(log))).append('\n');
         }
         report.append("\n</details>\n");
+    }
+
+    /**
+     * With {@code topics.scalable.splits}: how long the splits and merges of each round took, and how long the
+     * applications waited for the first message of the new segments.
+     */
+    static void appendSegmentSplits(StringBuilder report, Path runDirectory, JsonNode workload, ObjectMapper mapper,
+                                    long measurementStart) throws IOException {
+        Path file = runDirectory.resolve(SEGMENT_SPLITS_FILE);
+        if (!Files.isRegularFile(file)) {
+            return;
+        }
+        // Each application's first message from each segment
+        List<Map<String, Long>> received = new ArrayList<>();
+        for (int application = 0; Files.isDirectory(applicationDirectory(runDirectory, workload, application));
+                application++) {
+            Path receipts = applicationDirectory(runDirectory, workload, application).resolve("segment-receipts.csv");
+            if (!Files.isRegularFile(receipts)) {
+                continue;
+            }
+            Map<String, Long> first = new HashMap<>();
+            for (String line : Files.readAllLines(receipts).stream().skip(1).toList()) {
+                // The topic, in quotes when it has a comma, and four numbers
+                String[] fields = line.split(",(?=\\d+(,\\d+){0,3}$)");
+                String topic = fields[0].startsWith("\"")
+                        ? fields[0].substring(1, fields[0].length() - 1).replace("\"\"", "\"") : fields[0];
+                first.put(topic + "," + fields[1], Long.parseLong(fields[3]));
+            }
+            received.add(first);
+        }
+        Map<String, List<JsonNode>> rounds = new LinkedHashMap<>();
+        Set<String> requests = new HashSet<>();
+        for (JsonNode change : mapper.readTree(file.toFile())) {
+            boolean merge = change.path("children").size() == 1;
+            // A merge is there twice, for each of its old segments
+            if (requests.add(change.path("topic").asText() + change.path("children"))) {
+                rounds.computeIfAbsent((merge ? "Merges" : "Splits") + ", round "
+                        + change.path("round").asInt(1), key -> new ArrayList<>())
+                        .add(change);
+            }
+        }
+        report.append("\n## Splits and merges\n\nThe launcher asked for one split or merge after the other. A")
+                .append(" request's time is until its answer, and a first message's from the request until an")
+                .append(" application received a measured message from the new segment that it hadn't received before,")
+                .append(" over all applications. ([Every split")
+                .append(" and merge](").append(SEGMENT_SPLITS_FILE).append("))\n\n| Change | Started at | Requests |")
+                .append(" All answered after | Request, median | Longest | First message, median | Longest |")
+                .append(" Without a message |\n|---|---:|---:|---:|---:|---:|---:|---:|---:|\n");
+        rounds.forEach((name, changes) -> {
+            List<Long> answers = new ArrayList<>();
+            List<Long> waits = new ArrayList<>();
+            int missing = 0;
+            long end = 0;
+            for (JsonNode change : changes) {
+                long requested = change.path("requestedEpochMs").asLong();
+                end = Math.max(end, change.path("completedEpochMs").asLong());
+                answers.add(change.path("completedEpochMs").asLong() - requested);
+                for (JsonNode segment : change.path("children")) {
+                    for (Map<String, Long> first : received) {
+                        Long epochMs = first.get(change.path("topic").asText() + "," + segment.asText());
+                        if (epochMs != null) {
+                            waits.add(epochMs - requested);
+                        } else {
+                            missing++;
+                        }
+                    }
+                }
+            }
+            long start = changes.get(0).path("requestedEpochMs").asLong();
+            report.append(String.format(Locale.ROOT, "| %s | %.1f s | %,d | %.1f s | %s | %s | %,d of %,d |%n", name,
+                    (start - measurementStart) / 1000.0, changes.size(), (end - start) / 1000.0,
+                    medianAndLongest(answers), medianAndLongest(waits), missing, missing + waits.size()));
+        });
+    }
+
+    private static String medianAndLongest(List<Long> millis) {
+        if (millis.isEmpty()) {
+            return "– | –";
+        }
+        List<Long> sorted = millis.stream().sorted().toList();
+        return String.format(Locale.ROOT, "%,d ms | %,d ms", percentile(sorted, 0.5), percentile(sorted, 1));
     }
 
     /** The scalable topics' epochs and segments before and after the workloads, as the launcher recorded them. */
