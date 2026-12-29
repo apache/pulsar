@@ -18,6 +18,7 @@
  */
 package org.apache.pulsar.testclient;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.any;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
@@ -32,11 +33,13 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import org.apache.bookkeeper.mledger.AsyncCallbacks.AddEntryCallback;
 import org.apache.bookkeeper.mledger.AsyncCallbacks.OpenLedgerCallback;
 import org.apache.bookkeeper.mledger.ManagedLedger;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
 import org.apache.bookkeeper.mledger.impl.ManagedLedgerFactoryImpl;
+import org.apache.pulsar.utils.TestLogAppender;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
@@ -73,9 +76,13 @@ public class ManagedLedgerWriterShutdownTest {
         CompletableFuture<Void> secondWrite = new CompletableFuture<>();
         AtomicInteger submitted = new AtomicInteger();
         AtomicInteger completed = new AtomicInteger();
+        AtomicLong firstWrite = new AtomicLong(Long.MAX_VALUE);
+        AtomicLong shutdown = new AtomicLong();
+        int delayMillis = 500;
         doAnswer(invocation -> {
             AddEntryCallback callback = invocation.getArgument(1);
             Object ctx = invocation.getArgument(2);
+            firstWrite.accumulateAndGet((long) ctx, Math::min);
             if (submitted.incrementAndGet() == 1) {
                 // Keep one writer's last entry outstanding after the other writer finishes.
                 secondWrite.thenRunAsync(() -> {
@@ -85,7 +92,7 @@ public class ManagedLedgerWriterShutdownTest {
                     } else {
                         callback.addComplete(null, null, ctx);
                     }
-                }, CompletableFuture.delayedExecutor(500, TimeUnit.MILLISECONDS));
+                }, CompletableFuture.delayedExecutor(delayMillis, TimeUnit.MILLISECONDS));
             } else {
                 completed.incrementAndGet();
                 callback.addComplete(null, null, ctx);
@@ -100,11 +107,12 @@ public class ManagedLedgerWriterShutdownTest {
                 return null;
             }).when(factory).asyncOpen(any(), any(), any(), any(), any());
             doAnswer(invocation -> {
+                shutdown.set(System.nanoTime());
                 assertTrue(submitted.get() >= 2);
                 assertEquals(completed.get(), submitted.get());
                 return null;
             }).when(factory).shutdown();
-        })) {
+        }); TestLogAppender appender = TestLogAppender.create(ManagedLedgerWriter.class)) {
             ManagedLedgerWriter writer = new ManagedLedgerWriter();
             writer.parse(new String[]{"-md", "memory:local", "--threads", "2", "-r", "2", limit, value});
             if (fail) {
@@ -113,6 +121,15 @@ public class ManagedLedgerWriterShutdownTest {
                 writer.run();
             }
             verify(factories.constructed().get(0)).shutdown();
+
+            var summary = appender.getEvents().stream()
+                    .filter(e -> e.getMessage().getFormattedMessage().startsWith("Aggregated throughput stats"))
+                    .findFirst().orElseThrow().getContextData();
+            double rate = ManagedLedgerWriter.TOTALFORMAT.parse(summary.getValue("sent")).doubleValue();
+            double maxSeconds = (shutdown.get() - firstWrite.get()) / 1e9;
+            long sent = writer.getTotalMessagesSent();
+            assertThat(rate).as("msg/s excluding ramp-up and including the delayed callback")
+                    .isBetween(sent / maxSeconds - 0.001, sent * 1_000.0 / delayMillis + 0.001);
         }
     }
 }

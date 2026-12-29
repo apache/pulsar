@@ -75,6 +75,7 @@ public abstract class PerformanceTransactionBase<ClientT, ProducerT, ConsumerT, 
      */
     protected final Logger log = Logger.get(PerformanceTransaction.class);
 
+    private final ThroughputWindow throughputWindow = new ThroughputWindow();
     private final LongAdder totalNumEndTxnOpFailed = new LongAdder();
     private final LongAdder totalNumEndTxnOpSuccess = new LongAdder();
     private final LongAdder numTxnOpSuccess = new LongAdder();
@@ -239,13 +240,12 @@ public abstract class PerformanceTransactionBase<ClientT, ProducerT, ConsumerT, 
                     0L, TimeUnit.MILLISECONDS,
                     new LinkedBlockingQueue<>());
 
-            long startTime = System.nanoTime();
-            long testEndTime = startTime + (long) (arguments.testTime * 1e9);
+            long testEndTime = System.nanoTime() + (long) (arguments.testTime * 1e9);
             Thread shutdownHookThread = addShutdownHook(() -> {
                 if (!arguments.isDisableTransaction) {
-                    printTxnAggregatedThroughput(startTime);
+                    printTxnAggregatedThroughput();
                 } else {
-                    printAggregatedThroughput(startTime);
+                    printAggregatedThroughput();
                 }
                 printAggregatedStats();
             });
@@ -393,6 +393,8 @@ public abstract class PerformanceTransactionBase<ClientT, ProducerT, ConsumerT, 
             if (!claimTransaction(rateLimiter, testEndTime)) {
                 return;
             }
+            // The summary counts whole transactions (or tasks), including receive-only work.
+            throughputWindow.recordStart(System.nanoTime());
             if (!arguments.isDisableTransaction) {
                 // Opened along with the producers and consumers, so that failing to open it is
                 // fatal as failing to build them is; the later opens are retried.
@@ -476,6 +478,7 @@ public abstract class PerformanceTransactionBase<ClientT, ProducerT, ConsumerT, 
                 pendingTxnEnds.add(endTransaction(transaction));
                 transaction = null;
             } else {
+                throughputWindow.recordCompletion(System.nanoTime());
                 totalNumTxnOpenTxnSuccess.increment();
                 totalNumEndTxnOpSuccess.increment();
                 numTxnOpSuccess.increment();
@@ -600,6 +603,7 @@ public abstract class PerformanceTransactionBase<ClientT, ProducerT, ConsumerT, 
             }
         }
         return endFuture.thenRun(() -> {
+            throughputWindow.recordCompletion(System.nanoTime());
             numTxnOpSuccess.increment();
             totalNumEndTxnOpSuccess.increment();
         }).exceptionally(exception -> {
@@ -607,6 +611,7 @@ public abstract class PerformanceTransactionBase<ClientT, ProducerT, ConsumerT, 
                 workerThread.interrupt();
                 return null;
             }
+            throughputWindow.recordCompletion(System.nanoTime());
             log.error()
                     .exception(exception)
                     .log(abort ? "Abort transaction failed with exception"
@@ -680,12 +685,11 @@ public abstract class PerformanceTransactionBase<ClientT, ProducerT, ConsumerT, 
         return producers;
     }
 
-    private void printTxnAggregatedThroughput(long start) {
-        double elapsed = (System.nanoTime() - start) / 1e9;
+    private void printTxnAggregatedThroughput() {
         long numTransactionEndFailed = totalNumEndTxnOpFailed.sum();
         long numTransactionEndSuccess = totalNumEndTxnOpSuccess.sum();
         long total = numTransactionEndFailed + numTransactionEndSuccess;
-        double rate = total / elapsed;
+        double rate = throughputWindow.rate(total);
         long numMessageAckFailed = numMessagesAckFailed.sum();
         long numMessageAckSuccess = numMessagesAckSuccess.sum();
         long numMessageSendFailed = numMessagesSendFailed.sum();
@@ -706,10 +710,9 @@ public abstract class PerformanceTransactionBase<ClientT, ProducerT, ConsumerT, 
 
     }
 
-    private void printAggregatedThroughput(long start) {
-        double elapsed = (System.nanoTime() - start) / 1e9;
+    private void printAggregatedThroughput() {
         long total = totalNumEndTxnOpFailed.sum() + totalNumEndTxnOpSuccess.sum();
-        double rate = total / elapsed;
+        double rate = throughputWindow.rate(total);
         long numMessageAckFailed = numMessagesAckFailed.sum();
         long numMessageAckSuccess = numMessagesAckSuccess.sum();
         long numMessageSendFailed = numMessagesSendFailed.sum();

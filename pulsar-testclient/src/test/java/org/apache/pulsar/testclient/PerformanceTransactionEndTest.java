@@ -23,6 +23,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.when;
 import com.google.common.util.concurrent.RateLimiter;
+import java.text.NumberFormat;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -36,7 +37,10 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Supplier;
+import org.apache.commons.lang3.StringUtils;
+import org.apache.pulsar.utils.TestLogAppender;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.DataProvider;
@@ -68,6 +72,37 @@ public class PerformanceTransactionEndTest {
     @DataProvider
     public Object[][] awaitSends() {
         return new Object[][] {{true}, {false}};
+    }
+
+    @DataProvider
+    public Object[][] transactionModes() {
+        return new Object[][] {{false}, {true}};
+    }
+
+    @Test(dataProvider = "transactionModes", timeOut = 30000)
+    public void measuresThroughputFromTheFirstClaimToCompletion(boolean disabled) throws Exception {
+        int delayMillis = 20;
+        Supplier<CompletableFuture<Void>> finish = () -> later(delayMillis);
+        FakeTransactionalWorkers workers = new FakeTransactionalWorkers(true,
+                () -> disabled ? finish.get() : CompletableFuture.completedFuture(null), finish);
+        workers.arguments.numTransactions = 1;
+        workers.arguments.isDisableTransaction = disabled;
+        AtomicLong exitTime = new AtomicLong();
+        PerfClientUtils.setExitProcedure(code -> exitTime.set(System.nanoTime()));
+        try (TestLogAppender appender = TestLogAppender.create(PerformanceTransaction.class)) {
+            workers.run();
+
+            String summary = appender.getEvents().stream().map(e -> e.getMessage().getFormattedMessage())
+                    .filter(line -> line.startsWith("Aggregated throughput stats")).findFirst().orElseThrow();
+            assertThat(summary).contains(disabled ? "1 task executed" : "1 transaction executed");
+            String rate = StringUtils.substringAfter(summary, "executed --- ").trim();
+            double maxSeconds = (exitTime.get() - workers.subscribedAt) / 1e9;
+            assertThat(NumberFormat.getNumberInstance().parse(rate).doubleValue())
+                    .as("operations/s excluding setup and including the delayed completion")
+                    .isBetween(1 / maxSeconds - 0.001, 1_000.0 / delayMillis + 0.001);
+        } finally {
+            PerfClientUtils.setExitProcedure(exitCodes::add);
+        }
     }
 
     /** {@code -ntxn 3} runs three transactions, each acknowledging one message and sending one. */
@@ -283,6 +318,7 @@ public class PerformanceTransactionEndTest {
         private volatile boolean rejectInterruptedCommit;
         private volatile boolean blockProducerSetup;
         private volatile long newTransactionDelayMillis;
+        private volatile long subscribedAt;
 
         FakeTransactionalWorkers(boolean awaitSends, Supplier<CompletableFuture<?>> sends,
                                  Supplier<CompletableFuture<Void>> ends) {
@@ -312,6 +348,7 @@ public class PerformanceTransactionEndTest {
 
         @Override
         protected CompletableFuture<Integer> subscribeAsync(Object client, String topic, String subscription) {
+            subscribedAt = System.nanoTime();
             return CompletableFuture.completedFuture(nextConsumer.getAndIncrement());
         }
 
@@ -367,6 +404,9 @@ public class PerformanceTransactionEndTest {
         }
 
         private void record(Map<Integer, Integer> operations, String operation, Integer transaction) {
+            if (arguments.isDisableTransaction) {
+                return;
+            }
             if (transaction == null) {
                 violations.add(operation + " outside of a transaction");
                 return;
