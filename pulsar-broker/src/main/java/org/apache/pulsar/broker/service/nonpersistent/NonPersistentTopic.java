@@ -22,6 +22,7 @@ import static org.apache.bookkeeper.mledger.impl.EntryImpl.create;
 import static org.apache.pulsar.common.policies.data.BacklogQuota.BacklogQuotaType;
 import static org.apache.pulsar.common.protocol.Commands.DEFAULT_CONSUMER_EPOCH;
 import com.carrotsearch.hppc.ObjectObjectHashMap;
+import com.carrotsearch.hppc.cursors.ObjectObjectCursor;
 import io.github.merlimat.slog.Logger;
 import io.netty.buffer.ByteBuf;
 import io.netty.util.concurrent.FastThreadLocal;
@@ -1045,13 +1046,9 @@ public class NonPersistentTopic extends AbstractTopic implements Topic, TopicPol
         replicators.forEach((cluster, replicator) -> {
             NonPersistentReplicatorStatsImpl replicatorStats = replicator.computeStats();
 
-            // Add incoming msg rates
-            PublisherStatsImpl pubStats = remotePublishersStats.get(replicator.getRemoteCluster());
+            PublisherStatsImpl pubStats = remotePublishersStats.remove(replicator.getRemoteCluster());
             if (pubStats != null) {
-                replicatorStats.msgRateIn = pubStats.msgRateIn;
-                replicatorStats.msgThroughputIn = pubStats.msgThroughputIn;
-                replicatorStats.inboundConnection = pubStats.getAddress();
-                replicatorStats.inboundConnectedSince = pubStats.getConnectedSince();
+                setInboundReplicationStats(replicatorStats, pubStats);
             }
 
             stats.msgRateOut += replicatorStats.msgRateOut;
@@ -1060,10 +1057,25 @@ public class NonPersistentTopic extends AbstractTopic implements Topic, TopicPol
             stats.getReplication().put(replicator.getRemoteCluster(), replicatorStats);
         });
 
+        // The remaining clusters only replicate into this topic.
+        for (ObjectObjectCursor<String, PublisherStatsImpl> inbound : remotePublishersStats) {
+            NonPersistentReplicatorStatsImpl replicatorStats = new NonPersistentReplicatorStatsImpl();
+            setInboundReplicationStats(replicatorStats, inbound.value);
+            stats.getReplication().put(inbound.key, replicatorStats);
+        }
+
         stats.topicEpoch = topicEpoch.orElse(null);
         stats.ownerBroker = brokerService.pulsar().getBrokerId();
         future.complete(stats);
         return future;
+    }
+
+    private static void setInboundReplicationStats(NonPersistentReplicatorStatsImpl replicatorStats,
+                                                   PublisherStatsImpl pubStats) {
+        replicatorStats.msgRateIn = pubStats.msgRateIn;
+        replicatorStats.msgThroughputIn = pubStats.msgThroughputIn;
+        replicatorStats.inboundConnection = pubStats.getAddress();
+        replicatorStats.inboundConnectedSince = pubStats.getConnectedSince();
     }
 
     @Override

@@ -36,6 +36,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import lombok.Cleanup;
 import org.apache.pulsar.broker.resources.PulsarResources;
+import org.apache.pulsar.broker.service.AbstractReplicator;
 import org.apache.pulsar.broker.service.AbstractTopic;
 import org.apache.pulsar.broker.service.BrokerService;
 import org.apache.pulsar.broker.service.BrokerServiceException.SubscriptionFencedException;
@@ -63,6 +64,7 @@ import org.apache.pulsar.common.api.proto.CommandTopicMigrated;
 import org.apache.pulsar.common.api.proto.CommandTopicMigrated.ResourceType;
 import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.policies.data.ClusterPolicies.ClusterUrl;
+import org.apache.pulsar.common.policies.data.ReplicatorStats;
 import org.apache.pulsar.common.policies.data.TopicStats;
 import org.awaitility.Awaitility;
 import org.mockito.Mockito;
@@ -158,6 +160,33 @@ public class NonPersistentTopicTest extends BrokerTestBase {
         assertEquals(statsAfterUnsubscribe.getMsgInCounter(), statsBeforeUnsubscribe.getMsgInCounter());
         assertEquals(statsAfterUnsubscribe.getBytesOutCounter(), statsBeforeUnsubscribe.getBytesOutCounter());
         assertEquals(statsAfterUnsubscribe.getMsgOutCounter(), statsBeforeUnsubscribe.getMsgOutCounter());
+    }
+
+    @Test
+    @SuppressWarnings("deprecation")
+    public void testInboundOnlyReplicationStats() throws Exception {
+        String topicName = "non-persistent://" + newTopicName();
+        String remoteCluster = "remote";
+        String producerName = AbstractReplicator.getReplicatorName(conf.getReplicatorPrefix(), remoteCluster)
+                + AbstractReplicator.REPL_PRODUCER_NAME_DELIMITER + conf.getClusterName();
+        @Cleanup
+        Producer<String> producer = pulsarClient.newProducer(Schema.STRING).topic(topicName)
+                .producerName(producerName).create();
+        var topic = pulsar.getBrokerService().getTopicReference(topicName).orElseThrow();
+        assertThat(topic.getReplicators()).isEmpty();
+        var remoteProducer = topic.getProducers().get(producerName);
+        producer.send("message");
+        remoteProducer.updateRates();
+
+        TopicStats stats = admin.topics().getStats(topicName);
+        assertThat(stats.getPublishers()).isEmpty();
+        assertThat(stats.getReplication()).containsOnlyKeys(remoteCluster);
+        ReplicatorStats inbound = stats.getReplication().get(remoteCluster);
+        assertThat(inbound.getMsgRateIn()).isPositive().isEqualTo(stats.getMsgRateIn());
+        assertThat(inbound.getMsgThroughputIn()).isPositive().isEqualTo(stats.getMsgThroughputIn());
+        assertThat(inbound.getInboundConnection()).isEqualTo(remoteProducer.getStats().getAddress());
+        assertThat(inbound.getInboundConnectedSince()).isEqualTo(remoteProducer.getStats().getConnectedSince());
+        assertThat(inbound.isConnected()).isFalse();
     }
 
     @Test
