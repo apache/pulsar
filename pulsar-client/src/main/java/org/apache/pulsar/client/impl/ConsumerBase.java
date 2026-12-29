@@ -1349,16 +1349,18 @@ public abstract class ConsumerBase<T> extends HandlerState implements Consumer<T
                 }
             }
 
-            // Increase the permits here since we will not increase permits while receive messages from consumer
-            // after enabled message listener.
-            receivedConsumer.increaseAvailablePermits((MessageImpl<?>) (msg instanceof TopicMessageImpl
-                                ? ((TopicMessageImpl<T>) msg).getMessage() : msg));
-
             MessageImpl<T> innerMessage = (MessageImpl<T>) (msg instanceof TopicMessageImpl
                     ? ((TopicMessageImpl<T>) msg).getMessage() : msg);
+            // Return the permit before either check can release the pooled message.
+            receivedConsumer.increaseAvailablePermits(innerMessage);
+            // A child can redeliver independently, so its message epoch can already equal the parent's new epoch.
+            // Check for a pending parent redelivery first. Once it completes, the child epoch covers it.
+            if (this instanceof MultiTopicsConsumerImpl<?> parent && parent.isRedeliveryPending()
+                    && shouldCheckConsumerEpoch(innerMessage)) {
+                innerMessage.release();
+                return;
+            }
             if (!receivedConsumer.isValidConsumerEpoch(innerMessage)) {
-                    log.debug().attr("messageId", msg.getMessageId())
-                            .log("Skipping processing message since the consumer epoch is not valid.");
                 return;
             }
 
@@ -1501,10 +1503,13 @@ public abstract class ConsumerBase<T> extends HandlerState implements Consumer<T
     // it has been sent to the client before the user calls redeliverUnacknowledgedMessages, this message is invalid.
     // so we should release this message and receive again
     protected boolean isConsumerEpochValid(MessageImpl<T> message) {
-        return !((getSubType() == CommandSubscribe.SubType.Failover
+        return !shouldCheckConsumerEpoch(message) || message.getConsumerEpoch() >= CONSUMER_EPOCH.get(this);
+    }
+
+    private boolean shouldCheckConsumerEpoch(MessageImpl<T> message) {
+        return (getSubType() == CommandSubscribe.SubType.Failover
                 || getSubType() == CommandSubscribe.SubType.Exclusive)
-                && message.getConsumerEpoch() != DEFAULT_CONSUMER_EPOCH
-                && message.getConsumerEpoch() < CONSUMER_EPOCH.get(this));
+                && message.getConsumerEpoch() != DEFAULT_CONSUMER_EPOCH;
     }
 
     protected void logInvalidConsumerEpoch(MessageImpl<T> message) {
