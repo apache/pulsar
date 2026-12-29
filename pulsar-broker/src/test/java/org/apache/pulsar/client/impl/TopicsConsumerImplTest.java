@@ -25,6 +25,7 @@ import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.fail;
 import com.google.common.collect.Lists;
+import com.google.common.io.Closer;
 import io.netty.buffer.ByteBuf;
 import io.netty.util.Timeout;
 import java.time.Duration;
@@ -36,6 +37,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
@@ -1291,9 +1293,10 @@ public class TopicsConsumerImplTest extends SharedPulsarBaseTest {
 
         CustomizedConsumerEventListener eventListener = new CustomizedConsumerEventListener();
 
-        List<Consumer<?>> consumerList = new ArrayList<>(consumers);
+        @Cleanup
+        Closer consumersToClose = Closer.create();
         for (int i = 0; i < consumers; i++) {
-            consumerList.add(pulsarClient.newConsumer()
+            consumersToClose.register(pulsarClient.newConsumer()
                     .topics(IntStream.range(0, topicCount).mapToObj(j -> topic + "-" + j).toList())
                     .subscriptionType(SubscriptionType.Failover)
                     .subscriptionName("my-sub")
@@ -1302,13 +1305,16 @@ public class TopicsConsumerImplTest extends SharedPulsarBaseTest {
                     .subscribe());
         }
 
-        log.info().attr("as", eventListener.getActiveConsumers()).log("Topics are distributed to consumers as");
-        Map<String, Integer> assigned = new HashMap<>();
-        eventListener.getActiveConsumers().forEach((k, v) -> assigned.compute(v, (t, c) -> c == null ? 1 : ++c));
-        assertEquals(assigned.size(), consumers);
-        for (Consumer<?> consumer : consumerList) {
-            consumer.close();
-        }
+        Awaitility.await().untilAsserted(() -> {
+            List<Consumer<?>> activeConsumers = List.copyOf(eventListener.activeConsumers);
+            assertThat(activeConsumers).extracting(Consumer::getTopic)
+                    .as("each topic has exactly one active consumer")
+                    .hasSize(topicCount)
+                    .doesNotHaveDuplicates();
+            assertThat(activeConsumers.stream().map(Consumer::getConsumerName).distinct())
+                    .as("each consumer is active on at least one topic")
+                    .hasSize(consumers);
+        });
     }
 
     @Test
@@ -1324,9 +1330,10 @@ public class TopicsConsumerImplTest extends SharedPulsarBaseTest {
 
         CustomizedConsumerEventListener eventListener = new CustomizedConsumerEventListener();
 
-        List<Consumer<?>> consumerList = new ArrayList<>(consumers);
+        @Cleanup
+        Closer consumersToClose = Closer.create();
         for (int i = 0; i < consumers; i++) {
-            consumerList.add(pulsarClient.newConsumer()
+            consumersToClose.register(pulsarClient.newConsumer()
                     .topics(IntStream.range(0, topicCount).mapToObj(j -> topic + "-" + j).toList())
                     .subscriptionType(SubscriptionType.Failover)
                     .subscriptionName("my-sub")
@@ -1335,13 +1342,16 @@ public class TopicsConsumerImplTest extends SharedPulsarBaseTest {
                     .subscribe());
         }
 
-        log.info().attr("as", eventListener.getActiveConsumers()).log("Topics are distributed to consumers as");
-        Map<String, Integer> assigned = new HashMap<>();
-        eventListener.getActiveConsumers().forEach((k, v) -> assigned.compute(v, (t, c) -> c == null ? 1 : ++c));
-        assertEquals(assigned.size(), consumers);
-        for (Consumer<?> consumer : consumerList) {
-            consumer.close();
-        }
+        Awaitility.await().untilAsserted(() -> {
+            List<Consumer<?>> activeConsumers = List.copyOf(eventListener.activeConsumers);
+            assertThat(activeConsumers).extracting(Consumer::getTopic)
+                    .as("each partition has exactly one active consumer")
+                    .hasSize(topicCount)
+                    .doesNotHaveDuplicates();
+            assertThat(activeConsumers.stream().map(Consumer::getConsumerName).distinct())
+                    .as("each consumer is active on at least one partition")
+                    .hasSize(consumers);
+        });
     }
 
     // With pooled messages, the client owns a message until it hands it to the application. A message that the
@@ -1639,20 +1649,17 @@ public class TopicsConsumerImplTest extends SharedPulsarBaseTest {
 
     private static class CustomizedConsumerEventListener implements ConsumerEventListener {
 
-        private final Map<String, String> activeConsumers = new HashMap<>();
+        // Callbacks for different consumers on the same topic can arrive out of order.
+        private final Set<Consumer<?>> activeConsumers = ConcurrentHashMap.newKeySet();
 
         @Override
         public void becameActive(Consumer<?> consumer, int partitionId) {
-            activeConsumers.put(consumer.getTopic(), consumer.getConsumerName());
+            activeConsumers.add(consumer);
         }
 
         @Override
         public void becameInactive(Consumer<?> consumer, int partitionId) {
-            //no-op
-        }
-
-        public Map<String, String> getActiveConsumers() {
-            return activeConsumers;
+            activeConsumers.remove(consumer);
         }
     }
 }
