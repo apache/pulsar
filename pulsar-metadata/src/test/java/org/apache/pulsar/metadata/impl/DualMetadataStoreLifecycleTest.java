@@ -40,6 +40,86 @@ import org.testng.annotations.Test;
 @Test(groups = "metadata")
 public class DualMetadataStoreLifecycleTest {
     @DataProvider
+    public Object[][] migrationEnds() {
+        return new Object[][] {{MigrationPhase.FAILED}, {MigrationPhase.COMPLETED}};
+    }
+
+    @Test(dataProvider = "migrationEnds")
+    public void testResumeWritesAfterMissedMigrationEnd(MigrationPhase end) throws Exception {
+        var config = MetadataStoreConfig.builder().build();
+        var source = new DisconnectingSource(config);
+        try (var dual = new DualMetadataStore(source, config)) {
+            String targetUrl = "memory:" + UUID.randomUUID();
+            var events = new LinkedBlockingQueue<SessionEvent>();
+            dual.registerCancellableSessionListener(events::add);
+            setMigrationPhase(source, MigrationPhase.PREPARATION, targetUrl);
+            assertThat(events.poll(10, TimeUnit.SECONDS)).isEqualTo(SessionEvent.SessionLost);
+            Awaitility.await().atMost(10, TimeUnit.SECONDS).untilAsserted(() ->
+                    assertThat(source.getChildrenFromStore(MigrationState.PARTICIPANTS_PATH).join()).isEmpty());
+
+            source.receivedSessionEvent(SessionEvent.ConnectionLost);
+            assertThat(events.poll(10, TimeUnit.SECONDS)).isEqualTo(SessionEvent.ConnectionLost);
+            setMigrationPhase(source, end, targetUrl);
+            assertThat(dual.getMigrationPhase()).isEqualTo(MigrationPhase.PREPARATION);
+            source.receivedSessionEvent(SessionEvent.Reconnected);
+            var recovery = new SessionEvent[] {events.poll(10, TimeUnit.SECONDS), events.poll(10, TimeUnit.SECONDS)};
+
+            String path = "/after-reconnect";
+            dual.put(path, new byte[0], Optional.empty()).get(10, TimeUnit.SECONDS);
+            assertThat(dual.getMigrationPhase()).isEqualTo(end);
+            assertThat(recovery).containsExactlyInAnyOrder(SessionEvent.Reconnected, SessionEvent.SessionReestablished);
+            assertThat(dual.get(path).join()).isPresent();
+            assertThat(source.get(path).join().isPresent()).isEqualTo(end == MigrationPhase.FAILED);
+            assertThat(dual.targetStore.get(path).join().isPresent()).isEqualTo(end == MigrationPhase.COMPLETED);
+        }
+    }
+
+    @Test
+    public void testMissedPreparationOnSessionReestablishedRetriesFailedSync() throws Exception {
+        var config = MetadataStoreConfig.builder().build();
+        var source = new DisconnectingSource(config);
+        try (var dual = new DualMetadataStore(source, config)) {
+            source.receivedSessionEvent(SessionEvent.SessionLost);
+            setMigrationPhase(source, MigrationPhase.PREPARATION, "memory:" + UUID.randomUUID());
+            assertThat(dual.getMigrationPhase()).isEqualTo(MigrationPhase.NOT_STARTED);
+            source.syncFailures = 2;
+            source.receivedSessionEvent(SessionEvent.SessionReestablished);
+
+            Awaitility.await().atMost(10, TimeUnit.SECONDS).untilAsserted(() ->
+                    assertThat(source.getChildrenFromStore(MigrationState.PARTICIPANTS_PATH).join()).isEmpty());
+            assertThat(dual.getMigrationPhase()).isEqualTo(MigrationPhase.PREPARATION);
+            assertThat(source.syncFailures).isZero();
+        }
+        assertThat(source.getSessionListenerCount()).isZero();
+    }
+
+    private static final class DisconnectingSource extends LocalMemoryMetadataStore {
+        private volatile int syncFailures;
+
+        private DisconnectingSource(MetadataStoreConfig config) throws MetadataStoreException {
+            super("memory:local", config);
+        }
+
+        @Override
+        protected CompletableFuture<Void> receivedNotification(Notification notification) {
+            // ZooKeeper doesn't replay changes to the migration flag made during a disconnection.
+            if (!isConnected() && MigrationState.MIGRATION_FLAG_PATH.equals(notification.getPath())) {
+                return CompletableFuture.completedFuture(null);
+            }
+            return super.receivedNotification(notification);
+        }
+
+        @Override
+        public CompletableFuture<Void> sync(String path) {
+            if (syncFailures > 0) {
+                syncFailures--;
+                return CompletableFuture.failedFuture(new MetadataStoreException("Injected sync failure"));
+            }
+            return super.sync(path);
+        }
+    }
+
+    @DataProvider
     public Object[][] listenerTypes() {
         return new Object[][] {{false}, {true}};
     }
