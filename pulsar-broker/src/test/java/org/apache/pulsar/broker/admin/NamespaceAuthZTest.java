@@ -2970,6 +2970,29 @@ public class NamespaceAuthZTest extends MockedPulsarStandalone {
     }
 
     @Test
+    public void testGetAntiAffinityNamespaces() throws PulsarAdminException {
+        final String cluster = getServiceConfiguration().getClusterName();
+        final String namespace = "public/default";
+        final String group = "group";
+        superUserAdmin.namespaces().setNamespaceAntiAffinityGroup(namespace, group);
+
+        assertEquals(tenantManagerAdmin.namespaces().getAntiAffinityNamespaces("public", cluster, group),
+                List.of(namespace));
+        assertEquals(superUserAdmin.namespaces().getAntiAffinityNamespaces("public", cluster, group),
+                List.of(namespace));
+
+        final String otherTenant = "tenant-" + UUID.randomUUID();
+        superUserAdmin.tenants().createTenant(otherTenant, TenantInfo.builder()
+                .allowedClusters(Set.of(cluster)).build());
+        try {
+            Assert.assertThrows(PulsarAdminException.NotAuthorizedException.class,
+                    () -> tenantManagerAdmin.namespaces().getAntiAffinityNamespaces(otherTenant, cluster, group));
+        } finally {
+            superUserAdmin.tenants().deleteTenant(otherTenant);
+        }
+    }
+
+    @Test
     @SneakyThrows
     public void testNamespaceAntiAffinityGroup() {
         final String namespace = "public/default";
