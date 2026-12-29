@@ -612,7 +612,7 @@ public class SnapshotSegmentAbortedTxnProcessorImpl extends AbstractSnapshotAbor
                      */
                     if (STATE_UPDATER.compareAndSet(this, OperationState.None, OperationState.Closed)) {
                         taskQueue.forEach(pair ->
-                                pair.getRight().getRight().get().completeExceptionally(
+                                pair.getRight().getLeft().completeExceptionally(
                                         new BrokerServiceException.ServiceUnitNotReadyException(
                                                 String.format("Cancel the operation [%s] due to the"
                                                                 + " transaction buffer of the topic[%s] already closed",
