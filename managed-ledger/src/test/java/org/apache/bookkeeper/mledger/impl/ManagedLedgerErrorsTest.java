@@ -431,6 +431,7 @@ public class ManagedLedgerErrorsTest extends MockedBookKeeperTestCase {
     public void forceRecoveryKeepsTheLedgersBeforeTheLastOne() throws Exception {
         ManagedLedgerConfig config = initManagedLedgerConfig(defaultConfig()).setMaxEntriesPerLedger(2);
         config.setLedgerForceRecovery(true);
+        config.setSkippedLastLedgerProperty("skippedLedger");
         ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open("my_test_ledger", config);
         ManagedCursor cursor = ledger.openCursor("c1");
         Position first = ledger.addEntry("entry-1".getBytes(UTF_8));
@@ -446,6 +447,8 @@ public class ManagedLedgerErrorsTest extends MockedBookKeeperTestCase {
         ManagedLedgerImpl recovered = (ManagedLedgerImpl) factory2.open("my_test_ledger", config);
         assertThat(recovered.getLedgersInfo()).containsKey(second.getLedgerId())
                 .doesNotContainKey(third.getLedgerId());
+        assertThat(recovered.asyncGetLedgerProperty(second.getLedgerId(), "skippedLedger").get(5, TimeUnit.SECONDS))
+                .isEqualTo(Long.toString(third.getLedgerId()));
 
         ManagedCursor recoveredCursor = recovered.openCursor("c1");
         Position added = recovered.addEntry("entry-4".getBytes(UTF_8));

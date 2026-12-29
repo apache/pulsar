@@ -169,6 +169,7 @@ public class MLPendingAckStoreProvider implements TransactionPendingAckStoreProv
         if (config.isLedgerForceRecovery()) {
             // Pending ack replay must persist its skip before crossing a missing ledger.
             config.setAutoSkipNonRecoverableData(false);
+            config.setSkippedLastLedgerProperty(MLPendingAckStore.SKIPPED_LAST_LEDGER);
         }
         config.setLoggerContext(log.with()
                 .attr("topic", topicName.toString())

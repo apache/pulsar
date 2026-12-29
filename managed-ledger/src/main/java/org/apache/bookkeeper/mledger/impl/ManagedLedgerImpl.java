@@ -694,14 +694,14 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                                 }
                             } else if (isNoSuchLedgerExistsException(rc)) {
                                 log.warn().attr("ledgerId", id).log("Ledger not found");
-                                ledgers.remove(id);
+                                removeLastLedgerOnRecovery(id);
                                 initializeBookKeeper(callback);
                             } else if (shouldSkipUnrecoverableLastLedger(rc)) {
                                 log.warn().attr("ledgerId", id)
                                         .attr("rc", BKException.getMessage(rc))
                                         .log("Failed to recover the last ledger, skipping it because"
                                                 + " managedLedgerForceRecovery is enabled");
-                                ledgers.remove(id);
+                                removeLastLedgerOnRecovery(id);
                                 skippedLastLedgerId = id;
                                 initializeBookKeeper(callback);
                             } else {
@@ -781,6 +781,23 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
      */
     private boolean shouldSkipUnrecoverableLastLedger(int rc) {
         return config.isLedgerForceRecovery() && ownsLedgerData() && rc == BKException.Code.LedgerRecoveryException;
+    }
+
+    private void removeLastLedgerOnRecovery(long id) {
+        ledgers.remove(id);
+        String key = config.getSkippedLastLedgerProperty();
+        if (!config.isLedgerForceRecovery() || key == null || !ownsLedgerData()) {
+            return;
+        }
+        // Publish the gap with the ledger list that removes it. The marker goes away when its prefix is trimmed.
+        for (LedgerInfo previous : ledgers.descendingMap().values()) {
+            if (previous.getEntries() > 0) {
+                KeyValue marker = previous.getPropertiesList().stream().filter(p -> key.equals(p.getKey()))
+                        .findFirst().orElseGet(previous::addProperty);
+                marker.setKey(key).setValue(Long.toString(id));
+                break;
+            }
+        }
     }
 
     private void reportSkippedLastLedger() {

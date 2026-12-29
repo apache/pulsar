@@ -382,9 +382,18 @@ public class PendingAckPersistentTest extends TransactionTestBase {
         }
     }
 
-    @Test
-    public void testForceRecoveryClearsCumulativeAckAcrossReloads() throws Exception {
-        String topic = BrokerTestUtil.newUniqueName(NAMESPACE1 + "/pending-ack-cumulative-recovery");
+    private enum AbortLedger {
+        INTACT, UNREADABLE, DELETED
+    }
+
+    @DataProvider
+    public Object[][] abortLedgerStates() {
+        return new Object[][]{{AbortLedger.INTACT}, {AbortLedger.UNREADABLE}, {AbortLedger.DELETED}};
+    }
+
+    @Test(dataProvider = "abortLedgerStates")
+    public void testForceRecoveryClearsCumulativeAckAcrossReloads(AbortLedger state) throws Exception {
+        String topic = BrokerTestUtil.newUniqueName("persistent://" + NAMESPACE1 + "/pending-ack-cumulative-recovery");
         String subscription = "sub";
         PulsarService broker = pulsarServiceList.get(0);
         var bookKeeper = pulsarTestContexts.get(0).getMockBookKeeper();
@@ -406,13 +415,19 @@ public class PendingAckPersistentTest extends TransactionTestBase {
         assertThat(abortLedger).isGreaterThan(prefixLedger);
         admin.topics().unload(topic);
 
-        bookKeeper.setReadHandleInterceptor((id, firstEntry, lastEntry, entries) -> {
-            if (id == abortLedger) {
-                entries.close();
-                return CompletableFuture.failedFuture(new BKException(BKException.Code.NoSuchLedgerExistsException));
-            }
-            return CompletableFuture.completedFuture(entries);
-        });
+        if (state == AbortLedger.DELETED) {
+            // The managed ledger drops a missing last ledger before pending ack replay starts.
+            bookKeeper.newDeleteLedgerOp().withLedgerId(abortLedger).execute().get(10, TimeUnit.SECONDS);
+        } else if (state == AbortLedger.UNREADABLE) {
+            bookKeeper.setReadHandleInterceptor((id, firstEntry, lastEntry, entries) -> {
+                if (id == abortLedger) {
+                    entries.close();
+                    return CompletableFuture.failedFuture(
+                            new BKException(BKException.Code.NoSuchLedgerExistsException));
+                }
+                return CompletableFuture.completedFuture(entries);
+            });
+        }
         broker.getConfiguration().setManagedLedgerForceRecovery(true);
         try {
             Transaction afterRecovery = newPendingAckTransaction();
@@ -423,8 +438,10 @@ public class PendingAckPersistentTest extends TransactionTestBase {
             broker.getConfiguration().setManagedLedgerForceRecovery(false);
             try (var consumer = newPendingAckConsumer(topic, subscription, SubscriptionType.Exclusive);
                  var producer = pulsarClient.newProducer().topic(topic).create()) {
-                MessageId next = producer.send(new byte[]{2});
                 // Only the new transaction should hold the cumulative acknowledgment after the reload.
+                assertThat(getPendingAckHandle(topic, subscription).getTransactionInPendingAckStats(
+                        afterRecovery.getTxnID()).cumulativeAckPosition).isNotNull();
+                MessageId next = producer.send(new byte[]{2});
                 consumer.acknowledgeCumulativeAsync(next, afterRecovery).get(10, TimeUnit.SECONDS);
             }
         } finally {
