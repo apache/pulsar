@@ -25,18 +25,23 @@ import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertNull;
 import com.google.common.collect.Sets;
 import java.time.Duration;
+import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.TimeUnit;
 import lombok.Cleanup;
 import org.apache.pulsar.broker.ServiceConfiguration;
 import org.apache.pulsar.broker.auth.MockedPulsarServiceBaseTest;
 import org.apache.pulsar.broker.service.BrokerServiceException;
 import org.apache.pulsar.client.admin.PulsarAdminException;
 import org.apache.pulsar.client.api.PulsarClientException;
+import org.apache.pulsar.client.api.transaction.TxnID;
 import org.apache.pulsar.client.api.v5.config.SubscriptionInitialPosition;
 import org.apache.pulsar.client.api.v5.config.TransactionPolicy;
 import org.apache.pulsar.client.api.v5.schema.Schema;
+import org.apache.pulsar.common.api.proto.TxnAction;
 import org.apache.pulsar.common.naming.NamespaceName;
 import org.apache.pulsar.common.naming.SystemTopicNames;
 import org.apache.pulsar.common.naming.TopicName;
@@ -45,6 +50,7 @@ import org.apache.pulsar.common.policies.data.ClusterData;
 import org.apache.pulsar.common.policies.data.TenantInfoImpl;
 import org.apache.pulsar.common.scalable.HashRange;
 import org.apache.pulsar.common.scalable.SegmentTopicName;
+import org.apache.pulsar.transaction.coordinator.TransactionCoordinatorID;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.Test;
@@ -133,6 +139,10 @@ public class V5TransactionRecoveryTest extends MockedPulsarServiceBaseTest {
         // The separate transaction setting must not override the feature-wide switch.
         assertThat(conf.isTransactionCoordinatorScalableTopicsEnabled()).isTrue();
         assertThat(pulsar.getTransactionCoordinatorV5()).isNull();
+        assertThatThrownBy(() -> admin.transactions().getSlowScalableTransactions(null, 0, TimeUnit.SECONDS))
+                .isInstanceOfSatisfying(PulsarAdminException.class, e -> assertThat(e.getStatusCode()).isEqualTo(503));
+        assertThatThrownBy(() -> admin.transactions().getScalableTransactionMetadata(new TxnID(0, 0)))
+                .isInstanceOfSatisfying(PulsarAdminException.class, e -> assertThat(e.getStatusCode()).isEqualTo(503));
         assertThatThrownBy(() -> admin.scalableTopics().getMetadata(topic))
                 .isInstanceOf(PulsarAdminException.NotFoundException.class);
         assertThatThrownBy(() -> admin.scalableTopics().createScalableTopic(topic + "-new", 1))
@@ -191,6 +201,66 @@ public class V5TransactionRecoveryTest extends MockedPulsarServiceBaseTest {
         v5Client.close();
         restartBroker();
         v5Client = newV5Client(Duration.ofMinutes(2));
+    }
+
+    @Test
+    public void testPropertiesIdentifyOpenTransactionsAfterRestart() throws Exception {
+        var properties = Map.of("job", "job-1", "attempt", "2", "owner", "application-label");
+        var mutable = new HashMap<>(properties);
+        var creation = v5Client.newTransactionAsync(mutable);
+        mutable.clear();
+        assertThat(creation.get().state()).isEqualTo(Transaction.State.OPEN);
+        Transaction other = v5Client.newTransaction(Map.of("job", "job-2"));
+        var open = admin.transactions().getSlowScalableTransactions(null, 1, TimeUnit.MINUTES);
+        assertThat(open.values()).extracting(metadata -> metadata.properties)
+                .containsExactlyInAnyOrder(properties, Map.of("job", "job-2"));
+        other.abort();
+
+        restartBrokerAndReconnect();
+
+        var recovered = admin.transactions().getSlowScalableTransactionsAsync(null, 1, TimeUnit.MINUTES).get();
+        assertThat(recovered.values()).singleElement().satisfies(metadata -> {
+            assertThat(metadata.properties).isEqualTo(properties);
+            assertThat(metadata.owner).isNotEqualTo("application-label");
+            assertThat(metadata.status).isEqualTo("OPEN");
+            assertThat(metadata.timeoutAt).isEqualTo(TimeUnit.MINUTES.toMillis(2));
+            assertThat(metadata).isEqualTo(open.get(metadata.txnId));
+        });
+        assertThat(admin.transactions().getSlowScalableTransactions(null, 2, TimeUnit.MINUTES)).isEmpty();
+    }
+
+    @Test
+    public void testScalableQueriesNeverFallBackToLegacyForOverlappingIds() throws Exception {
+        var tcId = TransactionCoordinatorID.get(0);
+        admin.lookups().lookupTopic(SystemTopicNames.TRANSACTION_COORDINATOR_ASSIGN.getPartition(0).toString());
+        var legacy = pulsar.getTransactionMetadataStoreService();
+        legacy.handleTcClientConnect(tcId).get();
+        TxnID id = legacy.newTransaction(tcId, 60_000L, "legacy").get();
+        assertThatThrownBy(() -> admin.transactions().getScalableTransactionMetadata(id))
+                .isInstanceOf(PulsarAdminException.NotFoundException.class);
+        assertThat(admin.transactions().getSlowScalableTransactions(null, 0, TimeUnit.SECONDS)).isEmpty();
+
+        var properties = Map.of("owner", "legacy", "job", "scalable");
+        var scalable = pulsar.getTransactionCoordinatorV5();
+        assertThat(scalable.newTransaction(tcId, 60_000L, "scalable", properties).get()).isEqualTo(id);
+        var metadata = admin.transactions().getScalableTransactionMetadataAsync(id).get();
+        assertThat(metadata.owner).isEqualTo("scalable");
+        assertThat(metadata.properties).isEqualTo(properties);
+        assertThat(admin.transactions().getSlowScalableTransactions(0, 0, TimeUnit.SECONDS))
+                .containsOnlyKeys(id.toString()).containsEntry(id.toString(), metadata);
+        assertThat(admin.transactions().getSlowScalableTransactions(1, 0, TimeUnit.SECONDS)).isEmpty();
+        assertThatThrownBy(() -> admin.transactions().getSlowScalableTransactions(-1, 0, TimeUnit.SECONDS))
+                .isInstanceOf(PulsarAdminException.NotFoundException.class);
+        assertThat(admin.transactions().getTransactionMetadata(id).owner).isEqualTo("legacy");
+        assertThat(admin.transactions().getSlowTransactions(0, TimeUnit.SECONDS).get(id.toString()).owner)
+                .isEqualTo("legacy");
+
+        scalable.endTransaction(id, TxnAction.ABORT_VALUE).get();
+        assertThat(admin.transactions().getSlowScalableTransactions(null, 0, TimeUnit.SECONDS)).isEmpty();
+        var aborted = admin.transactions().getScalableTransactionMetadata(id);
+        assertThat(aborted.status).isEqualTo("ABORTED");
+        assertThat(aborted.properties).isEqualTo(properties);
+        assertThat(admin.transactions().getTransactionMetadata(id).status).isEqualTo("OPEN");
     }
 
     @Test

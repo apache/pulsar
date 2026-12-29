@@ -18,9 +18,10 @@
  */
 package org.apache.pulsar.broker.transaction.metadata;
 
+import com.fasterxml.jackson.annotation.JsonInclude;
 import java.time.Duration;
 import java.time.Instant;
-import lombok.AllArgsConstructor;
+import java.util.Map;
 import lombok.Data;
 import lombok.NoArgsConstructor;
 
@@ -32,7 +33,6 @@ import lombok.NoArgsConstructor;
  */
 @Data
 @NoArgsConstructor
-@AllArgsConstructor
 public class TxnHeader {
 
     /** Current transaction lifecycle state. */
@@ -57,4 +57,20 @@ public class TxnHeader {
      * "null owner ⟹ allowed" semantics.
      */
     private String owner;
+
+    /** Untrusted application metadata. Absent in pre-properties headers and unrelated to ownership. */
+    @JsonInclude(JsonInclude.Include.NON_EMPTY)
+    private Map<String, String> properties = Map.of();
+
+    public TxnHeader(TxnState state, Duration timeout, Instant createdAt, Instant finalizedAt, String owner) {
+        this.state = state;
+        this.timeout = timeout;
+        this.createdAt = createdAt;
+        this.finalizedAt = finalizedAt;
+        this.owner = owner;
+    }
+
+    public void setProperties(Map<String, String> properties) {
+        this.properties = Map.copyOf(properties);
+    }
 }

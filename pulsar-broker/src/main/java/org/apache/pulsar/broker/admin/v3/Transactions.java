@@ -42,11 +42,15 @@ import jakarta.ws.rs.container.AsyncResponse;
 import jakarta.ws.rs.container.Suspended;
 import jakarta.ws.rs.core.MediaType;
 import jakarta.ws.rs.core.Response;
+import java.util.concurrent.CompletableFuture;
+import java.util.function.Function;
 import org.apache.bookkeeper.mledger.Position;
 import org.apache.bookkeeper.mledger.PositionFactory;
 import org.apache.pulsar.broker.admin.impl.TransactionsBase;
 import org.apache.pulsar.broker.service.BrokerServiceException;
+import org.apache.pulsar.broker.transaction.coordinator.v5.TransactionCoordinatorV5;
 import org.apache.pulsar.broker.web.RestException;
+import org.apache.pulsar.client.api.transaction.TxnID;
 import org.apache.pulsar.common.policies.data.TransactionBufferInternalStats;
 import org.apache.pulsar.common.policies.data.TransactionBufferStats;
 import org.apache.pulsar.common.policies.data.TransactionCoordinatorInfo;
@@ -329,6 +333,62 @@ public class Transactions extends TransactionsBase {
         checkTransactionCoordinatorEnabled();
         internalGetSlowTransactions(asyncResponse, authoritative, parseLongPathParam("timeout", timeout),
                 coordinatorId);
+    }
+
+    // A distinct path also fails closed on older brokers that would ignore a new query parameter.
+    @GET
+    @Path("/scalable/transactionMetadata/{mostSigBits}/{leastSigBits}")
+    @Operation(summary = "Get a scalable transaction header, including its application properties.")
+    @ApiResponses(value = {
+            @ApiResponse(responseCode = "200", description = "Scalable transaction header",
+                    content = @Content(schema = @Schema(implementation = TransactionMetadata.class))),
+            @ApiResponse(responseCode = "403", description = "Superuser access required"),
+            @ApiResponse(responseCode = "404", description = "Scalable transaction not found"),
+            @ApiResponse(responseCode = "503", description = "Scalable transaction coordinator disabled")})
+    public void getScalableTransactionMetadata(@Suspended AsyncResponse response,
+                                                @PathParam("mostSigBits") String mostSigBits,
+                                                @PathParam("leastSigBits") String leastSigBits) {
+        int coordinatorId = parseIntPathParam("mostSigBits", mostSigBits);
+        TxnID id = new TxnID(coordinatorId, parseLongPathParam("leastSigBits", leastSigBits));
+        queryScalableTransactions(response, coordinatorId, tc -> tc.getTransactionMetadata(id)
+                .thenApply(result -> result.orElseThrow(() ->
+                        new RestException(NOT_FOUND, "Scalable transaction not found: " + id))));
+    }
+
+    @GET
+    @Path("/scalable/slowTransactions/{timeout}")
+    @Operation(summary = "List open scalable transactions with a configured timeout above the threshold in ms.")
+    @ApiResponses(value = {
+            @ApiResponse(responseCode = "200", description = "Scalable transaction headers by transaction ID",
+                    content = @Content(schema = @Schema(type = "object",
+                            additionalPropertiesSchema = TransactionMetadata.class))),
+            @ApiResponse(responseCode = "403", description = "Superuser access required"),
+            @ApiResponse(responseCode = "404", description = "Scalable coordinator not found"),
+            @ApiResponse(responseCode = "503", description = "Scalable transaction coordinator disabled")})
+    public void getSlowScalableTransactions(@Suspended AsyncResponse response,
+                                             @PathParam("timeout") String timeout,
+                                             @QueryParam("coordinatorId") Integer coordinatorId) {
+        long timeoutMillis = parseLongPathParam("timeout", timeout);
+        queryScalableTransactions(response, coordinatorId, tc -> tc.getSlowTransactions(coordinatorId, timeoutMillis));
+    }
+
+    private <T> void queryScalableTransactions(AsyncResponse response, Integer coordinatorId,
+                                               Function<TransactionCoordinatorV5, CompletableFuture<T>> query) {
+        checkTransactionCoordinatorEnabled();
+        validateSuperUserAccessAsync().thenCompose(__ -> {
+            TransactionCoordinatorV5 tc = pulsar().getTransactionCoordinatorV5();
+            if (tc == null) {
+                throw new RestException(SERVICE_UNAVAILABLE, "Scalable transaction coordinator is not enabled");
+            }
+            if (coordinatorId != null && (coordinatorId < 0
+                    || coordinatorId >= pulsar().getConfig().getTransactionCoordinatorScalableTopicsParallelism())) {
+                throw new RestException(NOT_FOUND, "Scalable transaction coordinator not found: " + coordinatorId);
+            }
+            return query.apply(tc);
+        }).thenAccept(response::resume).exceptionally(ex -> {
+            resumeAsyncResponseExceptionally(response, ex);
+            return null;
+        });
     }
 
     @GET

@@ -25,8 +25,10 @@ import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.expectThrows;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ExecutionException;
 import lombok.Cleanup;
@@ -48,6 +50,18 @@ public class V5TransactionTest extends V5ClientBaseTest {
                 .serviceUrl(getBrokerServiceUrl())
                 .transactionPolicy(TransactionPolicy.builder().timeout(Duration.ofMinutes(1)).build())
                 .build());
+    }
+
+    @Test
+    public void testEmptyAndInvalidTransactionProperties() throws Exception {
+        PulsarClient client = newTxnClient();
+        client.newTransaction(Map.of()).abort();
+        var invalid = new HashMap<String, String>();
+        invalid.put("job", null);
+        var creation = client.newTransactionAsync(invalid);
+        ExecutionException failure = expectThrows(ExecutionException.class, creation::get);
+        assertTrue(failure.getCause() instanceof PulsarClientException);
+        expectThrows(PulsarClientException.class, () -> client.newTransaction(invalid));
     }
 
     @Test

@@ -125,6 +125,9 @@ public class CmdTransactions extends CmdBase {
 
     @Command(description = "Get transaction metadata")
     private class GetTransactionMetadata extends CliCommand {
+        @Option(names = "--scalable", description = "Query the scalable (V5) transaction coordinator")
+        private boolean scalable;
+
         @Option(names = {"-m", "--most-sig-bits"}, description = "The most sig bits", required = true)
         private int mostSigBits;
 
@@ -133,12 +136,17 @@ public class CmdTransactions extends CmdBase {
 
         @Override
         void run() throws Exception {
-            print(getAdmin().transactions().getTransactionMetadata(new TxnID(mostSigBits, leastSigBits)));
+            TxnID id = new TxnID(mostSigBits, leastSigBits);
+            print(scalable ? getAdmin().transactions().getScalableTransactionMetadata(id)
+                    : getAdmin().transactions().getTransactionMetadata(id));
         }
     }
 
     @Command(description = "Get slow transactions.")
     private class GetSlowTransactions extends CliCommand {
+        @Option(names = "--scalable", description = "Query the scalable (V5) transaction coordinator")
+        private boolean scalable;
+
         @Option(names = {"-c", "--coordinator-id"}, description = "The coordinator id", required = false)
         private Integer coordinatorId;
 
@@ -149,7 +157,10 @@ public class CmdTransactions extends CmdBase {
 
         @Override
         void run() throws Exception {
-            if (coordinatorId != null) {
+            if (scalable) {
+                print(getAdmin().transactions().getSlowScalableTransactions(coordinatorId,
+                        timeoutInMillis, TimeUnit.MILLISECONDS));
+            } else if (coordinatorId != null) {
                 print(getAdmin().transactions().getSlowTransactionsByCoordinatorId(coordinatorId,
                         timeoutInMillis, TimeUnit.MILLISECONDS));
             } else {

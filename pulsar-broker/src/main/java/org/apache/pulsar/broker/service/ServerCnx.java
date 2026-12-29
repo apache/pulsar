@@ -4383,22 +4383,18 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
             return;
         }
 
+        Map<String, String> properties = CommandUtils.txnProperties(command.getPropertiesList());
         if (command.isScalable()) {
             if (!isScalableTcAvailable()) {
                 commandSender.sendNewTxnErrorResponse(requestId, tcId.getId(), ServerError.NotAllowedError,
                         "Scalable-topics transaction coordinator is not enabled on this broker");
                 return;
             }
-            if (command.getPropertiesCount() > 0) {
-                commandSender.sendNewTxnErrorResponse(requestId, tcId.getId(), ServerError.NotAllowedError,
-                        "The scalable transaction coordinator does not support transaction properties");
-                return;
-            }
             final String v5Owner = getPrincipal();
             // txn_ttl_millis is already in milliseconds (the client sends unit.toMillis(...)); the v5
             // coordinator's newTransaction takes milliseconds too, so pass it through unchanged.
             service.pulsar().getTransactionCoordinatorV5()
-                    .newTransaction(tcId, command.getTxnTtlMillis(), v5Owner)
+                    .newTransaction(tcId, command.getTxnTtlMillis(), v5Owner, properties)
                     .whenComplete((txnId, e) -> {
                         if (e == null) {
                             commandSender.sendNewTxnResponse(requestId, txnId, tcId.getId());
@@ -4414,7 +4410,6 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
         TransactionMetadataStoreService transactionMetadataStoreService =
                 service.pulsar().getTransactionMetadataStoreService();
         final String owner = getPrincipal();
-        Map<String, String> properties = CommandUtils.txnProperties(command.getPropertiesList());
         transactionMetadataStoreService.newTransaction(tcId, command.getTxnTtlMillis(), owner, properties)
             .whenComplete(((txnID, ex) -> {
                 if (ex == null) {

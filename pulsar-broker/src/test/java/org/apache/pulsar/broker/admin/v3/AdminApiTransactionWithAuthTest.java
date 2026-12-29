@@ -121,6 +121,21 @@ public class AdminApiTransactionWithAuthTest extends MockedPulsarServiceBaseTest
                 .authentication(AuthenticationToken.class.getName(), token(role)).build();
     }
 
+    @Test
+    public void scalableHeaderQueriesRequireSuperUserAccess() throws Exception {
+        TxnID id = pulsar.getTransactionCoordinatorV5().newTransaction(TransactionCoordinatorID.get(0),
+                60_000L, TXN_OWNER, Map.of("owner", OTHER)).get();
+        assertEquals(admin.transactions().getScalableTransactionMetadata(id).owner, TXN_OWNER);
+        for (String role : Set.of(TXN_OWNER, OTHER)) {
+            try (var roleAdmin = newAdmin(role)) {
+                assertThrows(PulsarAdminException.NotAuthorizedException.class,
+                        () -> roleAdmin.transactions().getScalableTransactionMetadata(id));
+                assertThrows(PulsarAdminException.NotAuthorizedException.class,
+                        () -> roleAdmin.transactions().getSlowScalableTransactions(null, 0, TimeUnit.SECONDS));
+            }
+        }
+    }
+
     private TxnID newOwnedTransaction() throws Exception {
         TxnID txnID = pulsarClient.newTransaction().withTransactionTimeout(5, TimeUnit.MINUTES).build().get()
                 .getTxnID();
