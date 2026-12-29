@@ -192,12 +192,17 @@ public class NonPersistentStickyKeyDispatcherMultipleConsumers extends NonPersis
                 TOTAL_AVAILABLE_PERMITS_UPDATER.addAndGet(this, -sendMessageInfo.getTotalMessages());
             } else {
                 entriesForConsumer.forEach(e -> {
+                    // Filtering releases rejected entries and leaves nulls in their slots.
+                    if (e == null) {
+                        return;
+                    }
                     int totalMsgs = getNumberOfMessagesInBatch(e);
                     if (totalMsgs > 0) {
                         msgDrop.recordEvent(totalMsgs);
                     }
                     e.release();
                 });
+                batchSizes.recyle();
             }
         }
     }
