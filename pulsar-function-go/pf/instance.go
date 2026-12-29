@@ -390,6 +390,15 @@ func (gi *goInstance) setupConsumer() (chan pulsar.ConsumerMessage, error) {
 		err       error
 	)
 
+	baseOptions := pulsar.ConsumerOptions{
+		SubscriptionName:            subscriptionName,
+		Properties:                  properties,
+		Type:                        subscriptionType,
+		MessageChannel:              channel,
+		SubscriptionInitialPosition: subscriptionPosition,
+		NackRedeliveryDelay:         nackRedeliveryDelay,
+	}
+
 	for topic, consumerConf := range funcDetails.Source.InputSpecs {
 		topicName, err = ParseTopicName(topic)
 		if err != nil {
@@ -397,55 +406,14 @@ func (gi *goInstance) setupConsumer() (chan pulsar.ConsumerMessage, error) {
 		}
 
 		log.Debugf("Setting up consumer for topic: %s with subscription name: %s", topicName.Name, subscriptionName)
-		if consumerConf.ReceiverQueueSize != nil {
-			if consumerConf.IsRegexPattern {
-				consumer, err = gi.client.Subscribe(pulsar.ConsumerOptions{
-					TopicsPattern:               topicName.Name,
-					ReceiverQueueSize:           int(consumerConf.ReceiverQueueSize.Value),
-					SubscriptionName:            subscriptionName,
-					Properties:                  properties,
-					Type:                        subscriptionType,
-					MessageChannel:              channel,
-					SubscriptionInitialPosition: subscriptionPosition,
-					NackRedeliveryDelay:         nackRedeliveryDelay,
-				})
-			} else {
-				consumer, err = gi.client.Subscribe(pulsar.ConsumerOptions{
-					Topic:                       topicName.Name,
-					SubscriptionName:            subscriptionName,
-					Properties:                  properties,
-					Type:                        subscriptionType,
-					ReceiverQueueSize:           int(consumerConf.ReceiverQueueSize.Value),
-					MessageChannel:              channel,
-					SubscriptionInitialPosition: subscriptionPosition,
-					NackRedeliveryDelay:         nackRedeliveryDelay,
-				})
-			}
-		} else {
-			if consumerConf.IsRegexPattern {
-				consumer, err = gi.client.Subscribe(pulsar.ConsumerOptions{
-					TopicsPattern:               topicName.Name,
-					SubscriptionName:            subscriptionName,
-					Properties:                  properties,
-					Type:                        subscriptionType,
-					MessageChannel:              channel,
-					SubscriptionInitialPosition: subscriptionPosition,
-					NackRedeliveryDelay:         nackRedeliveryDelay,
-				})
-			} else {
-				consumer, err = gi.client.Subscribe(pulsar.ConsumerOptions{
-					Topic:                       topicName.Name,
-					SubscriptionName:            subscriptionName,
-					Properties:                  properties,
-					Type:                        subscriptionType,
-					MessageChannel:              channel,
-					SubscriptionInitialPosition: subscriptionPosition,
-					NackRedeliveryDelay:         nackRedeliveryDelay,
-				})
-
-			}
+		options, err := consumerOptionsFromSpec(topicName.Name, consumerConf, baseOptions)
+		if err != nil {
+			log.Errorf("invalid consumer config error:%s", err.Error())
+			gi.stats.incrTotalSysExceptions(err)
+			return nil, err
 		}
 
+		consumer, err = gi.client.Subscribe(options)
 		if err != nil {
 			log.Errorf("create consumer error:%s", err.Error())
 			gi.stats.incrTotalSysExceptions(err)
