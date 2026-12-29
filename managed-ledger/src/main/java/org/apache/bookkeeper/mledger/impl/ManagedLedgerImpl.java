@@ -34,6 +34,7 @@ import io.netty.buffer.Unpooled;
 import it.unimi.dsi.fastutil.longs.LongLongImmutablePair;
 import it.unimi.dsi.fastutil.longs.LongLongPair;
 import java.time.Clock;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
@@ -5597,40 +5598,59 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                                           List<LedgerInfo> offloadedLedgersToDelete,
                                           CompletableFuture<?> promise, ManagedLedgerInfo attemptedInfo,
                                           Stat expectedStat) {
-        AtomicBoolean resolved = new AtomicBoolean();
-        Runnable fail = () -> {
-            if (resolved.compareAndSet(false, true)) {
+        // The initial read and its one retry share a deadline while both trim mutexes are held.
+        CompletableFuture<Stat> confirmation = new CompletableFuture<>();
+        confirmation.whenComplete((stat, error) -> {
+            if (stat != null) {
+                log.info().attr("version", stat.getVersion())
+                        .log("Trim metadata update was committed before its failure was reported");
+                completeTrimUpdate(stat, ledgersToDelete, offloadedLedgersToDelete, promise);
+            } else {
+                if (error != null) {
+                    log.debug().exceptionMessage(error).log("Could not verify a failed trim update");
+                }
                 failTrimUpdate(failure, restoreOnAsyncFailure, ledgersToDelete, offloadedLedgersToDelete, promise);
             }
-        };
+        });
+        try {
+            Duration timeout = Duration.ofSeconds(config.getMetadataOperationsTimeoutSeconds());
+            FutureUtil.addTimeoutHandling(confirmation, timeout, scheduledExecutor,
+                    () -> new TimeoutException("Timed out verifying trim metadata"));
+            readTrimUpdate(attemptedInfo, expectedStat, confirmation, true);
+        } catch (Throwable t) {
+            confirmation.completeExceptionally(t);
+        }
+    }
+
+    private void readTrimUpdate(ManagedLedgerInfo attemptedInfo, Stat expectedStat,
+                                CompletableFuture<Stat> confirmation, boolean retry) {
+        if (confirmation.isDone()) {
+            return;
+        }
         try {
             store.getManagedLedgerInfo(name, false, new MetaStoreCallback<>() {
                 @Override
                 public void operationComplete(ManagedLedgerInfo storedInfo, Stat storedStat) {
-                    if (isTrimUpdateCommitted(attemptedInfo, expectedStat, storedInfo, storedStat)) {
-                        if (resolved.compareAndSet(false, true)) {
-                            log.info().attr("version", storedStat.getVersion())
-                                    .log("Trim metadata update was committed before its failure was reported");
-                            completeTrimUpdate(storedStat, ledgersToDelete, offloadedLedgersToDelete, promise);
-                        }
-                    } else {
-                        log.debug().attr("expectedVersion", expectedStat != null ? expectedStat.getVersion() : -1)
-                                .attr("storedVersion", storedStat != null ? storedStat.getVersion() : -1)
-                                .log("Ledger metadata does not match the failed trim update");
-                        fail.run();
-                    }
+                    boolean committed = isTrimUpdateCommitted(attemptedInfo, expectedStat, storedInfo, storedStat);
+                    confirmation.complete(committed ? storedStat : null);
                 }
 
                 @Override
                 public void operationFailed(MetaStoreException readError) {
-                    log.debug().exceptionMessage(readError)
-                            .log("Could not read back ledger metadata after a failed trim update");
-                    fail.run();
+                    if (!retry) {
+                        confirmation.completeExceptionally(readError);
+                        return;
+                    }
+                    try {
+                        scheduledExecutor.schedule(() -> readTrimUpdate(attemptedInfo, expectedStat,
+                                confirmation, false), 100, TimeUnit.MILLISECONDS);
+                    } catch (RejectedExecutionException e) {
+                        confirmation.completeExceptionally(e);
+                    }
                 }
             });
         } catch (Throwable t) {
-            log.debug().exception(t).log("Could not start reading back ledger metadata after a failed trim update");
-            fail.run();
+            confirmation.completeExceptionally(t);
         }
     }
 

@@ -48,6 +48,7 @@ public class ManagedLedgerLostTrimAnswerTest extends MockedBookKeeperTestCase {
     public Object[][] lostTrimAnswerErrors() {
         return new Object[][] {
                 {"bad-version", new BadVersionException("sent again after a connection loss")},
+                {"transient-read", new BadVersionException("lost answer followed by a failed read")},
                 {"uncertain", new MetadataStoreException("connection lost before the answer arrived")}
         };
     }
@@ -75,6 +76,10 @@ public class ManagedLedgerLostTrimAnswerTest extends MockedBookKeeperTestCase {
                 CompletableFuture<Stat> update = (CompletableFuture<Stat>) invocation.callRealMethod();
                 return update.thenCompose(stat -> CompletableFuture.failedFuture(error));
             }).doCallRealMethod().when(store).put(eq(path), any(byte[].class), any());
+            if ("transient-read".equals(errorType)) {
+                doReturn(CompletableFuture.failedFuture(new MetadataStoreException("temporary read failure")))
+                        .doCallRealMethod().when(store).get(eq(path), any());
+            }
             config.setRetentionTime(0, TimeUnit.SECONDS).setRetentionSizeInMB(0);
             CompletableFuture<Void> trim = new CompletableFuture<>();
             ledger.internalTrimConsumedLedgers(trim);
@@ -128,8 +133,13 @@ public class ManagedLedgerLostTrimAnswerTest extends MockedBookKeeperTestCase {
         }
     }
 
-    @Test(timeOut = 30_000)
-    public void failedReadBackStillFences() throws Exception {
+    @DataProvider
+    public Object[][] readFailures() {
+        return new Object[][] {{false}, {true}};
+    }
+
+    @Test(timeOut = 30_000, dataProvider = "readFailures")
+    public void failedReadBackStillFences(boolean stalled) throws Exception {
         String name = "failed-trim-read-back";
         String path = "/managed-ledgers/" + name;
         FaultInjectionMetadataStore store = spy(metadataStore);
@@ -150,7 +160,9 @@ public class ManagedLedgerLostTrimAnswerTest extends MockedBookKeeperTestCase {
                 return update.thenCompose(stat ->
                         CompletableFuture.failedFuture(new BadVersionException("answer lost")));
             }).doCallRealMethod().when(store).put(eq(path), any(byte[].class), any());
-            doReturn(CompletableFuture.failedFuture(new MetadataStoreException("metadata service unavailable")))
+            config.setMetadataOperationsTimeoutSeconds(1);
+            doReturn(stalled ? new CompletableFuture<>()
+                    : CompletableFuture.failedFuture(new MetadataStoreException("metadata service unavailable")))
                     .when(store).get(eq(path), any());
             config.setRetentionTime(0, TimeUnit.SECONDS).setRetentionSizeInMB(0);
             CompletableFuture<Void> trim = new CompletableFuture<>();
@@ -159,6 +171,10 @@ public class ManagedLedgerLostTrimAnswerTest extends MockedBookKeeperTestCase {
                     .isInstanceOf(ExecutionException.class)
                     .hasCauseInstanceOf(ManagedLedgerException.BadVersionException.class);
 
+            assertThat(ledger.metadataMutex.tryLock()).isTrue();
+            ledger.metadataMutex.unlock();
+            assertThat(ledger.trimmerMutex.tryLock()).isTrue();
+            ledger.trimmerMutex.unlock();
             assertThat(ledger.getState()).isEqualTo(ManagedLedgerImpl.State.Fenced);
             assertThat(bkc.getLedgers()).containsExactlyInAnyOrderElementsOf(ledgerIds);
             assertThatThrownBy(ledger::close).isInstanceOf(ManagedLedgerFencedException.class);
