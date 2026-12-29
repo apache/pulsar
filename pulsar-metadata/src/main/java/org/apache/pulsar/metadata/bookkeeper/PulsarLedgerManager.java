@@ -30,6 +30,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Predicate;
 import java.util.regex.Pattern;
 import lombok.CustomLog;
 import org.apache.bookkeeper.client.BKException;
@@ -49,6 +50,8 @@ import org.apache.pulsar.metadata.api.MetadataStore;
 import org.apache.pulsar.metadata.api.MetadataStoreException;
 import org.apache.pulsar.metadata.api.Notification;
 import org.apache.pulsar.metadata.api.Stat;
+import org.apache.pulsar.metadata.impl.DualMetadataCache;
+import org.apache.pulsar.metadata.impl.DualMetadataStore;
 import org.apache.zookeeper.AsyncCallback;
 
 @CustomLog
@@ -70,7 +73,15 @@ public class PulsarLedgerManager implements LedgerManager {
     protected final ConcurrentMap<Long, Set<BookkeeperInternalCallbacks.LedgerMetadataListener>> listeners =
             new ConcurrentHashMap<>();
 
+    // The metadata that the caller of readLedgerMetadata() may delete a ledger for, or null if it never does
+    private final Predicate<LedgerMetadata> checkIsCurrentIf;
+
     PulsarLedgerManager(MetadataStore store, String ledgersRootPath) {
+        this(store, ledgersRootPath, null);
+    }
+
+    PulsarLedgerManager(MetadataStore store, String ledgersRootPath, Predicate<LedgerMetadata> checkIsCurrentIf) {
+        this.checkIsCurrentIf = checkIsCurrentIf;
         this.ledgerRootPath = ledgersRootPath;
         this.store = store;
         this.legacyLedgerManager = new LegacyHierarchicalLedgerManager(store, scheduler, ledgerRootPath);
@@ -241,6 +252,38 @@ public class PulsarLedgerManager implements LedgerManager {
 
     @Override
     public CompletableFuture<Versioned<LedgerMetadata>> readLedgerMetadata(long ledgerId) {
+        if (checkIsCurrentIf == null || !(store instanceof DualMetadataStore dualStore)) {
+            return readLedgerMetadataUnchecked(ledgerId);
+        }
+        // The cache switches to the target store after the phase has changed
+        boolean fromTargetStore = cache instanceof DualMetadataCache<?> dualCache && dualCache.isOnTargetStore();
+        CompletableFuture<Versioned<LedgerMetadata>> result = new CompletableFuture<>();
+        readLedgerMetadataUnchecked(ledgerId).handle((metadata, error) -> {
+            if (error == null && !checkIsCurrentIf.test(metadata.getValue())) {
+                result.complete(metadata);
+                return CompletableFuture.<Void>completedFuture(null);
+            }
+            // A ledger that was created in the target store doesn't exist in the source store.
+            // The caller may wait for the store in its callback, so that mustn't run on a thread of the store.
+            return dualStore.checkAnswerIsCurrent(fromTargetStore).thenAcceptAsync(ignored -> {
+                if (error != null) {
+                    result.completeExceptionally(error);
+                } else {
+                    result.complete(metadata);
+                }
+            }, scheduler);
+        }).thenCompose(checked -> checked).exceptionallyAsync(e -> {
+            // This must not say that the ledger doesn't exist: a bookie can delete it then
+            Throwable reason = FutureUtil.unwrapCompletionException(e);
+            log.debug().attr("ledgerId", ledgerId).exceptionMessage(reason)
+                    .log("The metadata of a ledger can be outdated");
+            result.completeExceptionally(new BKException.ZKException(reason));
+            return null;
+        });
+        return result;
+    }
+
+    private CompletableFuture<Versioned<LedgerMetadata>> readLedgerMetadataUnchecked(long ledgerId) {
         CompletableFuture<Versioned<LedgerMetadata>> promise = new CompletableFuture<>();
         String ledgerPath = getLedgerPath(ledgerId);
         cache.getWithStats(ledgerPath)
@@ -419,7 +462,10 @@ public class PulsarLedgerManager implements LedgerManager {
     public LedgerRangeIterator getLedgerRanges(long ledgerId) {
         LedgerRangeIterator iteratorA = new LegacyHierarchicalLedgerRangeIterator(store, ledgerRootPath);
         LedgerRangeIterator iteratorB = new LongHierarchicalLedgerRangeIterator(store, ledgerRootPath);
-        return new CombinedLedgerRangeIterator(iteratorA, iteratorB);
+        LedgerRangeIterator iterator = new CombinedLedgerRangeIterator(iteratorA, iteratorB);
+        // A bookie deletes the ledgers that aren't in this list
+        return store instanceof DualMetadataStore dualStore
+                ? new CurrentLedgerRangeIterator(iterator, dualStore) : iterator;
     }
 
     @Override

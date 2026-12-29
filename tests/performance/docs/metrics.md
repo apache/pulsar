@@ -104,7 +104,8 @@ The broker and the bookies use these periods also when no metrics are collected,
 Scraping costs the broker some CPU time to write its metrics every interval, so compare runs that were made in the same
 way.
 
-VictoriaMetrics scrapes each broker's `/metrics` on port 8080, and each bookie's and ZooKeeper's on port 8000; the
+VictoriaMetrics scrapes each broker's `/metrics` on port 8080, and each bookie's and ZooKeeper's on port 8000, or
+Oxia's on port 8080 when it's the metadata store; the
 configuration store serves no metrics. The containers join the network `pulsar-performance-metrics` while the run runs,
 which VictoriaMetrics is on, and the run's scrape configuration is added to VictoriaMetrics and removed at the end,
 after one more scrape. Every metric of the run has these labels, which the dashboards filter on:
@@ -113,7 +114,7 @@ after one more scrape. Every metric of the run has these labels, which the dashb
 |---|---|
 | `cluster` | The run: the run directory's path in the reports root, such as `2026-09-27/master/iot-telemetry/09-27-12-00-00`, or its name when it's outside the reports root. The dashboards' cluster variable chooses the run |
 | `exported_cluster` | The Pulsar cluster's name, `iot-<pid>`, which the metrics have as `cluster` |
-| `job` | `broker`, `bookie` or `zookeeper` |
+| `job` | `broker`, `bookie`, and `zookeeper` or `oxia` |
 | `kubernetes_pod_name` | The container, such as `pulsar-broker-0`, which the dashboards call the instance or pod |
 | `run_id` | The run's ID, as in `run-id.txt` |
 

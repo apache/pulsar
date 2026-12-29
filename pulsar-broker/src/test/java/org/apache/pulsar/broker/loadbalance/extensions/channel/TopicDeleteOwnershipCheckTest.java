@@ -21,19 +21,30 @@ package org.apache.pulsar.broker.loadbalance.extensions.channel;
 import static org.apache.pulsar.broker.loadbalance.extensions.channel.ServiceUnitState.Owned;
 import static org.apache.pulsar.broker.loadbalance.extensions.channel.ServiceUnitState.Releasing;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.verify;
 import java.time.Duration;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicReference;
+import org.apache.bookkeeper.mledger.impl.ManagedLedgerImpl;
 import org.apache.pulsar.broker.MultiBrokerBaseTest;
 import org.apache.pulsar.broker.ServiceConfiguration;
+import org.apache.pulsar.broker.loadbalance.LoadManager;
 import org.apache.pulsar.broker.loadbalance.extensions.ExtensibleLoadManagerImpl;
+import org.apache.pulsar.broker.loadbalance.extensions.ExtensibleLoadManagerWrapper;
 import org.apache.pulsar.broker.namespace.NamespaceService;
 import org.apache.pulsar.broker.service.BrokerServiceException.ServiceUnitNotReadyException;
+import org.apache.pulsar.broker.service.BrokerServiceException.TopicFencedException;
 import org.apache.pulsar.broker.service.persistent.PersistentTopic;
+import org.apache.pulsar.client.api.MessageId;
 import org.apache.pulsar.client.api.Producer;
 import org.apache.pulsar.client.api.Schema;
 import org.apache.pulsar.common.naming.NamespaceBundle;
@@ -41,6 +52,7 @@ import org.apache.pulsar.common.naming.NamespaceName;
 import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.util.FutureUtil;
 import org.awaitility.Awaitility;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 /**
@@ -134,6 +146,118 @@ public class TopicDeleteOwnershipCheckTest extends MultiBrokerBaseTest {
         assertThat(pulsar.getPulsarResources().getTopicResources().persistentTopicExists(topicName)
                 .get(10, TimeUnit.SECONDS))
                 .as("whether the topic's managed ledger exists after the delete on the owner").isFalse();
+    }
+
+    /** Only an ownership that can't be confirmed gets an error of its own. */
+    @Test(timeOut = 60_000)
+    public void testDeleteFailsWithTheErrorOfTheLoadManager() throws Exception {
+        String topic = "persistent://public/default/delete-with-failing-load-manager-" + UUID.randomUUID();
+        AtomicReference<LoadManager> loadManager = pulsar.getLoadManager();
+        LoadManager original = loadManager.get();
+        IllegalStateException failure = new IllegalStateException("injected");
+        // Stubbed before the broker gets it: other threads call the load manager.
+        ExtensibleLoadManagerImpl failing = spy(ExtensibleLoadManagerImpl.get(pulsar));
+        doReturn(CompletableFuture.failedFuture(failure)).when(failing).checkOwnershipForDeletionAsync(any(), any());
+        loadManager.set(new ExtensibleLoadManagerWrapper(failing));
+        try {
+            CompletableFuture<Throwable> deletionError =
+                    pulsar.getBrokerService().deleteTopic(topic, false).handle((ignored, error) -> error);
+            assertThat(FutureUtil.unwrapCompletionException(deletionError.get(10, TimeUnit.SECONDS)))
+                    .as("the error of the delete").isSameAs(failure);
+        } finally {
+            loadManager.set(original);
+        }
+    }
+
+    /** A delete that waited for the topic's close keeps the error of the fenced topic. */
+    @Test(timeOut = 60_000)
+    public void testDeleteAfterCloseWithUnconfirmedOwnershipFailsAsFenced() throws Exception {
+        String topic = "persistent://public/default/delete-after-close-" + UUID.randomUUID();
+        TopicName topicName = TopicName.get(topic);
+        admin.topics().createNonPartitionedTopic(topic);
+        PersistentTopic loaded = (PersistentTopic) pulsar.getBrokerService().getTopicIfExists(topic)
+                .get(10, TimeUnit.SECONDS).orElseThrow();
+        loaded.close(false).get(10, TimeUnit.SECONDS);
+        var topics = pulsar.getBrokerService().getTopics();
+        Awaitility.await().atMost(Duration.ofSeconds(10)).untilAsserted(() ->
+                assertThat(topics).as("the topic cache after the topic's close").doesNotContainKey(topic));
+
+        // The topic as a delete finds it during a close: in the cache, and fenced
+        TopicFencedException fenced = new TopicFencedException("the topic is being closed");
+        CompletableFuture<Void> close = new CompletableFuture<>();
+        PersistentTopic closing = spy(loaded);
+        doReturn(CompletableFuture.failedFuture(fenced)).when(closing).deleteForcefully();
+        doReturn(close).when(closing).getCloseFuture();
+        String bundle = bundleOf(topicName);
+        ServiceUnitStateChannelImpl channel = (ServiceUnitStateChannelImpl) ServiceUnitStateChannelImpl.get(pulsar);
+        ServiceUnitStateTableView view = channel.getTableView();
+        // Stubbed before the channel gets it: other threads call the channel's view.
+        ServiceUnitStateTableView failingView = spy(view);
+        doReturn(CompletableFuture.failedFuture(new TimeoutException("injected")))
+                .when(failingView).getLatestAsync(eq(bundle), any());
+        channel.setTableView(failingView);
+        topics.put(topic, CompletableFuture.completedFuture(Optional.of(closing)));
+        try {
+            CompletableFuture<Throwable> deletionError =
+                    pulsar.getBrokerService().deleteTopic(topic, true).handle((ignored, error) -> error);
+            assertThat(deletionError).as("the delete, which waits for the close").isNotDone();
+            topics.remove(topic);
+            close.complete(null);
+            assertThat(FutureUtil.unwrapCompletionException(deletionError.get(10, TimeUnit.SECONDS)))
+                    .as("the error of the delete").isSameAs(fenced);
+            verify(failingView).getLatestAsync(eq(bundle), any());
+        } finally {
+            topics.remove(topic);
+            channel.setTableView(view);
+        }
+        assertThat(pulsar.getPulsarResources().getTopicResources().persistentTopicExists(topicName)
+                .get(10, TimeUnit.SECONDS))
+                .as("whether the managed ledger exists after the refused delete").isTrue();
+        pulsar.getBrokerService().deleteTopic(topic, true).get(30, TimeUnit.SECONDS);
+    }
+
+    @DataProvider
+    public Object[][] withSubscription() {
+        return new Object[][] {{false}, {true}};
+    }
+
+    /** A fenced managed ledger can mean that another broker has opened it: the topic is still loaded here. */
+    @Test(dataProvider = "withSubscription", timeOut = 60_000)
+    public void testDeleteOfTopicWithFencedLedgerChecksOwnership(boolean withSubscription) throws Exception {
+        String topic = "persistent://public/default/delete-fenced-" + UUID.randomUUID();
+        TopicName topicName = TopicName.get(topic);
+        admin.topics().createNonPartitionedTopic(topic);
+        if (withSubscription) {
+            admin.topics().createSubscription(topic, "sub", MessageId.earliest);
+        }
+        PersistentTopic loaded = (PersistentTopic) pulsar.getBrokerService().getTopicIfExists(topic)
+                .get(10, TimeUnit.SECONDS).orElseThrow();
+        ((ManagedLedgerImpl) loaded.getManagedLedger()).setFenced();
+        String bundle = pulsar.getNamespaceService().getBundle(topicName).toString();
+        ServiceUnitStateChannelImpl channel = (ServiceUnitStateChannelImpl) ServiceUnitStateChannelImpl.get(pulsar);
+        ServiceUnitStateTableView view = channel.getTableView();
+        ServiceUnitStateTableView viewAfterTransfer = spy(view);
+        doReturn(new ServiceUnitStateData(Owned, ANOTHER_BROKER, pulsar.getBrokerId(), 2))
+                .when(viewAfterTransfer).get(bundle);
+        channel.setTableView(viewAfterTransfer);
+        try {
+            assertThat(pulsar.getBrokerService().deleteTopic(topic, true)).failsWithin(Duration.ofSeconds(30))
+                    .withThrowableOfType(ExecutionException.class);
+        } finally {
+            channel.setTableView(view);
+        }
+        assertThat(pulsar.getPulsarResources().getTopicResources().persistentTopicExists(topicName)
+                .get(10, TimeUnit.SECONDS))
+                .as("whether the managed ledger exists after the refused delete").isTrue();
+        assertThat(pulsar.getLocalMetadataStore()
+                .exists("/managed-ledgers/" + topicName.getPersistenceNamingEncoding() + "/sub")
+                .get(10, TimeUnit.SECONDS))
+                .as("whether the cursor exists after the refused delete").isEqualTo(withSubscription);
+
+        pulsar.getBrokerService().deleteTopic(topic, true).get(30, TimeUnit.SECONDS);
+        assertThat(pulsar.getPulsarResources().getTopicResources().persistentTopicExists(topicName)
+                .get(10, TimeUnit.SECONDS))
+                .as("whether the managed ledger exists after the delete on the owner").isFalse();
     }
 
     /**

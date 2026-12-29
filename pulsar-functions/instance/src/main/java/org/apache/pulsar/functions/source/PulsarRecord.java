@@ -20,6 +20,7 @@ package org.apache.pulsar.functions.source;
 
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.CompletableFuture;
 import java.util.function.Consumer;
 import lombok.Builder;
 import lombok.EqualsAndHashCode;
@@ -43,6 +44,8 @@ public class PulsarRecord<T> implements RecordWithEncryptionContext<T> {
     private final Message<T> message;
     private final Schema<T> schema;
 
+    private final CompletableFuture<Void> previousRecord;
+    private final CompletableFuture<Void> completion;
     private final Runnable failFunction;
     private final Runnable ackFunction;
     private final Consumer<Boolean> customAckFunction;
@@ -125,7 +128,28 @@ public class PulsarRecord<T> implements RecordWithEncryptionContext<T> {
 
     @Override
     public void ack() {
-        this.ackFunction.run();
+        runAfterPrevious(ackFunction);
+    }
+
+    /** Keep sends and filtered results in delivery order without blocking a client callback thread. */
+    public void runAfterPrevious(Runnable action) {
+        if (previousRecord == null || (previousRecord.isDone() && !previousRecord.isCompletedExceptionally())) {
+            action.run();
+            return;
+        }
+        previousRecord.whenCompleteAsync((ignored, error) -> {
+            if (error != null) {
+                // The instance is restarting. Leave this input unacknowledged for replay.
+                message.release();
+                completion.completeExceptionally(error);
+                return;
+            }
+            try {
+                action.run();
+            } catch (Exception e) {
+                fail();
+            }
+        });
     }
 
     @Override
