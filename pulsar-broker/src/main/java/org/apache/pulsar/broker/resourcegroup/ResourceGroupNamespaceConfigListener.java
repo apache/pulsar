@@ -18,7 +18,10 @@
  */
 package org.apache.pulsar.broker.resourcegroup;
 
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Consumer;
+import java.util.function.Supplier;
 import org.apache.pulsar.broker.PulsarService;
 import org.apache.pulsar.broker.resources.NamespaceResources;
 import org.apache.pulsar.broker.resources.TenantResources;
@@ -47,6 +50,8 @@ public class ResourceGroupNamespaceConfigListener implements Consumer<Notificati
     private final NamespaceResources namespaceResources;
     private final TenantResources tenantResources;
     private final ResourceGroupConfigListener rgConfigListener;
+    private final ConcurrentHashMap<NamespaceName, CompletableFuture<Void>> pendingNamespaceUpdates =
+            new ConcurrentHashMap<>();
 
     public ResourceGroupNamespaceConfigListener(ResourceGroupService rgService, PulsarService pulsarService,
             ResourceGroupConfigListener rgConfigListener) {
@@ -59,15 +64,46 @@ public class ResourceGroupNamespaceConfigListener implements Consumer<Notificati
         this.namespaceResources.getStore().registerListener(this);
     }
 
-    private void updateNamespaceResourceGroup(NamespaceName nsName) {
-        namespaceResources.getPoliciesAsync(nsName).whenCompleteAsync((optionalPolicies, ex) -> {
+    private void enqueueNamespaceUpdate(NamespaceName nsName, Supplier<CompletableFuture<Void>> update) {
+        // Publish the new tail before attaching any callbacks that may reenter the map.
+        CompletableFuture<Void> next = new CompletableFuture<>();
+        CompletableFuture<Void> previous = pendingNamespaceUpdates.put(nsName, next);
+        // Dispatch queued updates on the executor so synchronous completions cannot grow the call stack.
+        CompletableFuture<Void> start = previous == null ? CompletableFuture.completedFuture(null)
+                : previous.handleAsync((__, ex) -> null, pulsarService.getExecutor());
+        start.thenCompose(__ -> update.get()).whenComplete((__, ex) -> {
             if (ex != null) {
-                LOG.error("Exception when getting namespace {}", nsName, ex);
-                return;
+                LOG.error("Exception when updating namespace resource group {}", nsName, ex);
             }
-            Policies policy = optionalPolicies.get();
-            reconcileNamespaceResourceGroup(nsName, policy);
-        }, pulsarService.getExecutor());
+            pendingNamespaceUpdates.remove(nsName, next);
+            if (ex == null) {
+                next.complete(null);
+            } else {
+                next.completeExceptionally(ex);
+            }
+        });
+    }
+
+    private void updateNamespaceResourceGroup(NamespaceName nsName) {
+        enqueueNamespaceUpdate(nsName, () -> namespaceResources.getPoliciesAsync(nsName)
+                .thenAcceptAsync(optionalPolicies -> {
+                    Policies policy = optionalPolicies.get();
+                    reconcileNamespaceResourceGroup(nsName, policy);
+                }, pulsarService.getExecutor()));
+    }
+
+    private void unregisterNamespaceResourceGroup(NamespaceName nsName) {
+        enqueueNamespaceUpdate(nsName, () -> {
+            ResourceGroup rg = rgService.getNamespaceResourceGroup(nsName);
+            if (rg != null) {
+                try {
+                    rgService.unRegisterNameSpace(rg.resourceGroupName, nsName);
+                } catch (PulsarAdminException e) {
+                    LOG.error("Failed to unregister namespace", e);
+                }
+            }
+            return CompletableFuture.completedFuture(null);
+        });
     }
 
     private void loadAllNamespaceResourceGroups() {
@@ -162,15 +198,7 @@ public class ResourceGroupNamespaceConfigListener implements Consumer<Notificati
                 }
                 case Deleted: {
                     NamespaceName nsName = NamespaceResources.namespaceFromPath(notifyPath);
-                    ResourceGroup rg = rgService
-                            .getNamespaceResourceGroup(nsName);
-                    if (rg != null) {
-                        try {
-                            rgService.unRegisterNameSpace(rg.resourceGroupName, nsName);
-                        } catch (PulsarAdminException e) {
-                            LOG.error("Failed to unregister namespace", e);
-                        }
-                    }
+                    unregisterNamespaceResourceGroup(nsName);
                     break;
                 }
             default:
