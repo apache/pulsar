@@ -50,9 +50,13 @@ public class CmdClusters extends CmdBase {
 
         void run() throws Exception {
             java.util.List<String> clusters = getAdmin().clusters().getClusters();
+            if (!current) {
+                print(clusters);
+                return;
+            }
             String clusterName = getAdmin().brokers().getRuntimeConfigurations().get("clusterName");
             final java.util.List<String> result = clusters.stream().map(c ->
-                    c.equals(clusterName) ? (current ? c + "(*)" : c) : c
+                    c.equals(clusterName) ? c + "(*)" : c
             ).collect(Collectors.toList());
             print(result);
         }

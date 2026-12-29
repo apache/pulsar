@@ -21,6 +21,7 @@ package org.apache.pulsar.admin.cli;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
@@ -149,6 +150,58 @@ public class TestCmdClusters {
         cmd.getCommander().setOut(printWriter1);
         cmd.run("list -c".split("\\s+"));
         Assert.assertEquals(stringWriter1.toString(), String.join("\n", clusterResultList) + "\n");
+    }
+
+    @Test
+    public void testListCmdWithoutCurrentDoesNotFetchBrokerConfig() throws Exception {
+        List<String> clusterList = Lists.newArrayList("us-west", "us-east", "us-cent");
+        Clusters clusters = mock(Clusters.class);
+        Brokers brokers = mock(Brokers.class);
+        PulsarAdmin admin = mock(PulsarAdmin.class);
+        when(admin.clusters()).thenReturn(clusters);
+        when(admin.brokers()).thenReturn(brokers);
+        doReturn(clusterList).when(clusters).getClusters();
+
+        CmdClusters cmd = new CmdClusters(() -> admin);
+        @Cleanup
+        StringWriter stringWriter = new StringWriter();
+        @Cleanup
+        PrintWriter printWriter = new PrintWriter(stringWriter);
+        cmd.getCommander().setOut(printWriter);
+
+        cmd.run("list".split("\\s+"));
+
+        Assert.assertEquals(stringWriter.toString(),
+                String.join(System.lineSeparator(), clusterList) + System.lineSeparator());
+        verify(brokers, never()).getRuntimeConfigurations();
+    }
+
+    @Test
+    public void testListCmdWithCurrentMarksCurrentCluster() throws Exception {
+        List<String> clusterList = Lists.newArrayList("us-west", "us-east", "us-cent");
+        List<String> expectedList = Lists.newArrayList("us-west", "us-east", "us-cent(*)");
+        Map<String, String> configurations = Maps.newHashMap("clusterName", "us-cent");
+
+        Clusters clusters = mock(Clusters.class);
+        Brokers brokers = mock(Brokers.class);
+        PulsarAdmin admin = mock(PulsarAdmin.class);
+        when(admin.clusters()).thenReturn(clusters);
+        when(admin.brokers()).thenReturn(brokers);
+        doReturn(clusterList).when(clusters).getClusters();
+        doReturn(configurations).when(brokers).getRuntimeConfigurations();
+
+        CmdClusters cmd = new CmdClusters(() -> admin);
+        @Cleanup
+        StringWriter stringWriter = new StringWriter();
+        @Cleanup
+        PrintWriter printWriter = new PrintWriter(stringWriter);
+        cmd.getCommander().setOut(printWriter);
+
+        cmd.run("list -c".split("\\s+"));
+
+        Assert.assertEquals(stringWriter.toString(),
+                String.join(System.lineSeparator(), expectedList) + System.lineSeparator());
+        verify(brokers, times(1)).getRuntimeConfigurations();
     }
 
     @Test
