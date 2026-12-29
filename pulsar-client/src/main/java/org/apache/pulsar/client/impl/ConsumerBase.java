@@ -90,6 +90,7 @@ public abstract class ConsumerBase<T> extends HandlerState implements Consumer<T
     @Getter
     protected final ConsumerConfigurationData<T> conf;
     protected final String consumerName;
+    private final boolean retryLetterTopic;
     private static final AtomicLong LAST_INSTANCE_TIMESTAMP = new AtomicLong();
     protected final String consumerInstanceId;
     protected final CompletableFuture<Consumer<T>> subscribeFuture;
@@ -168,6 +169,7 @@ public abstract class ConsumerBase<T> extends HandlerState implements Consumer<T
         this.maxReceiverQueueSize = receiverQueueSize;
         this.subscription = conf.getSubscriptionName();
         this.conf = conf;
+        this.retryLetterTopic = isRetryLetterTopic(topic, conf.getDeadLetterPolicy());
         this.consumerName =
                 conf.getConsumerName() == null ? RandomStringUtils.insecure().nextAlphanumeric(5)
                         : conf.getConsumerName();
@@ -905,17 +907,21 @@ public abstract class ConsumerBase<T> extends HandlerState implements Consumer<T
         return type != SubType.Shared && type != SubType.Key_Shared;
     }
 
+    private static boolean isRetryLetterTopic(String topic, DeadLetterPolicy policy) {
+        String retry = policy == null ? null : policy.getRetryLetterTopic();
+        if (StringUtils.isBlank(retry) || !TopicName.isValid(retry) || !TopicName.isValid(topic)) {
+            return false;
+        }
+        TopicName retryName = TopicName.get(retry);
+        // A configured partition must match exactly. A parent retry topic covers all its partitions.
+        return retryName.equals(retryName.isPartitioned() ? TopicName.get(topic)
+                : TopicName.getPartitionedTopicName(topic));
+    }
+
     protected SubType getSubType() {
-        // For retry topic, we always use Shared subscription
-        // Because we will produce delayed messages to retry topic.
-        DeadLetterPolicy deadLetterPolicy = conf.getDeadLetterPolicy();
-        if (deadLetterPolicy != null) {
-            String retryLetterTopic = deadLetterPolicy.getRetryLetterTopic();
-            if (StringUtils.isNotBlank(retryLetterTopic) && TopicName.isValid(retryLetterTopic)
-                    && TopicName.getPartitionedTopicName(topic)
-                            .equals(TopicName.getPartitionedTopicName(retryLetterTopic))) {
-                return SubType.Shared;
-            }
+        // Retry topics use Shared subscriptions for delayed delivery.
+        if (retryLetterTopic) {
+            return SubType.Shared;
         }
 
         SubscriptionType type = conf.getSubscriptionType();

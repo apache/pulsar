@@ -2975,6 +2975,17 @@ public class ConsumerImplTest {
                 "tenant/ns1/orders/retry", SubscriptionType.Exclusive, CommandSubscribe.SubType.Exclusive);
     }
 
+    @Test
+    public void testExplicitRetryPartitionMatchesOnlyThatPartition() {
+        String retryPartition = "tenant/ns1/orders-partition-0";
+        assertSubscriptionType("persistent://tenant/ns1/orders", retryPartition,
+                SubscriptionType.Failover, CommandSubscribe.SubType.Failover);
+        assertSubscriptionType("persistent://tenant/ns1/orders-partition-1", retryPartition,
+                SubscriptionType.Exclusive, CommandSubscribe.SubType.Exclusive);
+        assertSubscriptionType("persistent://tenant/ns1/orders-partition-0", retryPartition,
+                SubscriptionType.Exclusive, CommandSubscribe.SubType.Shared);
+    }
+
     private void assertSubscriptionType(String topicName, String retryLetterTopic,
                                         SubscriptionType configuredType,
                                         CommandSubscribe.SubType expectedSubType) {
