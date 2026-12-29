@@ -156,7 +156,8 @@ The Gradle task builds the server test image and the workload distribution befor
 resolves YAML inheritance and `PULSAR_PERFORMANCE_` environment overrides, writes `resolved-config.yaml`
 to the run directory, and mounts that resolved file and the application distribution into each container.
 The `iot-produce` and `iot-consume` commands accept `--config-path` when a different subtree is desired.
-Without warmup, late applications, `behaviors.podRestarts.startSeconds`, `behaviors.podCrash`, `applications.drainCheckSeconds` and
+Without warmup, late applications, `behaviors.podRestarts.startSeconds`, `behaviors.podCrash`, `behaviors.brokerRestarts`,
+`applications.drainCheckSeconds` and
 `applications.acknowledgmentBatch`, direct tool invocations need only `--config`
 and `--output`. `iot-consume` runs every application, each writing into a directory named after its subscription in
 `--output`. With any of them, pass the same fresh `--run-id` to the `iot-produce` and the `iot-consume`
@@ -303,6 +304,10 @@ workloads:
       # podCrash:              # one pod of each application loses its connections without closing its consumers
       #   startSeconds: 60     # this long after the measurement starts
       #   reconnect: false     # true: its client stays and connects again; false: the pod is gone until the end
+      # brokerRestarts:        # the launcher stops each broker once, one after the other, and starts it again
+      #   startSeconds: 60     # the first one, this long after the measurement starts
+      #   intervalSeconds: 60  # at least this long from one stop to the next
+      #   stopTimeoutSeconds: 90  # a broker that takes longer to stop is killed, which fails the run
       podPauses:               # not set in the base file: each application pauses this fraction of its pods
         intervalSeconds: 0     # every intervalSeconds, for pauseMillis
         fraction: 0.0
@@ -528,6 +533,7 @@ setting, so `receiverQueueSize` is for queue consumers only.
 | `iot-scalable-telemetry-stream-restarts.yaml` | `iot-scalable-telemetry-stream-restarts-control.yaml` | Stream consumers and Failover subscriptions at 5,000 msg/s, while each application restarts one of its 4 pods every 30 s |
 | `iot-scalable-telemetry-stream-crash.yaml` | `iot-scalable-telemetry-stream-crash-control.yaml` | The same consumers, 4 applications of 4 pods, of which one pod each crashes and doesn't come back |
 | `iot-scalable-telemetry-catch-up.yaml` | `iot-scalable-telemetry-catch-up-control.yaml` | Queue consumers and Shared subscriptions at 30,000 msg/s, 5 applications of 10 pods, of which 4 join later and catch up on their backlog |
+| `iot-scalable-telemetry-broker-restarts.yaml` | `iot-scalable-telemetry-broker-restarts-control.yaml` | Queue consumers and Shared subscriptions at 10,000 msg/s, 192 segments or partitions on two brokers, while each broker is stopped once and started again |
 
 `iot-scalable-telemetry-transactions.yaml` has its control in its settings, see
 [Acknowledging in transactions](#acknowledging-in-transactions).
@@ -623,6 +629,35 @@ the 1,000,000 warmup messages.
 The two sides process messages with a different number of threads: each V5 pod has one that receives, 50 once every
 application has joined, while the control's pods share the 4 listener threads of each of their 10 clients, 40 at most.
 The gateways send from one thread. Check in the report that both runs reached 30,000 msg/s before comparing them.
+
+### Restarting brokers
+
+`behaviors.brokerRestarts` stops each broker once and starts it again, as a rolling upgrade does, with the partitioned or
+scalable topics' layout fixed. It needs at least two brokers with `cluster.brokers.bootstrap: all` and
+`applications.drainCheckSeconds`, and doesn't go with profiling the brokers, TLS, JWT or other behaviors.
+
+- The next broker stops when the last one is ready, another broker lists all of them, and every application has received
+  a message published after its stop from every partition or segment, but not before `intervalSeconds`. The run fails
+  when that takes more than about 90 s after the start (the last requests may take longer), when the
+  measurement ends less than 10 s after the last restart, or when a broker was killed or it isn't known how it stopped.
+  A broker that ran out of its own time to stop doesn't fail it, but the report says so. The test image's supervisor
+  kills a broker after 15 s, so the launcher replaces its settings in these runs.
+- The report's Broker restarts section has the times of each restart, and the longest time that an application received
+  nothing new from a partition or segment, next to that of an undisturbed window. `source-gaps.csv` of each application has
+  every one of each source. For that, an application keeps the times of every measured message in memory, 8 bytes a
+  message with room for a quarter more, allocated before the measurement: 24 MB for each application at 10,000 msg/s and
+  240 s, 96 MB for the scenario's four, of the 1.5 GB heap that they share.
+- Messages are delivered again after a restart when their acknowledgments weren't stored, so duplicates are normal, and
+  their number has no limit. One that the broker stored twice fails the run when the application can tell, which is when it
+  is its device's latest message. Lost messages always fail it.
+- The gateways stop sending to every topic when `maxOutstanding` messages, 20,000, aren't acknowledged, 2 s of the
+  scenario's rate. So a stop can hold up the topics of the other brokers too.
+- The brokers' counters begin anew with a restart, and those of a partition or segment when it moves. The rates have holes
+  there, and there are no messages per partition.
+- The names of segments and partitions are in different bundles, so the number of bundles that a broker unloads isn't quite
+  the same in the two scenarios. The table has it. `topics.namespaceBundles` sets how many the namespace has.
+- `loadBalancerSheddingEnabled` is off, so that the load balancer doesn't move bundles during the run. A
+  broker that is back can still get some that nobody has at the time.
 
 With scalable topics, the launcher creates the late applications' subscriptions together with the topics, and
 `joinSeconds` needs `autoScale: false`, so that the number of segments is known. The join preparation (`skipMessages`,

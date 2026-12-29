@@ -155,6 +155,21 @@ public class RunReportTest {
     }
 
     @Test
+    public void showsTheBrokerRestarts() throws Exception {
+        StringBuilder report = new StringBuilder();
+        RunReport.appendBrokerRestarts(report, mapper.readTree("[{\"broker\": \"pulsar-broker-0\","
+                + " \"signalEpochMs\": 61000, \"stoppedEpochMs\": 64500, \"readyEpochMs\": 73000,"
+                + " \"recoveredEpochMs\": 66000, \"exit\": \"exit status 143\", \"unloadSeconds\": 2.25,"
+                + " \"bundles\": 64, \"loadedBundles\": 50, \"sources\": 97, \"gaps\": {\"count\": 768,"
+                + " \"medianMillis\": 120, \"p99Millis\": 2400, \"longestMillis\": 3100}, \"undisturbed\": null},"
+                + " {\"broker\": \"pulsar-broker-1\", \"bundles\": -1, \"unloadSeconds\": null}]"), 1_000);
+        assertThat(report.toString()).contains("## Broker restarts",
+                "| pulsar-broker-0 | 60.0 s | 97 | 50 of 64 | 3.5 s | exit status 143 | 2.3 s | 12.0 s | 5.0 s |",
+                "| pulsar-broker-0 | Restart | 120 ms | 2,400 ms | 3,100 ms |",
+                "| pulsar-broker-0 | Undisturbed | – | – | – |", "| pulsar-broker-1 | -1.0 s | – | – |");
+    }
+
+    @Test
     public void showsTheCrashesAndTheDeliveryGaps() throws Exception {
         JsonNode workload = mapper.readTree("{\"applications\": {\"subscriptionPrefix\": \"app-\"}}");
         List<JsonNode> consumers = List.of(

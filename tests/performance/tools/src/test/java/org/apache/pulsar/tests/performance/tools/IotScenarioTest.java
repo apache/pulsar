@@ -793,6 +793,30 @@ public class IotScenarioTest {
     }
 
     @Test
+    public void restartsBrokersOfTopicsWithAFixedLayout() {
+        Object[] valid = {"applications.drainCheckSeconds", 60, "measurement", Map.of("seconds", 240, "messages", 0),
+                "timeoutSeconds", 600, "behaviors.brokerRestarts", Map.of("startSeconds", 60, "intervalSeconds", 60)};
+        IotScenario restarts = scalable(with(valid, "applications.scalableConsumer", "queue"));
+        assertThat(restarts.behaviors().brokerRestarts()).isEqualTo(new IotScenario.BrokerRestarts(60, 60, 90));
+        assertThat(restarts.awaitsMeasurementStart()).isTrue();
+        assertThat(partitioned(with(valid, "applications.subscriptionType", "Shared")).topicNamespace())
+                .isEqualTo("public/default");
+        for (String unsupported : List.of("Failover", "Key_Shared")) {
+            assertThatThrownBy(() -> partitioned(with(valid, "applications.subscriptionType", unsupported)))
+                    .hasMessageContaining("queue consumers or Shared subscriptions");
+        }
+        assertThatThrownBy(() -> scalable(with(valid, "applications.scalableConsumer", "stream")))
+                .hasMessageContaining("queue consumers or Shared subscriptions");
+        assertThatThrownBy(() -> scalable(with(valid, "behaviors.brokerRestarts",
+                Map.of("startSeconds", 240, "intervalSeconds", 60))))
+                .hasMessageContaining("startSeconds from 1 to before the measurement's end, 240 s");
+        assertThatThrownBy(() -> scalable(with(valid, "applications.drainCheckSeconds", null)))
+                .hasMessageContaining("behaviors.brokerRestarts needs topics.partitions, or topics.scalable without");
+        assertThatThrownBy(() -> scalable(with(valid, "topics.namespaceBundles", 0)))
+                .hasMessageContaining("topics.namespaceBundles must be at least 1");
+    }
+
+    @Test
     public void crashesAPodThatHasItsOwnClient() {
         // 2 applications of 3 pods with 6 clients
         Object[] valid = {"applications.deliveryGapMillis", 100, "measurement", Map.of("seconds", 120, "messages", 0),
