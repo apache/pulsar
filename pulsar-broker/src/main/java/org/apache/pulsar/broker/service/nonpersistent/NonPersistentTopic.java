@@ -821,8 +821,6 @@ public class NonPersistentTopic extends AbstractTopic implements Topic, TopicPol
         TopicStats topicStats = threadLocalTopicStats.get();
         topicStats.reset();
 
-        replicators.forEach((region, replicator) -> replicator.updateRates());
-
         final MutableInt producerCount = new MutableInt();
         topicStatsStream.startObject(topic);
 
@@ -852,6 +850,26 @@ public class NonPersistentTopic extends AbstractTopic implements Topic, TopicPol
         // Start replicator stats
         topicStatsStream.startObject("replication");
         nsStats.replicatorCount += topicStats.remotePublishersStats.size();
+        replicators.forEach((cluster, replicator) -> {
+            replicator.updateRates();
+            NonPersistentReplicatorStatsImpl stats = replicator.computeStats();
+            PublisherStats inbound = topicStats.remotePublishersStats.get(cluster);
+
+            topicStatsStream.startObject(cluster);
+            topicStatsStream.writePair("connected", stats.connected);
+            topicStatsStream.writePair("msgRateExpired", stats.msgRateExpired);
+            topicStatsStream.writePair("msgRateIn", inbound != null ? inbound.getMsgRateIn() : 0);
+            topicStatsStream.writePair("msgRateOut", stats.msgRateOut);
+            topicStatsStream.writePair("msgThroughputIn", inbound != null ? inbound.getMsgThroughputIn() : 0);
+            topicStatsStream.writePair("msgThroughputOut", stats.msgThroughputOut);
+            topicStatsStream.writePair("replicationBacklog", stats.replicationBacklog);
+            topicStatsStream.writePair("replicationDelayInSeconds", stats.replicationDelayInSeconds);
+            topicStatsStream.writePair("inboundConnection", inbound != null ? inbound.getAddress() : null);
+            topicStatsStream.writePair("inboundConnectedSince", inbound != null ? inbound.getConnectedSince() : null);
+            topicStatsStream.writePair("outboundConnection", stats.outboundConnection);
+            topicStatsStream.writePair("outboundConnectedSince", stats.outboundConnectedSince);
+            topicStatsStream.endObject();
+        });
 
         // Close replication
         topicStatsStream.endObject();

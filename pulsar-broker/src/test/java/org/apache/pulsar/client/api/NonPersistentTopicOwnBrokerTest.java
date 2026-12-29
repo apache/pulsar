@@ -27,6 +27,7 @@ import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.fail;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.google.common.collect.Sets;
 import io.opentelemetry.api.common.Attributes;
 import java.net.URI;
@@ -70,6 +71,7 @@ import org.apache.pulsar.common.policies.data.NonPersistentTopicStats;
 import org.apache.pulsar.common.policies.data.SubscriptionStats;
 import org.apache.pulsar.common.policies.data.TenantInfoImpl;
 import org.apache.pulsar.common.policies.data.TopicType;
+import org.apache.pulsar.common.util.ObjectMapperFactory;
 import org.apache.pulsar.opentelemetry.OpenTelemetryAttributes;
 import org.apache.pulsar.zookeeper.LocalBookkeeperEnsemble;
 import org.apache.pulsar.zookeeper.ZookeeperServerTest;
@@ -375,6 +377,27 @@ public class NonPersistentTopicOwnBrokerTest extends ProducerConsumerBase {
             assertTrue(subStats.getConsumers().get(0).getMsgRateOut() > 0.0);
             assertTrue(subStats.getConsumers().get(0).getMsgThroughputOut() > 0.0);
             assertEquals(subStats.getMsgRateRedeliver(), 0.0);
+
+            JsonNode topicStats = ObjectMapperFactory.getMapper().reader()
+                    .readTree(replication.admin1.brokerStats().getTopics()).findPath(globalTopicName);
+            JsonNode replicationStats = topicStats.path("replication");
+            assertThat(replicationStats.isObject()).as("replication object for %s", globalTopicName).isTrue();
+            assertThat(replicationStats.size()).as("replicators in broker-stats/topics").isEqualTo(2);
+            for (String cluster : Set.of("r2", "r3")) {
+                JsonNode remote = replicationStats.path(cluster);
+                assertThat(remote.path("connected").asBoolean()).isTrue();
+                assertThat(remote.path("msgRateOut").asDouble()).isPositive();
+                assertThat(remote.path("msgThroughputOut").asDouble()).isPositive();
+                assertThat(remote.path("outboundConnection").asText()).isNotEmpty();
+            }
+
+            rolloverPerIntervalStats(replication.pulsar2);
+            JsonNode inbound = ObjectMapperFactory.getMapper().reader()
+                    .readTree(replication.admin2.brokerStats().getTopics()).findPath(globalTopicName)
+                    .path("replication").path("r1");
+            assertThat(inbound.path("msgRateIn").asDouble()).isPositive();
+            assertThat(inbound.path("msgThroughputIn").asDouble()).isPositive();
+            assertThat(inbound.path("inboundConnection").asText()).isNotEmpty();
 
             producer.close();
             consumer1.close();
