@@ -157,12 +157,13 @@ resolves YAML inheritance and `PULSAR_PERFORMANCE_` environment overrides, write
 to the run directory, and mounts that resolved file and the application distribution into each container.
 The `iot-produce` and `iot-consume` commands accept `--config-path` when a different subtree is desired.
 Without warmup, late applications, `behaviors.podRestarts.startSeconds`, `behaviors.podCrash`, `behaviors.brokerRestarts`,
-`applications.drainCheckSeconds` and
+`topics.scalable.splits`, `applications.drainCheckSeconds` and
 `applications.acknowledgmentBatch`, direct tool invocations need only `--config`
 and `--output`. `iot-consume` runs every application, each writing into a directory named after its subscription in
 `--output`. With any of them, pass the same fresh `--run-id` to the `iot-produce` and the `iot-consume`
 process. With the last two, `iot-consume` also waits at its end for the launcher's answer to the
-check of the backlog, so run such a scenario with the launcher. The launcher generates
+check of the backlog, so run such a scenario with the launcher. The launcher also makes the splits: without it, a
+scenario with `topics.scalable.splits` runs without any. It generates
 this correlation ID automatically and saves it in `run-id.txt`. Barrier markers include the ID so markers left
 by an earlier run cannot release a new run's barrier.
 
@@ -268,6 +269,7 @@ workloads:
       # scalable:              # scalable topics instead, with a prefix that starts with topic://
       #   initialSegments: 16  # the segments that the launcher creates each topic with
       #   autoScale: false     # whether the broker may split and merge the segments
+      #   splits:              # splits that the launcher makes, see Splitting segments with a backlog
       # patternDiscoverySeconds: 30  # subscribe by the pattern <prefix>\d+, discovering topics every 30 s
     applications:              # each a subscription of its own, consumed through its pods
       count: 20
@@ -288,6 +290,7 @@ workloads:
         # memoryLimitMb: 64    # with clientCount, each client's memory limit; 64 is the client's default
       env:                     # the applications' container, which runs every application; from the memory configuration
         PULSAR_MEM: -Xms1536m -Xmx1536m -XX:MaxDirectMemorySize=256m -XX:+UseTransparentHugePages -XX:+AlwaysPreTouch
+      # lateReceiveRate: 6500  # with scalable topics, the most msg/s that each application that joins later receives
       joinSeconds: []          # not set in the base file: each application's join after the measurement starts, in s
       caughtUpLatencyMillis: 1000  # not set in the base file: a late application has caught up within this latency
       skipMessages: []         # not set in the base file: the messages of each topic each late application skips
@@ -663,6 +666,71 @@ With scalable topics, the launcher creates the late applications' subscriptions 
 `joinSeconds` needs `autoScale: false`, so that the number of segments is known. The join preparation (`skipMessages`,
 `resetToMillis`, `unloadBeforeJoin`) supports neither scalable nor partitioned topics.
 
+### Joining with a backlog
+
+[`iot-scalable-telemetry-stream-late-join.yaml`](../iot-scalable-telemetry-stream-late-join.yaml) has one of two
+applications with stream consumers join 60 s into the measurement and receive slowly (`applications.lateReceiveRate`)
+while its 4 pods open one after the other. A pod gets a segment only once the pod that had it has released it.
+`openedEpochMs` minus `joinEpochMs` in the application's `application-summary.json` is how long opening them all took,
+and `source-receipts.csv` has when each segment's first message arrived. It has no control: a listener of the v4 client
+has no such rate.
+
+### Splitting segments with a backlog
+
+`topics.scalable.splits` has the launcher split segments during the measurement, with `autoScale: false`:
+
+```yaml
+topics:
+  scalable:
+    splits:
+      startSeconds: 90         # the first round, after the measurement starts
+      segmentsPerTopic: 1      # the active segments of each topic that a round splits; every one by default
+      rounds: 1                # 1 by default
+      intervalSeconds: 0       # from a round's start to the next one's, needed with several rounds
+```
+
+A split seals a segment and creates two new ones for its keys. Its messages stay to be read. A stream consumer gets the
+new segments only once every message of the old one is acknowledged and the topic's controller has noticed that, so that
+each key keeps its order. The controller looks for it at growing intervals, 2 s at first
+(`scalableTopicDrainPollIntervalSeconds`).
+
+[`iot-scalable-telemetry-stream-splits.yaml`](../iot-scalable-telemetry-stream-splits.yaml) has two applications with
+stream consumers. One keeps up. The other one joins late (`applications.joinSeconds`) and still has a backlog when a
+segment of each topic is split. `applications.lateReceiveRate` limits what an application that joins later receives per
+second, over all its pods. It has the old segments read once it has received every message published until the split,
+those of the warmup included: with 5,000 msg/s, 20 s of warmup, the split at 90 s and a `lateReceiveRate` of 8,200, that
+is 550,000 messages, about 67 s after joining and 37 s after the split. Opening the pods adds to it. Each receiving
+thread has its own share of the rate, so uneven segments take longer.
+
+- The run fails when an application that joins before a round hasn't opened all of its pods by then. Opening takes longer
+  with a backlog, since a pod gets a segment only once the pod that had it has released it. Start the splits later then.
+- `segment-splits.json` has each split: the topic, the segment, its new segments, and when the launcher sent the request
+  and had the answer.
+- `segment-receipts.csv` of each application has the number of measured messages of each segment, and when the first and
+  the last one arrived, redeliveries aside. The time from an old segment's last message to its new segments' first ones
+  is how long the application waited. It includes the acknowledgment, the controller's interval, moving segments between
+  the pods, and the messages that were queued before.
+- The run fails when a stream application received a message of a new segment before the last one of the old one, or
+  no measured message of one of them. The receipts are compared in milliseconds. It warns when a late application had read the old segment before the split.
+- The run also fails when a split fails or is late, when one completes after the measurement's end, or when the topics
+  have other segments or states at the end than the splits made. The scenario sets the namespaces' retention, since the
+  broker removes a sealed segment that every subscription has read when the retention ends.
+- With splits, the report doesn't tell when a late application has caught up, since the segments that have to deliver
+  a recent message change.
+- With `gateways.producer.transactions` or `applications.acknowledgmentBatch`, splits aren't supported.
+
+For many old segments that aren't read yet, over many subscriptions, split every segment and have more applications join
+late and read slowly:
+
+```bash
+S=tests/performance/scenarios/iot-scalable-telemetry-stream-splits.yaml
+W=workloads.iotTelemetry
+./gradlew :tests:performance:launcher:run --args="--scenario $S --set $W.topics.scalable.splits.segmentsPerTopic=16 \
+  --set $W.applications.count=10 --set $W.applications.clientCount=40 \
+  --set $W.applications.joinSeconds=[0,60,60,60,60,60,60,60,60,60] --set $W.applications.lateReceiveRate=2000 \
+  --set $W.topics.scalable.splits.startSeconds=130 --set $W.measurement.seconds=290 --set $W.timeoutSeconds=1200"
+```
+
 ### Acknowledging in transactions
 
 `applications.acknowledgmentBatch` makes each pod of a `stream` consumer acknowledge once for a number of messages,
@@ -895,7 +963,7 @@ These limits are the workload's, for both clients:
 With `topicStats.source: metrics`, `topic-stats.csv` has a row for each partition or segment, sealed ones included, and
 subscription, from one request of each broker's Prometheus metrics per sample. The admin API, which other scenarios use,
 doesn't have a segment's message counters. A value that couldn't be read is empty, and the report and its charts leave out
-a sum that lacks one, rather than count it as 0. With `autoScale`, a sample in which a topic's layout changed, or couldn't
+a sum that lacks one, rather than count it as 0. With `autoScale` or `splits`, a sample in which a topic's layout changed, or couldn't
 be read, has nothing of the topic. The broker that answers can have an older layout in its cache for a while after a
 split, so the samples just after one can lack the new segments without showing it.
 
@@ -915,7 +983,7 @@ charts over time; the metrics collection's own scrapes, every 5 seconds too, are
 `scalable-topics.json` has each topic's layout before and after the workloads, its epoch and segments with their entry
 buckets, and the segments that each consumer had when the gateways started, which the report's Scalable topics section
 shows. The launcher waits up to 20 seconds for the consumers to have their segments, so that the list can be incomplete
-when they take longer. A run without `autoScale` whose layout changed fails, as does one whose topics exist already.
+when they take longer. A run without `autoScale` whose layout changed otherwise than by its `splits` fails, as does one whose topics exist already.
 
 ## Profiling with jonoffcpu
 

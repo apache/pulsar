@@ -776,11 +776,31 @@ public class IotScenarioTest {
     }
 
     @Test
-    public void letsApplicationsJoinScalableTopicsLate() {
+    public void splitsSegmentsWithALateApplication() {
+        Object[] valid = {"applications.joinSeconds", List.of(0, 60), "applications.lateReceiveRate", 6_000,
+                "topics.scalable.splits", Map.of("startSeconds", 70, "segmentsPerTopic", 1)};
+        IotScenario scenario = scalable(valid);
+        assertThat(scenario.splits()).isEqualTo(new IotScenario.Splits(70, 1, 1, 0));
+        assertThat(scenario.awaitsMeasurementStart()).isTrue();
+        assertThat(scenario.catchUpSources()).isZero();
+        assertThat(ReceivePace.of(scenario, 0)).isNull();
+        assertThat(ReceivePace.of(scenario, 1)).isNotNull();
+        assertThat(scalable().splits()).isNull();
         // each segment has to deliver a recent message
         IotScenario late = scalable("applications.joinSeconds", List.of(0, 60));
-        assertThat(late.awaitsMeasurementStart()).isTrue();
         assertThat(late.catchUpSources()).isEqualTo(late.topicCount() * late.topics().scalable().initialSegments());
+
+        IotScenario.Splits rounds = new IotScenario.Splits(10, null, 3, 20);
+        assertThat(rounds.roundSeconds(2)).isEqualTo(50);
+        assertThat(rounds.segments(16)).isEqualTo(16);
+        assertThat(new IotScenario.Splits(10, 4, 1, 0).segments(2)).isEqualTo(2);
+
+        assertThatThrownBy(() -> scalable(with(valid, "topics.scalable.splits", Map.of("startSeconds", 120))))
+                .hasMessageContaining("a last round before the measurement's end, 120 s");
+        assertThatThrownBy(() -> scalable(with(valid, "topics.scalable.splits",
+                Map.of("startSeconds", 10, "rounds", 2)))).hasMessageContaining("with several rounds");
+        assertThatThrownBy(() -> scalable("applications.lateReceiveRate", 100))
+                .hasMessageContaining("applications.lateReceiveRate must be at least 1, needs");
         assertThatThrownBy(() -> scalable("topics.scalable.autoScale", true, "applications.joinSeconds",
                 List.of(0, 60))).hasMessageContaining("needs topics.scalable.autoScale false");
     }

@@ -281,10 +281,43 @@ public record IotScenario(String serviceUrl, Warmup warmup, Measurement measurem
      * @param autoScale let the broker split and merge the segments during the run, as its auto-scale policy decides.
      *                  Without it, the default, the launcher turns the policy off for each topic, and a run whose
      *                  segments changed fails, since it measured another topic than the scenario says
+     * @param splits the splits that the launcher makes during the measurement, without {@code autoScale}; null for none
      */
-    public record Scalable(int initialSegments, boolean autoScale) {
+    public record Scalable(int initialSegments, boolean autoScale, Splits splits) {
+        public Scalable(int initialSegments, boolean autoScale) {
+            this(initialSegments, autoScale, null);
+        }
+
         public Scalable(int initialSegments) {
             this(initialSegments, false);
+        }
+    }
+
+    /**
+     * Splits of segments at set times. A split seals the segment, whose messages stay to be read, and creates two
+     * active ones for its keys. Stream consumers get those once every message of the old one is acknowledged.
+     *
+     * @param startSeconds when the first round starts, in seconds after the measurement starts
+     * @param segmentsPerTopic how many active segments of each topic a round splits, those with the lowest IDs; null
+     *                         for all of them
+     * @param rounds how many rounds there are, 1 by default
+     * @param intervalSeconds the time from a round's start to the next one's; needed with more than one round
+     */
+    public record Splits(int startSeconds, Integer segmentsPerTopic, Integer rounds, int intervalSeconds) {
+        public Splits {
+            if (rounds == null) {
+                rounds = 1;
+            }
+        }
+
+        /** When a round starts, in seconds after the measurement starts. */
+        public long roundSeconds(int round) {
+            return startSeconds + (long) round * intervalSeconds;
+        }
+
+        /** How many of a topic's segments a round splits, of those that are active then. */
+        public int segments(int active) {
+            return segmentsPerTopic != null ? Math.min(segmentsPerTopic, active) : active;
         }
     }
 
@@ -351,6 +384,9 @@ public record IotScenario(String serviceUrl, Warmup warmup, Measurement measurem
      * @param deliveryGapMillis records, for each application and each topic, partition or segment, every time without a
      *                          measured message of at least this many milliseconds, and when its first and last one
      *                          arrived; null to record none
+     * @param lateReceiveRate with scalable topics, the messages per second that each application that joins later
+     *                        receives at most, divided evenly over its receiving threads, as one whose processing
+     *                        limits it. It has to be above the rate for the application to catch up. Null for no limit
      */
     public record Applications(int count, int podsPerApplication, String subscriptionPrefix, Client client,
                                Map<String, String> env, List<Integer> joinSeconds, Integer caughtUpLatencyMillis,
@@ -359,7 +395,7 @@ public record IotScenario(String serviceUrl, Warmup warmup, Measurement measurem
                                String scalableConsumer, Integer receiveThreads,
                                AcknowledgmentBatch acknowledgmentBatch, Integer drainCheckSeconds,
                                boolean failOnRepublishedDuplicates,
-                               Integer deliveryGapMillis) {
+                               Integer deliveryGapMillis, Integer lateReceiveRate) {
         /** The default of {@code caughtUpLatencyMillis}. */
         public static final int DEFAULT_CAUGHT_UP_LATENCY_MILLIS = 1000;
         /** The subscription types that the applications support. */
@@ -412,7 +448,7 @@ public record IotScenario(String serviceUrl, Warmup warmup, Measurement measurem
                             String scalableConsumer, Integer receiveThreads) {
             this(count, podsPerApplication, subscriptionPrefix, client, env, joinSeconds, caughtUpLatencyMillis,
                     skipMessages, unloadBeforeJoin, resetToMillis, subscriptionType, mode, clientCount,
-                    acknowledgment, scalableConsumer, receiveThreads, null, null, false, null);
+                    acknowledgment, scalableConsumer, receiveThreads, null, null, false, null, null);
         }
 
         public Applications(int count, int podsPerApplication, String subscriptionPrefix, Client client,
@@ -909,6 +945,11 @@ public record IotScenario(String serviceUrl, Warmup warmup, Measurement measurem
                         && !behaviors.processingFailures().enabled(),
                 "applications.failOnRepublishedDuplicates needs applications.mode subscription, and doesn't support"
                         + " behaviors.processingFailures, whose retry topic publishes a message again");
+        require(applications.lateReceiveRate() == null || applications.lateReceiveRate() >= 1
+                        && topics.scalable() != null && batch == null
+                        && applications.joinSeconds().stream().anyMatch(seconds -> seconds > 0),
+                "applications.lateReceiveRate must be at least 1, needs topics.scalable and an application with"
+                        + " applications.joinSeconds above 0, and doesn't support applications.acknowledgmentBatch");
         if (topics.scalable() != null) {
             require(gateways.clientCount() != null && applications.clientCount() != null,
                     "topics.scalable needs gateways.clientCount and applications.clientCount, since the V5 clients"
@@ -1093,6 +1134,16 @@ public record IotScenario(String serviceUrl, Warmup warmup, Measurement measurem
                 "behaviors.podCrash needs applications.deliveryGapMillis, and doesn't support behaviors.podRestarts,"
                         + " podPauses and processingFailures, applications.acknowledgmentBatch or"
                         + " gateways.producer.transactions");
+        Splits splits = topics.scalable() != null ? topics.scalable().splits() : null;
+        require(splits == null || !topics.scalable().autoScale() && splits.startSeconds() >= 0 && splits.rounds() >= 1
+                        && (splits.segmentsPerTopic() == null || splits.segmentsPerTopic() >= 1)
+                        && (splits.rounds() == 1 || splits.intervalSeconds() >= 1)
+                        && splits.roundSeconds(splits.rounds() - 1) < plannedSeconds(measurement, rate)
+                        && producer.transactions() == null && batch == null,
+                "topics.scalable.splits needs autoScale false, a rate, segmentsPerTopic and rounds of at least 1, an"
+                        + " intervalSeconds of at least 1 with several rounds, and a last round before the"
+                        + " measurement's end, " + plannedSeconds(measurement, rate) + " s. It doesn't support"
+                        + " applications.acknowledgmentBatch or gateways.producer.transactions");
         require(crash == null || crash.startSeconds() >= latestJoinSeconds
                         && crash.startSeconds() < plannedSeconds(measurement, rate),
                 "behaviors.podCrash.startSeconds needs a rate, and a time from the latest of applications.joinSeconds"
@@ -1105,7 +1156,7 @@ public record IotScenario(String serviceUrl, Warmup warmup, Measurement measurem
                         + " startSeconds from 1 to before the measurement's end, " + plannedSeconds(measurement, rate)
                         + " s");
         require(brokerRestarts == null || (topics.partitioned() || topics.scalable() != null
-                        && !topics.scalable().autoScale())
+                        && !topics.scalable().autoScale() && splits == null)
                         && applications.drainCheckSeconds() != null && latestJoinSeconds == 0
                         && Applications.SUBSCRIPTION_MODE.equals(applications.mode())
                         && (topics.scalable() != null ? "queue".equals(applications.scalableConsumer())
@@ -1113,7 +1164,7 @@ public record IotScenario(String serviceUrl, Warmup warmup, Measurement measurem
                         && crash == null && !podPauses.enabled() && !behaviors.processingFailures().enabled()
                         && !behaviors.scheduledDelivery().enabled() && producer.transactions() == null
                         && batch == null,
-                "behaviors.brokerRestarts needs topics.partitions, or topics.scalable without autoScale,"
+                "behaviors.brokerRestarts needs topics.partitions, or topics.scalable without autoScale and splits,"
                         + " queue consumers or Shared subscriptions, and applications.drainCheckSeconds. It doesn't"
                         + " support applications.joinSeconds,"
                         + " acknowledgmentBatch, other modes than subscription, gateways.producer.transactions or"
@@ -1328,7 +1379,7 @@ public record IotScenario(String serviceUrl, Warmup warmup, Measurement measurem
     /** Whether the applications count from the measurement's start, which the gateways then tell them. */
     boolean awaitsMeasurementStart() {
         return hasLateApplications() || behaviors.podRestarts().scheduled() || behaviors.podCrash() != null
-                || behaviors.brokerRestarts() != null;
+                || splits() != null || behaviors.brokerRestarts() != null;
     }
 
     /** The topics' namespace, as {@code tenant/namespace}. */
@@ -1336,16 +1387,21 @@ public record IotScenario(String serviceUrl, Warmup warmup, Measurement measurem
         return TopicName.get(topicNames().get(0)).getNamespace();
     }
 
+    /** The splits that the launcher makes, or null for none. */
+    public Splits splits() {
+        return scalable() ? topics.scalable().splits() : null;
+    }
+
     /**
      * How many topics have to deliver a recent message for an application to have caught up, each partition or segment
-     * counted.
+     * counted; 0 when it isn't known, as with splits.
      */
     int catchUpSources() {
         if (!scalable()) {
             // A message's topic is its partition
             return topics.count() * Math.max(1, topics.partitions());
         }
-        return topics.count() * topics.scalable().initialSegments();
+        return splits() != null ? 0 : topics.count() * topics.scalable().initialSegments();
     }
 
     /** With scheduled restarts, how many times each application restarts pods. */
