@@ -308,7 +308,8 @@ public class TopicAuthZTest extends AuthZTest {
         superUserAdmin.topics().createPartitionedTopic(topic, 2);
         superUserAdmin.topics().grantPermission(topic, subject, Set.of(AuthAction.consume));
         // the cleanup of inactive topics also deletes the partitions and keeps the partitioned topic
-        superUserAdmin.topics().delete(TopicName.get(topic).getPartition(0).toString());
+        final String partition = TopicName.get(topic).getPartition(0).toString();
+        superUserAdmin.topics().delete(partition);
         superUserAdmin.topics().delete(TopicName.get(topic).getPartition(1).toString());
 
         @Cleanup
@@ -319,6 +320,10 @@ public class TopicAuthZTest extends AuthZTest {
         // the role must not need GET_TOPICS on the namespace to learn that the partitions are missing
         Assert.assertThrows(PulsarAdminException.NotAuthorizedException.class,
                 () -> subAdmin.topics().getList("public/default"));
+        assertThatThrownBy(() -> subAdmin.topics().getStats(partition))
+                .isInstanceOf(PulsarAdminException.NotFoundException.class);
+        assertThatThrownBy(() -> subAdmin.topics().getInternalStats(partition))
+                .isInstanceOf(PulsarAdminException.NotFoundException.class);
         assertThat(subAdmin.topics().getPartitionedStats(topic, false).getPartitions())
                 .as("partitions without perPartition").isEmpty();
         assertThat(subAdmin.topics().getPartitionedStats(topic, true).getPartitions())
