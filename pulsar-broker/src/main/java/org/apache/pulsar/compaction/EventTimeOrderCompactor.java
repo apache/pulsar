@@ -59,7 +59,7 @@ public class EventTimeOrderCompactor extends AbstractTwoPhaseCompactor<Pair<Mess
 
   @Override
   protected boolean compactMessage(String topic, Map<String, Pair<MessageId, Long>> latestForKey,
-      RawMessage m, MessageMetadata metadata, MessageId id) {
+      RawMessage m, MessageMetadata metadata, MessageId id, CompactionContext context) {
     boolean deletedMessage = false;
     boolean replaceMessage = false;
     MessageCompactionData mcd = extractMessageCompactionData(m, metadata);
@@ -71,12 +71,14 @@ public class EventTimeOrderCompactor extends AbstractTwoPhaseCompactor<Pair<Mess
               && mcd.eventTime() >= latestEventTime).orElse(true);
       if (newer) {
         if (mcd.payloadSize() > 0) {
+          context.recordValue(mcd.key());
           Pair<MessageId, Long> old = latestForKey.put(mcd.key(),
               new ImmutablePair<>(mcd.messageId(), mcd.eventTime()));
           replaceMessage = old != null;
         } else {
           deletedMessage = true;
           latestForKey.remove(mcd.key());
+          context.recordTombstone(mcd.key(), mcd.messageId());
         }
       }
     } else {
@@ -92,7 +94,7 @@ public class EventTimeOrderCompactor extends AbstractTwoPhaseCompactor<Pair<Mess
 
   @Override
   protected boolean compactBatchMessage(String topic, Map<String, Pair<MessageId, Long>> latestForKey, RawMessage m,
-      MessageMetadata metadata, MessageId id) {
+      MessageMetadata metadata, MessageId id, CompactionContext context) {
     boolean deletedMessage = false;
     try {
       int numMessagesInBatch = metadata.getNumMessagesInBatch();
@@ -114,6 +116,7 @@ public class EventTimeOrderCompactor extends AbstractTwoPhaseCompactor<Pair<Mess
                 && mcd.eventTime() > latestEventTime).orElse(true);
         if (newer) {
           if (mcd.payloadSize() > 0) {
+            context.recordValue(mcd.key());
             Pair<MessageId, Long> old = latestForKey.put(mcd.key(),
                 new ImmutablePair<>(mcd.messageId(), mcd.eventTime()));
             if (old != null) {
@@ -122,6 +125,7 @@ public class EventTimeOrderCompactor extends AbstractTwoPhaseCompactor<Pair<Mess
           } else {
             latestForKey.remove(mcd.key());
             deleteCnt++;
+            context.recordTombstone(mcd.key(), mcd.messageId());
             mxBean.addCompactionRemovedEvent(topic);
           }
         }
@@ -131,6 +135,7 @@ public class EventTimeOrderCompactor extends AbstractTwoPhaseCompactor<Pair<Mess
         deletedMessage = true;
       }
     } catch (IOException ioe) {
+      context.unreadableBatch = true;
       log.info("Error decoding batch for message {}. Whole batch will be included in output",
           id, ioe);
     }
