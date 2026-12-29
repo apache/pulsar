@@ -221,6 +221,7 @@ import org.apache.pulsar.common.semaphore.AsyncDualMemoryLimiter;
 import org.apache.pulsar.common.semaphore.AsyncDualMemoryLimiterImpl;
 import org.apache.pulsar.common.semaphore.AsyncSemaphore;
 import org.apache.pulsar.common.stats.Metrics;
+import org.apache.pulsar.common.util.Codec;
 import org.apache.pulsar.common.util.FieldParser;
 import org.apache.pulsar.common.util.FutureUtil;
 import org.apache.pulsar.common.util.GracefulExecutorServicesShutdown;
@@ -2067,7 +2068,8 @@ public class BrokerService implements Closeable {
                             config.setProperties(properties);
                         });
                         return config;
-                    });
+                    })
+                    .thenCompose(config -> deletePendingAckStores(tn, config).thenApply(__ -> config));
             mlConfigFuture.thenAccept(config -> {
                 getManagedLedgerFactoryForTopic(tn, config.getStorageClassName())
                         .asyncDelete(tn.getPersistenceNamingEncoding(),
@@ -2084,13 +2086,31 @@ public class BrokerService implements Closeable {
                                     }
                                 }, null);
             }).exceptionally(ex1 -> {
-                log.error().attr("topic", topic).log("Failed to get managed ledger config for topic");
+                log.error().attr("topic", topic).exception(ex1).log("Failed to prepare topic for deletion");
                 future.completeExceptionally(ex1);
                 return null;
             });
          });
 
         return future;
+    }
+
+    private CompletableFuture<Void> deletePendingAckStores(TopicName topic, ManagedLedgerConfig config) {
+        // Deleting the managed ledger removes the cursors we need to find the stores, including on a retry.
+        return pulsar.getPulsarResources().getTopicResources().getManagedLedgerCursorsFromStoreAsync(topic)
+                .thenCompose(cursors -> {
+                    String replicatorPrefix = pulsar.getConfiguration().getReplicatorPrefix();
+                    List<CompletableFuture<Void>> deletions = new ArrayList<>();
+                    for (String cursor : cursors.orElseGet(List::of)) {
+                        if (PersistentTopic.isDedupCursorName(cursor)
+                                || AbstractReplicator.isReplicatorCursor(replicatorPrefix, cursor)) {
+                            continue;
+                        }
+                        deletions.add(FutureUtil.supplySafely(() -> PersistentTopic.deletePendingAckStore(
+                                this, topic.toString(), Codec.decode(cursor), config)));
+                    }
+                    return FutureUtil.waitForAll(deletions);
+                });
     }
 
     public CompletableFuture<ManagedLedgerFactory> getManagedLedgerFactoryForTopic(TopicName topicName) {
