@@ -67,6 +67,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.atomic.AtomicReferenceFieldUpdater;
 import java.util.concurrent.locks.ReadWriteLock;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
+import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.IntFunction;
 import java.util.function.LongUnaryOperator;
@@ -105,6 +106,8 @@ import org.apache.bookkeeper.mledger.PositionBound;
 import org.apache.bookkeeper.mledger.PositionFactory;
 import org.apache.bookkeeper.mledger.ScanOutcome;
 import org.apache.bookkeeper.mledger.impl.MetaStore.MetaStoreCallback;
+import org.apache.bookkeeper.mledger.impl.cache.InflightReadsLimiter;
+import org.apache.bookkeeper.mledger.impl.cache.InflightReadsLimiter.ReplayPermits;
 import org.apache.bookkeeper.mledger.proto.BatchedEntryDeletionIndexInfo;
 import org.apache.bookkeeper.mledger.proto.LongListMap;
 import org.apache.bookkeeper.mledger.proto.LongProperty;
@@ -2497,7 +2500,10 @@ public class ManagedCursorImpl implements ManagedCursor {
             int pendingCallbacks = totalValidPositions;
 
             @Override
-            public synchronized void readEntryComplete(Entry entry, Object ctx) {
+            public synchronized void readEntryComplete(Entry entry, Object readCtx) {
+                if (readCtx instanceof ReplayPermits permits) {
+                    ((EntryImpl) entry).onDeallocate(permits::releaseOne);
+                }
                 if (exception.get() != null) {
                     // if there is already a failure for a different position, we should release the entry straight away
                     // and not add it to the list
@@ -2517,7 +2523,10 @@ public class ManagedCursorImpl implements ManagedCursor {
             }
 
             @Override
-            public synchronized void readEntryFailed(ManagedLedgerException mle, Object ctx) {
+            public synchronized void readEntryFailed(ManagedLedgerException mle, Object readCtx) {
+                if (readCtx instanceof ReplayPermits permits) {
+                    permits.releaseOne();
+                }
                 log.warn().exception(mle).log("Error while replaying entries");
                 if (exception.compareAndSet(null, mle)) {
                     // release the entries just once, any further read success will release the entry straight away
@@ -2555,14 +2564,18 @@ public class ManagedCursorImpl implements ManagedCursor {
                         validPositions.add(p);
                     });
         } catch (Throwable t) {
-            // No read was issued yet: fail every valid position through the aggregate, or it would
-            // never complete
-            ManagedLedgerException replayException = ManagedLedgerException.getManagedLedgerException(t);
-            positions.stream().filter(position -> !alreadyAcknowledgedPositions.contains(position))
-                    .forEach(p -> cb.readEntryFailed(replayException, ctx));
+            callback.readEntriesFailed(getManagedLedgerException(t), ctx);
             return alreadyAcknowledgedPositions;
         }
-        readReplayPositions(validPositions, cb, ctx);
+        readReplayPositions(validPositions, cb, failure -> {
+            // The limiter can reject the replay inline. A throwing callback must not look like
+            // another failure to issue the reads.
+            try {
+                callback.readEntriesFailed(failure, ctx);
+            } catch (Throwable notifyFailure) {
+                log.warn().exception(notifyFailure).log("Failed to deliver a replay read failure");
+            }
+        });
 
         return alreadyAcknowledgedPositions;
     }
@@ -2589,7 +2602,7 @@ public class ManagedCursorImpl implements ManagedCursor {
      * Reads the replay positions. The positions whose entries are cached are read one at a time, from the cache: the
      * entries in between them may not be cached, since the cache drops an entry once the cursors that read it have,
      * and a range read would wait for those to be read from storage. The other positions are grouped into runs of
-     * positions close to each other in a ledger, by {@link #replayRuns}, and each run is read with one read of the
+     * positions close to each other in a ledger, by {@link #planReplayRuns}, and each run is read with one read of the
      * range from its first position to its last, which releases the entries in between without counting them as
      * read; a position that is a run of its own is read alone. A dispatcher's replay positions are often close: a
      * consumer's pending entries, or the entries of the keys of a consumer that had no permits.
@@ -2599,13 +2612,62 @@ public class ManagedCursorImpl implements ManagedCursor {
      * reads gets one for the replay, so that the dispatcher's increment, when it adds the entry to the replay queue
      * again, keeps it cached. Each wanted entry, or its failure, reaches the callback as a single-entry read's would.
      */
+    private void readReplayPositions(List<Position> replayPositions, ReadEntryCallback cb,
+                                     Consumer<ManagedLedgerException> failed) {
+        List<Position> cached = new ArrayList<>();
+        List<Position> positions = new ArrayList<>(replayPositions.size());
+        try {
+            Set<Position> pending = new HashSet<>(replayPositions);
+            for (Position position : replayPositions) {
+                if (ledger.entryCache.hasEntry(position)) {
+                    cached.add(position);
+                } else {
+                    positions.add(position);
+                }
+            }
+            positions.sort(null);
+            long averageEntrySize = positions.isEmpty() ? 1
+                    : Math.max(1, ledger.getTotalSize() / Math.max(1, ledger.getNumberOfEntries()));
+            // Only use the budget left by the wanted entries for gaps. With an unknown entry size or
+            // an oversized replay, reserve the entire limit and read no gaps.
+            InflightReadsLimiter limiter = ledger.entryCache.getPendingReadsLimiter();
+            long limit = limiter == null ? 0 : limiter.getMaxReadsInFlightSize();
+            long maxGapBytes = Long.MAX_VALUE;
+            if (limit > 0) {
+                maxGapBytes = limit;
+                for (Position position : replayPositions) {
+                    long size = ledger.getEstimatedReadEntrySize(position.getLedgerId());
+                    if (size < 0 || size >= maxGapBytes) {
+                        maxGapBytes = 0;
+                        break;
+                    }
+                    maxGapBytes -= size;
+                }
+            }
+            ReplayRuns plan = planReplayRuns(positions, averageEntrySize,
+                    ledger::getEstimatedReadEntrySize, maxGapBytes);
+            if (limit > 0 && cached.size() + plan.runs().size() > 1) {
+                // The aggregate holds each result until every read finishes. Acquiring separately could
+                // leave a later read waiting for the replay's own permits, or two replays waiting on each other.
+                long bytes = limit - maxGapBytes + plan.gapBytes();
+                limiter.acquireForReplay(bytes, replayPositions.size(), ledger.getExecutor(),
+                        permits -> issueReplayReads(pending, cached, plan.runs(), cb, permits), failed);
+            } else {
+                issueReplayReads(pending, cached, plan.runs(), cb, null);
+            }
+        } catch (Throwable t) {
+            failed.accept(getManagedLedgerException(t));
+        }
+    }
+
     /**
      * Issues the replay's reads, cached ones first and the rest from storage in runs. The pending set
      * assumes a read is issued as soon as its issuer returns normally: an issuer that fails after
      * submitting the read must report the failure itself rather than throwing, or the position will be
      * failed twice and the aggregate callback's count will be wrong.
      */
-    private void readReplayPositions(List<Position> replayPositions, ReadEntryCallback cb, Object ctx) {
+    private void issueReplayReads(Set<Position> pending, List<Position> cached, List<List<Position>> runs,
+                                  ReadEntryCallback cb, ReplayPermits permits) {
         ReadEntryCallback singleReadCallback = new ReadEntryCallback() {
             @Override
             public void readEntryComplete(Entry entry, Object readCtx) {
@@ -2618,51 +2680,16 @@ public class ManagedCursorImpl implements ManagedCursor {
                 cb.readEntryFailed(exception, readCtx);
             }
         };
-        // The positions whose read was not issued yet: on a failure to issue the reads, they are
-        // failed through the callback so the aggregate - which counts every position - completes.
-        Set<Position> pending = new HashSet<>(replayPositions);
         try {
-            // the positions to read from storage
-            List<Position> positions = new ArrayList<>(replayPositions.size());
-            for (Position position : replayPositions) {
-                if (!pending.contains(position)) {
-                    continue;
-                }
-                if (ledger.entryCache.hasEntry(position)) {
-                    ledger.asyncReadEntry(position, REPLAYED_ENTRY_EXPECTED_READ_COUNT, singleReadCallback, ctx);
-                    pending.remove(position);
-                } else {
-                    positions.add(position);
-                }
+            for (Position position : cached) {
+                ledger.asyncReadEntry(position, REPLAYED_ENTRY_EXPECTED_READ_COUNT, singleReadCallback, permits);
+                pending.remove(position);
             }
-            if (positions.isEmpty()) {
-                // the cache had every position
-                return;
-            }
-            positions.sort(null);
-            long averageEntrySize =
-                    Math.max(1, ledger.getTotalSize() / Math.max(1, ledger.getNumberOfEntries()));
-            // A range read holds its permits on the inflight reads limiter until its wanted entries are released,
-            // which the callback may keep until the replay's other reads complete. So that the replay's reads can
-            // take their permits together whenever the wanted entries' own reads could, the entries in between
-            // take at most the limiter's bytes that the wanted entries leave, by the per-ledger entry size
-            // estimates that the limiter acquires the permits with. Without an estimate for a ledger, the replay
-            // takes no entries in between.
-            long maxReadsInFlightSize = ledger.getFactory().getConfig().getManagedLedgerMaxReadsInFlightSize();
-            long maxGapBytes = Long.MAX_VALUE;
-            if (maxReadsInFlightSize > 0) {
-                maxGapBytes = maxReadsInFlightSize;
-                for (Position position : replayPositions) {
-                    long estimatedEntrySize = ledger.getEstimatedReadEntrySize(position.getLedgerId());
-                    maxGapBytes = estimatedEntrySize < 0 ? 0 : Math.max(0, maxGapBytes - estimatedEntrySize);
-                }
-            }
-            for (List<Position> run : replayRuns(positions, averageEntrySize, ledger::getEstimatedReadEntrySize,
-                    maxGapBytes)) {
+            for (List<Position> run : runs) {
                 if (run.size() == 1) {
-                    ledger.asyncReadEntry(run.get(0), REPLAYED_ENTRY_EXPECTED_READ_COUNT, singleReadCallback, ctx);
+                    ledger.asyncReadEntry(run.get(0), REPLAYED_ENTRY_EXPECTED_READ_COUNT, singleReadCallback, permits);
                 } else {
-                    readReplayRange(run, cb, ctx);
+                    readReplayRange(run, cb, permits);
                 }
                 pending.removeAll(run);
             }
@@ -2671,7 +2698,7 @@ public class ManagedCursorImpl implements ManagedCursor {
             ManagedLedgerException exception = ManagedLedgerException.getManagedLedgerException(t);
             for (Position position : pending) {
                 try {
-                    cb.readEntryFailed(exception, ctx);
+                    cb.readEntryFailed(exception, permits);
                 } catch (Throwable notifyFailure) {
                     // Notify the remaining positions even if one notification throws, or the aggregate
                     // would never complete
@@ -2682,6 +2709,15 @@ public class ManagedCursorImpl implements ManagedCursor {
         }
     }
 
+    private record ReplayRuns(List<List<Position>> runs, long gapBytes) {
+    }
+
+    @VisibleForTesting
+    static List<List<Position>> replayRuns(List<Position> positions, long averageEntrySize,
+                                           LongUnaryOperator estimatedEntrySize, long maxGapBytes) {
+        return planReplayRuns(positions, averageEntrySize, estimatedEntrySize, maxGapBytes).runs();
+    }
+
     /**
      * The runs of the sorted positions that one range read each takes: positions in a ledger at most
      * {@link #REPLAY_RANGE_MAX_GAP} entries apart, whose entries in between take at most
@@ -2690,9 +2726,8 @@ public class ManagedCursorImpl implements ManagedCursor {
      * take at most {@code maxGapBytes} by the {@code estimatedEntrySize} of their ledger; a negative estimate allows
      * no entries in between in that ledger. A position can be a run of its own.
      */
-    @VisibleForTesting
-    static List<List<Position>> replayRuns(List<Position> positions, long averageEntrySize,
-                                           LongUnaryOperator estimatedEntrySize, long maxGapBytes) {
+    private static ReplayRuns planReplayRuns(List<Position> positions, long averageEntrySize,
+                                             LongUnaryOperator estimatedEntrySize, long maxGapBytes) {
         long maxEntries = Math.min(REPLAY_RANGE_MAX_ENTRIES, REPLAY_RANGE_MAX_BYTES / averageEntrySize);
         long maxGap = Math.min(REPLAY_RANGE_MAX_GAP, 1 + REPLAY_RANGE_MAX_GAP_BYTES / averageEntrySize);
         List<List<Position>> runs = new ArrayList<>();
@@ -2719,7 +2754,7 @@ public class ManagedCursorImpl implements ManagedCursor {
             runs.add(positions.subList(start, end));
             start = end;
         }
-        return runs;
+        return new ReplayRuns(runs, gapBytes);
     }
 
     /**

@@ -37,6 +37,11 @@ public interface EntryCache {
      */
     String getName();
 
+    /** The limiter shared by reads of this cache, or null when reads are unlimited. */
+    default InflightReadsLimiter getPendingReadsLimiter() {
+        return null;
+    }
+
     /**
      * Insert an entry in the cache.
      *

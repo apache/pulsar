@@ -26,8 +26,11 @@ import io.prometheus.metrics.core.metrics.Gauge;
 import java.util.ArrayDeque;
 import java.util.Optional;
 import java.util.Queue;
+import java.util.concurrent.Executor;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 import lombok.CustomLog;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
@@ -167,6 +170,10 @@ public class InflightReadsLimiter implements AutoCloseable {
         return remainingBytes;
     }
 
+    public long getMaxReadsInFlightSize() {
+        return maxReadsInFlightSize;
+    }
+
     @Override
     public void close() {
         inflightReadsLimitCounter.close();
@@ -199,6 +206,60 @@ public class InflightReadsLimiter implements AutoCloseable {
             return DISABLED_OPTIONAL;
         }
         return internalAcquire(permits, callback);
+    }
+
+    /**
+     * A replay passes this reservation as the context of its individual cache reads so they do not acquire
+     * permits again. Each requested position accounts for one release, on failure or on entry deallocation.
+     */
+    public static final class ReplayPermits {
+        private final InflightReadsLimiter limiter;
+        private final Handle handle;
+        private final AtomicInteger remaining;
+
+        private ReplayPermits(InflightReadsLimiter limiter, Handle handle, int entries) {
+            this.limiter = limiter;
+            this.handle = handle;
+            this.remaining = new AtomicInteger(entries);
+        }
+
+        public void releaseOne() {
+            if (remaining.decrementAndGet() == 0) {
+                limiter.release(handle);
+            }
+        }
+    }
+
+    boolean hasReplayPermits(Object ctx) {
+        return ctx instanceof ReplayPermits permits && permits.limiter == this;
+    }
+
+    /** Queue once for the whole replay, before any of its reads can hold permits. */
+    public void acquireForReplay(long bytes, int entries, Executor executor, Consumer<ReplayPermits> acquired,
+                                 Consumer<ManagedLedgerException> failed) {
+        Consumer<Handle> complete = handle -> {
+            if (handle.success()) {
+                acquired.accept(new ReplayPermits(this, handle, entries));
+            } else {
+                failed.accept(new ManagedLedgerException.TooManyRequestsException(
+                        "Couldn't acquire enough permits on the max reads in flight limiter to replay "
+                                + entries + " entries, estimated read size " + bytes + " bytes (check "
+                                + "managedLedgerMaxReadsInFlightPermitsAcquireQueueSize, "
+                                + "managedLedgerMaxReadsInFlightPermitsAcquireTimeoutMillis and "
+                                + "managedLedgerMaxReadsInFlightSizeInMB)"));
+            }
+        };
+        acquire(bytes, handle -> {
+            // Queued acquires complete under the limiter lock. Issue the reads on the ledger executor.
+            try {
+                executor.execute(() -> complete.accept(handle));
+            } catch (RejectedExecutionException e) {
+                if (handle.success()) {
+                    release(handle);
+                }
+                failed.accept(ManagedLedgerException.getManagedLedgerException(e));
+            }
+        }).ifPresent(complete);
     }
 
     /**

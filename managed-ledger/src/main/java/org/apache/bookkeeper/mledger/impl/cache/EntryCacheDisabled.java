@@ -66,6 +66,11 @@ public class EntryCacheDisabled implements EntryCache {
     }
 
     @Override
+    public InflightReadsLimiter getPendingReadsLimiter() {
+        return inflightReadsLimiter;
+    }
+
+    @Override
     public boolean insert(Entry entry) {
         return false;
     }
@@ -86,7 +91,8 @@ public class EntryCacheDisabled implements EntryCache {
     public void asyncReadEntry(ReadHandle lh, long firstEntry, long lastEntry, long maxSizeBytes,
                                IntSupplier expectedReadCount, final AsyncCallbacks.ReadEntriesCallback callback,
                                Object ctx) {
-        if (inflightReadsLimiter == null || inflightReadsLimiter.isDisabled()) {
+        if (inflightReadsLimiter == null || inflightReadsLimiter.isDisabled()
+                || inflightReadsLimiter.hasReplayPermits(ctx)) {
             readEntries(lh, firstEntry, lastEntry, maxSizeBytes, callback, ctx);
             return;
         }
