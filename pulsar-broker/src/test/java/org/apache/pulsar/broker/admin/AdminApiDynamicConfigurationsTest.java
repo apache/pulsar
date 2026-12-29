@@ -167,9 +167,10 @@ public class AdminApiDynamicConfigurationsTest extends MockedPulsarServiceBaseTe
         });
 
         // Wait for the valid override to show that the broker has loaded the stored configuration.
-        Awaitility.await().untilAsserted(() ->
-                assertThat(pulsar.getConfig().getTopicLoadTimeoutSeconds()).isEqualTo(90));
-        assertThat(pulsar.getConfig().getSubscribeRatePeriodPerConsumerInSecond()).isEqualTo(45);
+        Awaitility.await().untilAsserted(() -> {
+            assertThat(pulsar.getConfig().getTopicLoadTimeoutSeconds()).isEqualTo(90);
+            assertThat(pulsar.getConfig().getSubscribeRatePeriodPerConsumerInSecond()).isEqualTo(45);
+        });
     }
 
     @Test
