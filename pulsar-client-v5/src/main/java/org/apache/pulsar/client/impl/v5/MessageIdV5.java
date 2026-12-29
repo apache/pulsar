@@ -59,6 +59,8 @@ public final class MessageIdV5 implements org.apache.pulsar.client.api.v5.Messag
 
     private final MessageId v4MessageId;
     private final long segmentId;
+    // Local to this queue delivery. It does not affect identity or the serialized message ID.
+    private final int redeliveryCount;
 
     /**
      * Position vector: snapshot of the latest delivered message ID per segment,
@@ -111,6 +113,10 @@ public final class MessageIdV5 implements org.apache.pulsar.client.api.v5.Messag
         this(v4MessageId, segmentId, Map.of(), null, null);
     }
 
+    MessageIdV5(MessageId v4MessageId, long segmentId, int redeliveryCount) {
+        this(v4MessageId, segmentId, Map.of(), null, null, redeliveryCount);
+    }
+
     /**
      * Full constructor for multi-topic StreamConsumer messages: parent topic + the
      * cross-topic position vector captured at enqueue time. Used by the multi-topic
@@ -121,11 +127,25 @@ public final class MessageIdV5 implements org.apache.pulsar.client.api.v5.Messag
                        Map<Long, MessageId> positionVector,
                        String parentTopic,
                        Map<String, Map<Long, MessageId>> multiTopicVector) {
+        this(v4MessageId, segmentId, positionVector, parentTopic, multiTopicVector, 0);
+    }
+
+    private MessageIdV5(MessageId v4MessageId, long segmentId, Map<Long, MessageId> positionVector,
+                        String parentTopic, Map<String, Map<Long, MessageId>> multiTopicVector, int redeliveryCount) {
         this.v4MessageId = Objects.requireNonNull(v4MessageId);
         this.segmentId = segmentId;
+        this.redeliveryCount = redeliveryCount;
         this.positionVector = Map.copyOf(positionVector);
         this.parentTopic = parentTopic;
         this.multiTopicVector = multiTopicVector;
+    }
+
+    MessageIdV5 withParentTopic(String topic) {
+        return new MessageIdV5(v4MessageId, segmentId, positionVector, topic, multiTopicVector, redeliveryCount);
+    }
+
+    int redeliveryCount() {
+        return redeliveryCount;
     }
 
     /**

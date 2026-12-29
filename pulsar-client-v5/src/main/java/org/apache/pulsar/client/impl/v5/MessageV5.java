@@ -46,7 +46,7 @@ final class MessageV5<T> implements Message<T> {
      * Create with a simple segment ID (for queue consumer, checkpoint consumer, producer).
      */
     MessageV5(org.apache.pulsar.client.api.Message<T> v4Message, long segmentId) {
-        this(v4Message, new MessageIdV5(v4Message.getMessageId(), segmentId), null);
+        this(v4Message, new MessageIdV5(v4Message.getMessageId(), segmentId, v4Message.getRedeliveryCount()), null);
     }
 
     /** Create a checkpoint message tagged with the reader attachment that buffered it. */
@@ -92,9 +92,7 @@ final class MessageV5<T> implements Message<T> {
      * {@link #topic()} starts returning the parent.
      */
     MessageV5<T> withTopicOverride(String parentTopic) {
-        MessageIdV5 newId = new MessageIdV5(messageId.v4MessageId(), messageId.segmentId(),
-                messageId.positionVector(), parentTopic);
-        return new MessageV5<>(v4Message, newId, parentTopic, checkpointAttachment);
+        return new MessageV5<>(v4Message, messageId.withParentTopic(parentTopic), parentTopic, checkpointAttachment);
     }
 
     /** Underlying v4 message — exposed to multi-topic wrappers that re-build with a new id. */

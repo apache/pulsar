@@ -1137,20 +1137,21 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
 
     @Override
     public void negativeAcknowledge(MessageId messageId) {
-        consumerNacksCounter.increment();
-        negativeAcksTracker.add(messageId);
-
-        // Ensure the message is not redelivered for ack-timeout, since we did receive an "ack"
-        unAckedMessageTracker.remove(MessageIdAdvUtils.discardBatch(messageId));
+        negativeAcknowledge(messageId, 0);
     }
 
     @Override
     public void negativeAcknowledge(Message<?> message) {
+        negativeAcknowledge(message.getMessageId(), message.getRedeliveryCount());
+    }
+
+    /** Allows the V5 queue consumer to apply redelivery backoff without retaining the message payload. */
+    public void negativeAcknowledge(MessageId messageId, int redeliveryCount) {
         consumerNacksCounter.increment();
-        negativeAcksTracker.add(message);
+        negativeAcksTracker.add(messageId, redeliveryCount);
 
         // Ensure the message is not redelivered for ack-timeout, since we did receive an "ack"
-        unAckedMessageTracker.remove(MessageIdAdvUtils.discardBatch(message.getMessageId()));
+        unAckedMessageTracker.remove(MessageIdAdvUtils.discardBatch(messageId));
     }
 
     @Override
