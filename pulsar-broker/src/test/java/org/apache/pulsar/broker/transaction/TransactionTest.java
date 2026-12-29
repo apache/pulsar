@@ -133,6 +133,7 @@ import org.apache.pulsar.client.api.Reader;
 import org.apache.pulsar.client.api.ReaderBuilder;
 import org.apache.pulsar.client.api.Schema;
 import org.apache.pulsar.client.api.SubscriptionInitialPosition;
+import org.apache.pulsar.client.api.SubscriptionMode;
 import org.apache.pulsar.client.api.SubscriptionType;
 import org.apache.pulsar.client.api.transaction.Transaction;
 import org.apache.pulsar.client.api.transaction.TransactionBufferClient;
@@ -2251,5 +2252,65 @@ public class TransactionTest extends TransactionTestBase {
         txn.commit().get(10, TimeUnit.SECONDS);
         Awaitility.await().untilAsserted(() -> assertEquals(
                 admin.topics().getStats(topic).getSubscriptions().get("sub").getMsgBacklog(), 0L));
+    }
+
+    // Once a later message is acknowledged, the acknowledgment of a trimmed one isn't added to the transaction. It
+    // still counts for the end of topic.
+    @Test(timeOut = 60000)
+    public void testEndOfTopicAfterTransactionAckOfCompactedMessageOfTrimmedLedger() throws Exception {
+        String topic = BrokerTestUtil.newUniqueName("persistent://" + NAMESPACE1 + "/end-of-topic-after-txn-ack");
+        Boolean deduplication = admin.namespaces().getDeduplicationStatus(NAMESPACE1);
+        try {
+            // the deduplication cursor would keep the first ledger from being trimmed
+            admin.namespaces().setDeduplicationStatus(NAMESPACE1, false);
+            admin.topics().createNonPartitionedTopic(topic);
+            // keeps the ledger until it is compacted
+            admin.topics().createSubscription(topic, "hold", MessageId.earliest);
+            try (Producer<String> producer = pulsarClient.newProducer(Schema.STRING).topic(topic)
+                    .enableBatching(false).create()) {
+                producer.newMessage().key("key-0").value("value-0").send();
+            }
+            admin.topics().triggerCompaction(topic);
+            Awaitility.await().untilAsserted(() -> assertEquals(
+                    admin.topics().compactionStatus(topic).status, LongRunningProcessStatus.Status.SUCCESS));
+            // the reloaded topic writes to a new ledger
+            admin.topics().unload(topic);
+            admin.topics().deleteSubscription(topic, "hold");
+            Awaitility.await().untilAsserted(() -> {
+                admin.topics().trimTopic(topic);
+                assertEquals(admin.topics().getInternalStats(topic).ledgers.size(), 1);
+            });
+        } finally {
+            if (deduplication == null) {
+                admin.namespaces().removeDeduplicationStatus(NAMESPACE1);
+            } else {
+                admin.namespaces().setDeduplicationStatus(NAMESPACE1, deduplication);
+            }
+        }
+
+        try (Producer<String> producer = pulsarClient.newProducer(Schema.STRING).topic(topic)
+                .enableBatching(false).create()) {
+            producer.newMessage().key("key-1").value("value-1").send();
+        }
+        @Cleanup
+        Consumer<String> consumer = pulsarClient.newConsumer(Schema.STRING).topic(topic).subscriptionName("sub")
+                .subscriptionMode(SubscriptionMode.NonDurable).readCompacted(true)
+                .subscriptionInitialPosition(SubscriptionInitialPosition.Earliest).subscribe();
+        Message<String> trimmed = consumer.receive(10, TimeUnit.SECONDS);
+        assertEquals(trimmed.getValue(), "value-0");
+        Message<String> retained = consumer.receive(10, TimeUnit.SECONDS);
+        assertEquals(retained.getValue(), "value-1");
+        consumer.acknowledge(retained);
+        Awaitility.await().untilAsserted(() -> assertEquals(
+                admin.topics().getStats(topic).getSubscriptions().get("sub").getMsgBacklog(), 0L));
+        admin.topics().terminateTopic(topic);
+        Awaitility.await("no end of topic before the message is acknowledged")
+                .during(500, TimeUnit.MILLISECONDS).atMost(10, TimeUnit.SECONDS)
+                .until(() -> !consumer.hasReachedEndOfTopic());
+
+        Transaction txn = pulsarClient.newTransaction().build().get();
+        consumer.acknowledgeAsync(trimmed.getMessageId(), txn).get(10, TimeUnit.SECONDS);
+        txn.commit().get(10, TimeUnit.SECONDS);
+        Awaitility.await().atMost(10, TimeUnit.SECONDS).until(consumer::hasReachedEndOfTopic);
     }
 }

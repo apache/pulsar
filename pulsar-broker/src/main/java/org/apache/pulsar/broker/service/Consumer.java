@@ -1050,8 +1050,21 @@ public class Consumer {
                 var cursor = persistentSubscription.getCursor();
                 Position first = cursor.getManagedLedger().getFirstPosition();
                 if (first != null) {
-                    positionList.removeIf(pair -> pair.left.getLedgerId() < first.getLedgerId()
-                            && cursor.isMessageDeleted(pair.left));
+                    List<Position> trimmedPositions = new ArrayList<>();
+                    positionList.removeIf(pair -> {
+                        boolean isTrimmed = pair.left.getLedgerId() < first.getLedgerId()
+                                && cursor.isMessageDeleted(pair.left);
+                        if (isTrimmed) {
+                            trimmedPositions.add(pair.left);
+                        }
+                        return isTrimmed;
+                    });
+                    if (!trimmedPositions.isEmpty()) {
+                        // The cursor ignores these, but the dispatcher needs them to report the end of a terminated
+                        // topic
+                        persistentSubscription.acknowledgeMessageAsync(trimmedPositions, AckType.Individual,
+                                Collections.emptyMap());
+                    }
                     if (positionList.isEmpty()) {
                         return CompletableFuture.completedFuture(null);
                     }

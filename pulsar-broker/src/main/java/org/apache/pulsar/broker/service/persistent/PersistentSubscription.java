@@ -559,6 +559,9 @@ public class PersistentSubscription extends AbstractSubscription {
         CompletableFuture<Void> future = new CompletableFuture<>();
         cursor.updateLastActive();
         Position previousMarkDeletePosition = cursor.getMarkDeletedPosition();
+        if (dispatcher instanceof PersistentDispatcherSingleActiveConsumer singleActiveConsumerDispatcher) {
+            singleActiveConsumerDispatcher.entriesAcknowledged(positions, ackType);
+        }
 
         if (ackType == AckType.Cumulative) {
 
@@ -589,6 +592,7 @@ public class PersistentSubscription extends AbstractSubscription {
                         log.warn("Received an ACK whose position is " + position + ", valid ledgers: "
                                 + ml.getLedgersInfo().keySet());
                     }
+                    checkEndOfTopic();
                     return CompletableFuture.completedFuture(null);
                 }
             }
@@ -1984,11 +1988,21 @@ public class PersistentSubscription extends AbstractSubscription {
 
     void topicTerminated() {
         Dispatcher currentDispatcher = dispatcher;
-        // A compacted reader can still have unread snapshot entries after the original ledger was trimmed.
-        boolean preciseBacklog = !(cursor instanceof NonDurableCursorImpl nonDurable && nonDurable.isReadCompacted());
-        if (currentDispatcher != null && !cursor.hasBacklog(preciseBacklog)) {
+        if (currentDispatcher == null || hasBacklogBeforeEndOfTopic(cursor)) {
+            return;
+        }
+        // notify the consumers if there are consumers connected to this topic.
+        if (currentDispatcher instanceof PersistentDispatcherSingleActiveConsumer singleActiveConsumerDispatcher) {
+            singleActiveConsumerDispatcher.notifyReachedEndOfTopic();
+        } else {
             checkAndApplyReachedEndOfTopicOrTopicMigration(topic, currentDispatcher.getConsumers());
         }
+    }
+
+    static boolean hasBacklogBeforeEndOfTopic(ManagedCursor cursor) {
+        // A compacted reader can still have unread snapshot entries after the original ledger was trimmed.
+        boolean preciseBacklog = !(cursor instanceof NonDurableCursorImpl nonDurable && nonDurable.isReadCompacted());
+        return cursor.hasBacklog(preciseBacklog);
     }
 
     @Override
