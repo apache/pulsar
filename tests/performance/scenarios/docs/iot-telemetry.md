@@ -541,6 +541,7 @@ setting, so `receiverQueueSize` is for queue consumers only.
 | `iot-scalable-telemetry-stream-crash.yaml` | `iot-scalable-telemetry-stream-crash-control.yaml` | The same consumers, 4 applications of 4 pods, of which one pod each crashes and doesn't come back |
 | `iot-scalable-telemetry-catch-up.yaml` | `iot-scalable-telemetry-catch-up-control.yaml` | Queue consumers and Shared subscriptions at 30,000 msg/s, 5 applications of 10 pods, of which 4 join later and catch up on their backlog |
 | `iot-scalable-telemetry-broker-restarts.yaml` | `iot-scalable-telemetry-broker-restarts-control.yaml` | Queue consumers and Shared subscriptions at 10,000 msg/s, 192 segments or partitions on two brokers, while each broker is stopped once and started again |
+| `iot-scalable-telemetry-reconnects.yaml` | `iot-scalable-telemetry-reconnects-control.yaml` | Queue consumers and Shared subscriptions, 4 applications of 10 pods, while every connection of the clients is reset at once |
 
 `iot-scalable-telemetry-transactions.yaml` has its control in its settings, see
 [Acknowledging in transactions](#acknowledging-in-transactions).
@@ -623,6 +624,30 @@ stays. They don't show what a crash does.
   `applications.clientCount` to 4.
 - Each V5 pod has three threads that wait for messages, one for each topic, and each pod of the control has one listener
   thread. On both sides, more partitions or segments can move than those of the crashed pod.
+
+### Cut connections
+
+`iot-scalable-telemetry-reconnects.yaml` and its control reset every connection of the gateways and right after them of
+the applications, 60 s into the measurement, with a [network impairment](../../docs/network-conditions.md). The report's
+Delivery gaps section has the longest interruption that each application saw. `delivery-gaps.csv` has every source's
+interruptions with their times, and `network-events.jsonl` the time of the reset and the connections that it closed.
+
+- When a source delivers again is the end of its gap at the reset. The longest gap needn't be the one that ends last.
+  Another stall of 100 ms or more is a gap too, and a source can have two gaps after the reset: a message that is
+  delivered again, or one that a consumer had received before the reset, ends the first one.
+- The run fails when a message is lost, stays unacknowledged or is found stored twice. That check doesn't see every
+  such message, see [Restarting pods](#restarting-pods). The gateways send again what the broker hadn't confirmed, and
+  the broker's deduplication, which every IoT scenario has on, drops what it had stored. Messages that are delivered
+  again don't fail the run. The report counts them, those after the reset in the warmup included.
+- A reset during the warmup comes first, so that the measured one doesn't mostly show code that runs for the first time.
+  In production, a client's first reconnection is one of those.
+- The brokers stay up, and the clients can connect again at once. The scenario doesn't show a longer interruption.
+- The clients are shared, so 15 clients connect again, not one for each pod and gateway.
+- **All producers and consumers come back at the same time, on one host with the broker and the bookies.** When the host
+  has no free core in the seconds after the reset, the times say more about the host than about the client or the
+  broker. That's why the pair has only 4 applications of 10 pods: on a 16-core host, a run then used at most 11.3 cores
+  in any of these seconds, and with 10 applications of 20 pods, 15.5. Look at the host's CPU in `host-io.csv` before
+  comparing the two sides.
 
 ### Catching up
 
@@ -735,6 +760,8 @@ W=workloads.iotTelemetry
   --set $W.applications.joinSeconds=[0,60,60,60,60,60,60,60,60,60] --set $W.applications.lateReceiveRate=2000 \
   --set $W.topics.scalable.splits.startSeconds=130 --set $W.measurement.seconds=290 --set $W.timeoutSeconds=1200"
 ```
+
+Such a run takes about 17 minutes, since the late applications read their backlog slowly.
 
 ### Acknowledging in transactions
 
