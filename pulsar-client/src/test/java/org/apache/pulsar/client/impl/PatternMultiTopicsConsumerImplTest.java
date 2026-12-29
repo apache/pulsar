@@ -28,6 +28,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.doAnswer;
@@ -116,7 +117,7 @@ public class PatternMultiTopicsConsumerImplTest {
         when(clientMock.timer()).thenReturn(timer);
         mockListener = mock(PatternMultiTopicsConsumerImpl.TopicsChangedListener.class);
         when(mockListener.onTopicsAdded(any())).thenReturn(CompletableFuture.completedFuture(null));
-        when(mockListener.onTopicsRemoved(any())).thenReturn(CompletableFuture.completedFuture(null));
+        when(mockListener.onTopicsRemoved(any(), any())).thenReturn(CompletableFuture.completedFuture(null));
     }
 
     @AfterMethod(alwaysRun = true)
@@ -149,7 +150,7 @@ public class PatternMultiTopicsConsumerImplTest {
         verify(mockListener).onTopicsAdded(Sets.newHashSet(
                 "persistent://tenant/my-ns/name-1",
                 "persistent://tenant/my-ns/name-2"));
-        verify(mockListener).onTopicsRemoved(Collections.emptySet());
+        verify(mockListener).onTopicsRemoved(eq(Collections.emptySet()), any());
     }
 
     @Test
@@ -166,7 +167,7 @@ public class PatternMultiTopicsConsumerImplTest {
         verify(mockListener).onTopicsAdded(Sets.newHashSet(
                 "persistent://tenant/my-ns/name-1",
                 "persistent://tenant/my-ns/name-2"));
-        verify(mockListener).onTopicsRemoved(Collections.emptySet());
+        verify(mockListener).onTopicsRemoved(eq(Collections.emptySet()), any());
     }
 
     @Test
@@ -181,7 +182,7 @@ public class PatternMultiTopicsConsumerImplTest {
                 mockListener,
                 Arrays.asList("persistent://tenant/my-ns/name-0"), "");
         verify(mockListener, never()).onTopicsAdded(any());
-        verify(mockListener, never()).onTopicsRemoved(any());
+        verify(mockListener, never()).onTopicsRemoved(any(), any());
     }
 
     @Test

@@ -35,10 +35,12 @@ import io.netty.util.Timer;
 import java.time.Duration;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.apache.pulsar.client.api.PulsarClientException;
 import org.apache.pulsar.client.api.Schema;
+import org.apache.pulsar.client.api.schema.GenericRecord;
 import org.apache.pulsar.client.api.schema.SchemaInfoProvider;
 import org.apache.pulsar.client.impl.conf.ConsumerConfigurationData;
 import org.apache.pulsar.client.util.ExecutorProvider;
@@ -85,6 +87,56 @@ public class PatternConsumerSchemaTest {
         executorProvider.shutdownNow();
         internalExecutorProvider.shutdownNow();
         timer.stop();
+    }
+
+    @DataProvider
+    public Object[][] schemaLookupFailures() {
+        return new Object[][] {{false}, {true}};
+    }
+
+    @Test(dataProvider = "schemaLookupFailures")
+    public void testReceiverQueueSizeWhenReplacingPartitionsDuringSchemaLookup(boolean lookupFails) throws Exception {
+        String addedPartition = TOPIC + "-partition-2";
+        CompletableFuture<SchemaInfo> schemaLookup = new CompletableFuture<>();
+        when(client.getSchemaProviderLoadingCache().get(TOPIC).getLatestSchema())
+                .thenReturn(CompletableFuture.completedFuture(null))
+                .thenReturn(schemaLookup);
+        ConsumerConfigurationData<GenericRecord> conf = new ConsumerConfigurationData<>();
+        conf.setSubscriptionName("schema-lookup");
+        conf.setAutoUpdatePartitions(false);
+        conf.setPatternAutoDiscoveryPeriod(3600);
+        conf.setReceiverQueueSize(1000);
+        conf.setMaxTotalReceiverQueueSizeAcrossPartitions(120);
+        TopicsPattern pattern = TopicsPatternFactory.create("persistent://tenant/namespace/.*",
+                TopicsPattern.RegexImplementation.JDK);
+        PatternMultiTopicsConsumerImpl<GenericRecord> consumer = new PatternMultiTopicsConsumerImpl<>(
+                pattern, client, conf, executorProvider, new CompletableFuture<>(), Schema.AUTO_CONSUME(),
+                CommandGetTopicsOfNamespace.Mode.PERSISTENT, null);
+        try {
+            consumer.topicsChangeListener.onTopicsAdded(PARTITIONS).get(5, TimeUnit.SECONDS);
+            CompletableFuture<Void> refresh = PatternMultiTopicsConsumerImpl.updateSubscriptions(pattern,
+                    new GetTopicsResult(List.of(addedPartition), null, true, true), consumer.topicsChangeListener,
+                    consumer.getPartitions(), conf.getSubscriptionName());
+
+            // The old partitions close before the new partition has a schema and can create its consumer.
+            Awaitility.await().untilAsserted(() -> assertThat(consumer.getPartitions()).isEmpty());
+            assertThat(refresh).isNotDone();
+            if (lookupFails) {
+                schemaLookup.completeExceptionally(new PulsarClientException.TimeoutException("Schema lookup failed"));
+                assertThat(refresh).failsWithin(Duration.ofSeconds(5))
+                        .withThrowableOfType(ExecutionException.class)
+                        .withCauseInstanceOf(PulsarClientException.TimeoutException.class);
+                assertThat(consumer.partitionedTopics).doesNotContainKey(TOPIC);
+            } else {
+                schemaLookup.complete(null);
+                refresh.get(5, TimeUnit.SECONDS);
+                assertThat(consumer.consumers.get(addedPartition).getCurrentReceiverQueueSize()).isEqualTo(40);
+                assertThat(consumer.partitionedTopics).containsEntry(TOPIC, 3);
+            }
+        } finally {
+            schemaLookup.complete(null);
+            consumer.closeAsync().get(5, TimeUnit.SECONDS);
+        }
     }
 
     @DataProvider
