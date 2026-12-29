@@ -92,14 +92,14 @@ public class ShadowManagedLedgerImpl extends ManagedLedgerImpl {
             public void operationComplete(ManagedLedgerInfo readInfo, Stat readStat) {
                 log.debug().attr("name", name)
                         .attr("source", sourceMLName)
-                        .attr("mlInfo", readInfo)
+                        .attr("ledgers", () -> LedgerMetadataUtils.ledgerIds(readInfo))
                         .log("Source ML info");
                 ManagedLedgerInfo mlInfo = loadSourceLedgers(readInfo, readStat);
                 if (mlInfo.getLedgerInfosCount() == 0) {
                     // Small chance here, since shadow topic is created after source topic exists.
                     log.warn().attr("name", name)
                             .attr("source", sourceMLName)
-                            .attr("mlInfo", mlInfo)
+                            .attr("ledgers", () -> LedgerMetadataUtils.ledgerIds(mlInfo))
                             .attr("stat", sourceLedgersStat)
                             .log("Source topic ledger list is empty");
                     ShadowManagedLedgerImpl.super.initialize(callback, ctx);
@@ -206,7 +206,8 @@ public class ShadowManagedLedgerImpl extends ManagedLedgerImpl {
         if (failInitializationIfAbandoned(callback)) {
             return;
         }
-        log.debug().attr("name", name).attr("ledgers", ledgers).log("Initializing bookkeeper for shadowManagedLedger");
+        log.debug().attr("name", name).attr("ledgers", ledgers.keySet())
+                .log("Initializing bookkeeper for shadowManagedLedger");
 
         // Calculate total entries and size
         Iterator<LedgerInfo> iterator = ledgers.values().iterator();
@@ -317,7 +318,7 @@ public class ShadowManagedLedgerImpl extends ManagedLedgerImpl {
 
         log.debug().attr("name", name)
                 .attr("source", sourceMLName)
-                .attr("mlInfo", mlInfo)
+                .attr("ledgers", () -> LedgerMetadataUtils.ledgerIds(mlInfo))
                 .attr("previousStat", sourceLedgersStat)
                 .attr("stat", stat)
                 .log("New SourceManagedLedgerInfo");

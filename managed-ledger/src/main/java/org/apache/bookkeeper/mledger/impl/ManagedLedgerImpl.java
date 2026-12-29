@@ -808,7 +808,7 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
         if (failInitializationIfAbandoned(callback)) {
             return;
         }
-        log.debug().attr("ledgers", ledgers).log("Initializing bookkeeper");
+        log.debug().attr("ledgers", ledgers.keySet()).log("Initializing bookkeeper");
 
         // Calculate total entries and size
         final List<Long> emptyLedgersToBeDeleted = Collections.synchronizedList(new ArrayList<>());
@@ -5783,7 +5783,8 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
         // find the latest existing position to ack.
         Position highestPositionToDelete = calculateLastEntryInLedgerList(ledgersToDelete);
         if (highestPositionToDelete == null) {
-            log.warn().attr("ledgers", ledgersToDelete)
+            log.warn().attr("ledgers", () -> ledgersToDelete.stream()
+                            .filter(Objects::nonNull).map(LedgerInfo::getLedgerId).toList())
                     .log("The ledgers to be trim are all empty,"
                             + " skip to advance non-durable cursors");
             return;
@@ -6075,7 +6076,7 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
         }
 
         for (LedgerInfo ls : ledgers) {
-            log.debug().attr("ledger", ls).log("Deleting ledger");
+            log.debug().attr("ledgerId", ls.getLedgerId()).log("Deleting ledger");
             asyncDeleteLedgerWithConcurrencyLimit(ls.getLedgerId(), (rc, ctx1) -> {
                 switch (rc) {
                 case Code.NoSuchLedgerExistsException:

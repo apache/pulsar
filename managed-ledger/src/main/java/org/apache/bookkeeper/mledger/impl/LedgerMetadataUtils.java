@@ -19,9 +19,12 @@
 package org.apache.bookkeeper.mledger.impl;
 
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 import org.apache.bookkeeper.client.EnsemblePlacementPolicy;
 import org.apache.bookkeeper.common.util.JsonUtil.ParseJsonException;
+import org.apache.bookkeeper.mledger.proto.ManagedLedgerInfo;
 import org.apache.pulsar.common.policies.data.EnsemblePlacementPolicyConfig;
 
 /**
@@ -51,6 +54,14 @@ public final class LedgerMetadataUtils {
     public static final String METADATA_PROPERTY_DELAYED_INDEX_BUCKET_KEY = "pulsar/delayedIndexBucketKey";
     public static final String METADATA_PROPERTY_DELAYED_INDEX_TOPIC = "pulsar/delayedIndexTopic";
     public static final String METADATA_PROPERTY_DELAYED_INDEX_CURSOR = "pulsar/delayedIndexCursor";
+
+    static List<Long> ledgerIds(ManagedLedgerInfo info) {
+        List<Long> ids = new ArrayList<>(info.getLedgerInfosCount());
+        for (int i = 0; i < info.getLedgerInfosCount(); i++) {
+            ids.add(info.getLedgerInfoAt(i).getLedgerId());
+        }
+        return ids;
+    }
 
     /**
      * Build base metadata for every ManagedLedger.

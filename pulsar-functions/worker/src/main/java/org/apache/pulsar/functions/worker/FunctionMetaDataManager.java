@@ -351,8 +351,10 @@ public class FunctionMetaDataManager implements AutoCloseable {
         ServiceRequest serviceRequest = new ServiceRequest();
         serviceRequest.parseFrom(io.netty.buffer.Unpooled.wrappedBuffer(message.getData()),
                 message.getData().length);
-        log.debug().attr("serviceRequest", serviceRequest)
-                .log("Received Service Request");
+        log.debug(e -> e.attr("requestId", serviceRequest.getRequestId())
+                .attr("workerId", serviceRequest.getWorkerId())
+                .attr("requestType", serviceRequest.getServiceRequestType())
+                .log("Received Service Request"));
         switch (serviceRequest.getServiceRequestType()) {
             case UPDATE:
                 this.processUpdate(serviceRequest.getFunctionMetaData());
@@ -361,7 +363,9 @@ public class FunctionMetaDataManager implements AutoCloseable {
                 this.processDeregister(serviceRequest.getFunctionMetaData());
                 break;
             default:
-                log.warn().attr("serviceRequest", serviceRequest)
+                log.warn().attr("requestId", serviceRequest.getRequestId())
+                        .attr("workerId", serviceRequest.getWorkerId())
+                        .attr("requestType", serviceRequest.getServiceRequestTypeValue())
                         .log("Received request with unrecognized type");
         }
     }
@@ -445,7 +449,8 @@ public class FunctionMetaDataManager implements AutoCloseable {
 
     synchronized boolean processUpdate(FunctionMetaData updateRequestFs) throws IllegalArgumentException {
 
-        log.debug().attr("updateRequest", updateRequestFs)
+        log.debug().attr("function", () -> FunctionCommon.getFullyQualifiedName(updateRequestFs.getFunctionDetails()))
+                .attr("version", updateRequestFs.getVersion())
                 .log("Process update request");
 
         boolean needsScheduling = false;

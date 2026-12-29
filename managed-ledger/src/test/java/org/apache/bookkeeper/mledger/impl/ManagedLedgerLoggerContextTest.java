@@ -18,6 +18,7 @@
  */
 package org.apache.bookkeeper.mledger.impl;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertTrue;
 import io.github.merlimat.slog.Logger;
@@ -26,6 +27,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import org.apache.bookkeeper.mledger.ManagedLedgerConfig;
+import org.apache.bookkeeper.mledger.proto.ManagedLedgerInfo.LedgerInfo;
 import org.apache.bookkeeper.test.MockedBookKeeperTestCase;
 import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.LogManager;
@@ -65,6 +67,29 @@ public class ManagedLedgerLoggerContextTest extends MockedBookKeeperTestCase {
                 }
             }
             return null;
+        }
+    }
+
+    @Test
+    public void testEmptyLedgerWarningLogsLedgerIds() throws Exception {
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open("empty_ledgers");
+        LoggerContext context = (LoggerContext) LogManager.getContext(false);
+        var logger = context.getLogger(ManagedLedgerImpl.class.getName());
+        CapturingAppender appender = new CapturingAppender();
+        appender.start();
+        logger.addAppender(appender);
+        try {
+            ledger.advanceCursorsIfNecessary(List.of(
+                    new LedgerInfo().setLedgerId(17).setEntries(0),
+                    new LedgerInfo().setLedgerId(23).setEntries(0)));
+
+            assertThat(appender.attrsForMessage(
+                    "The ledgers to be trim are all empty, skip to advance non-durable cursors"))
+                    .containsEntry("ledgers", "[17, 23]");
+        } finally {
+            logger.removeAppender(appender);
+            appender.stop();
+            ledger.close();
         }
     }
 

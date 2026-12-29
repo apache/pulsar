@@ -27,6 +27,7 @@ import static org.mockito.Mockito.anyBoolean;
 import static org.mockito.Mockito.anyString;
 import static org.mockito.Mockito.argThat;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doCallRealMethod;
 import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
@@ -61,6 +62,11 @@ import java.util.concurrent.atomic.AtomicInteger;
 import lombok.Cleanup;
 import lombok.CustomLog;
 import org.apache.distributedlog.api.namespace.Namespace;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.core.LogEvent;
+import org.apache.logging.log4j.core.LoggerContext;
+import org.apache.logging.log4j.core.appender.AbstractAppender;
+import org.apache.logging.log4j.core.config.Property;
 import org.apache.pulsar.client.admin.Functions;
 import org.apache.pulsar.client.admin.PulsarAdmin;
 import org.apache.pulsar.client.admin.PulsarAdminException;
@@ -132,6 +138,41 @@ public class FunctionRuntimeManagerTest {
         instance.setFunctionMetaData().copyFrom(function);
         instance.setInstanceId(instanceId);
         return instance;
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void testAssignmentUpdateLogsInstanceAndWorker() {
+        FunctionMetaData function = createFunctionMetaData("tenant", "namespace", "func");
+        function.getFunctionDetails().setUserConfig("private-config").setSecretsMap("private-secrets");
+        Assignment assignment = createAssignment("worker-2", function, 3);
+        Message<byte[]> message = mock(Message.class);
+        when(message.getData()).thenReturn(assignment.toByteArray());
+        FunctionRuntimeManager manager = mock(FunctionRuntimeManager.class);
+        doCallRealMethod().when(manager).processAssignmentMessage(message);
+
+        Map<String, String> attributes = new HashMap<>();
+        var appender = new AbstractAppender("assignment-log", null, null, false, Property.EMPTY_ARRAY) {
+            @Override
+            public void append(LogEvent event) {
+                if ("Received assignment update".equals(event.getMessage().getFormattedMessage())) {
+                    event.getContextData().forEach((key, value) -> attributes.put(key, String.valueOf(value)));
+                }
+            }
+        };
+        LoggerContext context = (LoggerContext) LogManager.getContext(false);
+        var logger = context.getLogger(FunctionRuntimeManager.class.getName());
+        appender.start();
+        logger.addAppender(appender);
+        try {
+            manager.processAssignmentMessage(message);
+            assertThat(attributes).containsEntry("instanceId", "tenant/namespace/func:3")
+                    .containsEntry("workerId", "worker-2");
+            assertThat(attributes.toString()).doesNotContain("Assignment@", "private-config", "private-secrets");
+        } finally {
+            logger.removeAppender(appender);
+            appender.stop();
+        }
     }
 
     @Test
