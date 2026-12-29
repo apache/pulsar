@@ -51,6 +51,7 @@ final class PulsarClientV5 implements PulsarClient {
      * closing.
      */
     private final Set<ScalableTopicProducer<?>> producers = ConcurrentHashMap.newKeySet();
+    private volatile boolean closing;
 
     PulsarClientV5(PulsarClientImpl v4Client, String description, Duration transactionTimeout) {
         this.v4Client = v4Client;
@@ -67,6 +68,10 @@ final class PulsarClientV5 implements PulsarClient {
 
     void registerProducer(ScalableTopicProducer<?> producer) {
         producers.add(producer);
+        // The initial layout can arrive after closeProducersAsync has already visited the set.
+        if (closing) {
+            producer.closeAsync();
+        }
     }
 
     void deregisterProducer(ScalableTopicProducer<?> producer) {
@@ -75,6 +80,7 @@ final class PulsarClientV5 implements PulsarClient {
 
     /** Close the V5 producers, before the v4 client and its executors. Never fails. */
     private CompletableFuture<Void> closeProducersAsync() {
+        closing = true;
         return CompletableFuture.allOf(producers.stream()
                 .map(producer -> producer.closeAsync().exceptionally(__ -> null))
                 .toArray(CompletableFuture[]::new));

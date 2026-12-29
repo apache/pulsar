@@ -340,6 +340,8 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
     private volatile List<ActiveSegment> activeSegments = List.of();
 
     private volatile boolean closed = false;
+    /** Closing must fail createAsync even if the broker never grants exclusive access. */
+    private final CompletableFuture<Void> initialAttach = new CompletableFuture<>();
     /** Completes once {@link #closeAsync} is done; set by its first call. */
     private final AtomicReference<CompletableFuture<Void>> closeFuture = new AtomicReference<>();
     private final AsyncProducerV5<T> asyncView;
@@ -1829,6 +1831,9 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
         if (!closeFuture.compareAndSet(null, result)) {
             return closeFuture.get();
         }
+        if (!initialAttach.isDone()) {
+            initialAttach.completeExceptionally(new PulsarClientException.AlreadyClosedException("Producer closed"));
+        }
         dagWatch.close();
 
         // No new layout is coming: fail the sends waiting for one. The sends in flight fail as their
@@ -1885,28 +1890,9 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
     @Override
     public void onLayoutChange(ClientSegmentLayout newLayout, ClientSegmentLayout oldLayout) {
         applyLayout(newLayout);
-        // After a layout update under an exclusive access mode, we want to claim any
-        // newly-introduced segments eagerly so the exclusivity guarantee covers the
-        // whole topic, not just segments hit by the next send. Best-effort: this runs
-        // off the DagWatchClient callback and any failure is logged; the next send to
-        // that segment will surface the error via the normal PulsarClientException
-        // path. (The initial-create path uses {@link #eagerAttachInitialAsync} for
-        // strict claim.)
+        // Claim new segments too, even if no send has been routed to them yet.
         if (requiresExclusiveAttach() && oldLayout != null) {
-            CompletableFuture.runAsync(() -> {
-                for (var seg : newLayout.activeSegments()) {
-                    if (segmentProducers.containsKey(seg.segmentId())) {
-                        continue;
-                    }
-                    try {
-                        getOrCreateSegmentProducer(seg.segmentId());
-                    } catch (PulsarClientException e) {
-                        log.warn().attr("segmentId", seg.segmentId())
-                                .exceptionMessage(e)
-                                .log("Eager exclusive attach failed; will retry on next send");
-                    }
-                }
-            }, client.v4Client().getInternalExecutorService());
+            eagerAttachAsync(newLayout.activeSegments(), false);
         }
     }
 
@@ -1993,18 +1979,41 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
      * up front instead of silently deferring the collision to first send.
      */
     CompletableFuture<Void> eagerAttachInitialAsync() {
-        if (!requiresExclusiveAttach()) {
-            return CompletableFuture.completedFuture(null);
+        if (requiresExclusiveAttach()) {
+            FutureUtil.completeAfter(initialAttach, eagerAttachAsync(activeSegments, true));
+        } else {
+            initialAttach.complete(null);
         }
-        return CompletableFuture.runAsync(() -> {
-            for (var seg : activeSegments) {
-                try {
-                    getOrCreateSegmentProducer(seg.segmentId());
-                } catch (PulsarClientException e) {
-                    throw new CompletionException(e);
-                }
+        return initialAttach;
+    }
+
+    // Claim segments in order without tying up an executor thread while waiting for exclusive access.
+    // Initial creation must await even a claim already started by a layout update. Later updates are
+    // best effort: a failed claim must not stop the remaining ones.
+    private CompletableFuture<Void> eagerAttachAsync(List<ActiveSegment> segments, boolean initial) {
+        CompletableFuture<Void> attached = CompletableFuture.completedFuture(null);
+        for (var seg : segments) {
+            if (!initial && segmentProducers.containsKey(seg.segmentId())) {
+                continue;
             }
-        }, client.v4Client().getInternalExecutorService());
+            attached = attached.thenCompose(__ -> {
+                if (isShuttingDown()) {
+                    return CompletableFuture.failedFuture(
+                            new PulsarClientException.AlreadyClosedException("Producer closed"));
+                }
+                return getOrCreateSegmentProducerAsync(seg.segmentId()).thenApply(ignored -> null);
+            });
+            if (!initial) {
+                attached = attached.exceptionally(error -> {
+                    if (!isShuttingDown()) {
+                        log.warn().attr("segmentId", seg.segmentId()).exceptionMessage(error)
+                                .log("Eager exclusive attach failed; will retry on next send");
+                    }
+                    return null;
+                });
+            }
+        }
+        return attached;
     }
 
     private boolean requiresExclusiveAttach() {
@@ -2131,23 +2140,6 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
             segConf.setBatchingEnabled(false);
         } else if (segConf.isBatchingEnabled()) {
             segConf.setBatcherBuilder(new EntryBucketBatcherBuilder(segment.entryBucketSplits()));
-        }
-    }
-
-    /**
-     * Sync wrapper around {@link #getOrCreateSegmentProducerAsync}. Only safe to
-     * call from user threads (never from a netty IO thread) since it blocks until
-     * the segment producer is ready.
-     */
-    private org.apache.pulsar.client.api.Producer<T> getOrCreateSegmentProducer(long segmentId)
-            throws PulsarClientException {
-        try {
-            return getOrCreateSegmentProducerAsync(segmentId).get();
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            throw new PulsarClientException("Interrupted while creating segment producer", e);
-        } catch (ExecutionException e) {
-            throw V5ExceptionMappings.toV5Exception(e);
         }
     }
 }
