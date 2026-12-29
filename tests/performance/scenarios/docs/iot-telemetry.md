@@ -354,22 +354,23 @@ the latency covers only such messages. The topics are compacted by the broker, w
 completed. The mode doesn't support `joinSeconds`, the join preparation, `behaviors.podPauses`, `warmup.messages` or
 chunked messages, of which compaction would keep only the last chunk.
 
-`behaviors.processingFailures` makes the applications fail to process some messages and retry them, as workers do
-when a downstream service fails. The first and second attempts of a `fraction` of the messages fail, and every
-attempt of a `poisonFraction` of them, chosen by a hash of the device and the sequence, so that the check after the
-run knows which messages fail. `retry` sets how a failed message is retried: `negativeAck`, the
-default, which the broker redelivers after `retryDelayMillis`, or `retryTopic`, which the consumer republishes to
-the application's retry topic, `<topics.prefix><subscription>-RETRY`, with a delivery delay of `retryDelayMillis`, as
-`reconsumeLater` does. After `maxRedeliveries`, at least 3, a message goes to the application's dead letter topic,
+`behaviors.processingFailures` makes the applications fail to process some messages and retry them, as workers do when
+a downstream service fails. The first and second attempts of a `fraction` of the messages fail, and every attempt of a
+`poisonFraction` of them, chosen by a hash of the device and the sequence, so that the check after the run knows which
+messages fail. `retry` sets how a failed message is retried: `negativeAck`, the default, which the broker redelivers
+after `retryDelayMillis`, or `retryTopic`, which the consumer republishes to the application's retry topic,
+`<topics.prefix><subscription>-RETRY`, with a delivery delay of `retryDelayMillis`, as `reconsumeLater` does. After
+`maxRedeliveries`, at least 3, a message goes to the application's dead letter topic,
 `<topics.prefix><subscription>-DLQ`, which the application also consumes. Each message counts as received once,
 processed or dead-lettered; a message dead-lettered again, as when a reconnection loses the acknowledgment of its
-first dead-lettering, is a duplicate, and the dead letters must be exactly the messages of the `poisonFraction`, which the
-applications compute from each device's last sequence that the gateways hand over. The failures need Shared
-subscriptions, since retries deliver a device's messages out of order, and no late applications, whose catch-up
-would count the retry topic as one of the topics. With `negativeAck`, the broker counts every
-redelivery of a message as an attempt, including those of a restarted or paused pod's messages and of a nacked
-message's batch, so it needs no pod restarts or pauses and unbatched gateways; `retryTopic` counts only the retries. A failed attempt isn't a receipt, and a
-message's latency is that of the attempt that succeeds, since its last publication.
+first dead-lettering, is a duplicate, which fails the run with `applications.failOnRepublishedDuplicates`, and the
+dead letters must be exactly the messages of the `poisonFraction`, which the applications compute from each device's
+last sequence that the gateways hand over. The failures need Shared subscriptions, or queue consumers with
+`negativeAck`, since retries deliver a device's messages out of order, and no late applications, whose catch-up would
+count the retry topic as one of the topics. With `negativeAck`, the broker counts every redelivery of a message as an
+attempt, including those of a restarted or paused pod's messages and of a nacked message's batch, so it needs no pod
+restarts or pauses and unbatched gateways; `retryTopic` counts only the retries. A failed attempt isn't a receipt, and
+a message's latency is that of the attempt that succeeds, since its last publication.
 
 `behaviors.scheduledDelivery` makes the gateways schedule each measured message's delivery a random delay ahead,
 from `minDelayMillis` to `maxDelayMillis`, with `deliverAt`, and put the delivery time in the message's `deliverAt`
@@ -525,8 +526,8 @@ its threads between clients, so a scenario with scalable topics needs `devices.k
 
 The launcher rejects a scenario that combines scalable topics with what they or the workload don't support:
 `topics.partitions` and `patternDiscoverySeconds`, `subscriptionType` and `acknowledgment`, which the consumer's type
-decides, the join preparation, `joinSeconds` with `autoScale`, `mode` other than `subscription`, `podPauses`, `processingFailures`,
-`scheduledDelivery`, chunked messages, `offload` and `cluster.remote`. A stream consumer has no receiver queue
+decides, the join preparation, `joinSeconds` with `autoScale`, `mode` other than `subscription`, `podPauses`,
+`processingFailures` with a retry topic, stream consumers or splits, `scheduledDelivery`, chunked messages, `offload` and `cluster.remote`. A stream consumer has no receiver queue
 setting, so `receiverQueueSize` is for queue consumers only.
 
 ### The scenarios and their controls
@@ -543,6 +544,7 @@ setting, so `receiverQueueSize` is for queue consumers only.
 | `iot-scalable-telemetry-broker-restarts.yaml` | `iot-scalable-telemetry-broker-restarts-control.yaml` | Queue consumers and Shared subscriptions at 10,000 msg/s, 192 segments or partitions on two brokers, while each broker is stopped once and started again |
 | `iot-scalable-telemetry-reconnects.yaml` | `iot-scalable-telemetry-reconnects-control.yaml` | Queue consumers and Shared subscriptions, 4 applications of 10 pods, while every connection of the clients is reset at once |
 | `iot-scalable-telemetry-stuck-pod.yaml` | `iot-scalable-telemetry-stuck-pod-control.yaml` | Queue consumers and Shared subscriptions, 4 applications of 10 pods, of which one pod processes nothing for 30 s |
+| `iot-scalable-telemetry-failures.yaml` | `iot-scalable-telemetry-failures-control.yaml` | Queue consumers and Shared subscriptions, 4 applications of 10 pods, of whose messages 5 % fail twice and 0.1 % every time |
 
 `iot-scalable-telemetry-transactions.yaml` has its control in its settings, see
 [Acknowledging in transactions](#acknowledging-in-transactions).
@@ -668,6 +670,29 @@ Those wait until the pod goes on, even though the other pods are free.
   memory limit doesn't bound received messages. The v4 client has a queue of that size for each partition, and
   `maxTotalReceiverQueueSize` for all of a topic's partitions.
 - Unlike `behaviors.podPauses`, it doesn't pause the consumers, which the V5 client has no call for.
+
+### Messages that fail
+
+In `iot-scalable-telemetry-failures.yaml` and its control, some messages fail (`behaviors.processingFailures`). The pod
+acknowledges them negatively, and they come again after `retryDelayMillis`.
+
+- `healthy-latency.hdr` of each application has the latency of the messages that never fail. The same pods receive them,
+  from the same segments. Compare it with a run without failures, `--set
+  workloads.iotTelemetry.behaviors.processingFailures=null`, whose `application-latency.hdr` has only such messages. In
+  a run with failures, `application-latency.hdr` has the retried messages too, whose latency includes the delays.
+- `redelivery-delay.hdr` has the time from each negative acknowledgment to the message's next delivery to the
+  application. It lacks the last delay of a dead letter, which the application doesn't receive again. The client rounds the due time down, by up to 255 ms, so that it can ask for several messages at once.
+- `application-summary.json` has the failed attempts and the dead letters: `deadLetters`, which has to be
+  `expectedDeadLetters`, `unexpectedDeadLetters`, and `repeatedDeadLetters`, the further copies of a message in the dead
+  letter topic. The run fails with a missing, unexpected or repeated one. Its pods stay open until the topics are drained
+  and for 5 s more, so that a late copy is noticed, unless it comes even later.
+- **The scenario names the dead letter topic,** one for each application, which the broker creates when its consumer
+  opens. By default, a queue consumer names it after the source topic only, `<topic>-DLQ`, so that all subscriptions of a
+  topic share it, unlike the v4 client's `<topic>-<subscription>-DLQ`.
+- The two clients don't do the same work for a dead letter: the V5 client forwards it once the message has come a fifth
+  time, and the v4 client when the last delay ends. So compare each client with its own run without failures.
+- **Failures in large batches aren't covered.** The gateways don't batch, since the broker counts redeliveries for a whole
+  batch, which would give its other messages the failed one's count.
 
 ### Catching up
 

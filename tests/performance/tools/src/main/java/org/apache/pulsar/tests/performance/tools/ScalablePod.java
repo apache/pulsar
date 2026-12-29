@@ -34,6 +34,8 @@ import org.apache.pulsar.client.api.v5.QueueConsumerBuilder;
 import org.apache.pulsar.client.api.v5.StreamConsumer;
 import org.apache.pulsar.client.api.v5.StreamConsumerBuilder;
 import org.apache.pulsar.client.api.v5.Transaction;
+import org.apache.pulsar.client.api.v5.config.BackoffPolicy;
+import org.apache.pulsar.client.api.v5.config.DeadLetterPolicy;
 import org.apache.pulsar.client.api.v5.config.SubscriptionInitialPosition;
 import org.apache.pulsar.client.api.v5.schema.Schema;
 import org.apache.pulsar.client.impl.v5.V5Interop;
@@ -111,7 +113,7 @@ final class ScalablePod implements Pod {
             for (String topic : scenario.topicNames()) {
                 opening.add(scenario.streamConsumers()
                         ? streamReceiver(client, scenario, topic, scenario.subscriptionName(applicationIndex), name)
-                        : queueReceiver(client, scenario, topic, scenario.subscriptionName(applicationIndex), name));
+                        : queueReceiver(client, scenario, topic, applicationIndex, name));
             }
             for (CompletableFuture<Receiver> receiver : opening) {
                 pod.receivers.add(receiver.get());
@@ -155,12 +157,40 @@ final class ScalablePod implements Pod {
         return pod;
     }
 
+    /** Opens the consumer of the application's dead letter topic, which has a single receiving thread. */
+    static ScalablePod openDeadLetters(PulsarClient client, IotScenario scenario, int applicationIndex, String name,
+                                       Processor process, ReceiptGate receipts, DeliveryDetails details,
+                                       Consumer<Throwable> failed) throws PulsarClientException {
+        ScalablePod pod = new ScalablePod();
+        Receiver receiver = receiver(client.newQueueConsumer(Schema.bytes())
+                .topic(scenario.deadLetterTopicName(applicationIndex))
+                .subscriptionName(scenario.subscriptionName(applicationIndex))
+                .consumerName(name)
+                .subscriptionInitialPosition(SubscriptionInitialPosition.EARLIEST)
+                .subscribe());
+        pod.receivers.add(receiver);
+        CompletableFuture<Void> ended = new CompletableFuture<>();
+        DeliveryDetails.Recent recent = details.thread(-1, pod.close);
+        Thread thread = new Thread(() -> {
+            try {
+                pod.receive(receiver, process, receipts, null, recent, failed);
+            } finally {
+                recent.ended();
+                ended.complete(null);
+            }
+        }, name + "-receive");
+        thread.setDaemon(true);
+        pod.receiving.add(ended);
+        thread.start();
+        return pod;
+    }
+
     private static CompletableFuture<Receiver> queueReceiver(PulsarClient client, IotScenario scenario, String topic,
-                                                             String subscription, String consumerName) {
+                                                             int applicationIndex, String consumerName) {
         IotScenario.Client settings = scenario.applications().client();
         QueueConsumerBuilder<byte[]> builder = client.newQueueConsumer(Schema.bytes())
                 .topic(topic)
-                .subscriptionName(subscription)
+                .subscriptionName(scenario.subscriptionName(applicationIndex))
                 .consumerName(consumerName)
                 .subscriptionInitialPosition(SubscriptionInitialPosition.EARLIEST);
         if (settings.receiverQueueSize() != null) {
@@ -168,6 +198,16 @@ final class ScalablePod implements Pod {
         }
         if (settings.acknowledgmentGroupMillis() != null) {
             builder.acknowledgmentGroupTime(Duration.ofMillis(settings.acknowledgmentGroupMillis()));
+        }
+        IotScenario.ProcessingFailures failures = scenario.behaviors().processingFailures();
+        if (failures.enabled()) {
+            // The builder refuses a fixed backoff. With the same shortest and longest delay, this is one
+            Duration delay = Duration.ofMillis(failures.retryDelayMillis());
+            // The default name of the dead letter topic has only the source topic's, not the subscription's, so the
+            // applications would share it
+            builder.negativeAckRedeliveryBackoff(BackoffPolicy.exponential(delay, delay))
+                    .deadLetterPolicy(DeadLetterPolicy.builder().maxRedeliverCount(failures.maxRedeliveries())
+                            .deadLetterTopic(scenario.deadLetterTopicName(applicationIndex)).build());
         }
         return builder.subscribeAsync().thenApply(ScalablePod::receiver);
     }

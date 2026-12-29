@@ -720,6 +720,10 @@ public record IotScenario(String serviceUrl, Warmup warmup, Measurement measurem
             return fraction > 0 || poisonFraction > 0;
         }
 
+        boolean usesRetryTopic() {
+            return enabled() && retriesThroughTopic();
+        }
+
         public boolean retriesThroughTopic() {
             return RETRY_TOPIC.equals(retry);
         }
@@ -963,15 +967,15 @@ public record IotScenario(String serviceUrl, Warmup warmup, Measurement measurem
         }
         require(applications.drainCheckSeconds() == null || applications.drainCheckSeconds() >= 1 && batch == null
                         && Applications.SUBSCRIPTION_MODE.equals(applications.mode())
-                        && !behaviors.processingFailures().enabled() && !topics.subscribedByPattern(),
+                        && !behaviors.processingFailures().usesRetryTopic() && !topics.subscribedByPattern(),
                 "applications.drainCheckSeconds must be at least 1, needs applications.mode subscription, and doesn't"
-                        + " support topics.subscription pattern, behaviors.processingFailures or"
+                        + " support topics.subscription pattern, behaviors.processingFailures.retry retryTopic or"
                         + " applications.acknowledgmentBatch, which has a check of its own");
         require(!applications.failOnRepublishedDuplicates()
                         || Applications.SUBSCRIPTION_MODE.equals(applications.mode())
-                        && !behaviors.processingFailures().enabled(),
+                        && !behaviors.processingFailures().usesRetryTopic(),
                 "applications.failOnRepublishedDuplicates needs applications.mode subscription, and doesn't support"
-                        + " behaviors.processingFailures, whose retry topic publishes a message again");
+                        + " behaviors.processingFailures.retry retryTopic, which publishes a message again");
         require(applications.lateReceiveRate() == null || applications.lateReceiveRate() >= 1
                         && topics.scalable() != null && batch == null
                         && applications.joinSeconds().stream().anyMatch(seconds -> seconds > 0),
@@ -1047,7 +1051,8 @@ public record IotScenario(String serviceUrl, Warmup warmup, Measurement measurem
                         + " gateways.producer.batchingEnabled: false; retryTopic counts only the retries");
         // Retries deliver a device's messages out of order, and a pod that reads compacted doesn't process them. A late
         // application's catch-up counts the topics that it receives from, which the retry topic would be one of
-        require(!failures.enabled() || SubscriptionType.Shared.name().equals(applications.subscriptionType())
+        require(!failures.enabled() || (topics.scalable() != null
+                        || SubscriptionType.Shared.name().equals(applications.subscriptionType()))
                         && !applications.readsCompacted()
                         && applications.joinSeconds().stream().allMatch(seconds -> seconds == null || seconds == 0),
                 "behaviors.processingFailures needs applications.subscriptionType Shared and mode subscription, and"
@@ -1327,9 +1332,14 @@ public record IotScenario(String serviceUrl, Warmup warmup, Measurement measurem
                         + " with a known number of segments");
         require(Applications.SUBSCRIPTION_MODE.equals(applications.mode()),
                 "topics.scalable needs applications.mode subscription, not " + applications.mode());
-        require(!behaviors.podPauses().enabled() && !behaviors.processingFailures().enabled()
-                        && !behaviors.scheduledDelivery().enabled(),
-                "topics.scalable doesn't support behaviors.podPauses, processingFailures or scheduledDelivery");
+        require(!behaviors.podPauses().enabled() && !behaviors.scheduledDelivery().enabled(),
+                "topics.scalable doesn't support behaviors.podPauses or scheduledDelivery");
+        // The V5 client ignores a retry topic, and a stream consumer has no negative acknowledgment
+        require(!behaviors.processingFailures().enabled() || !behaviors.processingFailures().usesRetryTopic()
+                        && topics.scalable().splits() == null
+                        && !Applications.STREAM_CONSUMER.equals(applications.scalableConsumer()),
+                "behaviors.processingFailures with topics.scalable needs retry negativeAck and"
+                        + " applications.scalableConsumer queue, and doesn't support topics.scalable.splits");
         require(producer.chunkMaxMessageSizeBytes() == null,
                 "topics.scalable doesn't support gateways.producer.chunkMaxMessageSizeBytes");
         boolean stream = Applications.STREAM_CONSUMER.equals(applications.scalableConsumer());
