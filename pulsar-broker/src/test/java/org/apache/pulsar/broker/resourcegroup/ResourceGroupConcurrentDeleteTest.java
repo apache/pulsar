@@ -23,12 +23,16 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import java.util.Collections;
+import java.util.List;
+import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
 import org.apache.pulsar.broker.PulsarService;
 import org.apache.pulsar.broker.ServiceConfiguration;
 import org.apache.pulsar.broker.qos.MonotonicClock;
@@ -37,7 +41,11 @@ import org.apache.pulsar.broker.resources.PulsarResources;
 import org.apache.pulsar.broker.resources.ResourceGroupResources;
 import org.apache.pulsar.broker.resources.TenantResources;
 import org.apache.pulsar.client.admin.PulsarAdminException;
+import org.apache.pulsar.common.naming.NamespaceName;
 import org.apache.pulsar.metadata.api.MetadataStore;
+import org.apache.pulsar.metadata.api.Notification;
+import org.apache.pulsar.metadata.api.NotificationType;
+import org.mockito.ArgumentCaptor;
 import org.testng.annotations.Test;
 
 /**
@@ -76,6 +84,64 @@ public class ResourceGroupConcurrentDeleteTest {
         } finally {
             rgs.close();
         }
+    }
+
+    @Test
+    public void testDeleteAfterLastNamespaceUnregisters() throws Exception {
+        String name = "rgDeferredDelete-" + UUID.randomUUID();
+        NamespaceName ns = NamespaceName.get("tenant/ns");
+        try (ResourceGroupService service = newServiceWithMockedPulsar()) {
+            ResourceGroupResources resources = service.getPulsar().getPulsarResources().getResourcegroupResources();
+            Consumer<Notification> listener = getGroupListener(resources);
+            var config = newRGConfig();
+            config.setPublishRateInMsgs(100);
+            service.resourceGroupCreate(name, config);
+            service.registerNameSpace(name, ns);
+
+            // The empty group list arrives before the broker applies the namespace policy change.
+            listener.accept(new Notification(NotificationType.ChildrenChanged, "/admin/resourcegroups"));
+            assertThat(service.resourceGroupGet(name)).as("group still in use").isNotNull();
+            service.unRegisterNameSpace(name, ns);
+            assertThat(service.resourceGroupGet(name)).as("deleted group after its last reference").isNull();
+
+            var replacement = newRGConfig();
+            replacement.setPublishRateInMsgs(999);
+            when(resources.listResourceGroupsAsync()).thenReturn(CompletableFuture.completedFuture(List.of(name)));
+            when(resources.getResourceGroupAsync(name))
+                    .thenReturn(CompletableFuture.completedFuture(Optional.of(replacement)));
+            listener.accept(new Notification(NotificationType.Created, "/admin/resourcegroups/" + name));
+            assertThat(service.getPublishRateLimiters(name).messages).isEqualTo(999);
+        }
+    }
+
+    @Test
+    public void testDeferredDeleteCancelledWhenGroupReappears() throws Exception {
+        String name = "rgRecreated-" + UUID.randomUUID();
+        NamespaceName ns = NamespaceName.get("tenant/ns");
+        try (ResourceGroupService service = newServiceWithMockedPulsar()) {
+            ResourceGroupResources resources = service.getPulsar().getPulsarResources().getResourcegroupResources();
+            Consumer<Notification> listener = getGroupListener(resources);
+            service.resourceGroupCreate(name, newRGConfig());
+            service.registerNameSpace(name, ns);
+            service.registerTenant(name, "tenant");
+
+            Notification changed = new Notification(NotificationType.ChildrenChanged, "/admin/resourcegroups");
+            listener.accept(changed);
+            service.unRegisterNameSpace(name, ns);
+            assertThat(service.resourceGroupGet(name)).as("tenant still registered").isNotNull();
+
+            when(resources.listResourceGroupsAsync()).thenReturn(CompletableFuture.completedFuture(List.of(name)));
+            listener.accept(changed);
+            service.unRegisterTenant(name, "tenant");
+            assertThat(service.resourceGroupGet(name)).as("group present in metadata again").isNotNull();
+            service.resourceGroupDelete(name);
+        }
+    }
+
+    private static Consumer<Notification> getGroupListener(ResourceGroupResources resources) {
+        ArgumentCaptor<Consumer<Notification>> listener = ArgumentCaptor.captor();
+        verify(resources.getStore()).registerCancellableListener(listener.capture());
+        return listener.getValue();
     }
 
     /** Puts the group in the state resourceGroupDelete leaves it in before removing it from the map. */
