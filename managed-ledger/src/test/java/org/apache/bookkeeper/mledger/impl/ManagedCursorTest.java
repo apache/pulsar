@@ -8257,6 +8257,7 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
         cursor.markDeletePosition = markDeletePosition;
 
         assertEquals(cursor.getEstimatedSizeSinceMarkDeletePosition(), 0);
+        assertEquals(cursor.getNumberOfEntriesInStorage(), 0L);
         verify(ledger, never()).estimateBacklogFromPosition(any());
     }
 
@@ -8276,6 +8277,7 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
         cursor.markDeletePosition = markDeletePosition;
 
         assertEquals(cursor.getEstimatedSizeSinceMarkDeletePosition(), 0);
+        assertEquals(cursor.getNumberOfEntriesInStorage(), 0L);
     }
 
     @Test
@@ -8297,6 +8299,7 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
         IllegalArgumentException exception = Assert.expectThrows(IllegalArgumentException.class,
                 cursor::getEstimatedSizeSinceMarkDeletePosition);
         assertTrue(exception.getMessage().contains("is ahead of the last position"));
+        Assert.expectThrows(IllegalArgumentException.class, cursor::getNumberOfEntriesInStorage);
     }
 
     /**

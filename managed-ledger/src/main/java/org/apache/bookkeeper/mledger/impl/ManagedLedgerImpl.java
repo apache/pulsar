@@ -3836,8 +3836,15 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
         if (ledger.getId() == lastPosition.getLedgerId()) {
             lastEntryInLedger = lastPosition.getEntryId();
         } else if (ledger.getId() < lastPosition.getLedgerId()) {
-            // Only older ledgers have a final BookKeeper LAC.
             lastEntryInLedger = ledger.getLastAddConfirmed();
+            if (this instanceof ShadowManagedLedgerImpl) {
+                // The shadow's read-only handle can still report the LAC from when it was opened.
+                // Use the source's final count without reducing the bound of a freshly opened handle.
+                LedgerInfo closed = ledgers.get(ledger.getId());
+                if (closed != null) {
+                    lastEntryInLedger = Math.max(lastEntryInLedger, closed.getEntries() - 1);
+                }
+            }
         } else {
             // After rollover, BookKeeper and the cache can expose the first entry before the managed
             // ledger confirms it. Keep the cursor here even if the ledger rolls again during this read.
@@ -3859,7 +3866,9 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                     .log("No more messages to read from ledger");
 
             LedgerHandle current = currentLedger;
-            boolean skipLedger = current == null || ledger.getId() != current.getId();
+            // A shadow can still hold the old handle after the source has confirmed a later ledger.
+            boolean skipLedger = ledger.getId() < lastPosition.getLedgerId()
+                    || current == null || ledger.getId() != current.getId();
             if (skipLedger && ledger.getId() >= lastPosition.getLedgerId()) {
                 // The ledger may have rolled over after we sampled the read limit. Recheck its final
                 // entry count before advancing, so the continuation can still read a newly confirmed tail.

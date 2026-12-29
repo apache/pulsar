@@ -43,6 +43,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Random;
 import java.util.Set;
 import java.util.UUID;
@@ -65,6 +66,7 @@ import org.apache.bookkeeper.mledger.ManagedLedgerConfig;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
 import org.apache.bookkeeper.mledger.Position;
 import org.apache.bookkeeper.mledger.PositionFactory;
+import org.apache.bookkeeper.mledger.ScanOutcome;
 import org.apache.bookkeeper.mledger.proto.ManagedLedgerInfo;
 import org.apache.bookkeeper.mledger.proto.ManagedLedgerInfo.LedgerInfo;
 import org.apache.bookkeeper.mledger.util.ManagedLedgerUtils;
@@ -406,6 +408,17 @@ public class ShadowManagedLedgerImplTest extends MockedBookKeeperTestCase {
                 .setMaxEntriesPerLedger(2).setRetentionTime(-1, TimeUnit.SECONDS).setRetentionSizeInMB(-1));
         source.addEntry(new byte[] {0});
         PulsarMockBookKeeper shadowBookKeeper = spy(bkc);
+        // A real read-only BookKeeper handle can keep the LAC from open even after the source closes it.
+        OpenBuilder open = spy(bkc.newOpenLedgerOp());
+        doAnswer(invocation -> {
+            CompletableFuture<?> handle = (CompletableFuture<?>) invocation.callRealMethod();
+            return handle.thenApply(result -> {
+                LedgerHandle original = spy((LedgerHandle) result);
+                doReturn(0L).when(original).getLastAddConfirmed();
+                return original;
+            });
+        }).when(open).execute();
+        doReturn(open).when(shadowBookKeeper).newOpenLedgerOp();
         @Cleanup("shutdown")
         ManagedLedgerFactoryImpl shadowFactory = new ManagedLedgerFactoryImpl(metadataStore, shadowBookKeeper);
         ShadowManagedLedgerImpl shadow = openShadowWithFailingSubsequentOpens(source, shadowFactory, shadowBookKeeper);
@@ -441,6 +454,22 @@ public class ShadowManagedLedgerImplTest extends MockedBookKeeperTestCase {
 
         // The original handle still points at the first ledger, but both tail and first are confirmed.
         assertThat(shadow.getCurrentLedger().getId()).isEqualTo(tail.getLedgerId());
+        assertThat(shadow.getCurrentLedger().getLastAddConfirmed()).isZero();
+        cursor.rewind();
+        assertThat(cursor.getReadPosition()).isEqualTo(tail);
+        // Bound each read so a failure to advance cannot keep rescheduling the same read.
+        assertThat(readOne(cursor, tail).get(5, TimeUnit.SECONDS)).containsExactly(tail);
+        assertThat(readOne(cursor, tail.getNext()).get(5, TimeUnit.SECONDS)).isEmpty();
+        assertThat(cursor.getReadPosition()).isEqualTo(first);
+
+        cursor.rewind();
+        assertThat(readPositions(cursor, 2, end).get(5, TimeUnit.SECONDS)).containsExactly(tail, first);
+        cursor.rewind();
+        List<Position> scanned = new ArrayList<>();
+        assertThat(cursor.scan(Optional.empty(), entry -> scanned.add(entry.getPosition()), 2, 10, 5000)
+                .get(5, TimeUnit.SECONDS)).isEqualTo(ScanOutcome.COMPLETED);
+        assertThat(scanned).containsExactly(tail, first, first.getNext(), end);
+
         cursor.skipEntries(2, ManagedCursor.IndividualDeletedEntries.Exclude);
         assertThat(cursor.getMarkDeletedPosition()).isEqualTo(first);
         cursor.rewind();

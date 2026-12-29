@@ -339,7 +339,7 @@ public class ManagedLedgerTerminationTest extends MockedBookKeeperTestCase {
         Position replacement;
         ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open(name, config);
         try {
-            ManagedCursor cursor = ledger.openCursor("cursor");
+            ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("cursor");
             ledger.addEntry(new byte[] {0});
             Position tail = ledger.addEntry(new byte[] {1});
             Awaitility.await().until(() -> ledger.getCurrentLedger().getId() > tail.getLedgerId());
@@ -358,6 +358,7 @@ public class ManagedLedgerTerminationTest extends MockedBookKeeperTestCase {
             bkc.addEntryFailAfter(0, BKException.Code.BookieHandleNotAvailableException);
             CompletableFuture<Void> createGate = bkc.promiseAfter(1);
             CompletableFuture<Position> retry;
+            CompletableFuture<Void> responseGate;
             try {
                 retry = addEntryAsync(ledger, "retry");
                 Awaitility.await().until(() -> createGate.getNumberOfDependents() > 0
@@ -372,8 +373,20 @@ public class ManagedLedgerTerminationTest extends MockedBookKeeperTestCase {
                 assertThat(cursor.getPersistentMarkDeletedPosition()).isIn(tail, boundary);
                 assertThat(cursor.hasMoreEntries()).isFalse();
                 assertThat(cursor.getNumberOfEntriesInBacklog(true)).isZero();
+                responseGate = bkc.addEntryResponseGate();
             } finally {
                 createGate.complete(null);
+            }
+            try {
+                // The failed ledger is gone. The replacement has stored the entry but the managed
+                // ledger has not confirmed it yet, so the old ACK boundary can still be ahead of LAC.
+                Awaitility.await().until(() -> responseGate.getNumberOfDependents() > 0);
+                assertThat(ledger.getCurrentLedger().getId()).isGreaterThan(emptyLedger);
+                assertThat(retry).isNotDone();
+                assertThat(cursor.getNumberOfEntriesInStorage()).isZero();
+                assertThat(cursor.getEstimatedSizeSinceMarkDeletePosition()).isZero();
+            } finally {
+                responseGate.complete(null);
             }
             replacement = retry.get(5, TimeUnit.SECONDS);
             assertThat(replacement.getLedgerId()).isGreaterThan(emptyLedger);
