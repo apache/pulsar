@@ -20,6 +20,7 @@ package org.apache.pulsar.common.policies.data.stats;
 
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
+import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertTrue;
 import org.testng.annotations.Test;
 
@@ -113,5 +114,45 @@ public class SubscriptionStatsImplTest {
 
         SubscriptionStatsImpl aggregate = stats1.add(stats2).add(stats3);
         assertEquals(aggregate.oldestBacklogMessageAgeSeconds, 20L);
+    }
+
+    @Test
+    public void testAddPreservesDispatcherTypeAndKeySharedMode() {
+        SubscriptionStatsImpl keyShared = new SubscriptionStatsImpl();
+        keyShared.type = "Key_Shared";
+        keyShared.keySharedMode = "AUTO_SPLIT";
+        SubscriptionStatsImpl noDispatcher = new SubscriptionStatsImpl();
+        noDispatcher.type = "None";
+
+        SubscriptionStatsImpl aggregate = new SubscriptionStatsImpl();
+        aggregate.add(keyShared).add(noDispatcher);
+        assertEquals(aggregate.type, "Key_Shared");
+        assertEquals(aggregate.keySharedMode, "AUTO_SPLIT");
+
+        aggregate.reset();
+        assertNull(aggregate.keySharedMode);
+        aggregate.add(noDispatcher);
+        assertEquals(aggregate.type, "None");
+
+        aggregate.add(keyShared);
+        assertEquals(aggregate.type, "Key_Shared");
+        assertEquals(aggregate.keySharedMode, "AUTO_SPLIT");
+    }
+
+    @Test
+    public void testAddKeepsKeySharedModeOnlyForTheSameType() {
+        SubscriptionStatsImpl partition = new SubscriptionStatsImpl();
+        partition.type = "Key_Shared";
+        partition.keySharedMode = "STICKY";
+        SubscriptionStatsImpl aggregate = new SubscriptionStatsImpl().add(partition);
+
+        partition.keySharedMode = null;
+        aggregate.add(partition);
+        assertEquals(aggregate.keySharedMode, "STICKY");
+
+        partition.type = "Shared";
+        aggregate.add(partition);
+        assertEquals(aggregate.type, "Shared");
+        assertNull(aggregate.keySharedMode);
     }
 }
