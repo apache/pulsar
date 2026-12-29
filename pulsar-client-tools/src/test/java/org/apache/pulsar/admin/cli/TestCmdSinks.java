@@ -20,6 +20,8 @@ package org.apache.pulsar.admin.cli;
 
 import static org.apache.pulsar.common.naming.TopicName.DEFAULT_NAMESPACE;
 import static org.apache.pulsar.common.naming.TopicName.PUBLIC_TENANT;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.SoftAssertions.assertSoftly;
 import static org.mockito.Mockito.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.spy;
@@ -43,11 +45,13 @@ import org.apache.pulsar.admin.cli.CmdSinks.LocalSinkRunner;
 import org.apache.pulsar.admin.cli.utils.CmdUtils;
 import org.apache.pulsar.client.admin.PulsarAdmin;
 import org.apache.pulsar.client.admin.Sinks;
+import org.apache.pulsar.common.functions.ConsumerConfig;
 import org.apache.pulsar.common.functions.FunctionConfig;
 import org.apache.pulsar.common.functions.Resources;
 import org.apache.pulsar.common.functions.UpdateOptionsImpl;
 import org.apache.pulsar.common.io.SinkConfig;
 import org.apache.pulsar.common.util.ClassLoaderUtils;
+import org.mockito.ArgumentCaptor;
 import org.mockito.Mockito;
 import org.testng.Assert;
 import org.testng.annotations.AfterMethod;
@@ -847,6 +851,28 @@ public class TestCmdSinks {
                 .name(updateSink.name)
                 .resources(new Resources(null, RAM, null))
                 .build()), eq(null), eq(new UpdateOptionsImpl()));
+    }
+
+    @Test
+    public void testCreateSinkPreservesJsonNumbers() throws Exception {
+        String values = "{\"pin\":5,\"id\":1234567890123456789,\"ratio\":0.5}";
+        String inputSpecs = "{\"topic\":{\"cryptoConfig\":{\"cryptoKeyReaderConfig\":" + values + "},"
+                + "\"messagePayloadProcessorConfig\":{\"config\":" + values + "}}}";
+        assertThat(cmdSinks.run(new String[] {"create", "--name", NAME, "--archive", jarFilePath,
+                "--secrets", values, "--input-specs", inputSpecs})).isTrue();
+
+        ArgumentCaptor<SinkConfig> captor = ArgumentCaptor.forClass(SinkConfig.class);
+        verify(sink).createSink(captor.capture(), eq(jarFilePath));
+        SinkConfig config = captor.getValue();
+        ConsumerConfig input = config.getInputSpecs().get("topic");
+        Map<String, Object> expected = Map.of("pin", 5L, "id", 1234567890123456789L, "ratio", 0.5);
+        assertSoftly(softly -> {
+            softly.assertThat(config.getSecrets()).as("--secrets").isEqualTo(expected);
+            softly.assertThat(input.getCryptoConfig().getCryptoKeyReaderConfig())
+                    .as("--input-specs crypto key reader").isEqualTo(expected);
+            softly.assertThat(input.getMessagePayloadProcessorConfig().getConfig())
+                    .as("--input-specs message payload processor").isEqualTo(expected);
+        });
     }
 
     @Test

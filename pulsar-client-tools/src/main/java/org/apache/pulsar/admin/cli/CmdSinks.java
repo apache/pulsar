@@ -28,6 +28,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
+import com.google.gson.ToNumberPolicy;
 import com.google.gson.reflect.TypeToken;
 import java.io.File;
 import java.io.IOException;
@@ -65,6 +66,10 @@ import picocli.CommandLine.Option;
 @Command(description = "Interface for managing Pulsar IO sinks (egress data from Pulsar)", aliases = "sink")
 @CustomLog
 public class CmdSinks extends CmdBase {
+
+    private static final Gson CONFIG_GSON = new GsonBuilder()
+            .setObjectToNumberStrategy(ToNumberPolicy.LONG_OR_DOUBLE)
+            .create();
 
     private final CreateSink createSink;
     private final UpdateSink updateSink;
@@ -507,7 +512,7 @@ public class CmdSinks extends CmdBase {
 
             if (null != inputSpecs) {
                 Type type = new TypeToken<Map<String, ConsumerConfig>>(){}.getType();
-                sinkConfig.setInputSpecs(new Gson().fromJson(inputSpecs, type));
+                sinkConfig.setInputSpecs(CONFIG_GSON.fromJson(inputSpecs, type));
             }
 
             if (null != maxMessageRetries) {
@@ -591,7 +596,7 @@ public class CmdSinks extends CmdBase {
 
             if (secretsString != null) {
                 Type type = new TypeToken<Map<String, Object>>() {}.getType();
-                Map<String, Object> secretsMap = new Gson().fromJson(secretsString, type);
+                Map<String, Object> secretsMap = CONFIG_GSON.fromJson(secretsString, type);
                 if (secretsMap == null) {
                     secretsMap = Collections.emptyMap();
                 }
