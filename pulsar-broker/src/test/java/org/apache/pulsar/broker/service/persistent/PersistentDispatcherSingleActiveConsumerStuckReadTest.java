@@ -51,6 +51,8 @@ import org.apache.bookkeeper.common.util.OrderedExecutor;
 import org.apache.bookkeeper.mledger.Entry;
 import org.apache.bookkeeper.mledger.ManagedLedgerConfig;
 import org.apache.bookkeeper.mledger.Position;
+import org.apache.bookkeeper.mledger.PositionFactory;
+import org.apache.bookkeeper.mledger.impl.EntryImpl;
 import org.apache.bookkeeper.mledger.impl.ManagedCursorImpl;
 import org.apache.bookkeeper.mledger.impl.ManagedLedgerImpl;
 import org.apache.bookkeeper.test.MockedBookKeeperTestCase;
@@ -61,8 +63,10 @@ import org.apache.pulsar.broker.service.Dispatcher;
 import org.apache.pulsar.broker.service.EntryBatchIndexesAcks;
 import org.apache.pulsar.broker.service.EntryBatchSizes;
 import org.apache.pulsar.broker.testcontext.PulsarTestContext;
+import org.apache.pulsar.client.api.MessageId;
 import org.apache.pulsar.common.api.proto.CommandSubscribe.SubType;
 import org.apache.pulsar.common.policies.data.stats.ConsumerStatsImpl;
+import org.apache.pulsar.compaction.TopicCompactionService;
 import org.awaitility.Awaitility;
 import org.mockito.Mockito;
 import org.testng.Assert;
@@ -221,6 +225,12 @@ public class PersistentDispatcherSingleActiveConsumerStuckReadTest extends Mocke
 
     private void buildFixture(String ledgerName, int readFailureBackoffMillis, int failoverDelayMillis)
             throws Exception {
+        buildFixture(ledgerName, readFailureBackoffMillis, failoverDelayMillis, null);
+    }
+
+    private void buildFixture(String ledgerName, int readFailureBackoffMillis, int failoverDelayMillis,
+                              TopicCompactionService compactionService)
+            throws Exception {
         ServiceConfiguration svcConfig = new ServiceConfiguration();
         svcConfig.setBrokerShutdownTimeoutMs(0L);
         svcConfig.setLoadBalancerOverrideBrokerNicSpeedGbps(Optional.of(1.0d));
@@ -256,6 +266,10 @@ public class PersistentDispatcherSingleActiveConsumerStuckReadTest extends Mocke
 
         ledger = (ManagedLedgerImpl) factory.open(ledgerName, initManagedLedgerConfig(new ManagedLedgerConfig()));
         topic = new PersistentTopic(TOPIC, ledger, brokerService);
+        if (compactionService != null) {
+            topic = ownMock(spy(topic));
+            doReturn(compactionService).when(topic).getTopicCompactionService();
+        }
         // Open the cursor AFTER topic construction so the topic does not auto-create a second
         // subscription sharing this cursor.
         ManagedCursorImpl registered = (ManagedCursorImpl) ledger.openCursor("sub");
@@ -1032,6 +1046,50 @@ public class PersistentDispatcherSingleActiveConsumerStuckReadTest extends Mocke
             bkc.setReadHandleInterceptor(null);
             release.complete(null);
         }
+    }
+
+    @DataProvider
+    public Object[][] firstCompactedReadReposition() {
+        return new Object[][] {{false, false}, {false, true}, {true, false}};
+    }
+
+    @Test(groups = "broker", dataProvider = "firstCompactedReadReposition", timeOut = 60000)
+    public void testRepositionWhileFirstCompactedReadQueued(boolean rewind, boolean failRead) throws Exception {
+        TopicCompactionService service = ownMock(mock(TopicCompactionService.class));
+        buildFixture("sac-first-compacted-" + rewind + "-" + failRead, 60_000, 0, service);
+        doReturn(1).when(consumer).getAvailablePermits();
+        doReturn(true).when(consumer).readCompacted();
+        doReturn(MessageId.earliest).when(consumer).getStartMessageId();
+        Position first = publish();
+        publish();
+        Position target = publish();
+        List<Position> requests = new ArrayList<>();
+        doReturn(CompletableFuture.completedFuture(target)).when(service).getLastCompactedPosition();
+        doAnswer(call -> {
+            Position from = call.getArgument(0);
+            requests.add(from);
+            if (failRead && requests.size() == 1) {
+                return CompletableFuture.failedFuture(new IllegalStateException("first compacted read failed"));
+            }
+            Position item = from.compareTo(first) <= 0 ? first : target;
+            return CompletableFuture.completedFuture(List.of(
+                    EntryImpl.create(item.getLedgerId(), item.getEntryId(), new byte[] {1})));
+        }).when(service).readCompactedEntries(any(), anyInt());
+
+        connect(consumer);
+        awaitBoardHasAtLeast(1);
+        // The first read has completed, but the dispatcher has not processed its callback yet.
+        if (rewind) {
+            cursor.rewind(true);
+        } else {
+            cursor.seek(target);
+        }
+        Assert.assertTrue(dispatcherExecutor.runOne());
+        Assert.assertTrue(deliveries.isEmpty());
+        awaitBoardHasAtLeast(1);
+        Assert.assertTrue(dispatcherExecutor.runOne());
+        Assert.assertEquals(requests, List.of(PositionFactory.EARLIEST, rewind ? PositionFactory.EARLIEST : target));
+        Assert.assertEquals(deliveries, List.of(Delivery.of("c1", rewind ? first : target)));
     }
 
     @Test(groups = "broker", timeOut = 60000)

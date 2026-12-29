@@ -19,10 +19,13 @@
 package org.apache.pulsar.compaction;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import java.util.List;
@@ -75,6 +78,32 @@ public class CompactedTopicReadGenerationTest extends MockedBookKeeperTestCase {
         } finally {
             entries.forEach(Entry::release);
         }
+    }
+
+    @Test(dataProvider = "booleanValues")
+    public void testBoundaryCallbackFailureReleasesUndeliveredBatch(boolean compacted) throws Exception {
+        ManagedLedger ledger = factory.open("compacted-boundary-failure-" + compacted);
+        ManagedCursorImpl cursor = spy((ManagedCursorImpl) ledger.openCursor("reader"));
+        Position first = ledger.addEntry(new byte[] {1});
+        Entry entry = mock(Entry.class);
+        when(entry.getPosition()).thenReturn(first);
+        TopicCompactionService service = mock(TopicCompactionService.class);
+        when(service.getLastCompactedPosition()).thenReturn(
+                CompletableFuture.completedFuture(compacted ? first : null));
+        var batch = CompletableFuture.completedFuture(List.of(entry));
+        if (compacted) {
+            when(service.readCompactedEntries(any(), anyInt())).thenReturn(batch);
+        } else {
+            Object generation = cursor.getReadGeneration();
+            doReturn(batch).when(cursor).readEntriesIfCurrent(generation, 1, 1024, PositionFactory.LATEST, false);
+        }
+        IllegalStateException failure = new IllegalStateException("boundary callback failed");
+        var result = CompactedTopicUtils.asyncReadCompactedEntries(service, cursor, 1, 1024,
+                PositionFactory.LATEST, false, false, null, position -> {
+                    throw failure;
+                });
+        assertThatThrownBy(() -> result.get(5, TimeUnit.SECONDS)).hasCause(failure);
+        verify(entry).release();
     }
 
     @Test(dataProvider = "booleanValues")

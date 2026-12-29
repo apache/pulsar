@@ -529,6 +529,11 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
         if (current != null && consumers.contains(current) && !cursor.isClosed()) {
             if (readConsumer != current || readConsumerGeneration != getActiveConsumerGeneration()) {
                 notifyActiveConsumerChanged(current);
+            } else if (isFirstRead && current.readCompacted()
+                    && cursor.getReadPosition().compareTo(cursor.getMarkDeletedPosition().getNext()) > 0) {
+                // A compacted rewind starts immediately after the mark-delete position. A seek past
+                // that point must take precedence over the consumer's original earliest request.
+                isFirstRead = false;
             }
             readMoreEntries(current);
         }

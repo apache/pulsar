@@ -32,6 +32,7 @@ import org.apache.bookkeeper.mledger.PositionFactory;
 import org.apache.bookkeeper.mledger.impl.EntryImpl;
 import org.apache.commons.collections4.CollectionUtils;
 import org.apache.pulsar.broker.service.persistent.CursorReadGuard;
+import org.apache.pulsar.common.util.FutureUtil;
 import org.jspecify.annotations.Nullable;
 
 public class CompactedTopicUtils {
@@ -108,7 +109,7 @@ public class CompactedTopicUtils {
                         EntryImpl.releaseDiscarded(entries);
                         return List.of();
                     }
-                    onOriginalLedgerRead.accept(expected);
+                    notifyIfPastHorizon(expected, lastCompactedPosition, onOriginalLedgerRead, entries);
                     return entries;
                 });
             }
@@ -131,7 +132,8 @@ public class CompactedTopicUtils {
                             }
                             if (CursorReadGuard.advanceCompactedRead(cursor, generation, expected, seekToPosition,
                                     false, 0, 0)) {
-                                notifyIfPastHorizon(seekToPosition, lastCompactedPosition, onOriginalLedgerRead);
+                                notifyIfPastHorizon(seekToPosition, lastCompactedPosition, onOriginalLedgerRead,
+                                        entries);
                             }
                             return entries;
                         }
@@ -167,7 +169,7 @@ public class CompactedTopicUtils {
                             EntryImpl.releaseDiscarded(result);
                             return List.of();
                         }
-                        notifyIfPastHorizon(nextPosition, lastCompactedPosition, onOriginalLedgerRead);
+                        notifyIfPastHorizon(nextPosition, lastCompactedPosition, onOriginalLedgerRead, result);
                         return result;
                     });
         });
@@ -191,10 +193,16 @@ public class CompactedTopicUtils {
     }
 
     // The snapshot ends when the cursor moves past the horizon: the next read goes to the original ledger.
-    private static void notifyIfPastHorizon(Position nextReadPosition, Position lastCompactedPosition,
-                                            @Nullable Consumer<Position> onOriginalLedgerRead) {
-        if (onOriginalLedgerRead != null && nextReadPosition.compareTo(lastCompactedPosition) > 0) {
-            onOriginalLedgerRead.accept(nextReadPosition);
+    private static void notifyIfPastHorizon(Position position, @Nullable Position horizon,
+                                            @Nullable Consumer<Position> onOriginalLedgerRead, List<Entry> entries) {
+        if (onOriginalLedgerRead != null && (horizon == null || position.compareTo(horizon) > 0)) {
+            try {
+                onOriginalLedgerRead.accept(position);
+            } catch (Throwable error) {
+                // A failed notification completes the read exceptionally, so the caller never owns the batch.
+                EntryImpl.releaseDiscarded(entries);
+                throw FutureUtil.wrapToCompletionException(error);
+            }
         }
     }
 

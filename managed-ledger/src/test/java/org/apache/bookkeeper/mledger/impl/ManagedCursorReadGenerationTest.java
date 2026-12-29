@@ -32,13 +32,16 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoMoreInteractions;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import lombok.Cleanup;
 import org.apache.bookkeeper.client.BKException;
+import org.apache.bookkeeper.client.api.LedgerEntries;
 import org.apache.bookkeeper.mledger.AsyncCallbacks.ReadEntriesCallback;
 import org.apache.bookkeeper.mledger.Entry;
 import org.apache.bookkeeper.mledger.EntryReadCountHandler;
@@ -340,6 +343,32 @@ public class ManagedCursorReadGenerationTest extends MockedBookKeeperTestCase {
         assertThat(replay.get(5, TimeUnit.SECONDS)).containsExactly(first);
         assertThat(normal.get(5, TimeUnit.SECONDS)).containsExactly(second);
         assertThat(cursor.getReadPosition()).isEqualTo(third);
+    }
+
+    @Test(timeOut = 30000)
+    public void testScanAbortsWhenStorageMakesNoProgress() throws Exception {
+        AtomicInteger reads = new AtomicInteger();
+        LedgerEntries empty = mock(LedgerEntries.class);
+        doReturn(Collections.emptyIterator()).when(empty).iterator();
+        bkc.setReadHandleInterceptor((id, from, to, entries) -> {
+            if (reads.incrementAndGet() > 2) {
+                return CompletableFuture.completedFuture(entries);
+            }
+            entries.close();
+            return CompletableFuture.completedFuture(empty);
+        });
+        List<Position> scanned = new ArrayList<>();
+        var result = cursor.scan(Optional.of(first), entry -> scanned.add(entry.getPosition()), 2, 10, 10000);
+        assertThat(result.get(5, TimeUnit.SECONDS)).isEqualTo(ScanOutcome.ABORTED);
+        assertThat(scanned).isEmpty();
+        assertThat(reads.get()).isEqualTo(2);
+        assertThat(cursor.getPendingReadOpsCount()).isZero();
+        assertThat(cursor.getReadPosition()).isEqualTo(first);
+
+        bkc.setReadHandleInterceptor(null);
+        var retry = cursor.scan(Optional.of(first), entry -> scanned.add(entry.getPosition()), 2, 10, 10000);
+        assertThat(retry.get(5, TimeUnit.SECONDS)).isEqualTo(ScanOutcome.COMPLETED);
+        assertThat(scanned).containsExactly(first, second, third, fourth);
     }
 
     @Test(timeOut = 30000)
