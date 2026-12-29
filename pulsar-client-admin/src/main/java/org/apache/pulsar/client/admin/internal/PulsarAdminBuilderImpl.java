@@ -380,7 +380,8 @@ public class PulsarAdminBuilderImpl implements PulsarAdminBuilder {
 
     @Override
     public PulsarAdminBuilder requestTimeout(int requestTimeout, TimeUnit requestTimeoutUnit) {
-        this.conf.setRequestTimeoutMs((int) requestTimeoutUnit.toMillis(requestTimeout));
+        this.conf.setRequestTimeoutMs(
+                (int) convertKeepingPositive(requestTimeout, requestTimeoutUnit, TimeUnit.MILLISECONDS));
         return this;
     }
 
@@ -392,8 +393,7 @@ public class PulsarAdminBuilderImpl implements PulsarAdminBuilder {
     }
 
     /**
-     * Convert a duration for a setting that 0 turns off. A positive duration below one target unit becomes 1, so that
-     * it doesn't turn the setting off.
+     * Convert a duration, rounding positive values below one target unit up to 1 and preserving an explicit zero.
      */
     private static long convertKeepingPositive(long duration, TimeUnit unit, TimeUnit targetUnit) {
         long converted = targetUnit.convert(duration, unit);
