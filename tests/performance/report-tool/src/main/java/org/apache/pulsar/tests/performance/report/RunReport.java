@@ -448,6 +448,8 @@ public final class RunReport {
         NetworkReport.append(report, runDirectory, mapper, measurementStart);
         appendCorrectness(report, "Correctness", run.workload(), consumers);
         appendPodRestarts(report, run.workload(), consumers);
+        appendPodCrashes(report, run.workload(), consumers, measurementStart);
+        appendDeliveryGaps(report, run.workload(), consumers);
         appendCommits(report, run.workload(), consumers, measurementStart);
         if (lastMeasuredCommit(consumers) > 0) {
             appendMetadataOperations(report, runDirectory, measurementStart, lastMeasuredCommit(consumers));
@@ -903,6 +905,74 @@ public final class RunReport {
                     scheduled > 0 && restarts.path("restarted").asLong() > 0 && restarts.has("maxLateMillis")
                             ? String.format(Locale.ROOT, "%,d ms", restarts.path("maxLateMillis").asLong()) : "–",
                     restarts.path("maxCloseMillis").asLong(), restarts.path("maxOpenMillis").asLong()));
+        }
+    }
+
+    /**
+     * With a pod crash: which pod of each application lost its connections and when, and how long the topics,
+     * partitions or segments that it had took to deliver again. Nothing without one.
+     */
+    static void appendPodCrashes(StringBuilder report, JsonNode workload, List<JsonNode> consumers,
+                                 long measurementStart) {
+        List<JsonNode> crashed = consumers.stream().filter(consumer -> consumer.path("podCrash").isObject()).toList();
+        if (crashed.isEmpty()) {
+            return;
+        }
+        boolean reconnect = crashed.get(0).path("podCrash").path("reconnect").asBoolean();
+        report.append("\n## Pod crash\n\nOne pod of each application lost its connections without having closed its"
+                + " consumers").append(reconnect ? ", and its client stayed, to connect again by itself"
+                : ", and was gone until the end of the run")
+                .append(". The sources are the topics, partitions or segments whose last message it had received. The"
+                        + " times are from the crash until the first and the last of them delivered a message to"
+                        + " another pod")
+                .append(reconnect ? ". That its client got them back shows in the brokers' log, not here" : "")
+                .append("; `pod-crash.csv` of each application has every source.\n\n"
+                        + "| Application | Pod | Crashed at | Its sources | Delivered to another pod | First after"
+                        + " | Last after |\n"
+                        + "|---|---:|---:|---:|---:|---:|---:|\n");
+        for (JsonNode consumer : crashed) {
+            JsonNode crash = consumer.path("podCrash");
+            boolean resumed = crash.path("resumed").asLong() > 0;
+            report.append(String.format(Locale.ROOT, "| %s | %d | %.1f s | %,d | %,d | %s | %s |%n",
+                    applicationName(workload, consumer.path("applicationIndex").asInt()), crash.path("pod").asInt(),
+                    (crash.path("epochMs").asLong() - measurementStart) / 1000.0, crash.path("sources").asLong(),
+                    crash.path("resumed").asLong(),
+                    resumed ? String.format(Locale.ROOT, "%,d ms", crash.path("firstResumedMillis").asLong()) : "–",
+                    resumed ? String.format(Locale.ROOT, "%,d ms", crash.path("lastResumedMillis").asLong()) : "–"));
+        }
+    }
+
+    /**
+     * With {@code applications.deliveryGapMillis}: each application's times without a message from a topic, a partition
+     * or a segment. Nothing without it.
+     */
+    static void appendDeliveryGaps(StringBuilder report, JsonNode workload, List<JsonNode> consumers) {
+        List<JsonNode> recorded = consumers.stream().filter(consumer -> consumer.path("deliveryGaps").isObject())
+                .toList();
+        if (recorded.isEmpty()) {
+            return;
+        }
+        report.append(String.format(Locale.ROOT, "%n## Delivery gaps%n%nThe times of at least %,d ms in which an"
+                        + " application received no measured message from a source, a topic, partition or segment. A"
+                        + " source with little traffic has gaps without a cause. `delivery-gaps.csv` of each"
+                        + " application has every gap with its time and the pods before and after it.%n%n"
+                        + "| Application | Sources | Gaps | Longest | On |%n|---|---:|---:|---:|---|%n",
+                recorded.get(0).path("deliveryGaps").path("thresholdMillis").asInt()));
+        for (JsonNode consumer : recorded) {
+            JsonNode gaps = consumer.path("deliveryGaps");
+            boolean any = gaps.path("gaps").asLong() > 0;
+            report.append(String.format(Locale.ROOT, "| %s | %,d | %,d | %s | %s |%n",
+                    applicationName(workload, consumer.path("applicationIndex").asInt()),
+                    gaps.path("sources").asLong(), gaps.path("gaps").asLong(),
+                    any ? String.format(Locale.ROOT, "%,d ms", gaps.path("longestMillis").asLong()) : "–",
+                    any ? code(gaps.path("longestSource").asText()) : "–"));
+        }
+        long late = recorded.stream().mapToLong(consumer -> consumer.path("deliveryGaps").path("lateReceipts").asLong())
+                .sum();
+        if (late > 0) {
+            report.append(String.format(Locale.ROOT, "%n**These gaps aren't reliable**, nor are the times after a pod's"
+                    + " crash: %,d message(s) were recorded too late to be put in the order of their times"
+                    + " (`lateReceipts`), and are left out of them.%n", late));
         }
     }
 
