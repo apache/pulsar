@@ -23,6 +23,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
@@ -38,6 +39,8 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -45,6 +48,7 @@ import org.apache.distributedlog.api.namespace.Namespace;
 import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.core.config.Configurator;
 import org.apache.pulsar.broker.authentication.AuthenticationParameters;
+import org.apache.pulsar.client.admin.PulsarAdminException;
 import org.apache.pulsar.common.functions.ConsumerConfig;
 import org.apache.pulsar.common.functions.FunctionConfig;
 import org.apache.pulsar.common.functions.UpdateOptionsImpl;
@@ -341,6 +345,51 @@ public class FunctionApiV3ResourceTest extends AbstractFunctionApiResourceTest {
         functionConfig.setOutputSerdeClassName(OUTPUT_SERDE_CLASS_NAME);
         registerFunction(TENANT, NAMESPACE, FUNCTION, null, null, filePackageUrl, functionConfig);
 
+    }
+
+    @Test
+    public void testUpdatePythonFunctionWithPackageUrlClearsOldFileName() throws PulsarAdminException {
+        String packageUrl = "function://public/default/worker@2";
+        doAnswer(invocation -> {
+            Files.writeString(Path.of(invocation.getArgument(1, String.class)),
+                    "class Worker:\n    def process(self, input, context):\n        return input\n");
+            return null;
+        }).when(mockedPackages).download(eq(packageUrl), anyString());
+
+        FunctionMetaData updated = updatePythonFunction(new FunctionConfig(), packageUrl);
+
+        verify(mockedPackages).download(eq(packageUrl), anyString());
+        assertThat(updated.getPackageLocation().getPackagePath()).isEqualTo(packageUrl);
+        assertThat(updated.getPackageLocation().getOriginalFileName()).isEmpty();
+    }
+
+    @Test
+    public void testUpdatePythonFunctionParallelismKeepsPackageLocation() {
+        FunctionConfig update = new FunctionConfig();
+        update.setParallelism(PARALLELISM + 1);
+
+        FunctionMetaData updated = updatePythonFunction(update, null);
+
+        assertThat(updated.getFunctionDetails().getParallelism()).isEqualTo(PARALLELISM + 1);
+        assertThat(updated.getPackageLocation().getPackagePath()).isEqualTo("function://public/default/worker@1");
+        assertThat(updated.getPackageLocation().getOriginalFileName()).isEqualTo("old.zip");
+    }
+
+    private FunctionMetaData updatePythonFunction(FunctionConfig update, String packageUrl) {
+        when(mockedManager.containsFunction(TENANT, NAMESPACE, FUNCTION)).thenReturn(true);
+        mockedFunctionMetadata.setVersion(1);
+        mockedFunctionMetadata.getFunctionDetails().setRuntime(FunctionDetails.Runtime.PYTHON)
+                .setClassName("worker.Worker");
+        mockedFunctionMetadata.setPackageLocation().setPackagePath("function://public/default/worker@1")
+                .setOriginalFileName("old.zip");
+
+        updateFunction(TENANT, NAMESPACE, FUNCTION, null, null, packageUrl, update, null, null);
+
+        ArgumentCaptor<FunctionMetaData> metadata = ArgumentCaptor.forClass(FunctionMetaData.class);
+        verify(mockedManager).updateFunctionOnLeader(metadata.capture(), eq(false));
+        FunctionMetaData reloaded = new FunctionMetaData();
+        reloaded.parseFrom(metadata.getValue().toByteArray());
+        return reloaded;
     }
 
     @Test
