@@ -457,24 +457,19 @@ public class CmdSources extends CmdBase {
             }
 
             Resources resources = sourceConfig.getResources();
+            if (resources == null && (cpu != null || ram != null || disk != null)) {
+                // leave the omitted values null, so that an update keeps the existing ones
+                resources = new Resources(null, null, null);
+            }
             if (cpu != null) {
-                if (resources == null) {
-                    resources = new Resources();
-                }
                 resources.setCpu(cpu);
             }
 
             if (ram != null) {
-                if (resources == null) {
-                    resources = new Resources();
-                }
                 resources.setRam(ram);
             }
 
             if (disk != null) {
-                if (resources == null) {
-                    resources = new Resources();
-                }
                 resources.setDisk(disk);
             }
             if (resources != null) {
@@ -687,7 +682,7 @@ public class CmdSources extends CmdBase {
                 try {
                     getAdmin().sources().restartSource(tenant, namespace, sourceName, Integer.parseInt(instanceId));
                 } catch (NumberFormatException e) {
-                    System.err.println("instance-id must be a number");
+                    throw new ParameterException("instance-id must be a number");
                 }
             } else {
                 getAdmin().sources().restartSource(tenant, namespace, sourceName);
@@ -709,7 +704,7 @@ public class CmdSources extends CmdBase {
                 try {
                     getAdmin().sources().stopSource(tenant, namespace, sourceName, Integer.parseInt(instanceId));
                 } catch (NumberFormatException e) {
-                    System.err.println("instance-id must be a number");
+                    throw new ParameterException("instance-id must be a number");
                 }
             } else {
                 getAdmin().sources().stopSource(tenant, namespace, sourceName);
@@ -731,7 +726,7 @@ public class CmdSources extends CmdBase {
                 try {
                     getAdmin().sources().startSource(tenant, namespace, sourceName, Integer.parseInt(instanceId));
                 } catch (NumberFormatException e) {
-                    System.err.println("instance-id must be a number");
+                    throw new ParameterException("instance-id must be a number");
                 }
             } else {
                 getAdmin().sources().startSource(tenant, namespace, sourceName);
