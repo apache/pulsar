@@ -278,6 +278,15 @@ public class PulsarWorkerService implements WorkerService {
             admin.close();
         }
 
+        // DistributedLog needs ZooKeeper. This is where the namespace is initialized below: BookKeeper can still use
+        // ZooKeeper if the brokers don't.
+        String bookkeeperMetadataServiceUri = internalConf.getBookkeeperMetadataServiceUri();
+        String dlogMetadataUrl = workerConfig.isInitializedDlogMetadata() || bookkeeperMetadataServiceUri == null
+                ? internalConf.getMetadataStoreUrl() : bookkeeperMetadataServiceUri;
+        if (isCertainlyNotZooKeeper(dlogMetadataUrl)) {
+            return null;
+        }
+
         // initialize the dlog namespace
         URI dlogURI;
         try {
@@ -297,6 +306,16 @@ public class PulsarWorkerService implements WorkerService {
         }
 
         return dlogURI;
+    }
+
+    /**
+     * Whether the address names a metadata store other than ZooKeeper. Any other address is taken as ZooKeeper's,
+     * whatever its scheme: DistributedLog only uses its servers and path, and BookKeeper accepts a scheme in any case.
+     */
+    private static boolean isCertainlyNotZooKeeper(String metadataUrl) {
+        String url = metadataUrl.startsWith("metadata-store:")
+                ? metadataUrl.substring("metadata-store:".length()) : metadataUrl;
+        return url.startsWith("oxia:") || url.startsWith("rocksdb:") || url.startsWith("memory:");
     }
 
     @Override
@@ -476,6 +495,14 @@ public class PulsarWorkerService implements WorkerService {
                             .log("Failed to initialize dlog namespace for storing function packages");
                     throw new RuntimeException(e);
                 }
+            } else if (workerConfig.isFunctionsWorkerEnablePackageManagement()) {
+                log.info("Function packages can't be stored in BookKeeper without ZooKeeper. The package management is"
+                        + " used for them");
+            } else {
+                log.warn("Function packages can't be stored in BookKeeper without ZooKeeper, so uploads will fail."
+                        + " Set functionsWorkerEnablePackageManagement=true, and for the brokers"
+                        + " enablePackagesManagement=true and a packagesManagementStorageProvider that doesn't use"
+                        + " BookKeeper");
             }
 
             // create the state storage provider for accessing function state

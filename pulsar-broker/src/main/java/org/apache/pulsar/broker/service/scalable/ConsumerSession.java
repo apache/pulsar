@@ -63,9 +63,15 @@ public class ConsumerSession {
     @Getter
     private volatile TransportCnx cnx;
 
+    /** The connection that the consumer last attached on, kept while it is disconnected. */
+    private TransportCnx owner;
+
     /** Whether the consumer is currently connected. */
     @Getter
     private volatile boolean connected;
+
+    /** Whether the consumer asked to leave. Its session stays if deleting its registration fails then. */
+    private boolean leaving;
 
     /** Scheduled eviction task, non-null only while disconnected and within grace period. */
     @Getter
@@ -86,6 +92,7 @@ public class ConsumerSession {
         this.consumerName = consumerName;
         this.consumerId = consumerId;
         this.cnx = cnx;
+        this.owner = cnx;
         this.connected = cnx != null;
         this.gracePeriod = gracePeriod;
         this.scheduler = scheduler;
@@ -122,8 +129,28 @@ public class ConsumerSession {
     public synchronized void attach(long consumerId, TransportCnx cnx) {
         this.consumerId = consumerId;
         this.cnx = cnx;
+        this.owner = cnx;
         this.connected = true;
+        this.leaving = false;
         cancelGraceTimer();
+    }
+
+    /**
+     * Whether the session is the consumer's of that ID on that connection. Consumer IDs are numbered per client, so
+     * two connections can use the same one. A null {@code cnx} asks whatever connection owns the session. A session
+     * restored by a new leader has neither owner nor consumer ID until its consumer registers.
+     */
+    synchronized boolean isOwnedBy(long consumerId, TransportCnx cnx) {
+        return this.consumerId == consumerId && (cnx == null || owner == cnx);
+    }
+
+    synchronized void markLeaving() {
+        this.leaving = true;
+    }
+
+    /** Whether the consumer is still there: it hasn't asked to leave, and its connection is open. */
+    synchronized boolean isInUse() {
+        return connected && !leaving && cnx.isActive();
     }
 
     /**
