@@ -653,6 +653,7 @@ public class SchedulerManagerTest {
         function2.setPackageLocation().setPackagePath("/foo/bar1");
         function2.setFunctionDetails().setName("func-2")
                 .setNamespace("namespace-1").setTenant("tenant-1").setParallelism(3);
+        function2.getFunctionDetails().setSource().setCleanupSubscription(true);
         function2.setVersion(version);
         function2.getFunctionDetails().setSink().setForwardSourceMessageProperty(true);
         functionMetaDataList.add(function1);
@@ -724,6 +725,7 @@ public class SchedulerManagerTest {
         function2Updated.setPackageLocation().setPackagePath("/foo/bar2");
         function2Updated.setFunctionDetails().setName("func-2")
                 .setNamespace("namespace-1").setTenant("tenant-1").setParallelism(3);
+        function2Updated.getFunctionDetails().setSource().setCleanupSubscription(false);
         function2Updated.setVersion(version);
         functionMetaDataList = new LinkedList<>();
         functionMetaDataList.add(function1);

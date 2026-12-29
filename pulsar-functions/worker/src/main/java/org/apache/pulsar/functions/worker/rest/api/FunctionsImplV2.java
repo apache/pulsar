@@ -30,6 +30,7 @@ import java.util.List;
 import java.util.function.Supplier;
 import lombok.CustomLog;
 import org.apache.pulsar.broker.authentication.AuthenticationParameters;
+import org.apache.pulsar.client.api.CompressionType;
 import org.apache.pulsar.common.functions.FunctionConfig;
 import org.apache.pulsar.common.functions.FunctionState;
 import org.apache.pulsar.common.functions.UpdateOptionsImpl;
@@ -42,14 +43,13 @@ import org.apache.pulsar.functions.proto.FunctionStatusList;
 import org.apache.pulsar.functions.utils.FunctionConfigUtils;
 import org.apache.pulsar.functions.worker.FunctionMetaDataManager;
 import org.apache.pulsar.functions.worker.PulsarWorkerService;
-import org.apache.pulsar.functions.worker.service.api.Functions;
 import org.apache.pulsar.functions.worker.service.api.FunctionsV2;
 import org.glassfish.jersey.media.multipart.FormDataContentDisposition;
 
 @CustomLog
 public class FunctionsImplV2 implements FunctionsV2<PulsarWorkerService> {
 
-    private final Functions<PulsarWorkerService> delegate;
+    private final FunctionsImpl delegate;
 
     public FunctionsImplV2(Supplier<PulsarWorkerService> workerServiceSupplier) {
         this.delegate = new FunctionsImpl(workerServiceSupplier);
@@ -129,11 +129,14 @@ public class FunctionsImplV2 implements FunctionsV2<PulsarWorkerService> {
 
         FunctionDetails functionDetails = new FunctionDetails();
         FunctionConfig functionConfig;
+        boolean hasProducerSpec;
+        JsonObject json;
         UpdateOptionsImpl options = new UpdateOptionsImpl();
         try {
             functionDetails.parseFromJson(functionDetailsJson);
+            hasProducerSpec = functionDetails.getSink().hasProducerSpec();
             functionConfig = FunctionConfigUtils.convertFromDetails(functionDetails);
-            JsonObject json = JsonParser.parseString(functionDetailsJson).getAsJsonObject();
+            json = JsonParser.parseString(functionDetailsJson).getAsJsonObject();
             JsonElement source = json.get("source");
             JsonElement position = source instanceof JsonObject sourceSpec ? sourceSpec.get("subscriptionPosition")
                     : null;
@@ -151,9 +154,43 @@ public class FunctionsImplV2 implements FunctionsV2<PulsarWorkerService> {
         } catch (Exception e) {
             throw new RestException(Response.Status.BAD_REQUEST, e.getMessage());
         }
+        // V2 updates historically did not overwrite stored values with these protobuf defaults.
+        if (functionConfig.getUserConfig().isEmpty() && functionConfig.getWindowConfig() == null) {
+            functionConfig.setUserConfig(null);
+        }
+        if (Integer.valueOf(0).equals(functionConfig.getMaxMessageRetries())) {
+            functionConfig.setMaxMessageRetries(null);
+        }
+        if (Boolean.FALSE.equals(functionConfig.getCleanupSubscription())) {
+            functionConfig.setCleanupSubscription(null);
+        }
+        boolean preserveBatchingEnabled = false;
+        if (!hasProducerSpec) {
+            functionConfig.setProducerConfig(null);
+        } else {
+            var producerConfig = functionConfig.getProducerConfig();
+            if (producerConfig.getCompressionType() == CompressionType.LZ4) {
+                producerConfig.setCompressionType(null);
+            }
+            if (Boolean.FALSE.equals(producerConfig.getUseThreadLocalProducers())) {
+                producerConfig.setUseThreadLocalProducers(null);
+            }
+            if ("".equals(producerConfig.getBatchBuilder())) {
+                producerConfig.setBatchBuilder(null);
+            }
+            if (producerConfig.getBatchingConfig() != null) {
+                // LightProto and BatchingConfig both use a primitive boolean and lose field presence.
+                var batching = json.getAsJsonObject("sink").getAsJsonObject("producerSpec")
+                        .getAsJsonObject("batchingSpec");
+                preserveBatchingEnabled = !batching.has("enabled") || batching.get("enabled").isJsonNull();
+                if (!batching.has("batchingMaxPublishDelayMs")) {
+                    producerConfig.getBatchingConfig().setBatchingMaxPublishDelayMs(null);
+                }
+            }
+        }
 
         delegate.updateFunction(tenant, namespace, functionName, uploadedInputStream, fileDetail,
-                functionPkgUrl, functionConfig, authParams, options);
+                functionPkgUrl, functionConfig, authParams, options, preserveBatchingEnabled);
         return Response.ok().build();
     }
 

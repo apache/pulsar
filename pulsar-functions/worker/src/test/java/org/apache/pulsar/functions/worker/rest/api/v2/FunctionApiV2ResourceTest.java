@@ -38,7 +38,10 @@ import java.util.Map;
 import org.apache.pulsar.broker.authentication.AuthenticationParameters;
 import org.apache.pulsar.common.functions.FunctionConfig;
 import org.apache.pulsar.common.functions.UpdateOptionsImpl;
+import org.apache.pulsar.common.functions.WindowConfig;
 import org.apache.pulsar.common.util.RestException;
+import org.apache.pulsar.functions.api.examples.CommaWindowFunction;
+import org.apache.pulsar.functions.proto.CompressionType;
 import org.apache.pulsar.functions.proto.FunctionDetails;
 import org.apache.pulsar.functions.proto.FunctionMetaData;
 import org.apache.pulsar.functions.proto.ProcessingGuarantees;
@@ -49,6 +52,7 @@ import org.apache.pulsar.functions.worker.rest.api.FunctionsImplV2;
 import org.apache.pulsar.functions.worker.rest.api.v3.AbstractFunctionApiResourceTest;
 import org.glassfish.jersey.media.multipart.FormDataContentDisposition;
 import org.mockito.ArgumentCaptor;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 public class FunctionApiV2ResourceTest extends AbstractFunctionApiResourceTest {
@@ -121,6 +125,87 @@ public class FunctionApiV2ResourceTest extends AbstractFunctionApiResourceTest {
         FunctionDetails details = metadata.getValue().getFunctionDetails();
         assertEquals(details.getParallelism(), PARALLELISM + 1);
         assertEquals(details.getSource().getSubscriptionPosition(), SubscriptionPosition.EARLIEST);
+    }
+
+    @Test(dataProvider = "legacyProducerUpdates")
+    public void testPartialRetryAndBatchingSettings(boolean enabled) {
+        FunctionDetails existing = mockedFunctionMetadata.getFunctionDetails();
+        existing.setRetryDetails().setMaxMessageRetries(3);
+        existing.getSink().setProducerSpec().setBatchingSpec().setEnabled(enabled).setBatchingMaxMessages(10)
+                .setBatchingMaxPublishDelayMs(42);
+        FunctionDetails request = new FunctionDetails().copyFrom(existing);
+        request.getRetryDetails().clearMaxMessageRetries().setDeadLetterTopic("dlq");
+        request.getSink().getProducerSpec().getBatchingSpec()
+                .clearEnabled().clearBatchingMaxPublishDelayMs().setBatchingMaxMessages(20);
+        FunctionDetails updated = updateDetails(request);
+        assertEquals(updated.getRetryDetails().getMaxMessageRetries(), 3);
+        assertEquals(updated.getRetryDetails().getDeadLetterTopic(), "dlq");
+        var batching = updated.getSink().getProducerSpec().getBatchingSpec();
+        assertEquals(batching.isEnabled(), enabled);
+        assertEquals(batching.getBatchingMaxMessages(), 20);
+        assertEquals(batching.getBatchingMaxPublishDelayMs(), 42);
+    }
+
+    @Test
+    public void testWindowOnlyConfigRemovesPreviousUserKeys() {
+        FunctionDetails existing = mockedFunctionMetadata.getFunctionDetails();
+        WindowConfig window = new WindowConfig().setWindowLengthCount(10)
+                .setActualWindowFunctionClassName(CommaWindowFunction.class.getName());
+        existing.setUserConfig(new Gson().toJson(Map.of(WindowConfig.WINDOW_CONFIG_KEY, window, "old", "value")));
+        FunctionDetails request = new FunctionDetails().copyFrom(existing);
+        request.setUserConfig(new Gson().toJson(Map.of(WindowConfig.WINDOW_CONFIG_KEY, window)));
+        FunctionConfig updated = FunctionConfigUtils.convertFromDetails(updateDetails(request));
+        assertEquals(updated.getUserConfig(), Map.of());
+        assertEquals(updated.getWindowConfig().getWindowLengthCount(), Integer.valueOf(10));
+    }
+
+    private FunctionDetails updateDetails(FunctionDetails request) {
+        mockedFunctionMetadata.setPackageLocation().setPackagePath(getPulsarApiExamplesNar().toURI().toString());
+        when(mockedManager.containsFunction(TENANT, NAMESPACE, FUNCTION)).thenReturn(true);
+        resource.updateFunction(TENANT, NAMESPACE, FUNCTION, null, null, null, request.toJson(), null);
+        ArgumentCaptor<FunctionMetaData> metadata = ArgumentCaptor.forClass(FunctionMetaData.class);
+        verify(mockedManager).updateFunctionOnLeader(metadata.capture(), eq(false));
+        return metadata.getValue().getFunctionDetails();
+    }
+
+    @DataProvider
+    public Object[][] legacyProducerUpdates() {
+        return new Object[][] {{false}, {true}};
+    }
+
+    @Test(dataProvider = "legacyProducerUpdates")
+    public void testUpdatePreservesOmittedLegacyConfig(boolean updatePendingMessages) {
+        FunctionDetails existing = mockedFunctionMetadata.getFunctionDetails();
+        String userConfig = "{\"mode\":\"strict\"}";
+        existing.setUserConfig(userConfig);
+        existing.getSource().setCleanupSubscription(true);
+        existing.getSink().setProducerSpec().setCompressionType(CompressionType.ZSTD)
+                .setUseThreadLocalProducers(true).setBatchBuilder("KEY_BASED").setMaxPendingMessages(25);
+        mockedFunctionMetadata.setPackageLocation().setPackagePath(getPulsarApiExamplesNar().toURI().toString());
+        when(mockedManager.containsFunction(TENANT, NAMESPACE, FUNCTION)).thenReturn(true);
+
+        FunctionDetails request = new FunctionDetails();
+        request.copyFrom(existing);
+        request.setParallelism(PARALLELISM + 1);
+        request.clearUserConfig();
+        request.getSource().clearCleanupSubscription();
+        request.getSink().clearProducerSpec();
+        if (updatePendingMessages) {
+            request.getSink().setProducerSpec().setMaxPendingMessages(50);
+        }
+        resource.updateFunction(TENANT, NAMESPACE, FUNCTION, null, null, null, request.toJson(), null);
+
+        ArgumentCaptor<FunctionMetaData> metadata = ArgumentCaptor.forClass(FunctionMetaData.class);
+        verify(mockedManager).updateFunctionOnLeader(metadata.capture(), eq(false));
+        FunctionDetails updated = metadata.getValue().getFunctionDetails();
+        assertEquals(updated.getParallelism(), PARALLELISM + 1);
+        assertEquals(updated.getUserConfig(), userConfig);
+        assertEquals(updated.getSource().isCleanupSubscription(), true);
+        var producer = updated.getSink().getProducerSpec();
+        assertEquals(producer.getCompressionType(), CompressionType.ZSTD);
+        assertEquals(producer.isUseThreadLocalProducers(), true);
+        assertEquals(producer.getBatchBuilder(), "KEY_BASED");
+        assertEquals(producer.getMaxPendingMessages(), updatePendingMessages ? 50 : 25);
     }
 
     protected File downloadFunction(final String path, final AuthenticationParameters authParams)
