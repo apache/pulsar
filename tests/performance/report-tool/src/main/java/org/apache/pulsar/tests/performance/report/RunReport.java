@@ -447,6 +447,7 @@ public final class RunReport {
         appendProfiles(report, runDirectory, mapper);
         NetworkReport.append(report, runDirectory, mapper, measurementStart);
         appendCorrectness(report, "Correctness", run.workload(), consumers);
+        appendPodRestarts(report, run.workload(), consumers);
         appendCommits(report, run.workload(), consumers, measurementStart);
         if (lastMeasuredCommit(consumers) > 0) {
             appendMetadataOperations(report, runDirectory, measurementStart, lastMeasuredCommit(consumers));
@@ -870,6 +871,38 @@ public final class RunReport {
                     + " with the same message ID, redelivered, and %,d with another one: the broker persisted the"
                     + " message twice%s.%n", redelivered, republished, republished > 0
                     ? ", see each application's `republished-duplicates.txt`" : ""));
+        }
+    }
+
+    /**
+     * With pod restarts: how many pods each application closed and opened again, and the longest that either took.
+     * Nothing when none was restarted and none was scheduled.
+     */
+    static void appendPodRestarts(StringBuilder report, JsonNode workload, List<JsonNode> consumers) {
+        List<JsonNode> restarted = consumers.stream().filter(consumer ->
+                consumer.path("podRestarts").path("restarted").asLong() > 0
+                        || consumer.path("podRestarts").path("scheduled").asLong() > 0).toList();
+        if (restarted.isEmpty()) {
+            return;
+        }
+        report.append("\n## Pod restarts\n\nThe applications closed some of their pods' consumers and opened them"
+                + " again. A message that a pod had received but whose acknowledgment the broker didn't have yet is"
+                + " delivered again, so duplicates are expected here. The times are those of the client's calls, not"
+                + " of the other pods taking over. The pods of a scheduled round restart one after the other;"
+                + " `pod-restarts.csv` of each application has every restart.\n\n"
+                + "| Application | Restarted pods | Scheduled | Latest after its time | Longest close"
+                + " | Longest open |\n"
+                + "|---|---:|---:|---:|---:|---:|\n");
+        for (JsonNode consumer : restarted) {
+            JsonNode restarts = consumer.path("podRestarts");
+            long scheduled = restarts.path("scheduled").asLong();
+            report.append(String.format(Locale.ROOT, "| %s | %,d | %s | %s | %,d ms | %,d ms |%n",
+                    applicationName(workload, consumer.path("applicationIndex").asInt()),
+                    restarts.path("restarted").asLong(),
+                    scheduled > 0 ? String.format(Locale.ROOT, "%,d", scheduled) : "–",
+                    scheduled > 0 && restarts.path("restarted").asLong() > 0 && restarts.has("maxLateMillis")
+                            ? String.format(Locale.ROOT, "%,d ms", restarts.path("maxLateMillis").asLong()) : "–",
+                    restarts.path("maxCloseMillis").asLong(), restarts.path("maxOpenMillis").asLong()));
         }
     }
 

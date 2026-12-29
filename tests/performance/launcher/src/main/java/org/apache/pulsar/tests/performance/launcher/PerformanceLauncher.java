@@ -475,6 +475,12 @@ public class PerformanceLauncher implements Callable<Integer> {
             throw new IllegalArgumentException("applications.mode compactedReaders or latestState and"
                     + " behaviors.processingFailures don't support cluster.remote");
         }
+        // The gateways' measurement start and the backlog check's answer are only in the first cluster's too
+        if (remote != null && (iotScenario.applications().drainCheckSeconds() != null
+                || iotScenario.behaviors().podRestarts().startSeconds() != null)) {
+            throw new IllegalArgumentException("applications.drainCheckSeconds and behaviors.podRestarts.startSeconds"
+                    + " don't support cluster.remote");
+        }
         IotScenario.AcknowledgmentBatch acknowledgmentBatch = iotScenario.applications().acknowledgmentBatch();
         if (acknowledgmentBatch != null && acknowledgmentBatch.transactionClient()
                 && !"true".equals(clusterSettings.brokers().env().get("transactionCoordinatorEnabled"))) {
@@ -494,9 +500,9 @@ public class PerformanceLauncher implements Callable<Integer> {
         // The launcher's topic admin requests go through a proxy, which forwards each to the broker that owns the
         // topic: a broker redirects them to the owner's name in the cluster's network, which the launcher's host
         // can't resolve. Only offloading and the late applications' join preparation send them, which the random
-        // seeks are part of, and with several brokers the check of the segments' backlog
+        // seeks are part of, and with several brokers the check of the backlog
         boolean sendsTopicRequests = offloadSettings != null || iotScenario.preparesJoin()
-                || acknowledgmentBatch != null && clusterSettings.brokers().replicas() > 1;
+                || iotScenario.backlogCheckSeconds() != null && clusterSettings.brokers().replicas() > 1;
         PulsarClusterSpec spec = PulsarClusterSpec.builder()
                 .clusterName(clusterName)
                 .numBrokers(clusterSettings.brokers().replicas())
@@ -815,7 +821,7 @@ public class PerformanceLauncher implements Callable<Integer> {
             if (joinPreparation != null) {
                 runFailure = CompletableFuture.anyOf(runFailure, joinPreparation.failure());
             }
-            if (acknowledgmentBatch != null) {
+            if (iotScenario.backlogCheckSeconds() != null) {
                 // Its time starts with that of awaitWorkloads, after any wait for the host to cool down
                 backlogCheck = BacklogCheck.start(cluster.getHttpServiceUrl(), adminToken, iotScenario,
                         coordinationDirectory, runId, workload.path("timeoutSeconds").intValue() + 60,
@@ -823,7 +829,8 @@ public class PerformanceLauncher implements Callable<Integer> {
                 runFailure = CompletableFuture.anyOf(runFailure, backlogCheck.failure());
             }
             awaitWorkloads(workloads, workloadLimitSeconds(workload.path("timeoutSeconds").intValue(),
-                    acknowledgmentBatch, iotScenario.applicationCount()), runFailure);
+                    acknowledgmentBatch, iotScenario.applications().drainCheckSeconds(),
+                    iotScenario.applicationCount()), runFailure);
             if (backlogCheck != null) {
                 backlogCheck.requirePassed();
             }
@@ -2211,11 +2218,16 @@ public class PerformanceLauncher implements Callable<Integer> {
     /**
      * How long the launcher waits for the workloads. With acknowledgmentBatch, the backlog check, the time that the
      * applications wait longer for it, and closing the applications' pods, one application after another, come after
-     * the workload's own timeout.
+     * the workload's own timeout. With drainCheckSeconds, the check and the longer wait do.
      */
-    static int workloadLimitSeconds(int timeoutSeconds, IotScenario.AcknowledgmentBatch batch, int applications) {
-        return timeoutSeconds + 60 + (batch == null ? 0
-                : (int) BacklogCheckMarkers.MARGIN_SECONDS + batch.timeoutSeconds() * (1 + applications));
+    static int workloadLimitSeconds(int timeoutSeconds, IotScenario.AcknowledgmentBatch batch,
+                                    Integer drainCheckSeconds, int applications) {
+        int limit = timeoutSeconds + 60;
+        if (batch != null) {
+            return limit + (int) BacklogCheckMarkers.MARGIN_SECONDS + batch.timeoutSeconds() * (1 + applications);
+        }
+        return drainCheckSeconds == null ? limit
+                : limit + (int) BacklogCheckMarkers.MARGIN_SECONDS + drainCheckSeconds;
     }
 
     /**
