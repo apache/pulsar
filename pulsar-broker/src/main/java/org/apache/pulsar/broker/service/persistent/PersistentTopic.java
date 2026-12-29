@@ -4122,24 +4122,40 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                                 subscriptions.forEach((subName, sub) -> {
                                     CompletableFuture<Void> subResult = admin.topics()
                                             .createSubscriptionAsync(topic, subName, MessageId.earliest)
-                                            .handle((__, ex) -> {
-                                                Throwable cause = FutureUtil.unwrapCompletionException(ex);
-                                                if (ex == null || cause instanceof ConflictException) {
+                                            .exceptionallyCompose(ex -> checkSubscriptionConflict(admin, subName, ex))
+                                            .whenComplete((__, ex) -> {
+                                                if (ex == null) {
                                                     log.info()
                                                             .attr("subscription", subName)
-                                                            .log("successfully created sub for migration");
-                                                    return null;
+                                                            .log("Subscription ready for migration");
+                                                } else {
+                                                    log.warn()
+                                                            .attr("subscription", subName)
+                                                            .exception(ex)
+                                                            .log("Failed to create sub on migration cluster");
                                                 }
-                                                log.warn()
-                                                        .attr("subscription", subName)
-                                                        .exceptionMessage(cause)
-                                                        .log("Failed to create sub on migration cluster");
-                                                throw FutureUtil.wrapToCompletionException(ex);
                                             });
                                     subResults.add(subResult);
                                 });
                                 return Futures.waitForAll(subResults);
                             }));
+        });
+    }
+
+    private CompletableFuture<Void> checkSubscriptionConflict(PulsarAdmin admin, String subName, Throwable error) {
+        if (!(FutureUtil.unwrapCompletionException(error) instanceof ConflictException)) {
+            return CompletableFuture.failedFuture(error);
+        }
+        // A 409 can also mean the topic or subscription limit was reached. Reading the properties checks
+        // just this subscription, avoiding a full list for each conflict on a migration retry.
+        return admin.topics().getSubscriptionPropertiesAsync(topic, subName).handle((__, lookupError) -> {
+            if (lookupError == null) {
+                return null;
+            }
+            if (FutureUtil.unwrapCompletionException(lookupError) instanceof NotFoundException) {
+                throw FutureUtil.wrapToCompletionException(error);
+            }
+            throw FutureUtil.wrapToCompletionException(lookupError);
         });
     }
 

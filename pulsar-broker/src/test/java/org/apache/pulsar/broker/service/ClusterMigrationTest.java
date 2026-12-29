@@ -47,6 +47,7 @@ import org.apache.pulsar.broker.loadbalance.impl.ModularLoadManagerImpl;
 import org.apache.pulsar.broker.service.BrokerServiceException.TopicMigratedException;
 import org.apache.pulsar.broker.service.persistent.PersistentTopic;
 import org.apache.pulsar.client.admin.PulsarAdmin;
+import org.apache.pulsar.client.admin.PulsarAdminException.ConflictException;
 import org.apache.pulsar.client.api.ClientBuilder;
 import org.apache.pulsar.client.api.Consumer;
 import org.apache.pulsar.client.api.Message;
@@ -63,6 +64,7 @@ import org.apache.pulsar.client.impl.ProducerImpl;
 import org.apache.pulsar.common.policies.data.ClusterData;
 import org.apache.pulsar.common.policies.data.ClusterPolicies.ClusterUrl;
 import org.apache.pulsar.common.policies.data.TenantInfoImpl;
+import org.apache.pulsar.common.util.FutureUtil;
 import org.apache.pulsar.tests.TestRetrySupport;
 import org.awaitility.Awaitility;
 import org.testng.annotations.AfterClass;
@@ -674,6 +676,44 @@ public class ClusterMigrationTest extends TestRetrySupport {
         client1.close();
         client2.close();
         client3.close();
+    }
+
+    @Test
+    public void testMigrationKeepsSubscriptionsWhenDestinationLimitIsReached() throws Exception {
+        String ns = BrokerTestUtil.newUniqueName("pulsar/subscription-limit");
+        String topicName = "persistent://" + ns + "/topic";
+        admin2.namespaces().createNamespace(ns, Set.of("r2"));
+        admin2.topics().createSubscription(topicName, "existing", MessageId.earliest);
+        admin2.topics().createSubscription(topicName, "refused", MessageId.earliest);
+        PersistentTopic source = (PersistentTopic) pulsar2.getBrokerService()
+                .getTopicReference(topicName).orElseThrow();
+
+        // Both creates return 409, but only one subscription exists on the destination.
+        admin4.namespaces().createNamespace(ns, Set.of("r4"));
+        admin4.namespaces().setMaxSubscriptionsPerTopic(ns, 1);
+        admin4.topics().createSubscription(topicName, "existing", MessageId.earliest);
+
+        pulsar2.getConfig().setClusterMigrationAutoResourceCreation(true);
+        try {
+            admin2.clusters().updateClusterMigration("r2", true,
+                    new ClusterUrl(url4.toString(), null, pulsar4.getBrokerServiceUrl(), null));
+            Throwable failure = source.checkClusterMigration().handle((__, ex) -> ex).get(10, TimeUnit.SECONDS);
+
+            assertThat(admin4.topics().getSubscriptions(topicName)).containsExactly("existing");
+            assertThat(source.getSubscriptions()).containsOnlyKeys("existing", "refused");
+            assertThat(FutureUtil.unwrapCompletionException(failure)).isInstanceOf(ConflictException.class)
+                    .hasMessageContaining("Exceed the maximum number of subscriptions");
+            assertThat(source.isMigrated()).isFalse();
+            assertThat(source.shouldProducerMigrate()).isFalse();
+
+            admin4.namespaces().setMaxSubscriptionsPerTopic(ns, 2);
+            awaitProducerMigration(source);
+            assertThat(admin4.topics().getSubscriptions(topicName)).containsExactlyInAnyOrder("existing", "refused");
+            assertThat(source.getSubscriptions()).isEmpty();
+        } finally {
+            admin2.clusters().updateClusterMigration("r2", false, new ClusterUrl());
+            pulsar2.getConfig().setClusterMigrationAutoResourceCreation(false);
+        }
     }
 
     /**
