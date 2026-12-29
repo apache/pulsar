@@ -98,6 +98,7 @@ import org.apache.pulsar.client.impl.metrics.LatencyHistogram;
 import org.apache.pulsar.client.impl.schema.AutoProduceBytesSchema;
 import org.apache.pulsar.common.api.proto.BaseCommand;
 import org.apache.pulsar.common.api.proto.MessageMetadata;
+import org.apache.pulsar.common.api.proto.ServerError;
 import org.apache.pulsar.common.protocol.ByteBufPair;
 import org.apache.pulsar.common.protocol.Commands;
 import org.apache.pulsar.common.protocol.schema.SchemaVersion;
@@ -167,6 +168,67 @@ public class ProducerImplTest {
                 closed.get(5, TimeUnit.SECONDS);
             }
         }
+    }
+
+    @Test(timeOut = 30000)
+    public void testReplicationReceiptDoesNotAcknowledgeRejectedEntry() throws Exception {
+        try (ResendAttemptClient client = new ResendAttemptClient()) {
+            client.nextConnection = client.newConnection();
+            EmbeddedChannel channel = (EmbeddedChannel) client.nextConnection.channel();
+            ProducerConfigurationData conf = new ProducerConfigurationData();
+            conf.setBatchingEnabled(false);
+            conf.setReplProducer(true);
+            CompletableFuture<Producer<byte[]>> created = new CompletableFuture<>();
+            GeoReplicationProducerImpl replicationProducer = new GeoReplicationProducerImpl(client,
+                    "persistent://public/default/replication-rewind", conf, created, 0, Schema.BYTES, null,
+                    Optional.empty());
+            try {
+                BaseCommand command = readCommand(channel, BaseCommand.Type.PRODUCER);
+                long producerId = command.getProducer().getProducerId();
+                receiveCommand(channel, Commands.newProducerSuccess(command.getProducer().getRequestId(),
+                        "replicator", SchemaVersion.Empty));
+                channel.runPendingTasks();
+                Producer<byte[]> producer = created.get(5, TimeUnit.SECONDS);
+
+                CompletableFuture<MessageId> rejected = sendReplicatedEntry(producer, 5);
+                CompletableFuture<MessageId> later = sendReplicatedEntry(producer, 6);
+                channel.runPendingTasks();
+                receiveCommand(channel, Commands.newSendError(producerId, 5, ServerError.NotAllowedError, "too large"));
+                assertThat(rejected).isCompletedExceptionally();
+
+                // The cursor rewinds before the receipt for the first copy of entry 6 arrives.
+                CompletableFuture<MessageId> retry = sendReplicatedEntry(producer, 5);
+                CompletableFuture<MessageId> repeated = sendReplicatedEntry(producer, 6);
+                channel.runPendingTasks();
+                receiveCommand(channel, Commands.newSendReceipt(producerId, 1, 6, 2, 0));
+                assertThat(later).isCompletedWithValue(new MessageIdImpl(2, 0, 0));
+                receiveCommand(channel, Commands.newSendError(producerId, 5, ServerError.NotAllowedError, "too large"));
+                assertThat(retry).isCompletedExceptionally();
+
+                // Another rewind queues entry 5 behind the second copy of entry 6.
+                CompletableFuture<MessageId> pending = sendReplicatedEntry(producer, 5);
+                channel.runPendingTasks();
+                receiveCommand(channel, Commands.newSendReceipt(producerId, 1, 6, 2, 1));
+                assertThat(repeated).isCompletedWithValue(new MessageIdImpl(2, 1, 0));
+                assertThat(pending).as("entry 5 has never been acknowledged by the remote topic").isNotDone();
+
+                // A duplicate receipt after a reconnect must also leave the rejected entry pending.
+                receiveCommand(channel, Commands.newSendReceipt(producerId, 1, 6, 2, 1));
+                assertThat(pending).isNotDone();
+                receiveCommand(channel, Commands.newSendReceipt(producerId, 1, 5, 2, 2));
+                assertThat(pending).isCompletedWithValue(new MessageIdImpl(2, 2, 0));
+            } finally {
+                CompletableFuture<?> closed = replicationProducer.closeAsync();
+                client.closeChannels();
+                closed.get(5, TimeUnit.SECONDS);
+            }
+        }
+    }
+
+    private static CompletableFuture<MessageId> sendReplicatedEntry(Producer<byte[]> producer, long entryId) {
+        return producer.newMessage().sequenceId(entryId)
+                .property(GeoReplicationProducerImpl.MSG_PROP_REPL_SOURCE_POSITION, "1:" + entryId)
+                .value(new byte[1]).sendAsync();
     }
 
     private static void receiveCommand(EmbeddedChannel channel, ByteBuf frame) {
