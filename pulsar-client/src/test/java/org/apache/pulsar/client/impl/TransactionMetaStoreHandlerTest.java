@@ -41,6 +41,7 @@ import java.net.InetSocketAddress;
 import java.net.URI;
 import java.time.Duration;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
@@ -327,6 +328,53 @@ public class TransactionMetaStoreHandlerTest {
     }
 
     @Test
+    public void testUnsupportedPropertiesFailBeforeWriteAndReleasePermit() throws Exception {
+        @Cleanup
+        PulsarClientImpl client = (PulsarClientImpl) PulsarClient.builder()
+                .serviceUrl("pulsar://localhost:6650").build();
+        @Cleanup
+        TransactionMetaStoreHandler handler = new TransactionMetaStoreHandler(0L, client, "topic",
+                new CompletableFuture<>());
+        int permits = handler.getAvailableRequestPermits();
+        CompletableFuture<TxnID> queued = handler.newTransactionAsync(1, TimeUnit.MINUTES, Map.of("job", "one"));
+        Awaitility.await().untilAsserted(() -> assertThat(handler.getPendingRequestsCount()).isOne());
+        List<ByteBuf> sent = connectToSilentCoordinator(handler);
+        assertUnsupportedProperties(queued);
+        assertUnsupportedProperties(handler.newTransactionAsync(1, TimeUnit.MINUTES, Map.of("job", "two")));
+        Awaitility.await().untilAsserted(() -> {
+            assertThat(handler.getPendingRequestsCount()).isZero();
+            assertThat(handler.getAvailableRequestPermits()).isEqualTo(permits);
+        });
+        assertThat(sent).isEmpty();
+        handler.newTransactionAsync(1, TimeUnit.MINUTES, Map.of());
+        awaitFirstSentRequest(sent);
+    }
+
+    @Test
+    public void testResendChecksNewLeaderSupport() throws Exception {
+        @Cleanup
+        PulsarClientImpl client = (PulsarClientImpl) PulsarClient.builder()
+                .serviceUrl("pulsar://localhost:6650").build();
+        @Cleanup
+        TransactionMetaStoreHandler handler = new TransactionMetaStoreHandler(0L, client,
+                URI.create("pulsar://leader.invalid:6650"), false, new CompletableFuture<>());
+        List<ByteBuf> sent = connectToSilentCoordinator(handler, true);
+        CompletableFuture<TxnID> txn = handler.newTransactionAsync(1, TimeUnit.MINUTES, Map.of("job", "one"));
+        ByteBuf first = awaitFirstSentRequest(sent);
+        handler.setState(HandlerState.State.Connecting);
+        List<ByteBuf> resent = connectToSilentCoordinator(handler);
+        assertUnsupportedProperties(txn);
+        assertThat(resent).isEmpty();
+        awaitReleased(handler, first);
+    }
+
+    private static void assertUnsupportedProperties(CompletableFuture<TxnID> txn) {
+        assertThat(txn).failsWithin(Duration.ofSeconds(10)).withThrowableOfType(ExecutionException.class)
+                .withCauseInstanceOf(TransactionCoordinatorClientException.class)
+                .withMessageContaining("does not support transaction properties");
+    }
+
+    @Test
     public void testFailedResendOnReconnectRemovesPendingRequest() throws Exception {
         @Cleanup
         final PulsarClientImpl client = (PulsarClientImpl) PulsarClient.builder()
@@ -491,7 +539,13 @@ public class TransactionMetaStoreHandlerTest {
      * request is flushed.
      */
     private static List<ByteBuf> connectToSilentCoordinator(TransactionMetaStoreHandler handler) throws Exception {
+        return connectToSilentCoordinator(handler, false);
+    }
+
+    private static List<ByteBuf> connectToSilentCoordinator(TransactionMetaStoreHandler handler,
+                                                             boolean supportsTxnProperties) throws Exception {
         final ClientCnx cnx = mock(ClientCnx.class);
+        when(cnx.isSupportsTxnProperties()).thenReturn(supportsTxnProperties);
         when(cnx.getRemoteEndpointProtocolVersion()).thenReturn(19);
         answerConnectRequests(cnx);
         when(cnx.channel()).thenReturn(mock(Channel.class));

@@ -18,6 +18,7 @@
  */
 package org.apache.pulsar.common.policies.data;
 
+import com.fasterxml.jackson.annotation.JsonInclude;
 import java.util.Map;
 import lombok.Data;
 
@@ -44,4 +45,8 @@ public class TransactionMetadata {
 
     /** The owner of this transaction. */
     public String owner;
+
+    /** Client-supplied identifiers, independent of transaction ownership. */
+    @JsonInclude(JsonInclude.Include.NON_EMPTY)
+    public Map<String, String> properties = Map.of();
 }

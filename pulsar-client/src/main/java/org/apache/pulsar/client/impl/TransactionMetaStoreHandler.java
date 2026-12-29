@@ -31,6 +31,7 @@ import java.net.URI;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentLinkedQueue;
@@ -262,7 +263,9 @@ public class TransactionMetaStoreHandler extends HandlerState
                         .log("Can not connect to the transaction coordinator"
                                 + " because the protocol version is"
                                 + " lower than 19");
-                registerToConnection(cnx);
+                if (registerToConnection(cnx)) {
+                    resendPendingRequests();
+                }
                 future.complete(null);
             }
         });
@@ -310,15 +313,26 @@ public class TransactionMetaStoreHandler extends HandlerState
     }
 
     public CompletableFuture<TxnID> newTransactionAsync(long timeout, TimeUnit unit) {
-            log.debug().attr("timeoutMs", unit.toMillis(timeout)).log("New transaction with timeout");
+        return newTransactionAsync(timeout, unit, Map.of());
+    }
+
+    public CompletableFuture<TxnID> newTransactionAsync(long timeout, TimeUnit unit, Map<String, String> properties) {
+        log.debug().attr("timeoutMs", unit.toMillis(timeout)).log("New transaction with timeout");
+        final Map<String, String> snapshot;
+        try {
+            snapshot = Map.copyOf(properties);
+        } catch (RuntimeException e) {
+            return CompletableFuture.failedFuture(e);
+        }
         CompletableFuture<TxnID> callback = new CompletableFuture<>();
         if (!canSendRequest(callback)) {
             return callback;
         }
         long requestId = client.newRequestId();
-        ByteBuf cmd = Commands.newTxn(transactionCoordinatorId, requestId, unit.toMillis(timeout), scalable);
+        ByteBuf cmd = Commands.newTxn(transactionCoordinatorId, requestId, unit.toMillis(timeout), scalable, snapshot);
         String description = String.format("Create new transaction %s", transactionCoordinatorId);
         OpForTxnIdCallBack op = OpForTxnIdCallBack.create(cmd, callback, client, description, cnx());
+        op.hasProperties = !snapshot.isEmpty();
         registerAndSend(requestId, op);
         return callback;
     }
@@ -645,6 +659,7 @@ public class TransactionMetaStoreHandler extends HandlerState
     }
 
     private static class OpForTxnIdCallBack extends OpBase<TxnID> {
+        private boolean hasProperties;
 
         static OpForTxnIdCallBack create(ByteBuf cmd, CompletableFuture<TxnID> callback, PulsarClientImpl client,
                                          String description, ClientCnx clientCnx) {
@@ -797,8 +812,16 @@ public class TransactionMetaStoreHandler extends HandlerState
             case Ready:
                 ClientCnx cnx = cnx();
                 if (cnx != null) {
-                    op.cmd.retain();
-                    cnx.ctx().writeAndFlush(op.cmd, cnx().ctx().voidPromise());
+                    // A queued or retried request may be sent to a different broker after a leader change.
+                    if (op instanceof OpForTxnIdCallBack create && create.hasProperties
+                            && !cnx.isSupportsTxnProperties()) {
+                        op.callback.completeExceptionally(new TransactionCoordinatorClientException(
+                                "The connected broker does not support transaction properties"));
+                        onResponse(op);
+                        return false;
+                    }
+                    // Each write advances its own reader index. Keep the original intact for retries.
+                    cnx.ctx().writeAndFlush(op.cmd.duplicate().retain(), cnx.ctx().voidPromise());
                 } else {
                     log.error().exception(new NullPointerException())
                             .log("The cnx was null when the TC handler was ready");
