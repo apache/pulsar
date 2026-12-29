@@ -20,7 +20,10 @@ package org.apache.pulsar.broker.transaction.pendingack;
 
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertTrue;
+import java.util.ArrayList;
+import java.util.BitSet;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
@@ -29,9 +32,11 @@ import lombok.Cleanup;
 import lombok.CustomLog;
 import org.apache.bookkeeper.mledger.Position;
 import org.apache.bookkeeper.mledger.PositionFactory;
+import org.apache.bookkeeper.mledger.impl.AckSetStateUtil;
 import org.apache.bookkeeper.mledger.impl.ManagedCursorImpl;
 import org.apache.commons.collections4.map.LinkedMap;
 import org.apache.commons.lang3.tuple.MutablePair;
+import org.apache.pulsar.broker.ServiceConfiguration;
 import org.apache.pulsar.broker.service.Topic;
 import org.apache.pulsar.broker.service.persistent.PersistentSubscription;
 import org.apache.pulsar.broker.transaction.TransactionTestBase;
@@ -39,10 +44,12 @@ import org.apache.pulsar.broker.transaction.pendingack.impl.PendingAckHandleImpl
 import org.apache.pulsar.client.api.Consumer;
 import org.apache.pulsar.client.api.Message;
 import org.apache.pulsar.client.api.MessageId;
+import org.apache.pulsar.client.api.MessageIdAdv;
 import org.apache.pulsar.client.api.Producer;
 import org.apache.pulsar.client.api.SubscriptionType;
 import org.apache.pulsar.client.api.transaction.Transaction;
 import org.apache.pulsar.client.api.transaction.TxnID;
+import org.apache.pulsar.common.api.proto.CommandAck.AckType;
 import org.awaitility.Awaitility;
 import org.testng.Assert;
 import org.testng.annotations.AfterClass;
@@ -62,6 +69,102 @@ public class PendingAckInMemoryDeleteTest extends TransactionTestBase {
     @AfterClass(alwaysRun = true)
     protected void cleanup() {
         super.internalCleanup();
+    }
+
+    /**
+     * A message of a batch is acknowledged without a transaction, and before this reaches the cursor, a transaction
+     * acknowledges another message of the batch. That message must be delivered again after the abort.
+     */
+    @Test
+    public void testAckInTransactionDuringPlainAckOfSameBatch() throws Exception {
+        String topic = NAMESPACE1 + "/testAckInTransactionDuringPlainAckOfSameBatch";
+        Transaction transaction = newTransactionWithLongTimeout();
+        acknowledgeInTransactionDuringPlainAck(topic, transaction, 1);
+        transaction.abort().get(10, TimeUnit.SECONDS);
+
+        @Cleanup
+        Consumer<byte[]> nextConsumer = subscribeWithBatchIndexAck(topic);
+        for (int i = 1; i < 3; i++) {
+            Message<byte[]> message = nextConsumer.receive(10, TimeUnit.SECONDS);
+            Assert.assertNotNull(message);
+            assertEquals(message.getValue()[0], i);
+        }
+    }
+
+    /**
+     * Without batch index acks in the broker, the cursor ignores the acks of a part of a batch. The batch must still
+     * leave the backlog if the two acks cover it together.
+     */
+    @Test
+    public void testAckInTransactionDuringPlainAckWithoutBatchIndexAckInBroker() throws Exception {
+        String topic = NAMESPACE1 + "/testAckInTransactionDuringPlainAckWithoutBatchIndexAckInBroker";
+        ServiceConfiguration configuration = getPulsarServiceList().get(0).getConfiguration();
+        configuration.setAcknowledgmentAtBatchIndexLevelEnabled(false);
+        try {
+            Transaction transaction = newTransactionWithLongTimeout();
+            PersistentSubscription subscription = acknowledgeInTransactionDuringPlainAck(topic, transaction, 1, 2);
+            transaction.commit().get(10, TimeUnit.SECONDS);
+            assertEquals(subscription.getNumberOfEntriesInBacklog(true), 0);
+        } finally {
+            configuration.setAcknowledgmentAtBatchIndexLevelEnabled(true);
+        }
+    }
+
+    private Transaction newTransactionWithLongTimeout() throws Exception {
+        return pulsarClient.newTransaction().withTransactionTimeout(1, TimeUnit.MINUTES).build()
+                .get(10, TimeUnit.SECONDS);
+    }
+
+    // Sends a batch of three messages and acknowledges the first one without a transaction. The transaction
+    // acknowledges the messages with the given indexes between the two steps of the broker for this.
+    private PersistentSubscription acknowledgeInTransactionDuringPlainAck(String topic, Transaction transaction,
+                                                                          int... indexes) throws Exception {
+        @Cleanup
+        Consumer<byte[]> consumer = subscribeWithBatchIndexAck(topic);
+        @Cleanup
+        Producer<byte[]> producer = pulsarClient.newProducer()
+                .topic(topic)
+                .enableBatching(true)
+                .batchingMaxMessages(3)
+                .batchingMaxPublishDelay(1, TimeUnit.MINUTES)
+                .create();
+        for (int i = 0; i < 3; i++) {
+            producer.sendAsync(new byte[]{(byte) i});
+        }
+        producer.flush();
+        List<MessageIdAdv> ids = new ArrayList<>();
+        for (int i = 0; i < 3; i++) {
+            ids.add((MessageIdAdv) consumer.receive(10, TimeUnit.SECONDS).getMessageId());
+        }
+        MessageIdAdv first = ids.get(0);
+        assertEquals(first.getBatchSize(), 3);
+        PersistentSubscription subscription = (PersistentSubscription) getPulsarServiceList().get(0).getBrokerService()
+                .getTopic("persistent://" + topic, false).get().orElseThrow().getSubscription("test");
+
+        Position ackOfFirst = AckSetStateUtil.createPositionWithAckSet(first.getLedgerId(), first.getEntryId(),
+                new long[]{0b110});
+        subscription.syncBatchPositionBitSetForPendingAck(ackOfFirst);
+        BitSet unacknowledged = BitSet.valueOf(new long[]{0b110});
+        for (int index : indexes) {
+            consumer.acknowledgeAsync(ids.get(index), transaction).get(10, TimeUnit.SECONDS);
+            unacknowledged.clear(index);
+        }
+        assertEquals(BitSet.valueOf(AckSetStateUtil.getAckSetArrayOrNull(
+                subscription.getPositionInPendingAck(ackOfFirst))), unacknowledged, "All acks must be pending");
+        subscription.acknowledgeMessageAsync(List.of(ackOfFirst), AckType.Individual, Map.of())
+                .get(10, TimeUnit.SECONDS);
+        return subscription;
+    }
+
+    private Consumer<byte[]> subscribeWithBatchIndexAck(String topic) throws Exception {
+        return pulsarClient.newConsumer()
+                .topic(topic)
+                .subscriptionName("test")
+                .subscriptionType(SubscriptionType.Shared)
+                .enableBatchIndexAcknowledgment(true)
+                .isAckReceiptEnabled(true)
+                .acknowledgmentGroupTime(0, TimeUnit.MILLISECONDS)
+                .subscribe();
     }
 
     @Test

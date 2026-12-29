@@ -123,6 +123,46 @@ public class MetaStoreImplTest extends MockedBookKeeperTestCase {
     }
 
     @Test(timeOut = 20000)
+    void removeManagedLedgerOnlyMatchesExpectedVersion() throws Exception {
+        MetaStore store = new MetaStoreImpl(metadataStore, executor);
+        String path = "/managed-ledgers/my_test";
+        metadataStore.put(path, new byte[0], Optional.empty()).join();
+        Stat staleStat = metadataStore.get(path).join().orElseThrow().getStat();
+        metadataStore.put(path, "updated".getBytes(), Optional.of(staleStat.getVersion())).join();
+
+        CompletableFuture<MetaStoreException> failure = new CompletableFuture<>();
+        store.removeManagedLedger("my_test", staleStat, new MetaStoreCallback<Void>() {
+            @Override
+            public void operationComplete(Void result, Stat version) {
+                failure.completeExceptionally(new AssertionError("Expected a version mismatch"));
+            }
+
+            @Override
+            public void operationFailed(MetaStoreException e) {
+                failure.complete(e);
+            }
+        });
+        assertThat(failure.get(10, TimeUnit.SECONDS)).isInstanceOf(MetaStoreException.BadVersionException.class);
+        assertThat(metadataStore.exists(path).join()).isTrue();
+
+        Stat currentStat = metadataStore.get(path).join().orElseThrow().getStat();
+        CompletableFuture<Void> removed = new CompletableFuture<>();
+        store.removeManagedLedger("my_test", currentStat, new MetaStoreCallback<Void>() {
+            @Override
+            public void operationComplete(Void result, Stat version) {
+                removed.complete(null);
+            }
+
+            @Override
+            public void operationFailed(MetaStoreException e) {
+                removed.completeExceptionally(e);
+            }
+        });
+        removed.get(10, TimeUnit.SECONDS);
+        assertThat(metadataStore.exists(path).join()).isFalse();
+    }
+
+    @Test(timeOut = 20000)
     void readMalformedML() throws Exception {
         MetaStore store = new MetaStoreImpl(metadataStore, executor);
         metadataStore.put("/managed-ledgers/my_test", "non-valid".getBytes(), Optional.empty()).join();

@@ -20,6 +20,7 @@ package org.apache.pulsar.broker.service.scalable;
 
 import static org.apache.pulsar.broker.service.scalable.TransportCnxMocks.openCnx;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
@@ -667,9 +668,10 @@ public class SubscriptionCoordinatorTest {
         persisted.complete(null);
         coordinator.onLayoutChange(initialLayout.splitSegment(0, System.currentTimeMillis()));
 
-        assertTrue(inFlight.isCompletedExceptionally(), "the registration completing after close must fail");
-        assertTrue(coordinator.registerConsumer("consumer-3", 3L, openCnx())
-                .isCompletedExceptionally(), "a registration after close must fail");
+        assertThatThrownBy(inFlight::join).as("the registration completing after close")
+                .hasCauseInstanceOf(NotControllerLeaderException.class);
+        assertThatThrownBy(coordinator.registerConsumer("consumer-3", 3L, openCnx())::join)
+                .as("a registration after close").hasCauseInstanceOf(NotControllerLeaderException.class);
         verify(cnx1, never()).sendScalableConsumerAssignment(anyLong(), any());
         verify(cnx2, never()).sendScalableConsumerAssignment(anyLong(), any());
     }

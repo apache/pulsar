@@ -74,6 +74,8 @@ public class PersistentAcknowledgmentsGroupingTracker implements Acknowledgments
 
     private volatile CompletableFuture<Void> currentIndividualAckFuture;
     private volatile CompletableFuture<Void> currentCumulativeAckFuture;
+    // Of the last cumulative ack that was sent
+    private volatile CompletableFuture<Void> sentCumulativeAckFuture = CompletableFuture.completedFuture(null);
 
     private final LastCumulativeAck lastCumulativeAck = new LastCumulativeAck();
 
@@ -184,8 +186,7 @@ public class PersistentAcknowledgmentsGroupingTracker implements Acknowledgments
             }
             Optional<Lock> readLock = acquireReadLock();
             try {
-                if (messageIds.size() != 0) {
-                    addListAcknowledgment(messageIds);
+                if (addListAcknowledgment(messageIds)) {
                     return readLock.map(__ -> currentIndividualAckFuture)
                             .orElse(CompletableFuture.completedFuture(null));
                 } else {
@@ -200,19 +201,22 @@ public class PersistentAcknowledgmentsGroupingTracker implements Acknowledgments
         }
     }
 
-    private void addListAcknowledgment(List<MessageId> messageIds) {
+    // Returns whether an ack was queued, so that a flush completes the current future
+    private boolean addListAcknowledgment(List<MessageId> messageIds) {
+        boolean queued = false;
         for (MessageId messageId : messageIds) {
             MessageIdAdv messageIdAdv = (MessageIdAdv) messageId;
             if (MessageIdAdvUtils.isBatch(messageIdAdv)) {
-                addIndividualAcknowledgment(MessageIdAdvUtils.discardBatch(messageIdAdv),
+                queued |= addIndividualAcknowledgment(MessageIdAdvUtils.discardBatch(messageIdAdv),
                         messageIdAdv,
-                        null, true);
+                        null, true) != null;
             } else {
-                addIndividualAcknowledgment(messageIdAdv,
+                queued |= addIndividualAcknowledgment(messageIdAdv,
                         null,
-                        null, true);
+                        null, true) != null;
             }
         }
+        return queued;
     }
 
     @Override
@@ -271,7 +275,8 @@ public class PersistentAcknowledgmentsGroupingTracker implements Acknowledgments
         }
     }
 
-    private CompletableFuture<Void> addIndividualAcknowledgment(
+    // Returns null if the ack is grouped by the caller and isn't queued
+    private @Nullable CompletableFuture<Void> addIndividualAcknowledgment(
             MessageIdAdv msgId,
             @Nullable MessageIdAdv batchMessageId,
             Map<String, Long> properties,
@@ -283,7 +288,7 @@ public class PersistentAcknowledgmentsGroupingTracker implements Acknowledgments
             return groupedByCaller ? doIndividualBatchAckAsync(batchMessageId)
                     : doIndividualBatchAck(batchMessageId, properties);
         } else {
-            return CompletableFuture.completedFuture(null);
+            return groupedByCaller ? null : CompletableFuture.completedFuture(null);
         }
     }
 
@@ -438,7 +443,8 @@ public class PersistentAcknowledgmentsGroupingTracker implements Acknowledgments
                     if (consumer.isAckReceiptEnabled() && lastCumulativeAck.compareTo(messageId) == 0) {
                         return CompletableFuture.<Void>completedFuture(null);
                     }
-                    return currentCumulativeAckFuture;
+                    // The last ack is this one, or includes it so that this one isn't sent
+                    return lastCumulativeAck.isFlushRequired() ? currentCumulativeAckFuture : sentCumulativeAckFuture;
                 }).orElse(CompletableFuture.completedFuture(null));
             } finally {
                 readLock.ifPresent(Lock::unlock);
@@ -702,6 +708,9 @@ public class PersistentAcknowledgmentsGroupingTracker implements Acknowledgments
             // cleared before the acks are taken: an ack added from here on sets it again for the next flush
             acksPending = false;
             lastCumulativeAckToFlush = lastCumulativeAck.flush();
+            if (lastCumulativeAckToFlush != null) {
+                sentCumulativeAckFuture = currentCumulativeAckFuture;
+            }
             if (lastCumulativeAckToFlush == null && pendingIndividualAcks.isEmpty()
                     && pendingIndividualBatchIndexAcks.isEmpty()) {
                 // An ack added after these checks waits for the next flush, as one added after the acks are taken does.

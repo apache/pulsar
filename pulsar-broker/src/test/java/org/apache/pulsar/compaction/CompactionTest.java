@@ -209,6 +209,7 @@ public class CompactionTest extends MockedPulsarServiceBaseTest {
     public void beforeMethod() throws Exception {
         admin.namespaces().removeRetention("my-tenant/my-ns");
         conf.setManagedLedgerCursorMaxEntriesPerLedger(defaultCursorMaxEntriesPerLedger);
+        AbstractTwoPhaseCompactor.injectionBeforePhaseOne = () -> {};
         AbstractTwoPhaseCompactor.injectionAfterSeekInPhaseTwo = () -> {};
         AbstractTwoPhaseCompactor.injectionPhaseTwoSeek = RawReader::seekAsync;
         consumerCreated = __ -> {};
@@ -928,6 +929,210 @@ public class CompactionTest extends MockedPulsarServiceBaseTest {
         }
     }
 
+    @Test
+    public void testKeyedChunkCompaction() throws Exception {
+        for (var order : List.of(compactor, new EventTimeOrderCompactor(conf, pulsarClient, bk, compactionScheduler))) {
+            String topic = newUniqueName("persistent://my-tenant/my-ns/chunked");
+            String value = "a value spanning several chunks";
+            try (var producer = pulsarClient.newProducer(Schema.STRING).topic(topic).enableBatching(false)
+                    .enableChunking(true).chunkMaxMessageSize(10).create()) {
+                producer.newMessage().key("k").value("old").send();
+                producer.newMessage().key("other").value("plain").send();
+                producer.newMessage().key("k").value(value).send();
+                order.compact(topic).get(30, TimeUnit.SECONDS);
+                try (var reader = pulsarClient.newReader(Schema.STRING).topic(topic)
+                        .startMessageId(MessageId.earliest).readCompacted(true).create()) {
+                    assertEquals(reader.readNext(5, TimeUnit.SECONDS).getValue(), "plain");
+                    var message = reader.readNext(5, TimeUnit.SECONDS);
+                    assertNotNull(message);
+                    assertEquals(message.getValue(), value);
+                    assertFalse(reader.hasMessageAvailable());
+                }
+                try (var view = pulsarClient.newTableViewBuilder(Schema.STRING).topic(topic)
+                        .createAsync().get(10, TimeUnit.SECONDS)) {
+                    assertEquals(view.get("k"), value);
+                }
+            }
+        }
+    }
+
+    @Test
+    public void testKeyedChunksAcrossCompactions() throws Exception {
+        String topic = newUniqueName("persistent://my-tenant/my-ns/interleaved");
+        admin.lookups().lookupTopic(topic);
+        var persistentTopic = (PersistentTopic) pulsar.getBrokerService().getTopic(topic, true).join().orElseThrow();
+        var ledger = persistentTopic.getManagedLedger();
+        ledger.addEntry(buildNonBatchEntry("k", new byte[]{1}, 0));
+        ledger.addEntry(chunk("a", 0, 2));
+        ledger.addEntry(chunk("b", 0, 3));
+        ledger.addEntry(chunk("b", 2, 3)); // Missing the middle chunk.
+        // No deliverable entry follows the pending prefix. Leave it available for the next pass.
+        assertEquals(compactor.compact(topic).get(30, TimeUnit.SECONDS).longValue(), -1L);
+        try (var reader = pulsarClient.newReader().topic(topic).startMessageId(MessageId.earliest)
+                .readCompacted(true).create()) {
+            assertEquals(reader.readNext(5, TimeUnit.SECONDS).getData(), new byte[]{1});
+        }
+
+        ledger.addEntry(chunk("c", 0, 2));
+        ledger.addEntry(chunk("c", 1, 2));
+        ledger.addEntry(chunk("a", 1, 2));
+        persistentTopic.updateLastDispatchablePosition(ledger.getLastConfirmedEntry());
+        compactor.compact(topic).get(30, TimeUnit.SECONDS);
+        try (var reader = pulsarClient.newReader().topic(topic).startMessageId(MessageId.earliest)
+                .readCompacted(true).create()) {
+            assertEquals(reader.readNext(5, TimeUnit.SECONDS).getData(), new byte[]{'a', 'a'});
+            assertFalse(reader.hasMessageAvailable());
+        }
+
+        ledger.addEntry(buildNonBatchEntry("k", null, 1));
+        ledger.addEntry(buildNonBatchEntry("other", new byte[]{2}, 2));
+        persistentTopic.updateLastDispatchablePosition(ledger.getLastConfirmedEntry());
+        compactor.compact(topic).get(30, TimeUnit.SECONDS);
+        try (var reader = pulsarClient.newReader().topic(topic).startMessageId(MessageId.earliest)
+                .readCompacted(true).create()) {
+            assertEquals(reader.readNext(5, TimeUnit.SECONDS).getKey(), "other");
+        }
+    }
+
+    @Test
+    public void testKeyedChunkCompactionIgnoresRetriedMiddleChunk() throws Exception {
+        String topic = newUniqueName("persistent://my-tenant/my-ns/retried-chunk");
+        admin.lookups().lookupTopic(topic);
+        var persistentTopic = (PersistentTopic) pulsar.getBrokerService().getTopic(topic, true).join().orElseThrow();
+        var ledger = persistentTopic.getManagedLedger();
+        ledger.addEntry(buildNonBatchEntry("k", new byte[]{1}, 0));
+        ledger.addEntry(chunk("a", 0, 3));
+        ledger.addEntry(chunk("a", 1, 3));
+        ledger.addEntry(chunk("a", 1, 3));
+        ledger.addEntry(chunk("a", 2, 3));
+        persistentTopic.updateLastDispatchablePosition(ledger.getLastConfirmedEntry());
+        compactor.compact(topic).get(30, TimeUnit.SECONDS);
+        try (var reader = pulsarClient.newReader().topic(topic).startMessageId(MessageId.earliest)
+                .readCompacted(true).create()) {
+            var message = reader.readNext(5, TimeUnit.SECONDS);
+            assertNotNull(message);
+            assertEquals(message.getData(), new byte[]{'a', 'a', 'a'});
+            assertFalse(reader.hasMessageAvailable());
+        }
+    }
+
+    @Test
+    public void testKeyedChunkBeforeTombstone() throws Exception {
+        String topic = newUniqueName("persistent://my-tenant/my-ns/pending");
+        admin.lookups().lookupTopic(topic);
+        var persistentTopic = (PersistentTopic) pulsar.getBrokerService().getTopic(topic, true).join().orElseThrow();
+        var ledger = persistentTopic.getManagedLedger();
+        ledger.addEntry(buildNonBatchEntry("other", new byte[]{1}, 0));
+        ledger.addEntry(chunk("a", 0, 2));
+        ledger.addEntry(buildNonBatchEntry("k", null, 1));
+        persistentTopic.updateLastDispatchablePosition(ledger.getLastConfirmedEntry());
+        compactor.compact(topic).get(30, TimeUnit.SECONDS);
+        assertEquals(admin.topics().getInternalStats(topic, false).compactedLedger.entries, 3L);
+        try (var view = pulsarClient.newTableViewBuilder(Schema.BYTES).topic(topic)
+                .createAsync().get(10, TimeUnit.SECONDS)) {
+            assertEquals(view.get("other"), new byte[]{1});
+            assertNull(view.get("k"));
+        }
+
+        ledger.addEntry(chunk("a", 1, 2));
+        persistentTopic.updateLastDispatchablePosition(ledger.getLastConfirmedEntry());
+        compactor.compact(topic).get(30, TimeUnit.SECONDS);
+        assertEquals(admin.topics().getInternalStats(topic, false).compactedLedger.entries, 3L);
+        try (var view = pulsarClient.newTableViewBuilder(Schema.BYTES).topic(topic)
+                .createAsync().get(10, TimeUnit.SECONDS)) {
+            assertEquals(view.get("k"), new byte[]{'a', 'a'});
+        }
+    }
+
+    @Test
+    public void testKeyedChunkExpiry() throws Exception {
+        String topic = newUniqueName("persistent://my-tenant/my-ns/expired");
+        admin.lookups().lookupTopic(topic);
+        var persistentTopic = (PersistentTopic) pulsar.getBrokerService().getTopic(topic, true).join().orElseThrow();
+        var ledger = persistentTopic.getManagedLedger();
+        ledger.addEntry(chunk("a", 0, 2, 1));
+        ledger.addEntry(chunk("b", 0, 2, 1));
+        ledger.addEntry(chunk("b", 1, 2, 1));
+        persistentTopic.updateLastDispatchablePosition(ledger.getLastConfirmedEntry());
+        compactor.compact(topic).get(30, TimeUnit.SECONDS);
+        assertEquals(admin.topics().getInternalStats(topic, false).compactedLedger.entries, 2L);
+    }
+
+    @Test
+    public void testKeyedChunkExpiryUsesPhaseOneStartCutoff() throws Exception {
+        String topic = newUniqueName("persistent://my-tenant/my-ns/expiry-cutoff");
+        admin.lookups().lookupTopic(topic);
+        var persistentTopic = (PersistentTopic) pulsar.getBrokerService().getTopic(topic, true).join().orElseThrow();
+        var ledger = persistentTopic.getManagedLedger();
+        ledger.addEntry(buildNonBatchEntry("k", new byte[]{1}, 0));
+        var injected = new AtomicBoolean();
+        AbstractTwoPhaseCompactor.injectionBeforePhaseOne = () -> {
+            if (injected.compareAndSet(false, true)) {
+                long publishTime = System.currentTimeMillis()
+                        - AbstractTwoPhaseCompactor.CHUNK_EXPIRY_MILLIS + 200;
+                try {
+                    ledger.addEntry(chunk("a", 0, 2, publishTime));
+                    ledger.addEntry(buildNonBatchEntry("other", new byte[]{2}, 2));
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new RuntimeException(e);
+                } catch (ManagedLedgerException e) {
+                    throw new RuntimeException(e);
+                }
+                try {
+                    Thread.sleep(500);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new RuntimeException(e);
+                }
+                persistentTopic.updateLastDispatchablePosition(ledger.getLastConfirmedEntry());
+            }
+        };
+        try {
+            compactor.compact(topic).get(30, TimeUnit.SECONDS);
+        } finally {
+            AbstractTwoPhaseCompactor.injectionBeforePhaseOne = () -> {};
+        }
+        ledger.addEntry(chunk("a", 1, 2));
+        persistentTopic.updateLastDispatchablePosition(ledger.getLastConfirmedEntry());
+        compactor.compact(topic).get(30, TimeUnit.SECONDS);
+        try (var reader = pulsarClient.newReader().topic(topic).startMessageId(MessageId.earliest)
+                .readCompacted(true).create()) {
+            var other = reader.readNext(5, TimeUnit.SECONDS);
+            assertNotNull(other);
+            assertEquals(other.getKey(), "other");
+            assertEquals(other.getData(), new byte[]{2});
+            var message = reader.readNext(5, TimeUnit.SECONDS);
+            assertNotNull(message);
+            assertEquals(message.getKey(), "k");
+            assertEquals(message.getData(), new byte[]{'a', 'a'});
+            assertFalse(reader.hasMessageAvailable());
+        }
+    }
+
+    private static byte[] chunk(String uuid, int index, int count) {
+        return chunk(uuid, index, count, System.currentTimeMillis());
+    }
+
+    private static byte[] chunk(String uuid, int index, int count, long publishTime) {
+        MessageMetadata metadata = new MessageMetadata().setPartitionKey("k").setProducerName(uuid)
+                .setSequenceId(0).setPublishTime(publishTime).setUuid(uuid)
+                .setChunkId(index).setNumChunksFromMsg(count).setTotalChunkMsgSize(count);
+        ByteBuf payload = Unpooled.copiedBuffer(uuid, StandardCharsets.UTF_8);
+        try {
+            ByteBuf entry = Commands.serializeMetadataAndPayload(Commands.ChecksumType.Crc32c, metadata, payload);
+            try {
+                byte[] bytes = new byte[entry.readableBytes()];
+                entry.readBytes(bytes);
+                return bytes;
+            } finally {
+                entry.release();
+            }
+        } finally {
+            payload.release();
+        }
+    }
+
     @DataProvider(name = "retainNullKey")
     public static Object[][] retainNullKey() {
         return new Object[][] {{true}, {false}};
@@ -1438,24 +1643,27 @@ public class CompactionTest extends MockedPulsarServiceBaseTest {
         pulsarClient.newConsumer().topic(topic).subscriptionName("sub1")
             .readCompacted(true).subscribe().close();
 
-        try (Producer<byte[]> producer = pulsarClient.newProducer().topic(topic)
-                .addEncryptionKey("client-ecdsa.pem").cryptoKeyReader(new EncKeyReader())
+        ProducerBuilder<byte[]> builder = pulsarClient.newProducer().topic(topic)
                 .maxPendingMessages(3)
+                .blockIfQueueFull(true)
                 .enableBatching(true)
                 .batchingMaxMessages(3)
-                .batchingMaxPublishDelay(1, TimeUnit.HOURS).create()) {
-            producer.newMessage()
-                    .key("key1")
-                    .value("my-message-1".getBytes())
-                    .sendAsync();
-            producer.newMessage()
-                    .key("key2")
-                    .value("my-message-2".getBytes())
-                    .sendAsync();
-            producer.newMessage()
-                    .key("key2")
-                    .value("my-message-3".getBytes())
-                    .send();
+                .batchingMaxPublishDelay(1, TimeUnit.HOURS);
+        try (Producer<byte[]> producer = builder.create()) {
+            for (int i = 0; i < 3; i++) {
+                producer.newMessage().key("A").value(("plain-" + i).getBytes(StandardCharsets.UTF_8)).sendAsync();
+            }
+            producer.flush();
+        }
+        try (Producer<byte[]> producer = builder.addEncryptionKey("client-ecdsa.pem")
+                .cryptoKeyReader(new EncKeyReader()).create()) {
+            // The first two batches start with the same key, and the last batch starts with no key.
+            String[] keys = {"A", "B", "C", "A", "A", "A", null, "D", "E"};
+            for (int i = 0; i < keys.length; i++) {
+                producer.newMessage().key(keys[i]).value(("encrypted-" + i).getBytes(StandardCharsets.UTF_8))
+                        .sendAsync();
+            }
+            producer.flush();
         }
 
         // compact the topic
@@ -1463,26 +1671,178 @@ public class CompactionTest extends MockedPulsarServiceBaseTest {
 
         try (Consumer<byte[]> consumer = pulsarClient.newConsumer().topic(topic)
                 .subscriptionName("sub1").cryptoKeyReader(new EncKeyReader())
-                .readCompacted(true).subscribe()){
-            Message<byte[]> message1 = consumer.receive();
-            assertEquals(message1.getKey(), "key1");
-            assertEquals(new String(message1.getData()), "my-message-1");
+                .readCompacted(true).subscribe()) {
+            assertThat(receiveUntilMarker(consumer))
+                    .extracting(message -> new String(message.getData(), StandardCharsets.UTF_8))
+                    .containsExactly("plain-2", "encrypted-0", "encrypted-1", "encrypted-2", "encrypted-3",
+                            "encrypted-4", "encrypted-5", "encrypted-6", "encrypted-7", "encrypted-8");
+        }
+    }
 
-            if (getCompactor() instanceof StrategicTwoPhaseCompactor) {
-                Message<byte[]> message3 = consumer.receive();
-                assertEquals(message3.getKey(), "key2");
-                assertEquals(new String(message3.getData()), "my-message-3");
-            } else {
-                // with encryption, all messages are passed through compaction as it doesn't
-                // have the keys to decrypt the batch payload
-                Message<byte[]> message2 = consumer.receive();
-                assertEquals(message2.getKey(), "key2");
-                assertEquals(new String(message2.getData()), "my-message-2");
+    @Test
+    public void testCompactEncryptedBatchFollowedByTombstones() throws Exception {
+        String topic = "persistent://my-tenant/my-ns/compact-encrypted-batch-followed-by-tombstones";
+        String valueSuffix = "-value";
 
-                Message<byte[]> message3 = consumer.receive();
-                assertEquals(message3.getKey(), "key2");
-                assertEquals(new String(message3.getData()), "my-message-3");
+        pulsarClient.newConsumer().topic(topic).subscriptionName("sub1")
+            .readCompacted(true).subscribe().close();
+
+        ProducerBuilder<byte[]> encryptedBuilder = pulsarClient.newProducer().topic(topic)
+                .maxPendingMessages(3)
+                .blockIfQueueFull(true)
+                .enableBatching(true)
+                .batchingMaxMessages(3)
+                .batchingMaxPublishDelay(1, TimeUnit.HOURS)
+                .addEncryptionKey("client-ecdsa.pem")
+                .cryptoKeyReader(new EncKeyReader());
+        try (Producer<byte[]> producer = encryptedBuilder.create()) {
+            // Single-key batch followed by a tombstone for that key.
+            for (int i = 0; i < 3; i++) {
+                producer.newMessage().key("A").value(("A" + i + valueSuffix).getBytes(StandardCharsets.UTF_8))
+                        .sendAsync();
             }
+            producer.flush();
+            // Batch starting with the deleted key and containing other keys.
+            producer.newMessage().key("B").value(("B0" + valueSuffix).getBytes(StandardCharsets.UTF_8)).sendAsync();
+            producer.newMessage().key("C").value(("C0" + valueSuffix).getBytes(StandardCharsets.UTF_8)).sendAsync();
+            producer.newMessage().key("D").value(("D0" + valueSuffix).getBytes(StandardCharsets.UTF_8)).sendAsync();
+            producer.flush();
+            // Batch whose deleted key is not its first message.
+            producer.newMessage().key("E").value(("E0" + valueSuffix).getBytes(StandardCharsets.UTF_8)).sendAsync();
+            producer.newMessage().key("F").value(("F0" + valueSuffix).getBytes(StandardCharsets.UTF_8)).sendAsync();
+            producer.newMessage().key("G").value(("G0" + valueSuffix).getBytes(StandardCharsets.UTF_8)).sendAsync();
+            producer.flush();
+        }
+        try (Producer<byte[]> producer = pulsarClient.newProducer().topic(topic).enableBatching(false).create()) {
+            producer.newMessage().key("A").send();
+            producer.newMessage().key("B").send();
+            producer.newMessage().key("D").value(new byte[0]).send();
+            producer.newMessage().key("H").send();
+            producer.newMessage().key("Z").send();
+        }
+        try (Producer<byte[]> producer = pulsarClient.newProducer().topic(topic)
+                .maxPendingMessages(3)
+                .blockIfQueueFull(true)
+                .enableBatching(true)
+                .batchingMaxMessages(3)
+                .batchingMaxPublishDelay(1, TimeUnit.HOURS)
+                .create()) {
+            // The tombstone for F shares a readable batch with a value and a null-key record that compaction drops.
+            producer.newMessage().key("F").sendAsync();
+            producer.newMessage().key("H").value(("H0" + valueSuffix).getBytes(StandardCharsets.UTF_8)).sendAsync();
+            producer.newMessage().value(("null-key" + valueSuffix).getBytes(StandardCharsets.UTF_8)).sendAsync();
+            producer.flush();
+        }
+
+        compact(topic, new EncKeyReader());
+
+        try (Producer<byte[]> producer = pulsarClient.newProducer().topic(topic).enableBatching(false).create()) {
+            producer.newMessage().key("A").send();
+        }
+        // All chunks of the replacement must survive, and only the completed group supersedes the delete.
+        try (Producer<byte[]> producer = pulsarClient.newProducer().topic(topic).enableBatching(false)
+                .enableChunking(true).chunkMaxMessageSize(4).create()) {
+            producer.newMessage().key("Z").value(("Z0" + valueSuffix).getBytes(StandardCharsets.UTF_8)).send();
+        }
+        // The tombstones must survive another compaction of the compacted messages.
+        compact(topic, new EncKeyReader());
+
+        try (Consumer<byte[]> consumer = pulsarClient.newConsumer().topic(topic)
+                .subscriptionName("sub1").cryptoKeyReader(new EncKeyReader())
+                .readCompacted(true).subscribe()) {
+            List<String> received = receiveUntilMarker(consumer).stream()
+                    .map(message -> message.getKey() + ":"
+                            + (message.getData() == null ? "null"
+                            : new String(message.getData(), StandardCharsets.UTF_8)))
+                    .toList();
+            assertThat(received).containsExactlyInAnyOrder(
+                    "A:A0" + valueSuffix, "A:A1" + valueSuffix, "A:A2" + valueSuffix, "A:null",
+                    "B:B0" + valueSuffix, "C:C0" + valueSuffix, "D:D0" + valueSuffix, "B:null", "D:",
+                    "E:E0" + valueSuffix, "F:F0" + valueSuffix, "G:G0" + valueSuffix, "F:null",
+                    "H:H0" + valueSuffix, "Z:Z0" + valueSuffix);
+            for (String key : List.of("A", "B", "F")) {
+                int tombstone = received.indexOf(key + ":null");
+                assertThat(tombstone).isGreaterThan(-1);
+                int lastValue = -1;
+                for (int i = 0; i < received.size(); i++) {
+                    if (received.get(i).startsWith(key + ":") && !received.get(i).endsWith(":null")) {
+                        lastValue = i;
+                    }
+                }
+                assertThat(tombstone).isGreaterThan(lastValue);
+            }
+        }
+    }
+
+    @Test
+    public void testEventTimeCompactionRebatchesReadableBatchesAfterEncryptedBatch() throws Exception {
+        EventTimeOrderCompactor eventTimeCompactor =
+                new EventTimeOrderCompactor(conf, pulsarClient, bk, compactionScheduler);
+
+        // Case 1: an older value in a readable batch after an opaque encrypted batch must not return.
+        String olderValueTopic = "persistent://my-tenant/my-ns/event-time-older-value";
+        pulsarClient.newConsumer().topic(olderValueTopic).subscriptionName("sub1")
+                .readCompacted(true).subscribe().close();
+        try (Producer<byte[]> encrypted = pulsarClient.newProducer().topic(olderValueTopic)
+                .enableBatching(true).batchingMaxMessages(2).batchingMaxPublishDelay(1, TimeUnit.HOURS)
+                .addEncryptionKey("client-ecdsa.pem").cryptoKeyReader(new EncKeyReader()).create()) {
+            encrypted.newMessage().key("O1").value("opaque-1".getBytes(StandardCharsets.UTF_8)).sendAsync();
+            encrypted.newMessage().key("O2").value("opaque-2".getBytes(StandardCharsets.UTF_8)).sendAsync();
+            encrypted.flush();
+        }
+        try (Producer<byte[]> producer = pulsarClient.newProducer().topic(olderValueTopic)
+                .enableBatching(false).create()) {
+            producer.newMessage().key("K").value("new".getBytes(StandardCharsets.UTF_8)).eventTime(200L).send();
+        }
+        try (Producer<byte[]> producer = pulsarClient.newProducer().topic(olderValueTopic)
+                .enableBatching(true).batchingMaxMessages(2).batchingMaxPublishDelay(1, TimeUnit.HOURS).create()) {
+            producer.newMessage().key("A").eventTime(300L).sendAsync();
+            producer.newMessage().key("K").value("old".getBytes(StandardCharsets.UTF_8)).eventTime(100L).sendAsync();
+            producer.flush();
+        }
+        eventTimeCompactor.compact(olderValueTopic).get(30, TimeUnit.SECONDS);
+        try (Consumer<byte[]> consumer = pulsarClient.newConsumer().topic(olderValueTopic)
+                .subscriptionName("sub1").cryptoKeyReader(new EncKeyReader())
+                .readCompacted(true).subscribe()) {
+            List<String> kValues = receiveUntilMarker(consumer).stream()
+                    .filter(message -> "K".equals(message.getKey()))
+                    .map(message -> message.getValue() == null ? "null"
+                            : new String(message.getValue(), StandardCharsets.UTF_8))
+                    .toList();
+            assertThat(kValues).containsExactly("new");
+        }
+
+        // Case 2: a rejected older tombstone must not be returned after the latest value.
+        String rejectedTombstoneTopic = "persistent://my-tenant/my-ns/event-time-rejected-tombstone";
+        pulsarClient.newConsumer().topic(rejectedTombstoneTopic).subscriptionName("sub1")
+                .readCompacted(true).subscribe().close();
+        try (Producer<byte[]> encrypted = pulsarClient.newProducer().topic(rejectedTombstoneTopic)
+                .enableBatching(true).batchingMaxMessages(2).batchingMaxPublishDelay(1, TimeUnit.HOURS)
+                .addEncryptionKey("client-ecdsa.pem").cryptoKeyReader(new EncKeyReader()).create()) {
+            encrypted.newMessage().key("O1").value("opaque-1".getBytes(StandardCharsets.UTF_8)).sendAsync();
+            encrypted.newMessage().key("O2").value("opaque-2".getBytes(StandardCharsets.UTF_8)).sendAsync();
+            encrypted.flush();
+        }
+        try (Producer<byte[]> producer = pulsarClient.newProducer().topic(rejectedTombstoneTopic)
+                .enableBatching(false).create()) {
+            producer.newMessage().key("K").value("value".getBytes(StandardCharsets.UTF_8)).eventTime(200L).send();
+        }
+        try (Producer<byte[]> producer = pulsarClient.newProducer().topic(rejectedTombstoneTopic)
+                .enableBatching(true).batchingMaxMessages(2).batchingMaxPublishDelay(1, TimeUnit.HOURS).create()) {
+            producer.newMessage().key("A").eventTime(300L).sendAsync();
+            producer.newMessage().key("K").eventTime(100L).sendAsync();
+            producer.flush();
+        }
+        eventTimeCompactor.compact(rejectedTombstoneTopic).get(30, TimeUnit.SECONDS);
+        try (Consumer<byte[]> consumer = pulsarClient.newConsumer().topic(rejectedTombstoneTopic)
+                .subscriptionName("sub1").cryptoKeyReader(new EncKeyReader())
+                .readCompacted(true).subscribe()) {
+            List<String> kValues = receiveUntilMarker(consumer).stream()
+                    .filter(message -> "K".equals(message.getKey()))
+                    .map(message -> message.getValue() == null ? "null"
+                            : new String(message.getValue(), StandardCharsets.UTF_8))
+                    .toList();
+            assertThat(kValues).containsExactly("value");
         }
     }
 
@@ -2506,6 +2866,47 @@ public class CompactionTest extends MockedPulsarServiceBaseTest {
         }
 
         assertEquals(result, List.of("V3", "V4", "V5"));
+    }
+
+    @Test(timeOut = 60000)
+    public void testDurableCompactedRollover() throws Exception {
+        String topic = newUniqueName("persistent://my-tenant/my-ns/compacted-rollover");
+        @Cleanup
+        Producer<String> producer = pulsarClient.newProducer(Schema.STRING).topic(topic).enableBatching(false).create();
+        producer.newMessage().key("key").value("old").send();
+        triggerAndWaitCompaction(topic);
+        var builder = pulsarClient.newConsumer(Schema.STRING).topic(topic).subscriptionName("sub")
+                .subscriptionInitialPosition(SubscriptionInitialPosition.Earliest).readCompacted(true)
+                .isAckReceiptEnabled(true);
+        try (Consumer<String> consumer = builder.subscribe()) {
+            consumer.acknowledge(consumer.receive(10, TimeUnit.SECONDS));
+            var ml = (ManagedLedgerImpl) ((PersistentTopic) pulsar.getBrokerService()
+                    .getTopicReference(topic).orElseThrow()).getManagedLedger();
+            ml.getConfig().setMaxEntriesPerLedger(1);
+            ml.getConfig().setMinimumRolloverTime(0, TimeUnit.MILLISECONDS);
+            ml.rollCurrentLedgerIfFull();
+            Awaitility.await().untilAsserted(() ->
+                    assertEquals(ml.openCursor("sub").getMarkDeletedPosition().getEntryId(), -1L));
+        }
+        producer.newMessage().key("next").value("new").send();
+        try (Consumer<String> consumer = builder.subscribe()) {
+            assertEquals(consumer.receive(10, TimeUnit.SECONDS).getValue(), "new");
+        }
+
+        admin.topics().unload(topic);
+        var reloaded = (PersistentTopic) pulsar.getBrokerService().getTopic(topic, true).get().orElseThrow();
+        var trimmed = new CompletableFuture<Void>();
+        reloaded.getManagedLedger().trimConsumedLedgersInBackground(trimmed);
+        trimmed.get();
+        assertEquals(admin.topics().getInternalStats(topic, false).numberOfEntries, 1L);
+        try (Consumer<String> consumer = builder.subscribe()) {
+            assertEquals(consumer.receive(10, TimeUnit.SECONDS).getValue(), "new");
+        }
+
+        admin.topics().resetCursor(topic, "sub", MessageId.earliest);
+        try (Consumer<String> consumer = builder.subscribe()) {
+            assertEquals(consumer.receive(10, TimeUnit.SECONDS).getValue(), "old");
+        }
     }
 
     @Test

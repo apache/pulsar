@@ -1996,9 +1996,21 @@ public class BrokerService implements Closeable {
         } else if (ExtensibleLoadManagerImpl.isLoadManagerExtensionEnabled(pulsar)) {
             // For an ordinary bundle, the owner lookup that checkTopicOwnership does on the extensible load manager
             // shares a lookup that is in flight and waits for an ownership change in progress, so it can answer with
-            // the owner from before a transfer. Read the bundle's state as this broker has received it instead.
+            // the owner from before a transfer. Read the bundle's latest state instead.
             ownsBundle = namespaceService.getBundleAsync(topicName).thenCompose(bundle ->
-                    ExtensibleLoadManagerImpl.get(pulsar).checkOwnershipForDeletionAsync(topicName, bundle));
+                    ExtensibleLoadManagerImpl.get(pulsar).checkOwnershipForDeletionAsync(topicName, bundle)
+                            .exceptionally(error -> {
+                                if (!(FutureUtil.unwrapCompletionException(error)
+                                        instanceof ServiceUnitNotReadyException)) {
+                                    throw FutureUtil.wrapToCompletionException(error);
+                                }
+                                log.warn().attr("topic", topic).exception(error)
+                                        .log("Could not confirm the ownership of the topic, so it is not deleted");
+                                throw new CompletionException(errorUnlessOwner != null ? errorUnlessOwner
+                                        : new ServiceUnitNotReadyException("Could not confirm that this broker owns"
+                                                + " the topic " + topic + ". The topic was not deleted. Please repeat"
+                                                + " the delete.", error));
+                            }));
         } else {
             // On the modular load manager, the first check of a topic whose managed ledger was fenced validates the
             // bundle's lock, drops the topic's readmission marker and answers false, so that a pending load starts
@@ -3716,6 +3728,12 @@ public class BrokerService implements Closeable {
                             disconnectClients, closeWithoutWaitingClientDisconnect)
                             : CompletableFuture.completedFuture(null))
                     .exceptionally(e -> {
+                        // Releasing the bundle can fence a cursor open during topic initialization. The loader
+                        // cleans up that topic. A fence from closing a loaded topic must still fail the unload.
+                        if (topicFuture.isCompletedExceptionally()
+                                && ExceptionUtils.indexOfType(e, ManagedLedgerFencedException.class) >= 0) {
+                            return null;
+                        }
                         if (e.getCause() instanceof BrokerServiceException.ServiceUnitNotReadyException
                                 && e.getMessage().contains("Please redo the lookup")) {
                             log.warn().attr("topic", topicName).log("Topic ownership check failed. Skipping it");
