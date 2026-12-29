@@ -113,9 +113,11 @@ public class AcknowledgementsGroupingTrackerTest {
         return new Object[][] { { Boolean.TRUE }, { Boolean.FALSE } };
     }
 
-    // The tests share the consumer and the connection
     @AfterMethod(alwaysRun = true)
-    public void resetSharedMocks() {
+    public void resetSharedMocks() throws Exception {
+        // With ACK receipts enabled, close() queues a task that reads the shared consumer.
+        // Let it finish on the single event loop before stubbing the consumer again.
+        eventLoopGroup.submit(() -> { }).get(10, TimeUnit.SECONDS);
         doReturn(false).when(consumer).isAckReceiptEnabled();
         doCallRealMethod().when(cnx).getRemoteEndpointProtocolVersion();
         returnCnx.set(true);
@@ -1265,48 +1267,47 @@ public class AcknowledgementsGroupingTrackerTest {
     public void testDoIndividualBatchAckNeverAffectIsDuplicate() throws Exception {
         ConsumerConfigurationData<?> conf = new ConsumerConfigurationData<>();
         conf.setMaxAcknowledgmentGroupSize(1);
-        PersistentAcknowledgmentsGroupingTracker tracker =
-                new PersistentAcknowledgmentsGroupingTracker(consumer, conf, eventLoopGroup);
+        try (var tracker = new PersistentAcknowledgmentsGroupingTracker(consumer, conf, eventLoopGroup)) {
+            BatchMessageIdImpl batchMessageId0 = new BatchMessageIdImpl(5, 1, 0, 0, 10, null);
+            BatchMessageIdImpl batchMessageId1 = new BatchMessageIdImpl(5, 1, 0, 1, 10, null);
 
-        BatchMessageIdImpl batchMessageId0 = new BatchMessageIdImpl(5, 1, 0, 0, 10, null);
-        BatchMessageIdImpl batchMessageId1 = new BatchMessageIdImpl(5, 1, 0, 1, 10, null);
+            int loops = 10000;
+            int addAcknowledgmentThreadCount = 10;
+            List<Thread> addAcknowledgmentThreads = new ArrayList<>(addAcknowledgmentThreadCount);
+            for (int i = 0; i < addAcknowledgmentThreadCount; i++) {
+                Thread addAcknowledgmentThread = new Thread(() -> {
+                    for (int j = 0; j < loops; j++) {
+                        tracker.addAcknowledgment(batchMessageId0, AckType.Individual, Collections.emptyMap());
+                    }
+                }, "doIndividualBatchAck-thread-" + i);
+                addAcknowledgmentThread.start();
+                addAcknowledgmentThreads.add(addAcknowledgmentThread);
+            }
 
-        int loops = 10000;
-        int addAcknowledgmentThreadCount = 10;
-        List<Thread> addAcknowledgmentThreads = new ArrayList<>(addAcknowledgmentThreadCount);
-        for (int i = 0; i < addAcknowledgmentThreadCount; i++) {
-            Thread addAcknowledgmentThread = new Thread(() -> {
-                for (int j = 0; j < loops; j++) {
-                    tracker.addAcknowledgment(batchMessageId0, AckType.Individual, Collections.emptyMap());
-                }
-            }, "doIndividualBatchAck-thread-" + i);
-            addAcknowledgmentThread.start();
-            addAcknowledgmentThreads.add(addAcknowledgmentThread);
+            int isDuplicateThreadCount = 10;
+            AtomicBoolean assertResult = new AtomicBoolean();
+            List<Thread> isDuplicateThreads = new ArrayList<>(isDuplicateThreadCount);
+            for (int i = 0; i < isDuplicateThreadCount; i++) {
+                Thread isDuplicateThread = new Thread(() -> {
+                    for (int j = 0; j < loops; j++) {
+                        boolean duplicate = tracker.isDuplicate(batchMessageId1);
+                        assertResult.compareAndSet(false, duplicate);
+                    }
+                }, "isDuplicate-thread-" + i);
+                isDuplicateThread.start();
+                isDuplicateThreads.add(isDuplicateThread);
+            }
+
+            for (Thread addAcknowledgmentThread : addAcknowledgmentThreads) {
+                addAcknowledgmentThread.join();
+            }
+
+            for (Thread isDuplicateThread : isDuplicateThreads) {
+                isDuplicateThread.join();
+            }
+
+            assertFalse(assertResult.get());
         }
-
-        int isDuplicateThreadCount = 10;
-        AtomicBoolean assertResult = new AtomicBoolean();
-        List<Thread> isDuplicateThreads = new ArrayList<>(isDuplicateThreadCount);
-        for (int i = 0; i < isDuplicateThreadCount; i++) {
-            Thread isDuplicateThread = new Thread(() -> {
-                for (int j = 0; j < loops; j++) {
-                    boolean duplicate = tracker.isDuplicate(batchMessageId1);
-                    assertResult.compareAndSet(false, duplicate);
-                }
-            }, "isDuplicate-thread-" + i);
-            isDuplicateThread.start();
-            isDuplicateThreads.add(isDuplicateThread);
-        }
-
-        for (Thread addAcknowledgmentThread : addAcknowledgmentThreads) {
-            addAcknowledgmentThread.join();
-        }
-
-        for (Thread isDuplicateThread : isDuplicateThreads) {
-            isDuplicateThread.join();
-        }
-
-        assertFalse(assertResult.get());
     }
 
     public class ClientCnxTest extends ClientCnx {
