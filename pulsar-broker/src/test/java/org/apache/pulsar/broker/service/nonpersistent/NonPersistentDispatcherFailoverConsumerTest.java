@@ -20,6 +20,7 @@ package org.apache.pulsar.broker.service.nonpersistent;
 
 import static org.apache.pulsar.common.protocol.Commands.DEFAULT_CONSUMER_EPOCH;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.SoftAssertions.assertSoftly;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
@@ -39,6 +40,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
@@ -46,6 +48,7 @@ import java.util.concurrent.LinkedBlockingQueue;
 import org.apache.pulsar.broker.ServiceConfiguration;
 import org.apache.pulsar.broker.namespace.NamespaceService;
 import org.apache.pulsar.broker.service.Consumer;
+import org.apache.pulsar.broker.service.GetStatsOptions;
 import org.apache.pulsar.broker.service.PulsarCommandSenderImpl;
 import org.apache.pulsar.broker.service.ServerCnx;
 import org.apache.pulsar.broker.service.Subscription;
@@ -58,6 +61,7 @@ import org.apache.pulsar.common.api.proto.ProtocolVersion;
 import org.apache.pulsar.common.naming.NamespaceBundle;
 import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.partition.PartitionedTopicMetadata;
+import org.apache.pulsar.common.policies.data.stats.ConsumerStatsImpl;
 import org.apache.pulsar.common.semaphore.AsyncDualMemoryLimiter;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
@@ -278,6 +282,44 @@ public class NonPersistentDispatcherFailoverConsumerTest {
         return new Consumer(subscription, SubType.Failover, subscription.getTopicName(), consumerId, 0, consumerName,
                 true, serverCnx, "myrole-1", Collections.emptyMap(), false, null, MessageId.latest,
                 DEFAULT_CONSUMER_EPOCH);
+    }
+
+    @Test(timeOut = 10000)
+    public void testFailoverSubscriptionStats() throws Exception {
+        var topic = new NonPersistentTopic(TOPIC_NAME, pulsarTestContext.getBrokerService());
+        var properties = Map.of("key", "value");
+        var subscription = new NonPersistentSubscription(topic, "sub-1", properties);
+        Consumer first = newFailoverConsumer(subscription, 1, "Cons1");
+        Consumer second = newFailoverConsumer(subscription, 2, "Cons2");
+        subscription.addConsumer(first).get();
+        var dispatcher = (NonPersistentDispatcherSingleActiveConsumer) subscription.getDispatcher();
+        try {
+            subscription.addConsumer(second).get();
+            var consumerStats = new ConsumerStatsImpl();
+            consumerStats.lastConsumedTimestamp = 200;
+            first.updateStats(consumerStats);
+            consumerStats.lastConsumedTimestamp = 100;
+            second.updateStats(consumerStats);
+
+            var stats = subscription.getStats(GetStatsOptions.builder().excludeConsumers(true).build());
+            assertSoftly(softly -> {
+                softly.assertThat(stats.getConsumers()).isEmpty();
+                softly.assertThat(stats.getLastConsumedTimestamp()).isEqualTo(200);
+                softly.assertThat(stats.getSubscriptionProperties()).isEqualTo(properties);
+                softly.assertThat(stats.getActiveConsumerName())
+                        .isEqualTo(dispatcher.getActiveConsumer().consumerName());
+            });
+
+            consumerStats.lastConsumedTimestamp = 300;
+            second.updateStats(consumerStats);
+            assertThat(subscription.getStats(GetStatsOptions.builder().build()).getLastConsumedTimestamp())
+                    .isEqualTo(300);
+        } finally {
+            for (Consumer consumer : List.copyOf(dispatcher.getConsumers())) {
+                dispatcher.removeConsumer(consumer);
+            }
+            dispatcher.close().get();
+        }
     }
 
     @Test(timeOut = 10000)
