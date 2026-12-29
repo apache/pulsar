@@ -18,11 +18,13 @@
  */
 package org.apache.pulsar.packages.management.core.impl;
 
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.nio.file.FileAlreadyExistsException;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
@@ -196,6 +198,20 @@ public class PackagesManagementImplTest {
             packagesManagement.delete(packageName).get();
         } catch (Exception e) {
             Assert.fail("should not throw any exception");
+        }
+    }
+
+    @Test(timeOut = 10000)
+    public void testDuplicateUploadWithoutMetadata() throws Exception {
+        PackageName packageName = PackageName.get("function://tenant/ns/test@v1");
+        PackageMetadata metadata = PackageMetadata.builder().description("test").build();
+        try (var original = new ByteArrayInputStream(new byte[]{1});
+             var duplicate = new ByteArrayInputStream(new byte[]{2})) {
+            packagesManagement.upload(packageName, metadata, original).get();
+            storage.deleteAsync(((PackagesManagementImpl) packagesManagement).metadataPath(packageName)).get();
+
+            assertThatThrownBy(() -> packagesManagement.upload(packageName, metadata, duplicate).get())
+                    .hasCauseInstanceOf(FileAlreadyExistsException.class);
         }
     }
 
