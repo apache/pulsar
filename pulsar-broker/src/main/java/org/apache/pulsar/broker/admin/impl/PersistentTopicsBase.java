@@ -3467,9 +3467,14 @@ public class PersistentTopicsBase extends AdminResource {
                         return CompletableFuture.completedFuture(new MessageIdImpl(messagePosition.ledgerId(),
                                 messagePosition.entryId(), topicName.getPartitionIndex()));
                     } else if (timestamp < messagePosition.publishTime()) {
-                        return persistentTopic.getTopicCompactionService().findEntryByPublishTime(timestamp)
-                                .thenApply(__ -> new MessageIdImpl(__.getLedgerId(), __.getEntryId(),
-                                        topicName.getPartitionIndex()));
+                        return compactionService.findEntryByPublishTime(timestamp).thenCompose(position -> {
+                            // Compaction may have removed the last match since getLastMessagePosition().
+                            if (position == null) {
+                                return findMessageIdByPublishTime(timestamp, persistentTopic.getManagedLedger());
+                            }
+                            return CompletableFuture.completedFuture(new MessageIdImpl(position.getLedgerId(),
+                                    position.getEntryId(), topicName.getPartitionIndex()));
+                        });
                     } else {
                         return findMessageIdByPublishTime(timestamp, persistentTopic.getManagedLedger());
                     }

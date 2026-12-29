@@ -133,6 +133,9 @@ public class PulsarTopicCompactionService implements TopicCompactionService {
             return Commands.parseMessageMetadata(entry.getDataBuffer()).getPublishTime() >= publishTime;
         };
         return compactedTopic.findFirstMatchEntry(predicate).thenApply(entry -> {
+            if (entry == null) {
+                return null;
+            }
             try {
                 return PositionFactory.create(entry.getLedgerId(), entry.getEntryId());
             } finally {
