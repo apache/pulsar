@@ -962,10 +962,8 @@ public abstract class AbstractTopic implements Topic, TopicPolicyListener {
         try {
             switch (producer.getAccessMode()) {
             case Shared:
-                if (hasExclusiveProducer() || !waitingExclusiveProducers.isEmpty()) {
-                    return FutureUtil.failedFuture(
-                            new ProducerBusyException(
-                                    "Topic has an existing exclusive producer: " + getExclusiveProducerName()));
+                if (hasExclusiveProducerOrWaiters()) {
+                    return FutureUtil.failedFuture(exclusiveAccessConflictException());
                 } else {
                     // Normal producer getting added, we don't need a new epoch
                     return CompletableFuture.completedFuture(topicEpoch);
@@ -1014,6 +1012,8 @@ public abstract class AbstractTopic implements Topic, TopicPolicyListener {
                             .log("Queuing producer since there's already a producer");
                     waitingExclusiveProducers.add(Pair.of(producer, future));
                     producerQueuedFuture.complete(null);
+                    // The last shared producer may have left after the check above and seen an empty queue.
+                    promoteNextWaitingProducerIfIdle();
                     return future;
                 }
                 return handleTopicEpochForExclusiveProducer(producer);
@@ -1190,7 +1190,11 @@ public abstract class AbstractTopic implements Topic, TopicPolicyListener {
                 throw new TopicTerminatedException("Topic was already terminated");
             }
 
-            if (producer.getAccessMode() != ProducerAccessMode.Shared && exclusiveProducer != producer) {
+            if (producer.getAccessMode() == ProducerAccessMode.Shared) {
+                if (hasExclusiveProducerOrWaiters()) {
+                    return FutureUtil.failedFuture(exclusiveAccessConflictException());
+                }
+            } else if (exclusiveProducer != producer) {
                 return FutureUtil.failedFuture(new ProducerFencedException("Fenced out"));
             }
 
@@ -1326,6 +1330,17 @@ public abstract class AbstractTopic implements Topic, TopicPolicyListener {
 
     private boolean hasExclusiveProducer() {
         return exclusiveProducer != null;
+    }
+
+    // Must be called with the write lock held.
+    private boolean hasExclusiveProducerOrWaiters() {
+        return hasExclusiveProducer() || !waitingExclusiveProducers.isEmpty();
+    }
+
+    private ProducerBusyException exclusiveAccessConflictException() {
+        return new ProducerBusyException(hasExclusiveProducer()
+                ? "Topic has an existing exclusive producer: " + getExclusiveProducerName()
+                : "Topic has a producer waiting for exclusive access");
     }
 
     private String getExclusiveProducerName() {

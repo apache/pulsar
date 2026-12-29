@@ -18,6 +18,9 @@
  */
 package org.apache.pulsar.broker.admin;
 
+import static org.apache.pulsar.compaction.Compactor.COMPACTION_SUBSCRIPTION;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertTrue;
@@ -98,6 +101,24 @@ public class CreateSubscriptionTest extends SharedPulsarBaseTest {
 
         admin.topics().createSubscription(topic, "sub-5", m3);
         assertEquals(admin.topics().getStats(topic).getSubscriptions().get("sub-5").getMsgBacklog(), 1);
+    }
+
+    @Test
+    public void testCompactionSubscriptionDoesNotCountTowardsLimit() throws Exception {
+        String topic = newTopicName();
+        admin.namespaces().setMaxSubscriptionsPerTopic(getNamespace(), 1);
+        admin.topics().createSubscription(topic, "sub-1", MessageId.latest);
+        admin.namespaces().setCompactionThreshold(getNamespace(), 1);
+        admin.topics().unload(topic);
+
+        assertThat(admin.topics().getSubscriptions(topic)).containsExactlyInAnyOrder("sub-1", COMPACTION_SUBSCRIPTION);
+        assertThatThrownBy(() -> admin.topics().createSubscription(topic, "sub-2", MessageId.latest))
+                .isInstanceOf(ConflictException.class)
+                .hasMessageContaining("Exceed the maximum number of subscriptions of the topic");
+
+        admin.topics().deleteSubscription(topic, "sub-1");
+        admin.topics().createSubscription(topic, "sub-2", MessageId.latest);
+        assertThat(admin.topics().getSubscriptions(topic)).containsExactlyInAnyOrder("sub-2", COMPACTION_SUBSCRIPTION);
     }
 
     @Test

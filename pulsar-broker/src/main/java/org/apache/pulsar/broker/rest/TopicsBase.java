@@ -21,6 +21,7 @@ package org.apache.pulsar.broker.rest;
 import static java.util.concurrent.TimeUnit.SECONDS;
 import com.fasterxml.jackson.databind.ObjectReader;
 import io.netty.buffer.ByteBuf;
+import jakarta.ws.rs.WebApplicationException;
 import jakarta.ws.rs.container.AsyncResponse;
 import jakarta.ws.rs.core.Response;
 import jakarta.ws.rs.core.Response.Status;
@@ -41,9 +42,12 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Queue;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeoutException;
+import java.util.function.Function;
 import java.util.stream.Collectors;
 import org.apache.avro.generic.GenericData;
 import org.apache.avro.generic.GenericDatumReader;
@@ -54,6 +58,7 @@ import org.apache.avro.io.DecoderFactory;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
 import org.apache.bookkeeper.mledger.Position;
 import org.apache.commons.lang3.tuple.Pair;
+import org.apache.pulsar.broker.PulsarServerException;
 import org.apache.pulsar.broker.admin.impl.PersistentTopicsBase;
 import org.apache.pulsar.broker.authentication.AuthenticationParameters;
 import org.apache.pulsar.broker.lookup.LookupResult;
@@ -150,8 +155,7 @@ public class TopicsBase extends PersistentTopicsBase {
                         });
             }
         } catch (Exception e) {
-            asyncResponse.resume(new RestException(Status.INTERNAL_SERVER_ERROR, "Fail to publish message: "
-                    + e.getMessage()));
+            resumePublishFailure(asyncResponse, e);
         }
     }
 
@@ -198,9 +202,24 @@ public class TopicsBase extends PersistentTopicsBase {
                 });
             }
         } catch (Exception e) {
-            asyncResponse.resume(new RestException(Status.INTERNAL_SERVER_ERROR, "Fail to publish message: "
-                    + e.getMessage()));
+            resumePublishFailure(asyncResponse, e);
         }
+    }
+
+    private static void resumePublishFailure(AsyncResponse asyncResponse, Exception error) {
+        WebApplicationException httpFailure = getHttpFailure(error);
+        asyncResponse.resume(httpFailure != null ? httpFailure
+                : new RestException(Status.INTERNAL_SERVER_ERROR, "Fail to publish message: " + error.getMessage()));
+    }
+
+    private static WebApplicationException getHttpFailure(Throwable error) {
+        Throwable cause = FutureUtil.unwrapCompletionException(error);
+        // Keep the existing 500 response body, since a wrapped internal failure can contain a stack trace.
+        if (cause instanceof WebApplicationException httpFailure
+                && httpFailure.getResponse().getStatus() != Status.INTERNAL_SERVER_ERROR.getStatusCode()) {
+            return httpFailure;
+        }
+        return null;
     }
 
     // Answer a schema error caused by the request with a client error, as the admin schema endpoint does.
@@ -392,16 +411,22 @@ public class TopicsBase extends PersistentTopicsBase {
     private boolean findOwnerBrokerForTopic(TopicName topicName, boolean authoritative, AsyncResponse asyncResponse) {
         PartitionedTopicMetadata metadata = internalGetPartitionedMetadata(authoritative, false);
         List<CompletableFuture<Optional<LookupResult>>> lookupFutures = new ArrayList<>();
+        // A failed lookup only fails the request when no other lookup returns a broker.
+        Queue<Throwable> lookupFailures = new ConcurrentLinkedQueue<>();
+        Function<Throwable, Optional<LookupResult>> collectFailure = e -> {
+            lookupFailures.add(e);
+            return Optional.empty();
+        };
         if (!topicName.isPartitioned() && metadata.partitions > 0) {
             // Partitioned topic with multiple partitions, need to do look up for each partition.
             for (int index = 0; index < metadata.partitions; index++) {
                 lookupFutures.add(lookUpBrokerForTopic(topicName.getPartition(index), authoritative)
-                        .exceptionally(e -> Optional.empty()));
+                        .exceptionally(collectFailure));
             }
         } else {
             // Non-partitioned topic or specific topic partition.
             lookupFutures.add(lookUpBrokerForTopic(topicName, authoritative)
-                    .exceptionally(e -> Optional.empty()));
+                    .exceptionally(collectFailure));
         }
 
         try {
@@ -439,7 +464,38 @@ public class TopicsBase extends PersistentTopicsBase {
             }
             return true;
         }
-        return false;
+        // No lookup returned a broker, so this broker is not known to own the topic and must not publish to it.
+        asyncResponse.resume(toLookupFailure(topicName, lookupFutures.size(), lookupFailures));
+        return true;
+    }
+
+    // Answer a request for which no lookup returned a broker. One lookup that returns a broker is enough to serve the
+    // request, so answer 503 if a retry can help any of them. Like for the topic lookup endpoint, that is a lookup that
+    // was throttled, that failed because the broker lost its metadata session, or that found no available broker.
+    private static RestException toLookupFailure(TopicName topicName, int lookups, Queue<Throwable> lookupFailures) {
+        List<Throwable> causes = lookupFailures.stream().map(TopicsBase::getLookupFailureCause).toList();
+        Optional<Throwable> retryable = causes.stream()
+                .filter(cause -> cause instanceof BrokerServiceException.TooManyRequestsException
+                        || cause instanceof BrokerServiceException.MetadataSessionLostException)
+                .findFirst();
+        if (retryable.isEmpty() && causes.size() < lookups) {
+            return new RestException(Status.SERVICE_UNAVAILABLE,
+                    "No broker was found available for topic " + topicName);
+        }
+        return new RestException(retryable.isPresent() ? Status.SERVICE_UNAVAILABLE : Status.INTERNAL_SERVER_ERROR,
+                "Fail to look up the owner broker of topic " + topicName + ": "
+                        + retryable.orElseGet(() -> causes.get(0)).getMessage());
+    }
+
+    private static Throwable getLookupFailureCause(Throwable e) {
+        Throwable cause = FutureUtil.unwrapCompletionException(e);
+        if (cause instanceof PulsarServerException
+                && FutureUtil.unwrapCompletionException(cause.getCause())
+                        instanceof BrokerServiceException.MetadataSessionLostException sessionLost) {
+            // The lookup selected this broker, which can't acquire the bundle while its metadata session is lost.
+            return sessionLost;
+        }
+        return cause;
     }
 
     // Look up topic owner for non-partitioned topic or single topic partition.
@@ -447,7 +503,7 @@ public class TopicsBase extends PersistentTopicsBase {
                                                                            boolean authoritative) {
         Semaphore lookupRequestSemaphore = pulsar().getBrokerService().getLookupRequestSemaphore();
         if (!lookupRequestSemaphore.tryAcquire()) {
-            log.debug("Too many concurrent lookup request.");
+            log.debug().attr("topic", partitionedTopicName).log("Too many concurrent lookup request.");
             return FutureUtil.failedFuture(new BrokerServiceException.TooManyRequestsException("Too many "
                     + "concurrent lookup request"));
         }
@@ -462,16 +518,31 @@ public class TopicsBase extends PersistentTopicsBase {
         // release semaphore when lookup is complete
         lookupFuture.whenComplete((result, exception) -> {
             lookupRequestSemaphore.release();
+            if (exception != null) {
+                log.debug()
+                        .attr("topic", partitionedTopicName)
+                        .exception(exception)
+                        .log("Fail to look up the owner broker of topic for rest produce message request");
+            }
         });
 
         // Register the topic eagerly when this broker is the owner so that subsequent steps see it
         // in RestProducerContext without racing the asynchronous TopicEvent.LOAD listener notification.
-        return lookupFuture.thenApply(optResult -> {
+        return lookupFuture.thenCompose(optResult -> {
             if (optResult.isPresent()
                     && pulsar().getBrokerId().equals(optResult.get().getLookupData().getBrokerId())) {
-                restProducerContext().addTopic(partitionedTopicName.toString());
+                String name = partitionedTopicName.toString();
+                restProducerContext().addTopic(name);
+                // An unload may have already run while the lookup was in flight. Check after insertion
+                // so that a subsequent unload can always evict the entry.
+                return pulsar().getNamespaceService().isServiceUnitOwnedAsync(partitionedTopicName)
+                        .whenComplete((owned, error) -> {
+                            if (error != null || !owned) {
+                                restProducerContext().removeTopic(name);
+                            }
+                        }).thenApply(owned -> owned ? optResult : Optional.empty());
             }
-            return optResult;
+            return CompletableFuture.completedFuture(optResult);
         });
     }
 
@@ -818,6 +889,10 @@ public class TopicsBase extends PersistentTopicsBase {
                         .log("Timeout while checking authorization");
                 throw new RestException(Status.INTERNAL_SERVER_ERROR, "Time-out while checking authorization");
             } catch (Exception e) {
+                WebApplicationException httpFailure = getHttpFailure(e);
+                if (httpFailure != null) {
+                    throw httpFailure;
+                }
                 log.warn()
                         .attr("role", authParams.getClientRole())
                         .attr("originalPrincipal", authParams.getOriginalPrincipal())
