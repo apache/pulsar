@@ -21,12 +21,14 @@ package org.apache.pulsar.common.policies.data;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertTrue;
+import java.util.List;
 import org.apache.pulsar.common.policies.data.stats.ConsumerStatsImpl;
 import org.apache.pulsar.common.policies.data.stats.PartitionedTopicStatsImpl;
 import org.apache.pulsar.common.policies.data.stats.PublisherStatsImpl;
 import org.apache.pulsar.common.policies.data.stats.ReplicatorStatsImpl;
 import org.apache.pulsar.common.policies.data.stats.SubscriptionStatsImpl;
 import org.apache.pulsar.common.policies.data.stats.TopicStatsImpl;
+import org.apache.pulsar.common.util.DateFormatter;
 import org.testng.annotations.Test;
 
 public class PartitionedTopicStatsTest {
@@ -72,6 +74,78 @@ public class PartitionedTopicStatsTest {
         ConsumerStatsImpl consumer = subscription.consumers.get(0);
         assertEquals(consumer.unackedMessages, 11);
         assertTrue(consumer.blockedConsumerOnUnackedMsgs, "Consumer c is blocked on one partition");
+    }
+
+    @Test
+    @SuppressWarnings("deprecation")
+    public void testConsumerLastTimestampsAcrossPartitions() {
+        TopicStatsImpl first = partitionWithConsumer("c", 0, false);
+        ConsumerStatsImpl a = first.subscriptions.get("sub").consumers.get(0);
+        a.lastAckedTimestamp = 90L;
+        a.lastConsumedTimestamp = 60L;
+        a.lastConsumedFlowTimestamp = 80L;
+        TopicStatsImpl second = partitionWithConsumer("c", 0, false);
+        ConsumerStatsImpl b = second.subscriptions.get("sub").consumers.get(0);
+        b.lastAckedTimestamp = 70L;
+        b.lastConsumedTimestamp = 85L;
+        b.lastConsumedFlowTimestamp = 50L;
+        TopicStatsImpl idle = partitionWithConsumer("c", 0, false);
+
+        for (ConsumerStatsImpl consumer : List.of(aggregateConsumer(first, second, idle),
+                aggregateConsumer(idle, second, first))) {
+            assertEquals(consumer.getLastAckedTimestamp(), 90L);
+            assertEquals(consumer.getLastConsumedTimestamp(), 85L);
+            assertEquals(consumer.getLastConsumedFlowTimestamp(), 80L);
+            assertEquals(consumer.getLastAckedTime(), DateFormatter.format(90L));
+            assertEquals(consumer.getLastConsumedTime(), DateFormatter.format(85L));
+        }
+    }
+
+    @Test
+    public void testConsumerFirstTimestampsAcrossPartitions() {
+        TopicStatsImpl first = partitionWithConsumer("c", 0, false);
+        ConsumerStatsImpl a = first.subscriptions.get("sub").consumers.get(0);
+        a.firstMessagesSentTimestamp = 30L;
+        a.firstConsumedFlowTimestamp = 20L;
+        TopicStatsImpl second = partitionWithConsumer("c", 0, false);
+        ConsumerStatsImpl b = second.subscriptions.get("sub").consumers.get(0);
+        b.firstMessagesSentTimestamp = 40L;
+        b.firstConsumedFlowTimestamp = 10L;
+        TopicStatsImpl idle = partitionWithConsumer("c", 0, false);
+
+        for (ConsumerStatsImpl consumer : List.of(aggregateConsumer(first, second, idle),
+                aggregateConsumer(idle, second, first))) {
+            assertEquals(consumer.getFirstMessagesSentTimestamp(), 30L);
+            assertEquals(consumer.getFirstConsumedFlowTimestamp(), 10L);
+        }
+    }
+
+    @Test
+    @SuppressWarnings("deprecation")
+    public void testConsumerTimestampsDoNotTransferToAnotherConsumer() {
+        TopicStatsImpl first = partitionWithConsumer("c", 0, false);
+        ConsumerStatsImpl consumer = first.subscriptions.get("sub").consumers.get(0);
+        consumer.firstConsumedFlowTimestamp = 10L;
+        consumer.firstMessagesSentTimestamp = 20L;
+        consumer.lastConsumedFlowTimestamp = 30L;
+        consumer.lastConsumedTimestamp = 40L;
+        consumer.lastAckedTimestamp = 50L;
+
+        ConsumerStatsImpl other = aggregateConsumer(first, partitionWithConsumer("other", 0, false));
+        assertEquals(other.consumerName, "other");
+        assertEquals(other.getFirstConsumedFlowTimestamp(), 0L);
+        assertEquals(other.getFirstMessagesSentTimestamp(), 0L);
+        assertEquals(other.getLastConsumedFlowTimestamp(), 0L);
+        assertEquals(other.getLastConsumedTimestamp(), 0L);
+        assertEquals(other.getLastAckedTimestamp(), 0L);
+    }
+
+    private static ConsumerStatsImpl aggregateConsumer(TopicStatsImpl... partitions) {
+        PartitionedTopicStatsImpl aggregate = new PartitionedTopicStatsImpl();
+        for (TopicStatsImpl partition : partitions) {
+            aggregate.add(partition);
+        }
+        return aggregate.subscriptions.get("sub").consumers.get(0);
     }
 
     @Test
