@@ -21,6 +21,7 @@ package org.apache.pulsar.common.policies.data;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertNotEquals;
+import java.util.HashSet;
 import org.apache.pulsar.common.util.ObjectMapperFactory;
 import org.testng.annotations.Test;
 
@@ -32,6 +33,17 @@ public class PersistencePoliciesTest {
         PersistencePolicies policy1 = new PersistencePolicies();
         assertEquals(policy1, policy0);
         assertNotEquals(new OldPolicies(), policy0);
+    }
+
+    @Test
+    public void testSignedZeroMarkDeleteRate() {
+        var positiveZero = new PersistencePolicies(2, 2, 2, 0.0d);
+        var negativeZero = new PersistencePolicies(2, 2, 2, -0.0d);
+        assertThat(positiveZero).isEqualTo(negativeZero).hasSameHashCodeAs(negativeZero);
+
+        var policies = new HashSet<PersistencePolicies>();
+        policies.add(positiveZero);
+        assertThat(policies.contains(negativeZero)).isTrue();
     }
 
     @Test
