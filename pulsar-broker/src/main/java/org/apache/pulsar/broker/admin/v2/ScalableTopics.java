@@ -364,6 +364,7 @@ public class ScalableTopics extends AdminResource {
      *       before it, else reject (see {@link #findUnterminatedLegacyTopicsAsync});</li>
      *   <li>resolve the source topic's existence + partition count;</li>
      *   <li>unless {@code force}, reject if any legacy v4 client is still connected;</li>
+     *   <li>reject a missing namespace or one marked for deletion, even with {@code force};</li>
      *   <li>build the migrated layout (sealed legacy parents + active children);</li>
      *   <li>create the new child segment topics;</li>
      *   <li>grant on the scalable topic the permissions granted on the regular topic, so the
@@ -423,7 +424,17 @@ public class ScalableTopics extends AdminResource {
             CompletableFuture<Void> precheck = force
                     ? CompletableFuture.completedFuture(null)
                     : checkNoLegacyConnectionsAsync(persistentBase, partitions);
-            return precheck.thenApply(__ -> partitions);
+            return precheck.thenCompose(__ -> namespaceResources()
+                            .refreshAndGetPoliciesAsync(scalableName.getNamespaceObject()))
+                    .thenApply(policies -> {
+                        if (policies.isEmpty()) {
+                            throw new RestException(Response.Status.NOT_FOUND, "Namespace does not exist");
+                        }
+                        if (policies.get().deleted) {
+                            throw new RestException(Response.Status.NOT_FOUND, "Namespace is deleted");
+                        }
+                        return partitions;
+                    });
         }).thenCompose(partitions -> {
             ScalableTopicMetadata metadata =
                     ScalableTopicController.createMigratedMetadata(persistentBase, partitions,
