@@ -20,13 +20,17 @@ package org.apache.pulsar.client.api.v5;
 
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertNotNull;
+import static org.testng.Assert.expectThrows;
 import java.time.Duration;
 import java.util.HashSet;
+import java.util.Random;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import lombok.Cleanup;
 import org.apache.pulsar.client.api.v5.config.BatchingPolicy;
+import org.apache.pulsar.client.api.v5.config.ChunkingPolicy;
 import org.apache.pulsar.client.api.v5.config.MemorySize;
 import org.apache.pulsar.client.api.v5.schema.Schema;
 import org.testng.annotations.Test;
@@ -84,6 +88,45 @@ public class V5ProducerBatchingTest extends V5ClientBaseTest {
     @Test
     public void testDisabledBatchingDeliversAllMessages() throws Exception {
         produceAndVerify(BatchingPolicy.ofDisabled(), 100, "disabled");
+    }
+
+    @Test
+    public void testChunkingDisablesDefaultBatching() throws Exception {
+        String topic = newScalableTopic(1);
+        @Cleanup
+        Producer<byte[]> producer = v5Client.newProducer(Schema.bytes())
+                .topic(topic)
+                .chunkingPolicy(ChunkingPolicy.builder().chunkSize(100 * 1024).build())
+                .create();
+        @Cleanup
+        QueueConsumer<byte[]> consumer = v5Client.newQueueConsumer(Schema.bytes())
+                .topic(topic)
+                .subscriptionName("chunking")
+                .subscribe();
+
+        byte[] payload = new byte[getConfig().getMaxMessageSize() + 1];
+        new Random(0).nextBytes(payload);
+        producer.newMessage().value(payload).send();
+        Message<byte[]> message = consumer.receive(Duration.ofSeconds(10));
+        assertNotNull(message);
+        assertEquals(message.value(), payload);
+        consumer.acknowledge(message.id());
+    }
+
+    @Test
+    public void testChunkingRejectsExplicitBatchingInEitherOrder() throws Exception {
+        String topic = newScalableTopic(1);
+        BatchingPolicy batching = BatchingPolicy.builder().build();
+        ChunkingPolicy chunking = ChunkingPolicy.builder().chunkSize(1024).build();
+        ProducerBuilder<byte[]> batchingFirst = v5Client.newProducer(Schema.bytes())
+                .topic(topic).batchingPolicy(batching).chunkingPolicy(chunking);
+        expectThrows(PulsarClientException.InvalidConfigurationException.class, () -> track(batchingFirst.create()));
+
+        CompletableFuture<Producer<byte[]>> chunkingFirst = v5Client.newProducer(Schema.bytes())
+                .topic(topic).chunkingPolicy(chunking).batchingPolicy(batching).createAsync();
+        ExecutionException error = expectThrows(ExecutionException.class,
+                () -> track(chunkingFirst.get(5, TimeUnit.SECONDS)));
+        assertEquals(error.getCause().getClass(), PulsarClientException.InvalidConfigurationException.class);
     }
 
     @Test

@@ -45,6 +45,7 @@ final class ProducerBuilderV5<T> implements ProducerBuilder<T> {
     private final PulsarClientV5 client;
     private final Schema<T> v5Schema;
     private final ProducerConfigurationData conf = new ProducerConfigurationData();
+    private boolean batchingPolicySet;
 
     ProducerBuilderV5(PulsarClientV5 client, Schema<T> v5Schema) {
         this.client = client;
@@ -75,6 +76,13 @@ final class ProducerBuilderV5<T> implements ProducerBuilder<T> {
         if (topicStr == null || topicStr.isEmpty()) {
             return CompletableFuture.failedFuture(
                     new PulsarClientException.InvalidConfigurationException("Topic name is required"));
+        }
+        if (producerConf.isChunkingEnabled() && producerConf.isBatchingEnabled()) {
+            if (batchingPolicySet) {
+                return CompletableFuture.failedFuture(new PulsarClientException.InvalidConfigurationException(
+                        "Batching and chunking of messages can't be enabled together"));
+            }
+            producerConf.setBatchingEnabled(false);
         }
 
         TopicName topicName = V5Utils.parseScalableTopicInput(topicStr);
@@ -158,6 +166,7 @@ final class ProducerBuilderV5<T> implements ProducerBuilder<T> {
                 policy.maxPublishDelay().toNanos() / 1000, TimeUnit.MICROSECONDS);
         conf.setBatchingMaxMessages(policy.maxMessages());
         conf.setBatchingMaxBytes((int) policy.maxSize().bytes());
+        batchingPolicySet = true;
         return this;
     }
 
