@@ -76,12 +76,14 @@ import org.apache.pulsar.client.impl.MessageIdImpl;
 import org.apache.pulsar.client.impl.MessageImpl;
 import org.apache.pulsar.common.api.proto.MessageMetadata;
 import org.apache.pulsar.common.functions.WorkerInfo;
+import org.apache.pulsar.common.policies.data.FunctionInstanceStatsDataImpl;
 import org.apache.pulsar.common.policies.data.FunctionInstanceStatsImpl;
 import org.apache.pulsar.common.policies.data.FunctionStatsImpl;
 import org.apache.pulsar.common.policies.data.WorkerFunctionInstanceStats;
 import org.apache.pulsar.common.util.ObjectMapperFactory;
 import org.apache.pulsar.common.util.RestException;
 import org.apache.pulsar.functions.instance.AuthenticationConfig;
+import org.apache.pulsar.functions.instance.InstanceConfig;
 import org.apache.pulsar.functions.proto.Assignment;
 import org.apache.pulsar.functions.proto.FunctionDetails;
 import org.apache.pulsar.functions.proto.FunctionMetaData;
@@ -974,6 +976,68 @@ public class FunctionRuntimeManagerTest {
             // verify no errors occurred
             verify(errorNotifier, times(0)).triggerError(any());
         }
+    }
+
+    @Test
+    public void testUnavailableProcessInstanceStats() throws Exception {
+        WorkerConfig config = new WorkerConfig().setWorkerId("worker-1")
+                .setFunctionRuntimeFactoryClassName(ProcessRuntimeFactory.class.getName())
+                .setFunctionRuntimeFactoryConfigs(Map.of("javaInstanceJarLocation", "instance.jar",
+                        "pythonInstanceLocation", "instance.py"));
+        PulsarWorkerService worker = mock(PulsarWorkerService.class);
+        when(worker.isInitialized()).thenReturn(true);
+        when(worker.getWorkerConfig()).thenReturn(config);
+        PulsarAdmin admin = mock(PulsarAdmin.class);
+        Functions functions = mock(Functions.class);
+        when(worker.getFunctionAdmin()).thenReturn(admin);
+        when(admin.functions()).thenReturn(functions);
+        @Cleanup
+        FunctionRuntimeManager manager = new FunctionRuntimeManager(config, worker, null, null, null, null,
+                null, mock(WorkerStatsManager.class), null);
+        when(worker.getFunctionRuntimeManager()).thenReturn(manager);
+        WorkerImpl workers = new WorkerImpl(() -> worker);
+        FunctionMetaData function = createFunctionMetaData("tenant", "ns", "fn");
+        function.getFunctionDetails().setRuntime(FunctionDetails.Runtime.JAVA).setParallelism(2);
+        Assignment local = createAssignment(config.getWorkerId(), function, 0);
+        manager.setAssignment(local);
+        manager.setAssignment(createAssignment("worker-2", function, 1));
+
+        // Before the process starts, its metrics request fails because there is no gRPC stub.
+        InstanceConfig instance = new InstanceConfig();
+        instance.setFunctionDetails(function.getFunctionDetails());
+        RuntimeSpawner spawner = new RuntimeSpawner(instance, "fn.jar", "fn.jar", null, null,
+                manager.getRuntimeFactory(), 0);
+        manager.functionRuntimeInfos.put(FunctionCommon.getFullyQualifiedInstanceId(local.getInstance()),
+                new FunctionRuntimeInfo().setFunctionInstance(local.getInstance()).setRuntimeSpawner(spawner));
+        FunctionInstanceStatsDataImpl remote = new FunctionInstanceStatsDataImpl();
+        remote.setReceivedTotal(7);
+        when(functions.getFunctionStats("tenant", "ns", "fn", 1)).thenReturn(remote);
+
+        SoftAssertions softly = new SoftAssertions();
+        softly.assertThat(catchThrowable(() -> manager.getFunctionInstanceStats("tenant", "ns", "fn", 0, null)))
+                .isInstanceOfSatisfying(RestException.class, e -> assertEquals(e.getResponse().getStatus(), 503));
+        FunctionStatsImpl stats = manager.getFunctionStats("tenant", "ns", "fn", null);
+        softly.assertThat(stats.getInstances()).extracting(FunctionInstanceStatsImpl::getInstanceId).containsExactly(1);
+        softly.assertThat(stats.getReceivedTotal()).isEqualTo(7);
+        softly.assertThat(workers.getFunctionsMetrics(null)).isEmpty();
+
+        when(functions.getFunctionStats("tenant", "ns", "fn", 1))
+                .thenThrow(new PulsarAdminException(null, "Metrics unavailable", 503));
+        softly.assertThat(catchThrowable(() -> manager.getFunctionStats("tenant", "ns", "fn", null)))
+                .isInstanceOfSatisfying(RestException.class, e -> assertEquals(e.getResponse().getStatus(), 503));
+        softly.assertAll();
+
+        function.putInstanceStates(0, FunctionState.STOPPED);
+        manager.processAssignment(createAssignment(config.getWorkerId(), function, 0));
+        assertThat(manager.getFunctionInstanceStats("tenant", "ns", "fn", 0, null).getReceivedTotal()).isZero();
+        assertThat(manager.getFunctionStats("tenant", "ns", "fn", null).getInstances())
+                .extracting(FunctionInstanceStatsImpl::getInstanceId).containsExactly(0);
+        assertThat(workers.getFunctionsMetrics(null)).extracting(WorkerFunctionInstanceStats::getName)
+                .containsExactly("tenant/ns/fn:0");
+
+        PulsarAdminException error = new PulsarAdminException("Unexpected error");
+        doThrow(error).when(functions).getFunctionStats("tenant", "ns", "fn", 1);
+        assertThat(catchThrowable(() -> manager.getFunctionStats("tenant", "ns", "fn", null))).isSameAs(error);
     }
 
     @Test

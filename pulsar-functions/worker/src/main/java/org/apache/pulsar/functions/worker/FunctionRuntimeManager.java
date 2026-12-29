@@ -703,24 +703,34 @@ public class FunctionRuntimeManager implements AutoCloseable {
         } else {
             for (Assignment assignment : assignments) {
                 boolean isOwner = this.workerConfig.getWorkerId().equals(assignment.getWorkerId());
+                int instanceId = assignment.getInstance().getInstanceId();
 
                 FunctionInstanceStatsDataImpl functionInstanceStatsData;
                 if (isOwner) {
-                    functionInstanceStatsData = getFunctionInstanceStats(tenant, namespace, functionName,
-                            assignment.getInstance().getInstanceId(), null);
-                } else {
                     functionInstanceStatsData =
-                            (FunctionInstanceStatsDataImpl) this.functionAdmin.functions().getFunctionStats(
-                            assignment.getInstance().getFunctionMetaData().getFunctionDetails().getTenant(),
-                            assignment.getInstance().getFunctionMetaData().getFunctionDetails().getNamespace(),
-                            assignment.getInstance().getFunctionMetaData().getFunctionDetails().getName(),
-                            assignment.getInstance().getInstanceId());
+                            getFunctionInstanceStatsIfAvailable(tenant, namespace, functionName, instanceId, null);
+                    if (functionInstanceStatsData == null) {
+                        continue;
+                    }
+                } else {
+                    try {
+                        functionInstanceStatsData = (FunctionInstanceStatsDataImpl) functionAdmin.functions()
+                                .getFunctionStats(tenant, namespace, functionName, instanceId);
+                    } catch (PulsarAdminException e) {
+                        if (e.getStatusCode() == Status.SERVICE_UNAVAILABLE.getStatusCode()) {
+                            continue;
+                        }
+                        throw e;
+                    }
                 }
 
                 FunctionInstanceStatsImpl functionInstanceStats = new FunctionInstanceStatsImpl();
-                functionInstanceStats.setInstanceId(assignment.getInstance().getInstanceId());
+                functionInstanceStats.setInstanceId(instanceId);
                 functionInstanceStats.setMetrics(functionInstanceStatsData);
                 functionStats.addInstance(functionInstanceStats);
+            }
+            if (functionStats.getInstances().isEmpty()) {
+                throw new RestException(Status.SERVICE_UNAVAILABLE, "Metrics unavailable for all instances");
             }
         }
         return functionStats.calculateOverall();
