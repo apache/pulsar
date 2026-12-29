@@ -597,15 +597,20 @@ public record IotScenario(String serviceUrl, Warmup warmup, Measurement measurem
     /** What happens to the simulated system during the run, beyond the traffic. */
     public record Behaviors(PodRestarts podRestarts, PodPauses podPauses, ProcessingFailures processingFailures,
                             ScheduledDelivery scheduledDelivery, PodCrash podCrash,
-                            BrokerRestarts brokerRestarts) {
+                            BrokerRestarts brokerRestarts, PodStall podStall) {
         static final Behaviors NONE = new Behaviors(PodRestarts.NONE, PodPauses.NONE, ProcessingFailures.NONE,
-                ScheduledDelivery.NONE, null, null);
+                ScheduledDelivery.NONE, null, null, null);
 
         public Behaviors {
             podRestarts = podRestarts != null ? podRestarts : PodRestarts.NONE;
             podPauses = podPauses != null ? podPauses : PodPauses.NONE;
             processingFailures = processingFailures != null ? processingFailures : ProcessingFailures.NONE;
             scheduledDelivery = scheduledDelivery != null ? scheduledDelivery : ScheduledDelivery.NONE;
+        }
+
+        public Behaviors(PodRestarts podRestarts, PodPauses podPauses, ProcessingFailures processingFailures,
+                         ScheduledDelivery scheduledDelivery, PodCrash podCrash, BrokerRestarts brokerRestarts) {
+            this(podRestarts, podPauses, processingFailures, scheduledDelivery, podCrash, brokerRestarts, null);
         }
 
         public Behaviors(PodRestarts podRestarts, PodPauses podPauses, ProcessingFailures processingFailures,
@@ -781,6 +786,16 @@ public record IotScenario(String serviceUrl, Warmup warmup, Measurement measurem
      *                  default the pod is gone until the end of the run
      */
     public record PodCrash(int startSeconds, boolean reconnect) {
+    }
+
+    /**
+     * The first pod of the first application stops processing once, as one that hangs in a garbage collection, a
+     * deadlock or a call to a slow database, and then goes on. Unlike {@link PodPauses}, its consumers aren't paused.
+     *
+     * @param startSeconds when it stops, in seconds after the measurement starts
+     * @param seconds for how long
+     */
+    public record PodStall(int startSeconds, int seconds) {
     }
 
     /**
@@ -1163,6 +1178,22 @@ public record IotScenario(String serviceUrl, Warmup warmup, Measurement measurem
                         && crash.startSeconds() < plannedSeconds(measurement, rate),
                 "behaviors.podCrash.startSeconds needs a rate, and a time from the latest of applications.joinSeconds"
                         + " to before the measurement's end, " + plannedSeconds(measurement, rate) + " s");
+        PodStall podStall = behaviors.podStall();
+        require(podStall == null || podStall.startSeconds() >= 1 && podStall.seconds() >= 1
+                        && (long) podStall.startSeconds() + podStall.seconds() < plannedSeconds(measurement, rate)
+                        && Applications.SUBSCRIPTION_MODE.equals(applications.mode()) && latestJoinSeconds == 0
+                        && applications.clientCount() != null && applications.clientCount()
+                        == applications.count() * applications.podsPerApplication()
+                        && !podRestarts.enabled() && !podPauses.enabled() && crash == null
+                        && behaviors.brokerRestarts() == null && !behaviors.scheduledDelivery().enabled()
+                        && !behaviors.processingFailures().enabled() && batch == null
+                        && producer.transactions() == null,
+                "behaviors.podStall needs a rate, startSeconds and seconds of at least 1 that end before the"
+                        + " measurement, " + plannedSeconds(measurement, rate) + " s, and an applications.clientCount"
+                        + " of a client for each pod, "
+                        + applications.count() * applications.podsPerApplication() + ". It doesn't support other"
+                        + " modes than subscription, applications.joinSeconds and acknowledgmentBatch,"
+                        + " gateways.producer.transactions, or other behaviors");
         BrokerRestarts brokerRestarts = behaviors.brokerRestarts();
         require(brokerRestarts == null || brokerRestarts.startSeconds() >= 1 && brokerRestarts.intervalSeconds() >= 1
                         && brokerRestarts.stopTimeoutSeconds() >= 1
@@ -1394,7 +1425,7 @@ public record IotScenario(String serviceUrl, Warmup warmup, Measurement measurem
     /** Whether the applications count from the measurement's start, which the gateways then tell them. */
     boolean awaitsMeasurementStart() {
         return hasLateApplications() || behaviors.podRestarts().scheduled() || behaviors.podCrash() != null
-                || splits() != null || behaviors.brokerRestarts() != null;
+                || splits() != null || behaviors.brokerRestarts() != null || behaviors.podStall() != null;
     }
 
     /** The topics' namespace, as {@code tenant/namespace}. */

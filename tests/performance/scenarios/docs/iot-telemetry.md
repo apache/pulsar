@@ -157,7 +157,7 @@ resolves YAML inheritance and `PULSAR_PERFORMANCE_` environment overrides, write
 to the run directory, and mounts that resolved file and the application distribution into each container.
 The `iot-produce` and `iot-consume` commands accept `--config-path` when a different subtree is desired.
 Without warmup, late applications, `behaviors.podRestarts.startSeconds`, `behaviors.podCrash`, `behaviors.brokerRestarts`,
-`topics.scalable.splits`, `applications.drainCheckSeconds` and
+`behaviors.podStall`, `topics.scalable.splits`, `applications.drainCheckSeconds` and
 `applications.acknowledgmentBatch`, direct tool invocations need only `--config`
 and `--output`. `iot-consume` runs every application, each writing into a directory named after its subscription in
 `--output`. With any of them, pass the same fresh `--run-id` to the `iot-produce` and the `iot-consume`
@@ -542,6 +542,7 @@ setting, so `receiverQueueSize` is for queue consumers only.
 | `iot-scalable-telemetry-catch-up.yaml` | `iot-scalable-telemetry-catch-up-control.yaml` | Queue consumers and Shared subscriptions at 30,000 msg/s, 5 applications of 10 pods, of which 4 join later and catch up on their backlog |
 | `iot-scalable-telemetry-broker-restarts.yaml` | `iot-scalable-telemetry-broker-restarts-control.yaml` | Queue consumers and Shared subscriptions at 10,000 msg/s, 192 segments or partitions on two brokers, while each broker is stopped once and started again |
 | `iot-scalable-telemetry-reconnects.yaml` | `iot-scalable-telemetry-reconnects-control.yaml` | Queue consumers and Shared subscriptions, 4 applications of 10 pods, while every connection of the clients is reset at once |
+| `iot-scalable-telemetry-stuck-pod.yaml` | `iot-scalable-telemetry-stuck-pod-control.yaml` | Queue consumers and Shared subscriptions, 4 applications of 10 pods, of which one pod processes nothing for 30 s |
 
 `iot-scalable-telemetry-transactions.yaml` has its control in its settings, see
 [Acknowledging in transactions](#acknowledging-in-transactions).
@@ -648,6 +649,25 @@ interruptions with their times, and `network-events.jsonl` the time of the reset
   broker. That's why the pair has only 4 applications of 10 pods: on a 16-core host, a run then used at most 11.3 cores
   in any of these seconds, and with 10 applications of 20 pods, 15.5. Look at the host's CPU in `host-io.csv` before
   comparing the two sides.
+
+### A pod that hangs
+
+`iot-scalable-telemetry-stuck-pod.yaml` and its control have the first pod of the first application stop processing
+(`behaviors.podStall`, with `startSeconds` and `seconds`). Its threads or listeners wait with the message that they
+have, and the client doesn't know, so it goes on taking messages from the broker until its receiver queues are full.
+Those wait until the pod goes on, even though the other pods are free.
+
+- `podStall` in the first application's `application-summary.json` has when the pod hung, how many messages it held
+  (`heldMessages`), and the longest time from publishing one to processing it. Those are the messages published before it
+  went on that it processed only after. A few of them were still on their way at that moment. The run fails when no
+  message had to wait.
+- The first application's latency from the seconds in which the pod hung is that of its other nine pods, since a message
+  counts when it is processed. Compare it, the other applications' and the gateways' with the seconds before.
+- **How much a pod can hold grows with the segments.** `applications.client.receiverQueueSize`, 1,000 by default,
+  applies to each segment, and a scalable queue consumer has another queue of that size for each topic. The client's
+  memory limit doesn't bound received messages. The v4 client has a queue of that size for each partition, and
+  `maxTotalReceiverQueueSize` for all of a topic's partitions.
+- Unlike `behaviors.podPauses`, it doesn't pause the consumers, which the V5 client has no call for.
 
 ### Catching up
 

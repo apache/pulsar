@@ -776,6 +776,22 @@ public class IotScenarioTest {
     }
 
     @Test
+    public void aPodHangsWithinTheMeasurementWithAClientOfItsOwn() {
+        IotScenario scenario = scalable("behaviors.podStall", Map.of("startSeconds", 30, "seconds", 30));
+        assertThat(scenario.behaviors().podStall()).isEqualTo(new IotScenario.PodStall(30, 30));
+        assertThat(scenario.awaitsMeasurementStart()).isTrue();
+        assertThatThrownBy(() -> scalable("behaviors.podStall", Map.of("startSeconds", 90, "seconds", 30)))
+                .hasMessageContaining("behaviors.podStall needs a rate");
+        // The end doesn't overflow
+        assertThatThrownBy(() -> scalable("behaviors.podStall",
+                Map.of("startSeconds", 30, "seconds", Integer.MAX_VALUE)))
+                .hasMessageContaining("behaviors.podStall needs a rate");
+        assertThatThrownBy(() -> scalable("applications.podsPerApplication", 7,
+                "behaviors.podStall", Map.of("startSeconds", 30, "seconds", 30)))
+                .hasMessageContaining("a client for each pod");
+    }
+
+    @Test
     public void splitsSegmentsWithALateApplication() {
         Object[] valid = {"applications.joinSeconds", List.of(0, 60), "applications.lateReceiveRate", 6_000,
                 "topics.scalable.splits", Map.of("startSeconds", 70, "segmentsPerTopic", 1)};
