@@ -24,8 +24,8 @@ import static org.apache.pulsar.common.policies.data.BacklogQuota.BacklogQuotaTy
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
@@ -49,12 +49,16 @@ public class BrokerServiceBacklogQuotaTest {
             CompletableFuture<Void> ageRead = new CompletableFuture<>();
             when(topic.updateOldPositionInfo()).thenReturn(ageRead);
             BacklogQuotaManager quotaManager = mock(BacklogQuotaManager.class);
+            when(quotaManager.applyBacklogQuota(topic, destination_storage, false))
+                    .thenReturn(BacklogQuotaManager.QuotaResult.ROUNDED_TO_ZERO);
             doReturn(quotaManager).when(context.getBrokerService()).getBacklogQuotaManager();
 
             CompletableFuture<Void> check = context.getBrokerService().checkBacklogQuota(topic);
 
             // Size eviction must run on the checker thread, before the storage callback can run.
-            verify(quotaManager).handleExceededBacklogQuota(topic, destination_storage, false);
+            var order = inOrder(quotaManager, topic);
+            order.verify(quotaManager).applyBacklogQuota(topic, destination_storage, false);
+            order.verify(topic).updateOldPositionInfo();
             assertThat(check).isNotDone();
             var failure = new ManagedLedgerException("Failed to read the oldest entry");
             ageRead.completeExceptionally(failure);

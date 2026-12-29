@@ -94,6 +94,13 @@ public class BacklogQuotaManager {
      */
     public void handleExceededBacklogQuota(PersistentTopic persistentTopic, BacklogQuotaType backlogQuotaType,
                                            boolean preciseTimeBasedBacklogQuotaCheck) {
+        applyBacklogQuota(persistentTopic, backlogQuotaType, preciseTimeBasedBacklogQuotaCheck);
+    }
+
+    enum QuotaResult { HANDLED, SKIPPED, ROUNDED_TO_ZERO }
+
+    QuotaResult applyBacklogQuota(PersistentTopic persistentTopic, BacklogQuotaType backlogQuotaType,
+                                 boolean preciseTimeBasedBacklogQuotaCheck) {
         if (persistentTopic.isFenced() || persistentTopic.isClosingOrDeleting()) {
             // Skip quota handling on a topic that is temporarily unavailable or being torn down.
             // For close/delete, mutating cursors here can contend with the teardown path.
@@ -101,7 +108,7 @@ public class BacklogQuotaManager {
                     .attr("topic", persistentTopic.getName())
                     .attr("backlogQuotaType", backlogQuotaType)
                     .log("Skipping backlog-quota eviction on fenced/closing topic");
-            return;
+            return QuotaResult.SKIPPED;
         }
         BacklogQuota quota = persistentTopic.getBacklogQuota(backlogQuotaType);
         BacklogQuotaMetrics topicBacklogQuotaMetrics =
@@ -115,10 +122,11 @@ public class BacklogQuotaManager {
             case consumer_backlog_eviction:
                 switch (backlogQuotaType) {
                     case destination_storage:
-                        if (dropBacklogForSizeLimit(persistentTopic, quota)) {
+                        QuotaResult result = dropBacklogForSizeLimit(persistentTopic, quota);
+                        if (result != QuotaResult.SKIPPED) {
                             topicBacklogQuotaMetrics.recordSizeBasedBacklogEviction();
                         }
-                        break;
+                        return result;
                     case message_age:
                         if (dropBacklogForTimeLimit(persistentTopic, quota, preciseTimeBasedBacklogQuotaCheck)) {
                             topicBacklogQuotaMetrics.recordTimeBasedBacklogEviction();
@@ -138,6 +146,7 @@ public class BacklogQuotaManager {
             default:
                 break;
         }
+        return QuotaResult.HANDLED;
     }
 
     /**
@@ -147,9 +156,9 @@ public class BacklogQuotaManager {
      *            The topic from which backlog should be dropped
      * @param quota
      *            Backlog quota set for the topic
-     * @return false if teardown stopped eviction before the first cursor mutation attempt
+     * @return the outcome of size eviction for this quota check
      */
-    private boolean dropBacklogForSizeLimit(PersistentTopic persistentTopic, BacklogQuota quota) {
+    private QuotaResult dropBacklogForSizeLimit(PersistentTopic persistentTopic, BacklogQuota quota) {
         long targetSize = computeEvictionTarget(quota.getLimitSize());
 
         // Get estimated unconsumed size for the managed ledger associated with this topic. Estimated size is more
@@ -195,11 +204,14 @@ public class BacklogQuotaManager {
                 // If there are no messages to skip, break out of the loop
                 if (messagesToSkip == 0) {
                     log.debug().attr("slowestConsumer", slowestConsumer).log("no messages to skip for");
+                    if (previousSlowestConsumer == null && entriesInBacklog > 0) {
+                        return QuotaResult.ROUNDED_TO_ZERO;
+                    }
                     break;
                 }
                 beforeBacklogQuotaCursorMutation(persistentTopic);
                 if (shouldStopEvictionOnTopicClose(persistentTopic)) {
-                    return previousSlowestConsumer != null;
+                    return previousSlowestConsumer == null ? QuotaResult.SKIPPED : QuotaResult.HANDLED;
                 }
                 log.debug()
                         .attr("topic", persistentTopic.getName())
@@ -226,7 +238,7 @@ public class BacklogQuotaManager {
                     .attr("backlogSize", backlogSize)
                     .log("Updated unconsumed size");
         }
-        return true;
+        return QuotaResult.HANDLED;
     }
 
     /**
