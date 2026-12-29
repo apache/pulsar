@@ -745,7 +745,10 @@ public class PersistentSubscription extends AbstractSubscription {
 
     @Override
     public String getTypeString() {
-        SubType type = getType();
+        return getTypeString(getType());
+    }
+
+    private static String getTypeString(SubType type) {
         if (type == null) {
             return "None";
         }
@@ -1756,12 +1759,15 @@ public class PersistentSubscription extends AbstractSubscription {
         subStats.msgOutCounter = msgOutFromRemovedConsumer.longValue();
 
         Dispatcher dispatcher = this.dispatcher;
+        SubType subType = dispatcher == null ? null : dispatcher.getType();
+        StickyKeyDispatcher keySharedDispatcher = subType == SubType.Key_Shared
+                && dispatcher instanceof StickyKeyDispatcher stickyKeyDispatcher ? stickyKeyDispatcher : null;
         if (dispatcher != null) {
             // Only the consumers' stats show the key hash ranges, which take a pass over the selector's hash ring
             Map<Consumer, List<Range>> consumerKeyHashRanges =
-                    getType() == SubType.Key_Shared && !getStatsOptions.isExcludeConsumers()
+                    keySharedDispatcher != null && !getStatsOptions.isExcludeConsumers()
                             && !getStatsOptions.isSkipKeySharedConsumerDetails()
-                    ? ((StickyKeyDispatcher) dispatcher).getConsumerKeyHashRanges() : null;
+                    ? keySharedDispatcher.getConsumerKeyHashRanges() : null;
             dispatcher.getConsumers().forEach(consumer -> {
                 ConsumerStatsImpl consumerStats = collectConsumerStats(consumer, dispatcher, getStatsOptions, subStats);
                 if (!getStatsOptions.isExcludeConsumers()) {
@@ -1804,8 +1810,7 @@ public class PersistentSubscription extends AbstractSubscription {
                     dispatcher.getDispatchThrottledBytesEventsByTopicLimit();
         }
 
-        SubType subType = getType();
-        subStats.type = getTypeString();
+        subStats.type = getTypeString(subType);
         if (dispatcher instanceof PersistentDispatcherSingleActiveConsumer) {
             Consumer activeConsumer = ((PersistentDispatcherSingleActiveConsumer) dispatcher).getActiveConsumer();
             if (activeConsumer != null) {
@@ -1848,8 +1853,7 @@ public class PersistentSubscription extends AbstractSubscription {
         subStats.isReplicated = isReplicated();
         subStats.subscriptionProperties = getSubscriptionProperties();
         subStats.isDurable = cursor.isDurable();
-        if (getType() == SubType.Key_Shared && dispatcher instanceof StickyKeyDispatcher) {
-            StickyKeyDispatcher keySharedDispatcher = (StickyKeyDispatcher) dispatcher;
+        if (keySharedDispatcher != null) {
             subStats.allowOutOfOrderDelivery = keySharedDispatcher.isAllowOutOfOrderDelivery();
             subStats.keySharedMode = keySharedDispatcher.getKeySharedMode().toString();
         }
@@ -2055,9 +2059,8 @@ public class PersistentSubscription extends AbstractSubscription {
             return pendingAckHandle.commitTxn(txnID, Collections.emptyMap(), lowWaterMark);
         } else if (TxnAction.ABORT.getValue() == txnAction) {
             Consumer redeliverConsumer = null;
-            if (getDispatcher() instanceof PersistentDispatcherSingleActiveConsumer) {
-                redeliverConsumer = ((PersistentDispatcherSingleActiveConsumer)
-                        getDispatcher()).getActiveConsumer();
+            if (getDispatcher() instanceof PersistentDispatcherSingleActiveConsumer singleActiveConsumerDispatcher) {
+                redeliverConsumer = singleActiveConsumerDispatcher.getActiveConsumer();
             }
             return pendingAckHandle.abortTxn(txnID, redeliverConsumer, lowWaterMark);
         } else {

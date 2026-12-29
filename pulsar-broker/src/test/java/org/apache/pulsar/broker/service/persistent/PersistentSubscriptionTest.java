@@ -79,6 +79,7 @@ import org.apache.pulsar.broker.service.Consumer;
 import org.apache.pulsar.broker.service.Dispatcher;
 import org.apache.pulsar.broker.service.GetStatsOptions;
 import org.apache.pulsar.broker.service.PendingAcksMap;
+import org.apache.pulsar.broker.service.StickyKeyDispatcher;
 import org.apache.pulsar.broker.service.TransportCnx;
 import org.apache.pulsar.broker.testcontext.PulsarTestContext;
 import org.apache.pulsar.broker.transaction.buffer.impl.InMemTransactionBufferProvider;
@@ -824,6 +825,52 @@ public class PersistentSubscriptionTest {
         assertThat(details.consumers).hasSize(1);
         assertThat(details.consumers.get(0).keyHashRangeArrays).hasSize(1);
         assertThat(details.consumers.get(0).keyHashRangeArrays.get(0)).containsExactly(0, 10);
+    }
+
+    @Test
+    public void testStatsUseOriginalDispatcherWhenSubscriptionTypeChanges() throws Exception {
+        var sharedDispatcher = mock(Dispatcher.class);
+        var keySharedDispatcher = mock(StickyKeyDispatcher.class);
+        persistentSubscription.dispatcher = sharedDispatcher;
+
+        doReturn(SubType.Key_Shared).when(keySharedDispatcher).getType();
+
+        // Simulate a switch to Key_Shared while reading the Shared dispatcher's type.
+        doAnswer(invocation -> {
+            persistentSubscription.dispatcher = keySharedDispatcher;
+            return SubType.Shared;
+        }).when(sharedDispatcher).getType();
+
+        var subscriptionStatistics = persistentSubscription.getStatsAsync(GetStatsOptions.builder().build())
+                .get(5, TimeUnit.SECONDS);
+
+        assertThat(persistentSubscription.getDispatcher()).isSameAs(keySharedDispatcher);
+        assertThat(subscriptionStatistics.type).isEqualTo("Shared");
+    }
+
+    @Test
+    public void testAbortClearsPendingAckWhenSubscriptionTypeChanges() throws Exception {
+        var subscription = spy(persistentSubscription);
+        var sharedDispatcher = mock(Dispatcher.class);
+        subscription.dispatcher = mock(PersistentDispatcherSingleActiveConsumer.class);
+
+        subscription.transactionCumulativeAcknowledge(txnID1, List.of(PositionFactory.create(1, 51)))
+                .get(5, TimeUnit.SECONDS);
+        assertThat(subscription.getTransactionInPendingAckStats(txnID1).cumulativeAckPosition).isEqualTo("1:51");
+
+        // Simulate a switch to Shared during ABORT. The first getDispatcher() returns the original
+        // single-active dispatcher, but a second call would return the new Shared dispatcher.
+        doAnswer(invocation -> {
+            var currentDispatcher = subscription.dispatcher;
+            subscription.dispatcher = sharedDispatcher;
+            return currentDispatcher;
+        }).when(subscription).getDispatcher();
+
+        subscription.endTxn(txnID1.getMostSigBits(), txnID1.getLeastSigBits(), TxnAction.ABORT_VALUE, -1)
+                .get(5, TimeUnit.SECONDS);
+
+        assertThat(subscription.dispatcher).isSameAs(sharedDispatcher);
+        assertThat(subscription.getTransactionInPendingAckStats(txnID1).cumulativeAckPosition).isNull();
     }
 
     @Test
