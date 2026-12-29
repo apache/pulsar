@@ -97,8 +97,10 @@ import org.apache.pulsar.broker.loadbalance.extensions.LoadManagerContext;
 import org.apache.pulsar.broker.loadbalance.extensions.models.Split;
 import org.apache.pulsar.broker.loadbalance.extensions.models.Unload;
 import org.apache.pulsar.broker.loadbalance.extensions.store.LoadDataStore;
+import org.apache.pulsar.broker.loadbalance.impl.LoadManagerShared;
 import org.apache.pulsar.broker.namespace.NamespaceService;
 import org.apache.pulsar.broker.service.BrokerServiceException;
+import org.apache.pulsar.broker.testcontext.NonClosingProxyHandler;
 import org.apache.pulsar.broker.testcontext.PulsarTestContext;
 import org.apache.pulsar.client.admin.Brokers;
 import org.apache.pulsar.client.admin.PulsarAdmin;
@@ -109,10 +111,12 @@ import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.policies.data.TopicType;
 import org.apache.pulsar.common.stats.Metrics;
 import org.apache.pulsar.common.util.FutureUtil;
+import org.apache.pulsar.metadata.api.MetadataStore;
 import org.apache.pulsar.metadata.api.MetadataStoreException;
 import org.apache.pulsar.metadata.api.NotificationType;
 import org.apache.pulsar.metadata.api.coordination.LeaderElectionState;
 import org.apache.pulsar.metadata.api.extended.SessionEvent;
+import org.apache.pulsar.metadata.impl.MetadataStoreSessionEventsForTest;
 import org.apache.zookeeper.KeeperException;
 import org.apache.zookeeper.MockZooKeeper;
 import org.assertj.core.api.Assertions;
@@ -992,6 +996,39 @@ public class ServiceUnitStateChannelTest extends MockedPulsarServiceBaseTest {
         waitUntilNewOwner(channel1, childBundle2, brokerId1);
         waitUntilNewOwner(channel2, childBundle1, brokerId1);
         waitUntilNewOwner(channel2, childBundle2, brokerId1);
+    }
+
+    @Test(priority = 7)
+    public void testOwnedServiceUnitsAfterSessionLoss() throws Exception {
+        var view = getTableView(channel1);
+        if (!view.isMetadataStoreBased()) {
+            return;
+        }
+        // The heartbeat and SLA monitor bundles have no entries in the table view.
+        var systemBundles = Set.copyOf(channel1.getOwnedServiceUnits());
+        var expected = new HashSet<>(systemBundles);
+        expected.add(LoadManagerShared.getNamespaceBundle(pulsar1, bundle1));
+        channel1.publishAssignEventAsync(bundle1, brokerId1).get(10, TimeUnit.SECONDS);
+        channel1.publishAssignEventAsync(bundle2, brokerId2).get(10, TimeUnit.SECONDS);
+        view.put(bundle3, new ServiceUnitStateData(Free, null, brokerId2, 1)).get(10, TimeUnit.SECONDS);
+        Assertions.assertThat(channel1.getOwnedServiceUnits()).isEqualTo(expected);
+
+        MetadataStore store = NonClosingProxyHandler.getDelegate(pulsar1.getLocalMetadataStore());
+        Set<NamespaceBundle> ownedWhileLost;
+        MetadataStoreSessionEventsForTest.send(store, SessionLost);
+        try {
+            Awaitility.await().until(() -> view.get(bundle1) == null && view.get(bundle2) == null);
+            ownedWhileLost = Set.copyOf(channel1.getOwnedServiceUnits());
+            // A deleted entry will not be seen again when the view refills.
+            getTableView(channel2).delete(bundle3).get(10, TimeUnit.SECONDS);
+        } finally {
+            MetadataStoreSessionEventsForTest.send(store, SessionReestablished);
+        }
+        waitUntilState(channel1, bundle1, Owned);
+        waitUntilState(channel1, bundle2, Owned);
+        Assertions.assertThat(ownedWhileLost).isEqualTo(systemBundles);
+        Awaitility.await().untilAsserted(() ->
+                Assertions.assertThat(channel1.getOwnedServiceUnits()).isEqualTo(expected));
     }
 
     @Test(priority = 7)
@@ -1907,6 +1944,55 @@ public class ServiceUnitStateChannelTest extends MockedPulsarServiceBaseTest {
         } finally {
             setTableView(channel1, tableView);
         }
+    }
+
+    @Test(priority = 15)
+    public void testIsOwnedInLatestState() throws Exception {
+        channel1.publishAssignEventAsync(bundle, brokerId1);
+        waitUntilNewOwner(channel1, bundle, brokerId1);
+        Assertions.assertThat(channel1.isOwnedInLatestStateAsync(bundle))
+                .as("whether broker1 owns the bundle that it has got")
+                .succeedsWithin(10, TimeUnit.SECONDS).isEqualTo(true);
+
+        var tableView = getTableView(channel1);
+        var latest = new AtomicReference<CompletableFuture<ServiceUnitStateData>>();
+        // The view names broker1 until the end. Stubbed before the channel gets it: other threads call it.
+        var view = spy(tableView);
+        doReturn(new ServiceUnitStateData(Owned, brokerId1, 1)).when(view).get(bundle);
+        doAnswer(invocation -> {
+            if (latest.get() == null) {
+                throw new IllegalStateException("injected");
+            }
+            return latest.get();
+        }).when(view).getLatestAsync(eq(bundle), any());
+        try {
+            setTableView(channel1, view);
+            latest.set(CompletableFuture.completedFuture(new ServiceUnitStateData(Owned, brokerId1, 1)));
+            assertOwnedInLatestState(true, "with broker1 as the latest owner");
+            latest.set(CompletableFuture.completedFuture(new ServiceUnitStateData(Owned, brokerId2, brokerId1, 2)));
+            assertOwnedInLatestState(false, "with broker2 as the latest owner");
+            latest.set(CompletableFuture.completedFuture(null));
+            assertOwnedInLatestState(false, "without a latest state");
+            latest.set(CompletableFuture.failedFuture(new TimeoutException("injected")));
+            assertLatestStateUnknown("when the latest state can't be read");
+            // The view throws instead of returning a future
+            latest.set(null);
+            assertLatestStateUnknown("when the view fails");
+        } finally {
+            setTableView(channel1, tableView);
+        }
+    }
+
+    private void assertLatestStateUnknown(String when) {
+        Assertions.assertThat(channel1.isOwnedInLatestStateAsync(bundle)).as("the ownership check, %s", when)
+                .failsWithin(10, TimeUnit.SECONDS).withThrowableThat()
+                .withCauseInstanceOf(BrokerServiceException.ServiceUnitNotReadyException.class);
+    }
+
+    private void assertOwnedInLatestState(boolean owned, String when) {
+        Assertions.assertThat(channel1.isOwnedInLatestStateAsync(bundle))
+                .as("whether broker1 owns the bundle, %s", when)
+                .succeedsWithin(10, TimeUnit.SECONDS).isEqualTo(owned);
     }
 
     @Test(priority = 15)

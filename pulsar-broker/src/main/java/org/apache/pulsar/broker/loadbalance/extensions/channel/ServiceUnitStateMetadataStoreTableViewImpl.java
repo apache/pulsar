@@ -20,7 +20,10 @@
 package org.apache.pulsar.broker.loadbalance.extensions.channel;
 
 import static org.apache.pulsar.broker.loadbalance.extensions.channel.ServiceUnitState.StorageType.MetadataStore;
+import com.google.common.annotations.VisibleForTesting;
 import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -34,6 +37,8 @@ import lombok.NonNull;
 import org.apache.pulsar.broker.MetadataSessionExpiredPolicy;
 import org.apache.pulsar.broker.PulsarService;
 import org.apache.pulsar.common.util.FutureUtil;
+import org.apache.pulsar.common.util.ObjectMapperFactory;
+import org.apache.pulsar.metadata.api.GetResult;
 import org.apache.pulsar.metadata.api.MetadataStoreException;
 import org.apache.pulsar.metadata.api.MetadataStoreTableView;
 import org.apache.pulsar.metadata.api.extended.MetadataStoreExtended;
@@ -111,36 +116,59 @@ public class ServiceUnitStateMetadataStoreTableViewImpl extends ServiceUnitState
     }
 
 
+    @VisibleForTesting
+    void setTableView(MetadataStoreTableView<ServiceUnitStateData> tableview) {
+        this.tableview = tableview;
+    }
+
     @Override
     public void close() throws IOException {
-        if (tableview != null) {
-            tableview.close();
-            tableview = null;
+        var view = this.tableview;
+        if (view != null) {
+            view.close();
+            this.tableview = null;
             log.info("Successfully closed the channel tableview.");
         }
     }
 
-    private boolean isValidState() {
-        if (tableview == null) {
-            return false;
+    @Override
+    public ServiceUnitStateData get(String key) {
+        var view = this.tableview;
+        if (view == null) {
+            throw new IllegalStateException(INVALID_STATE_ERROR_MSG);
         }
-        return true;
+        return view.get(key);
     }
 
     @Override
-    public ServiceUnitStateData get(String key) {
+    public CompletableFuture<ServiceUnitStateData> getLatestAsync(String key, Duration timeout) {
         if (!isValidState()) {
-            throw new IllegalStateException(INVALID_STATE_ERROR_MSG);
+            return CompletableFuture.failedFuture(new IllegalStateException(INVALID_STATE_ERROR_MSG));
         }
-        return tableview.get(key);
+        // Reads the store, because the tableview and its cache only change with the store's notifications.
+        var store = pulsar.getLocalMetadataStore();
+        String path = PATH_PREFIX + "/" + key;
+        return store.sync(path)
+                .thenCompose(__ -> store.get(path))
+                .thenApply(result -> result.map(this::deserialize).orElse(null))
+                .orTimeout(timeout.toMillis(), TimeUnit.MILLISECONDS);
+    }
+
+    private ServiceUnitStateData deserialize(GetResult result) {
+        try {
+            return ObjectMapperFactory.getMapper().reader().readValue(result.getValue(), ServiceUnitStateData.class);
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
     }
 
     @Override
     public CompletableFuture<Void> put(String key, @NonNull ServiceUnitStateData value) {
-        if (!isValidState()) {
+        var view = this.tableview;
+        if (view == null) {
             return CompletableFuture.failedFuture(new IllegalStateException(INVALID_STATE_ERROR_MSG));
         }
-        return tableview.put(key, value).exceptionally(e -> {
+        return view.put(key, value).exceptionally(e -> {
             if (e.getCause() instanceof MetadataStoreTableView.ConflictException) {
                 return null;
             }
@@ -160,10 +188,11 @@ public class ServiceUnitStateMetadataStoreTableViewImpl extends ServiceUnitState
 
     @Override
     public CompletableFuture<Void> delete(String key) {
-        if (!isValidState()) {
+        var view = this.tableview;
+        if (view == null) {
             return CompletableFuture.failedFuture(new IllegalStateException(INVALID_STATE_ERROR_MSG));
         }
-        return tableview.delete(key).exceptionally(e -> {
+        return view.delete(key).exceptionally(e -> {
             if (e.getCause() instanceof MetadataStoreException.NotFoundException) {
                 return null;
             }
@@ -171,12 +200,12 @@ public class ServiceUnitStateMetadataStoreTableViewImpl extends ServiceUnitState
         });
     }
 
-
     @Override
     public Set<Map.Entry<String, ServiceUnitStateData>> entrySet() {
-        if (!isValidState()) {
+        var view = this.tableview;
+        if (view == null) {
             throw new IllegalStateException(INVALID_STATE_ERROR_MSG);
         }
-        return tableview.entrySet();
+        return view.entrySet();
     }
 }

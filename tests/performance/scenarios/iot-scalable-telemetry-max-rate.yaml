@@ -1,0 +1,41 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# The capacity of a scalable topic with queue consumers: the gateways publish to one topic of 16 segments without a rate
+# limit, in batches, and two applications of two pods read it with the V5 client's queue consumers, which acknowledge
+# each message. Four threads receive from each pod's consumer, as many as process the messages of each pod of the
+# control, iot-scalable-telemetry-max-rate-control.yaml. Set the segments with
+# --set workloads.iotTelemetry.topics.scalable.initialSegments=<n>.
+extends: iot-scalable-telemetry-max-rate-control.yaml
+workloads:
+  iotTelemetry:
+    topics:
+      partitions: null
+      prefix: topic://public/default/iot-fleet-telemetry-
+      scalable:
+        initialSegments: 16
+    gateways:
+      producer:
+        # The V5 client's own routing
+        keyRouting: null
+    applications:
+      # The type of the consumer decides what the subscription type does for the v4 client
+      subscriptionType: null
+      scalableConsumer: queue
+      receiveThreads: 4
+      client:
+        maxTotalReceiverQueueSize: null

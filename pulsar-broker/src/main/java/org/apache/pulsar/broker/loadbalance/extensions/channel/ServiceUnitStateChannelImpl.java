@@ -46,6 +46,7 @@ import static org.apache.pulsar.common.naming.NamespaceName.SYSTEM_NAMESPACE;
 import static org.apache.pulsar.metadata.api.extended.SessionEvent.SessionLost;
 import static org.apache.pulsar.metadata.api.extended.SessionEvent.SessionReestablished;
 import com.google.common.annotations.VisibleForTesting;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -55,6 +56,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
@@ -87,6 +89,7 @@ import org.apache.pulsar.broker.loadbalance.extensions.models.Unload;
 import org.apache.pulsar.broker.loadbalance.impl.LoadManagerShared;
 import org.apache.pulsar.broker.namespace.LookupOptions;
 import org.apache.pulsar.broker.namespace.NamespaceService;
+import org.apache.pulsar.broker.service.BrokerService;
 import org.apache.pulsar.broker.service.BrokerServiceException;
 import org.apache.pulsar.broker.service.Topic;
 import org.apache.pulsar.client.admin.PulsarAdmin;
@@ -126,10 +129,10 @@ public class ServiceUnitStateChannelImpl implements ServiceUnitStateChannel {
     private final Map<String, CompletableFuture<Void>> cleanupJobs;
     private final StateChangeListeners stateChangeListeners;
 
-    private BrokerRegistry brokerRegistry;
-    private LeaderElectionService leaderElectionService;
+    private volatile BrokerRegistry brokerRegistry;
+    private volatile LeaderElectionService leaderElectionService;
 
-    private ServiceUnitStateTableView tableview;
+    private volatile ServiceUnitStateTableView tableview;
     private ScheduledFuture<?> monitorTask;
     private volatile SessionEvent lastMetadataSessionEvent = SessionReestablished;
     private volatile long lastMetadataSessionEventTimestamp = 0;
@@ -315,7 +318,8 @@ public class ServiceUnitStateChannelImpl implements ServiceUnitStateChannel {
         return validateChannelState(Started, true);
     }
 
-    private ServiceUnitStateTableView createServiceUnitStateTableView() {
+    @VisibleForTesting
+    ServiceUnitStateTableView createServiceUnitStateTableView() {
         ServiceConfiguration conf = pulsar.getConfiguration();
         try {
             ServiceUnitStateTableView tableview =
@@ -424,9 +428,10 @@ public class ServiceUnitStateChannelImpl implements ServiceUnitStateChannel {
             leaderElectionService = null;
             unregisterSessionListener();
 
-            if (tableview != null) {
-                tableview.close();
-                tableview = null;
+            var view = this.tableview;
+            if (view != null) {
+                view.close();
+                this.tableview = null;
             }
 
             if (brokerRegistry != null) {
@@ -464,14 +469,35 @@ public class ServiceUnitStateChannelImpl implements ServiceUnitStateChannel {
         return ExtensibleLoadManagerImpl.debug(config, log);
     }
 
+    private ServiceUnitStateTableView requireTableView() {
+        var view = this.tableview;
+        if (view == null) {
+            throw new IllegalStateException("Invalid channel state:" + channelState.name());
+        }
+        return view;
+    }
+
+    private BrokerRegistry requireBrokerRegistry() {
+        var registry = this.brokerRegistry;
+        if (registry == null) {
+            throw new IllegalStateException("Invalid channel state:" + channelState.name());
+        }
+        return registry;
+    }
+
     @Override
     public CompletableFuture<Optional<String>> getChannelOwnerAsync() {
         if (!validateChannelState(LeaderElectionServiceStarted, true)) {
             return CompletableFuture.failedFuture(
                     new IllegalStateException("Invalid channel state:" + channelState.name()));
         }
+        var leaderElection = this.leaderElectionService;
+        if (leaderElection == null) {
+            return CompletableFuture.failedFuture(
+                    new IllegalStateException("Invalid channel state:" + channelState.name()));
+        }
 
-        return leaderElectionService.readCurrentLeader()
+        return leaderElection.readCurrentLeader()
                 .thenApply(leader -> leader.map(LeaderBroker::getBrokerId));
     }
 
@@ -524,8 +550,7 @@ public class ServiceUnitStateChannelImpl implements ServiceUnitStateChannel {
             return false;
         }
         try {
-            var data = view.get(serviceUnit);
-            return state(data) == Owned && isTargetBroker(data.dstBroker());
+            return isOwnedByThisBroker(view.get(serviceUnit));
         } catch (RuntimeException e) {
             if (channelState != Started) {
                 // close() changes the state before it closes the view, and a view can fail while it is being closed
@@ -533,6 +558,37 @@ public class ServiceUnitStateChannelImpl implements ServiceUnitStateChannel {
             }
             throw e;
         }
+    }
+
+    private boolean isOwnedByThisBroker(ServiceUnitStateData data) {
+        return state(data) == Owned && isTargetBroker(data.dstBroker());
+    }
+
+    @Override
+    public CompletableFuture<Boolean> isOwnedInLatestStateAsync(String serviceUnit) {
+        return FutureUtil.supplySafely(() -> {
+            if (!isOwnedInLocalView(serviceUnit)) {
+                return CompletableFuture.completedFuture(false);
+            }
+            var view = this.tableview;
+            if (view == null) {
+                return CompletableFuture.failedFuture(new IllegalStateException("The channel is closed"));
+            }
+            // Half of the read timeout of the broker's own admin client.
+            var timeout = Duration.ofSeconds(pulsar.getConfiguration().getMetadataStoreOperationTimeoutSeconds())
+                    .dividedBy(2);
+            // The view can complete it on the thread that receives the channel's events, which must not wait for the
+            // rest. The local view is checked again for the channel's state and the registration, which can change
+            // meanwhile.
+            return view.getLatestAsync(serviceUnit, timeout)
+                    .thenApplyAsync(data -> isOwnedByThisBroker(data) && isOwnedInLocalView(serviceUnit),
+                            pulsar.getExecutor())
+                    // Also bounds the wait for the executor.
+                    .orTimeout(timeout.toMillis(), MILLISECONDS);
+        }).exceptionally(e -> {
+            throw new CompletionException(new BrokerServiceException.ServiceUnitNotReadyException(
+                    "Could not confirm that this broker owns " + serviceUnit, e));
+        });
     }
 
     private CompletableFuture<Optional<String>> getActiveOwnerAsync(
@@ -552,7 +608,12 @@ public class ServiceUnitStateChannelImpl implements ServiceUnitStateChannel {
                         if (isTargetBroker(owner.get())) {
                             // This machine is the target taker,
                             // return an unfinished future with "waiting for ownership"
-                            return dedupeGetOwnerRequest(serviceUnit).thenApply(Optional::ofNullable);
+                            try {
+                                return dedupeGetOwnerRequest(serviceUnit).thenApply(Optional::ofNullable);
+                            } catch (IllegalStateException e) {
+                                ownerLookUpCounters.get(state).getFailure().incrementAndGet();
+                                return CompletableFuture.failedFuture(e);
+                            }
                         } else {
                             // The target is another broker, return directly so that the upper layer can redirect
                             return CompletableFuture.completedFuture(owner);
@@ -565,11 +626,18 @@ public class ServiceUnitStateChannelImpl implements ServiceUnitStateChannel {
                     return CompletableFuture.completedFuture(Optional.empty());
             }
         }
+        var registry = this.brokerRegistry;
+        var view = this.tableview;
+        if (registry == null || view == null) {
+            ownerLookUpCounters.get(state).getFailure().incrementAndGet();
+            return CompletableFuture.failedFuture(
+                    new IllegalStateException("Invalid channel state:" + channelState.name()));
+        }
         // If this broker's registry does not exist(possibly suffering from connecting to the metadata store),
         // we return the owner without its activeness check.
         // This broker tries to serve lookups on a best efforts basis when metadata store connection is unstable.
-        if (!brokerRegistry.isRegistered()) {
-            if (tableview.isMetadataStoreBased()) {
+        if (!registry.isRegistered()) {
+            if (view.isMetadataStoreBased()) {
                 return FutureUtil.failedFuture(new MetadataStoreException("broker is unavailable so far because it is"
                     + " in the state that tries to reconnect to the metadata store."));
             } else {
@@ -577,13 +645,26 @@ public class ServiceUnitStateChannelImpl implements ServiceUnitStateChannel {
             }
         }
 
-        return dedupeGetOwnerRequest(serviceUnit)
+        CompletableFuture<String> ownerFuture;
+        try {
+            ownerFuture = dedupeGetOwnerRequest(serviceUnit);
+        } catch (IllegalStateException e) {
+            ownerLookUpCounters.get(state).getFailure().incrementAndGet();
+            return CompletableFuture.failedFuture(e);
+        }
+
+        return ownerFuture
                 .thenCompose(newOwner -> {
                     if (newOwner == null) {
                         return CompletableFuture.completedFuture(null);
                     }
 
-                    return brokerRegistry.lookupAsync(newOwner)
+                    var currentRegistry = this.brokerRegistry;
+                    if (currentRegistry == null) {
+                        return CompletableFuture.failedFuture(
+                                new IllegalStateException("Invalid channel state:" + channelState.name()));
+                    }
+                    return currentRegistry.lookupAsync(newOwner)
                             .thenApply(lookupData -> {
                                 if (lookupData.isPresent()) {
                                     return newOwner;
@@ -617,7 +698,12 @@ public class ServiceUnitStateChannelImpl implements ServiceUnitStateChannel {
             return CompletableFuture.failedFuture(
                     new IllegalStateException("Invalid channel state:" + channelState.name()));
         }
-        var data = tableview.get(serviceUnit);
+        ServiceUnitStateData data;
+        try {
+            data = requireTableView().get(serviceUnit);
+        } catch (IllegalStateException e) {
+            return CompletableFuture.failedFuture(e);
+        }
         ServiceUnitState state = state(data);
         ownerLookUpCounters.get(state).getTotal().incrementAndGet();
         switch (state) {
@@ -660,7 +746,7 @@ public class ServiceUnitStateChannelImpl implements ServiceUnitStateChannel {
         if (!validateChannelState(Started, true)) {
             throw new IllegalStateException("Invalid channel state:" + channelState.name());
         }
-        var data = tableview.get(serviceUnit);
+        var data = requireTableView().get(serviceUnit);
         ServiceUnitState state = state(data);
         switch (state) {
             case Owned -> {
@@ -685,7 +771,19 @@ public class ServiceUnitStateChannelImpl implements ServiceUnitStateChannel {
             return Optional.empty();
         }
 
-        var data = tableview.get(serviceUnit);
+        var view = this.tableview;
+        if (view == null) {
+            return Optional.empty();
+        }
+        ServiceUnitStateData data;
+        try {
+            data = view.get(serviceUnit);
+        } catch (IllegalStateException e) {
+            if (!validateChannelState(Started, true) || this.tableview != view) {
+                return Optional.empty();
+            }
+            throw e;
+        }
         if (data == null) {
             return Optional.empty();
         }
@@ -717,7 +815,7 @@ public class ServiceUnitStateChannelImpl implements ServiceUnitStateChannel {
     }
 
     private Long getNextVersionId(String serviceUnit) {
-        return getNextVersionId(tableview.get(serviceUnit));
+        return getNextVersionId(requireTableView().get(serviceUnit));
     }
 
     private long getNextVersionId(ServiceUnitStateData data) {
@@ -790,14 +888,21 @@ public class ServiceUnitStateChannelImpl implements ServiceUnitStateChannel {
         EventType eventType = Unload;
         eventCounters.get(eventType).getTotal().incrementAndGet();
         String serviceUnit = unload.serviceUnit();
+        long nextVersionId;
+        try {
+            nextVersionId = getNextVersionId(serviceUnit);
+        } catch (IllegalStateException e) {
+            eventCounters.get(eventType).getFailure().incrementAndGet();
+            return CompletableFuture.failedFuture(e);
+        }
         ServiceUnitStateData next;
         if (isTransferCommand(unload)) {
             next = new ServiceUnitStateData(
                     Releasing, unload.destBroker().get(), unload.sourceBroker(),
-                    unload.force(), getNextVersionId(serviceUnit));
+                    unload.force(), nextVersionId);
         } else {
             next = new ServiceUnitStateData(
-                    Releasing, null, unload.sourceBroker(), unload.force(), getNextVersionId(serviceUnit));
+                    Releasing, null, unload.sourceBroker(), unload.force(), nextVersionId);
         }
         return pubAsync(serviceUnit, next).whenComplete((__, ex) -> {
             if (ex != null) {
@@ -814,9 +919,16 @@ public class ServiceUnitStateChannelImpl implements ServiceUnitStateChannel {
         EventType eventType = Split;
         eventCounters.get(eventType).getTotal().incrementAndGet();
         String serviceUnit = split.serviceUnit();
+        long nextVersionId;
+        try {
+            nextVersionId = getNextVersionId(serviceUnit);
+        } catch (IllegalStateException e) {
+            eventCounters.get(eventType).getFailure().incrementAndGet();
+            return CompletableFuture.failedFuture(e);
+        }
         ServiceUnitStateData next =
                 new ServiceUnitStateData(Splitting, null, split.sourceBroker(),
-                        split.splitServiceUnitToDestBroker(), getNextVersionId(serviceUnit));
+                        split.splitServiceUnitToDestBroker(), nextVersionId);
         return pubAsync(serviceUnit, next).whenComplete((__, ex) -> {
             if (ex != null) {
                 eventCounters.get(eventType).getFailure().incrementAndGet();
@@ -969,7 +1081,19 @@ public class ServiceUnitStateChannelImpl implements ServiceUnitStateChannel {
     void handleSkippedEvent(String serviceUnit) {
         var getOwnerRequest = getOwnerRequests.get(serviceUnit);
         if (getOwnerRequest != null) {
-            var data = tableview.get(serviceUnit);
+            var view = this.tableview;
+            if (view == null) {
+                return;
+            }
+            ServiceUnitStateData data;
+            try {
+                data = view.get(serviceUnit);
+            } catch (IllegalStateException e) {
+                if (!validateChannelState(Started, true) || this.tableview != view) {
+                    return;
+                }
+                throw e;
+            }
             if (data != null && data.state() == Owned) {
                 getOwnerRequest.complete(data.dstBroker());
                 // Completing the request can run callbacks that install a newer request for the same service unit.
@@ -993,7 +1117,11 @@ public class ServiceUnitStateChannelImpl implements ServiceUnitStateChannel {
                     .onNamespaceBundleOwned(LoadManagerShared.getNamespaceBundle(pulsar, serviceUnit));
             lastOwnEventHandledAt = System.currentTimeMillis();
             stateChangeListeners.notify(serviceUnit, data, null);
-            log(null, serviceUnit, data, null);
+            // The leader leaves out the source broker when it gives the bundle of an unfinished transfer back to it.
+            var isGivenBackToSource = data.force() && StringUtils.isBlank(data.sourceBroker());
+            var future = isGivenBackToSource
+                    ? closeHalfClosedTopics(serviceUnit) : CompletableFuture.completedFuture(null);
+            future.whenComplete((__, e) -> log(e, serviceUnit, data, null));
         } else if (isTargetBroker(data.sourceBroker())) {
             var isOrphanCleanup = data.force();
             var isTransfer = isTransferCommand(data) && pulsar.getConfig().isLoadBalancerMultiPhaseBundleUnload();
@@ -1090,7 +1218,12 @@ public class ServiceUnitStateChannelImpl implements ServiceUnitStateChannel {
     }
 
     private CompletableFuture<Void> pubAsync(String serviceUnit, ServiceUnitStateData data) {
-        return tableview.put(serviceUnit, data)
+        var view = this.tableview;
+        if (view == null) {
+            return CompletableFuture.failedFuture(
+                    new IllegalStateException("Invalid channel state:" + channelState.name()));
+        }
+        return view.put(serviceUnit, data)
                 .whenComplete((__, e) -> {
                     if (e != null) {
                         log.error().attr("serviceUnit", serviceUnit).attr("data", data).exception(e)
@@ -1100,7 +1233,12 @@ public class ServiceUnitStateChannelImpl implements ServiceUnitStateChannel {
     }
 
     private CompletableFuture<Void> tombstoneAsync(String serviceUnit) {
-        return tableview.delete(serviceUnit)
+        var view = this.tableview;
+        if (view == null) {
+            return CompletableFuture.failedFuture(
+                    new IllegalStateException("Invalid channel state:" + channelState.name()));
+        }
+        return view.delete(serviceUnit)
                 .whenComplete((__, e) -> {
                     if (e != null) {
                         log.error().attr("serviceUnit", serviceUnit).exception(e)
@@ -1146,7 +1284,7 @@ public class ServiceUnitStateChannelImpl implements ServiceUnitStateChannel {
                 var ownerBefore = getOwnerNow(serviceUnit);
                 if (ownerBefore != null && ownerBefore.isPresent()) {
                     // Here, we do the broker active check first with the computeIfAbsent lock
-                    requested.setValue(brokerRegistry.lookupAsync(ownerBefore.get())
+                    requested.setValue(requireBrokerRegistry().lookupAsync(ownerBefore.get())
                             .thenCompose(brokerLookupData -> {
                                 if (brokerLookupData.isPresent()) {
                                     // The owner broker is active.
@@ -1225,14 +1363,47 @@ public class ServiceUnitStateChannelImpl implements ServiceUnitStateChannel {
                                 .exception(ex)
                                 .log("Failed to close topics under bundle");
                         if (!disconnectClients) {
-                            // The failed transfer leaves the bundle owned by this broker, so a topic whose close
-                            // failed keeps serving its clients until a later close of the bundle closes it.
+                            // The source may regain ownership without another close of the bundle.
                             pulsar.getBrokerService().cleanFencedTopicsFromCache(bundle, topicFutures);
                         }
                     } else {
                         log.info().attr("bundle", bundle).attr("topicCount", unloadedTopics)
                                 .attr("unloadTimeMs", unloadBundleTime)
                                 .log("Unloaded bundle topics");
+                    }
+                });
+    }
+
+    /**
+     * Finishes closing the topics of a bundle that this broker started to transfer and then got back. The first phase
+     * of the transfer left them fenced and their clients connected, so they are unusable until they are closed and
+     * loaded again. That phase has already reported the bundle as unloaded, so this doesn't report it again.
+     */
+    private CompletableFuture<Integer> closeHalfClosedTopics(String serviceUnit) {
+        NamespaceBundle bundle = LoadManagerShared.getNamespaceBundle(pulsar, serviceUnit);
+        // See closeServiceUnit for why the close and the cleanup share one snapshot.
+        Map<String, CompletableFuture<Optional<Topic>>> topicFutures =
+                pulsar.getBrokerService().getTopicFuturesInBundle(bundle);
+        // Leave the loaded topics that are not half-closed alone: the event can also come without a transfer, e.g. when
+        // the table view syncer writes the existing entries again. A topic that is still loading has to be closed,
+        // because the first phase may be waiting to half-close it.
+        topicFutures.values().removeIf(topicFuture ->
+                BrokerService.extractTopic(topicFuture).filter(topic -> !topic.isTransferring()).isPresent());
+        if (topicFutures.isEmpty()) {
+            return CompletableFuture.completedFuture(0);
+        }
+        return pulsar.getBrokerService().unloadServiceUnit(
+                        bundle,
+                        true,
+                        true,
+                        pulsar.getConfig().getNamespaceBundleUnloadingTimeoutMs(),
+                        TimeUnit.MILLISECONDS,
+                        topicFutures)
+                .whenComplete((numClosedTopics, ex) -> {
+                    pulsar.getBrokerService().cleanUnloadedTopicFromCache(bundle, topicFutures);
+                    if (ex == null) {
+                        log.info().attr("bundle", bundle).attr("topicCount", numClosedTopics)
+                                .log("Closed the half-closed topics of a bundle that was given back to this broker");
                     }
                 });
     }
@@ -1289,7 +1460,7 @@ public class ServiceUnitStateChannelImpl implements ServiceUnitStateChannel {
                         namespaceService, bundleFactory, parentBundle, namespaceBundles))
                 .thenAccept(__ -> // Update bundled_topic cache for load-report-generation
                         pulsar.getBrokerService().refreshTopicToStatsMaps(parentBundle))
-                .thenAccept(__ -> pubAsync(parentBundle.toString(), new ServiceUnitStateData(
+                .thenCompose(__ -> pubAsync(parentBundle.toString(), new ServiceUnitStateData(
                         Deleted, null, parentData.sourceBroker(), getNextVersionId(parentData))))
                 .thenAccept(__ -> {
                     double splitBundleTime = TimeUnit.NANOSECONDS.toMillis((System.nanoTime() - startTime));
@@ -1334,11 +1505,21 @@ public class ServiceUnitStateChannelImpl implements ServiceUnitStateChannel {
 
     private CompletableFuture<Void> ownChildBundles(List<NamespaceBundle> childBundles,
                                                     ServiceUnitStateData parentData) {
+        var view = this.tableview;
+        if (view == null) {
+            return CompletableFuture.failedFuture(
+                    new IllegalStateException("Invalid channel state:" + channelState.name()));
+        }
         List<CompletableFuture<Void>> futures = new ArrayList<>(childBundles.size());
         var debug = debug();
         for (var childBundle : childBundles) {
             var childBundleStr = childBundle.toString();
-            var childData = tableview.get(childBundleStr);
+            ServiceUnitStateData childData;
+            try {
+                childData = view.get(childBundleStr);
+            } catch (IllegalStateException e) {
+                return CompletableFuture.failedFuture(e);
+            }
             if (isActiveState(state(childData))) {
                 if (debug) {
                     log.info().attr("bundle", childBundleStr).log("Already owned child bundle");
@@ -2041,14 +2222,15 @@ public class ServiceUnitStateChannelImpl implements ServiceUnitStateChannel {
     }
 
     private int getTotalOwnedServiceUnitCnt() {
-        if (tableview == null) {
+        var view = this.tableview;
+        if (view == null) {
             return 0;
         }
         long now = System.currentTimeMillis();
         if (lastOwnEventHandledAt > lastOwnedServiceUnitCountAt
                 || now - lastOwnedServiceUnitCountAt > MAX_OWNED_BUNDLE_COUNT_DELAY_TIME_IN_MILLIS) {
             int cnt = 0;
-            for (var e : tableview.ownedServiceUnits()) {
+            for (var e : view.ownedServiceUnits()) {
                 cnt++;
             }
             lastOwnedServiceUnitCountAt = now;
@@ -2204,7 +2386,7 @@ public class ServiceUnitStateChannelImpl implements ServiceUnitStateChannel {
         if (!validateChannelState(Started, true)) {
             throw new IllegalStateException("Invalid channel state:" + channelState.name());
         }
-        return tableview.entrySet();
+        return requireTableView().entrySet();
     }
 
     @Override
@@ -2212,7 +2394,7 @@ public class ServiceUnitStateChannelImpl implements ServiceUnitStateChannel {
         if (!validateChannelState(Started, true)) {
             throw new IllegalStateException("Invalid channel state:" + channelState.name());
         }
-        return tableview.ownedServiceUnits();
+        return requireTableView().ownedServiceUnits();
     }
 
     public static ServiceUnitStateChannel get(PulsarService pulsar) {

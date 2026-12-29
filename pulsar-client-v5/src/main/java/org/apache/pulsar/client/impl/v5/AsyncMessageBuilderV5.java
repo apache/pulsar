@@ -111,12 +111,14 @@ final class AsyncMessageBuilderV5<T> implements AsyncMessageBuilder<T> {
     @Override
     public AsyncMessageBuilderV5<T> deliverAfter(Duration delay) {
         this.deliverAfter = delay;
+        this.deliverAt = null;
         return this;
     }
 
     @Override
     public AsyncMessageBuilderV5<T> deliverAt(Instant timestamp) {
         this.deliverAt = timestamp;
+        this.deliverAfter = null;
         return this;
     }
 
