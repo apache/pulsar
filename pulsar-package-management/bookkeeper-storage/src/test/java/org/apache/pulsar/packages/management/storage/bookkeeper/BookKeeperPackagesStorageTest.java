@@ -18,22 +18,32 @@
  */
 package org.apache.pulsar.packages.management.storage.bookkeeper;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.fail;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
 import org.apache.commons.lang3.RandomUtils;
+import org.apache.distributedlog.DistributedLogConfiguration;
+import org.apache.distributedlog.api.namespace.Namespace;
+import org.apache.distributedlog.api.namespace.NamespaceBuilder;
 import org.apache.distributedlog.exceptions.LogNotFoundException;
 import org.apache.distributedlog.exceptions.ZKException;
 import org.apache.pulsar.packages.management.core.PackagesStorage;
 import org.apache.pulsar.packages.management.core.PackagesStorageProvider;
+import org.apache.pulsar.packages.management.core.common.PackageMetadata;
+import org.apache.pulsar.packages.management.core.common.PackageName;
 import org.apache.pulsar.packages.management.core.impl.DefaultPackagesStorageConfiguration;
+import org.apache.pulsar.packages.management.core.impl.PackagesManagementImpl;
 import org.apache.pulsar.packages.management.storage.bookkeeper.bookkeeper.test.BookKeeperClusterTestCase;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
@@ -112,6 +122,34 @@ public class BookKeeperPackagesStorageTest extends BookKeeperClusterTestCase {
         byte[] readResult = readData.toByteArray();
 
         assertEquals(data, readResult);
+    }
+
+    @Test(timeOut = 60000)
+    public void testGetMetaFromEmptyUnsealedLog() throws Exception {
+        PackagesManagementImpl management = new PackagesManagementImpl();
+        management.initialize(storage);
+        PackageName name = PackageName.get("function://tenant/ns/pkg@v1");
+        String path = name.toRestPath() + "/meta";
+        // A failed ledger allocation leaves the log in the namespace without any segments.
+        try (Namespace namespace = NamespaceBuilder.newBuilder()
+                .conf(new DistributedLogConfiguration())
+                .uri(URI.create("distributedlog://" + zkUtil.getZooKeeperConnectString() + "/pulsar/packages"))
+                .build()) {
+            namespace.createLog(path);
+        }
+        assertTrue(storage.existAsync(path).get());
+        assertThat(management.getMeta(name)).failsWithin(10, TimeUnit.SECONDS)
+                .withThrowableOfType(ExecutionException.class).withCauseInstanceOf(IOException.class);
+
+        PackageMetadata replacement = PackageMetadata.builder().description("replacement").build();
+        management.updateMeta(name, replacement).get();
+        assertEquals(management.getMeta(name).get(), replacement);
+    }
+
+    @Test(timeOut = 60000)
+    public void testReadEmptySealedLog() throws Exception {
+        storage.writeAsync("empty", new ByteArrayInputStream(new byte[0])).get();
+        assertEquals(readString(storage, "empty"), "");
     }
 
     @Test(timeOut = 60000)

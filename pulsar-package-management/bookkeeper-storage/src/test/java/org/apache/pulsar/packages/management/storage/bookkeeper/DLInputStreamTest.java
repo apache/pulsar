@@ -18,10 +18,13 @@
  */
 package org.apache.pulsar.packages.management.storage.bookkeeper;
 
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.Mockito.any;
 import static org.mockito.Mockito.eq;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -34,7 +37,9 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import org.apache.distributedlog.DLSN;
+import org.apache.distributedlog.DistributedLogConstants;
 import org.apache.distributedlog.LogRecordWithDLSN;
+import org.apache.distributedlog.LogSegmentMetadata;
 import org.apache.distributedlog.api.AsyncLogReader;
 import org.apache.distributedlog.api.DistributedLogManager;
 import org.apache.distributedlog.exceptions.EndOfStreamException;
@@ -51,6 +56,9 @@ public class DLInputStreamTest {
         dlm = mock(DistributedLogManager.class);
         reader = mock(AsyncLogReader.class);
 
+        LogSegmentMetadata segment = mock(LogSegmentMetadata.class);
+        when(segment.getLastTxId()).thenReturn(DistributedLogConstants.MAX_TXID);
+        when(dlm.getLogSegmentsAsync()).thenReturn(CompletableFuture.completedFuture(List.of(segment)));
         when(dlm.openAsyncLogReader(any(DLSN.class))).thenReturn(CompletableFuture.completedFuture(reader));
         when(dlm.asyncClose()).thenReturn(CompletableFuture.completedFuture(null));
         when(reader.readBulk(anyInt())).thenReturn(failedFuture(new EndOfStreamException("eos")));
@@ -62,6 +70,43 @@ public class DLInputStreamTest {
         if (dlm != null) {
             dlm.close();
         }
+    }
+
+    @Test
+    public void testReadEmptyUnsealedLog() {
+        when(dlm.getLogSegmentsAsync()).thenReturn(CompletableFuture.completedFuture(List.of()));
+        // A tailing reader waits for the first record, but the failed writer is gone.
+        when(reader.readBulk(anyInt())).thenReturn(new CompletableFuture<>());
+
+        var read = DLInputStream.openReaderAsync(dlm)
+                .thenCompose(stream -> stream.readAsync(OutputStream.nullOutputStream(), Runnable::run));
+
+        assertThat(read).as("Read of an empty, unsealed package log").isCompletedExceptionally();
+        assertThatThrownBy(read::join).hasCauseInstanceOf(IOException.class);
+        verify(reader, never()).readBulk(anyInt());
+        verify(dlm).asyncClose();
+    }
+
+    @Test
+    public void testReadSegmentWithoutEndMarker() {
+        LogSegmentMetadata segment = mock(LogSegmentMetadata.class);
+        when(segment.getLastTxId()).thenReturn(1L);
+        when(dlm.getLogSegmentsAsync()).thenReturn(CompletableFuture.completedFuture(List.of(segment)));
+
+        assertThatThrownBy(() -> DLInputStream.openReaderAsync(dlm).join()).hasCauseInstanceOf(IOException.class);
+        verify(dlm, never()).openAsyncLogReader(any(DLSN.class));
+        verify(dlm).asyncClose();
+    }
+
+    @Test
+    public void testSegmentLookupFailureClosesManager() {
+        IOException failure = new IOException("Segment lookup failed");
+        when(dlm.getLogSegmentsAsync()).thenReturn(CompletableFuture.failedFuture(failure));
+        when(dlm.asyncClose()).thenReturn(CompletableFuture.failedFuture(new IOException("Close failed")));
+
+        assertThatThrownBy(() -> DLInputStream.openReaderAsync(dlm).join()).hasCause(failure);
+        verify(dlm, never()).openAsyncLogReader(any(DLSN.class));
+        verify(dlm).asyncClose();
     }
 
     /**

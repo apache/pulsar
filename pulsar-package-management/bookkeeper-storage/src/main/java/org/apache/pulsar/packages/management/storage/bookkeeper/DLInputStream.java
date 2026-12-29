@@ -24,6 +24,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
 import org.apache.distributedlog.DLSN;
+import org.apache.distributedlog.DistributedLogConstants;
 import org.apache.distributedlog.api.AsyncLogReader;
 import org.apache.distributedlog.api.DistributedLogManager;
 import org.apache.distributedlog.exceptions.EndOfStreamException;
@@ -42,8 +43,20 @@ class DLInputStream {
     }
 
     static CompletableFuture<DLInputStream> openReaderAsync(DistributedLogManager distributedLogManager) {
-        return distributedLogManager.openAsyncLogReader(DLSN.InitialDLSN)
-            .thenApply(r -> new DLInputStream(distributedLogManager, r));
+        return distributedLogManager.getLogSegmentsAsync().thenCompose(segments -> {
+            // DLOutputStream seals each package with an end-of-stream record (MAX_TXID).
+            // Without it readBulk would wait for more records after a failed write.
+            if (segments.isEmpty()
+                    || segments.get(segments.size() - 1).getLastTxId() != DistributedLogConstants.MAX_TXID) {
+                return CompletableFuture.failedFuture(
+                        new IOException("Incomplete package log: " + distributedLogManager.getStreamName()));
+            }
+            return distributedLogManager.openAsyncLogReader(DLSN.InitialDLSN);
+        }).thenApply(r -> new DLInputStream(distributedLogManager, r))
+            .exceptionallyCompose(error -> distributedLogManager.asyncClose().exceptionally(closeError -> {
+                error.addSuppressed(closeError);
+                return null;
+            }).thenCompose(ignored -> CompletableFuture.failedFuture(error)));
     }
 
     /**
