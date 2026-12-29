@@ -501,9 +501,11 @@ public class PerformanceLauncher implements Callable<Integer> {
         // The launcher's topic admin requests go through a proxy, which forwards each to the broker that owns the
         // topic: a broker redirects them to the owner's name in the cluster's network, which the launcher's host
         // can't resolve. Only offloading and the late applications' join preparation send them, which the random
-        // seeks are part of, and with several brokers the check of the backlog
+        // seeks are part of, and with several brokers the check of the backlog and the late applications' subscriptions
+        // on scalable topics
         boolean sendsTopicRequests = offloadSettings != null || iotScenario.preparesJoin()
-                || iotScenario.backlogCheckSeconds() != null && clusterSettings.brokers().replicas() > 1;
+                || clusterSettings.brokers().replicas() > 1 && (iotScenario.backlogCheckSeconds() != null
+                || iotScenario.scalable() && iotScenario.hasLateApplications());
         PulsarClusterSpec spec = PulsarClusterSpec.builder()
                 .clusterName(clusterName)
                 .numBrokers(clusterSettings.brokers().replicas())
@@ -1492,7 +1494,9 @@ public class PerformanceLauncher implements Callable<Integer> {
     private static void recordConsumers(PulsarCluster cluster, String adminToken, ScalableTopicLayouts layouts,
                                         IotScenario scenario) throws InterruptedException {
         try (PulsarAdmin admin = JwtSettings.adminBuilder(cluster.getHttpServiceUrl(), adminToken).build()) {
-            layouts.recordConsumers(admin, scenario.applicationCount(), scenario.podsPerApplication());
+            layouts.recordConsumers(admin, IntStream.range(0, scenario.applicationCount())
+                    .filter(application -> scenario.joinSeconds(application) == 0)
+                    .mapToObj(scenario::subscriptionName).toList(), scenario.podsPerApplication());
         } catch (IOException | PulsarAdminException e) {
             status("Couldn't read the consumers' segments: " + e);
         }

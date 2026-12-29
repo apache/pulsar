@@ -99,7 +99,7 @@ application-visible order across Key_Shared hash-range reassignment.
   60 s. Each late application has its subscription from the start, so its backlog builds up until it joins, and it
   then reads the backlog while the gateways keep publishing. The report's Catch-up section shows each application's
   backlog when it joined and how long it took to catch up. An application that is still behind when the gateways
-  finish can't catch up, since no newer message comes; the report then shows when it received its last message.
+  finish can catch up only with their last messages, since no newer message comes; the report then shows when it received its last message.
   - **The broker's entry cache:** a subscription without consumers isn't an active cursor, so nothing keeps the
     entries for a late application before it joins. Once the 3 that join 2 s apart are reading, the entries that the
     first of them reads from storage are expected to be read by the others behind it, so they stay in the cache for
@@ -448,8 +448,9 @@ dispatches the other keys' messages around them, until the replay queue reaches 
 `applications.joinSeconds` has each application join after the measurement starts: a list with a value for each
 application, in seconds, where 0 joins at the start, as every application does without the setting. An application
 that joins later creates its subscription at the earliest position when the applications start, before the gateways
-publish, so that the subscription keeps the backlog until the application opens its pods; it doesn't take part in
-the warmup. It has caught up when each of its topics has delivered a measured message within
+publish, so that the subscription keeps the backlog until the application opens its pods; the gateways don't wait for it
+in the warmup, whose messages it receives with its backlog. It has caught up when each of its topics, or each partition
+or segment of them, has delivered a measured message within
 `applications.caughtUpLatencyMillis` of its publishing; the time includes opening its pods, and with Key_Shared
 redeliveries a few older messages may still arrive after it. The report's Catch-up section shows when each late
 application joined, its subscription's backlog then, and how long it took to catch up. The warmup and the latest join
@@ -512,7 +513,7 @@ its threads between clients, so a scenario with scalable topics needs `devices.k
 
 The launcher rejects a scenario that combines scalable topics with what they or the workload don't support:
 `topics.partitions` and `patternDiscoverySeconds`, `subscriptionType` and `acknowledgment`, which the consumer's type
-decides, `joinSeconds` and the join preparation, `mode` other than `subscription`, `podPauses`, `processingFailures`,
+decides, the join preparation, `joinSeconds` with `autoScale`, `mode` other than `subscription`, `podPauses`, `processingFailures`,
 `scheduledDelivery`, chunked messages, `offload` and `cluster.remote`. A stream consumer has no receiver queue
 setting, so `receiverQueueSize` is for queue consumers only.
 
@@ -526,6 +527,7 @@ setting, so `receiverQueueSize` is for queue consumers only.
 | `iot-scalable-telemetry-restarts.yaml` | `iot-scalable-telemetry-restarts-control.yaml` | The first pair, while each application restarts 2 of its 20 pods every 30 s |
 | `iot-scalable-telemetry-stream-restarts.yaml` | `iot-scalable-telemetry-stream-restarts-control.yaml` | Stream consumers and Failover subscriptions at 5,000 msg/s, while each application restarts one of its 4 pods every 30 s |
 | `iot-scalable-telemetry-stream-crash.yaml` | `iot-scalable-telemetry-stream-crash-control.yaml` | The same consumers, 4 applications of 4 pods, of which one pod each crashes and doesn't come back |
+| `iot-scalable-telemetry-catch-up.yaml` | `iot-scalable-telemetry-catch-up-control.yaml` | Queue consumers and Shared subscriptions at 30,000 msg/s, 5 applications of 10 pods, of which 4 join later and catch up on their backlog |
 
 `iot-scalable-telemetry-transactions.yaml` has its control in its settings, see
 [Acknowledging in transactions](#acknowledging-in-transactions).
@@ -608,6 +610,24 @@ closes: the broker hears of them at once, and the connection stays. They don't s
 - Each V5 pod has three threads that wait for messages, one for each topic, and each pod of the control has one listener
   thread. On both sides, more partitions or segments can move than those of the crashed pod.
 
+### Catching up
+
+`iot-scalable-telemetry-catch-up.yaml` and its control have 4 of 5 applications join 20 to 60 s after the measurement
+starts, as [`iot-telemetry-catch-up.yaml`](../iot-telemetry-catch-up.yaml) does. An application has caught up when the
+last of the 16 segments or partitions has delivered a recent message. When one stays behind, the report's Catch-up section
+says how many caught up, such as "not caught up (15 of 16)"; that doesn't fail the run. `application-summary.json` also
+has when the first one did, `firstCaughtUpEpochMs`. One that falls behind again afterwards still counts, and the
+application may catch up before its last pod is open, which `openedEpochMs` tells. A late application's backlog includes
+the 1,000,000 warmup messages.
+
+The two sides process messages with a different number of threads: each V5 pod has one that receives, 50 once every
+application has joined, while the control's pods share the 4 listener threads of each of their 10 clients, 40 at most.
+The gateways send from one thread. Check in the report that both runs reached 30,000 msg/s before comparing them.
+
+With scalable topics, the launcher creates the late applications' subscriptions together with the topics, and
+`joinSeconds` needs `autoScale: false`, so that the number of segments is known. The join preparation (`skipMessages`,
+`resetToMillis`, `unloadBeforeJoin`) supports neither scalable nor partitioned topics.
+
 ### Acknowledging in transactions
 
 `applications.acknowledgmentBatch` makes each pod of a `stream` consumer acknowledge once for a number of messages,
@@ -625,12 +645,13 @@ applications:
     transactionClient: true    # the clients connect to the transaction coordinators, in both modes; true by default
 ```
 
-The pod's thread receives and processes the messages, acknowledges the last one cumulatively, commits, and waits for the
-commit before it receives more. It creates the transaction when the batch is complete, so that none is open while it
-waits for messages. The clients connect to the transaction coordinators in both modes, which needs the broker setting
-`transactionCoordinatorEnabled: "true"`. The scenario also sets `client.acknowledgmentGroupMillis: 0`: the client
-never groups acknowledgments in a transaction, but by default it groups the others for 100 ms, and would send fewer of
-them. So only the transaction differs from the `plain` control:
+The pod's thread receives and processes the messages, acknowledges the last one cumulatively, commits, and waits for
+the commit before it receives more. It creates the transaction when the batch is complete, so that none is open while
+it waits for messages. An application with `joinSeconds` needs a scenario without warmup, or its first batches could
+have messages of both the warmup and the measurement. The clients connect to the transaction coordinators in both
+modes, which needs the broker setting `transactionCoordinatorEnabled: "true"`. The scenario also sets
+`client.acknowledgmentGroupMillis: 0`: the client never groups acknowledgments in a transaction, but by default it
+groups the others for 100 ms, and would send fewer of them. So only the transaction differs from the `plain` control:
 
 ```bash
 S=tests/performance/scenarios/iot-scalable-telemetry-transactions.yaml

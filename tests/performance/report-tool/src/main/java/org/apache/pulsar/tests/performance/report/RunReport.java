@@ -1246,7 +1246,8 @@ public final class RunReport {
                 .asInt(workload.path("applications").path("caughtUpLatencyMillis").asInt(1000));
         report.append("\n## Catch-up\n\nThe applications that joined after the measurement started. Each had its"
                         + " subscription from the start, so its backlog built up until it joined. An application has"
-                        + " caught up when each of its topics delivered a measured message within ")
+                        + " caught up when each of its topics, partitions or segments delivered a measured message"
+                        + " within ")
                 .append(String.format(Locale.ROOT, "%,d", caughtUpLatency))
                 .append(" ms of its publishing; the time includes opening its pods. Its catch-up rate is the messages"
                         + " that it received until then, warmup included, per second since it joined; for an"
@@ -1286,6 +1287,11 @@ public final class RunReport {
                         consumer.path("messagesWhenCaughtUp").asLong() * 1000.0 / (caughtUp - joined)) : "–";
             } else {
                 caughtUpAfter = "not caught up";
+                int topics = consumer.path("catchUpTopics").asInt();
+                if (topics > 1) {
+                    caughtUpAfter += String.format(Locale.ROOT, " (%d of %d)", consumer.path("caughtUpTopics").asInt(),
+                            topics);
+                }
                 rate = lastReceived > joined ? String.format(Locale.ROOT, "%,.0f msg/s until its last message",
                         consumer.path("uniqueMessages").asLong() * 1000.0 / (lastReceived - joined)) : "–";
             }
