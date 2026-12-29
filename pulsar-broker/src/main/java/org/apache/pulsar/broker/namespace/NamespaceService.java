@@ -166,11 +166,14 @@ public class NamespaceService implements AutoCloseable {
     private static final String ESCAPED_BROKER_ID_PREFIX = "broker-id=";
     private static final String BROKER_ID_NAMESPACE_PATTERN =
             "(" + LEGACY_BROKER_ID.pattern() + "|" + ESCAPED_BROKER_ID_PREFIX + "((?:[0-9a-f]{2})+))";
-    public static final Pattern HEARTBEAT_NAMESPACE_PATTERN = Pattern.compile("pulsar/" + BROKER_ID_NAMESPACE_PATTERN);
+    private static final String HEARTBEAT_NAMESPACE_PREFIX = "pulsar/";
+    private static final String SLA_NAMESPACE_PREFIX = SLA_NAMESPACE_PROPERTY + "/";
+    public static final Pattern HEARTBEAT_NAMESPACE_PATTERN =
+            Pattern.compile(HEARTBEAT_NAMESPACE_PREFIX + BROKER_ID_NAMESPACE_PATTERN);
     public static final Pattern SLA_NAMESPACE_PATTERN =
-            Pattern.compile(SLA_NAMESPACE_PROPERTY + "/" + BROKER_ID_NAMESPACE_PATTERN);
-    public static final String HEARTBEAT_NAMESPACE_FMT = "pulsar/%s";
-    public static final String SLA_NAMESPACE_FMT = SLA_NAMESPACE_PROPERTY + "/%s";
+            Pattern.compile(SLA_NAMESPACE_PREFIX + BROKER_ID_NAMESPACE_PATTERN);
+    public static final String HEARTBEAT_NAMESPACE_FMT = HEARTBEAT_NAMESPACE_PREFIX + "%s";
+    public static final String SLA_NAMESPACE_FMT = SLA_NAMESPACE_PREFIX + "%s";
 
     private final Map<ClusterDataImpl, PulsarClientImpl> namespaceClients = new ConcurrentHashMap<>();
 
@@ -2119,9 +2122,7 @@ public class NamespaceService implements AutoCloseable {
     }
 
     public static boolean isSystemServiceNamespace(String namespace) {
-        return SYSTEM_NAMESPACE.toString().equals(namespace)
-                || SLA_NAMESPACE_PATTERN.matcher(namespace).matches()
-                || HEARTBEAT_NAMESPACE_PATTERN.matcher(namespace).matches();
+        return SYSTEM_NAMESPACE.toString().equals(namespace) || isSLAOrHeartbeatNamespace(namespace);
     }
 
     /**
@@ -2130,8 +2131,11 @@ public class NamespaceService implements AutoCloseable {
      * @return True if namespace is HEARTBEAT_NAMESPACE or SLA_NAMESPACE
      */
     public static boolean isSLAOrHeartbeatNamespace(String namespace) {
-        return SLA_NAMESPACE_PATTERN.matcher(namespace).matches()
-                || HEARTBEAT_NAMESPACE_PATTERN.matcher(namespace).matches();
+        // Avoid allocating regex matchers for ordinary namespaces on the lookup path.
+        if (namespace.startsWith(HEARTBEAT_NAMESPACE_PREFIX)) {
+            return HEARTBEAT_NAMESPACE_PATTERN.matcher(namespace).matches();
+        }
+        return namespace.startsWith(SLA_NAMESPACE_PREFIX) && SLA_NAMESPACE_PATTERN.matcher(namespace).matches();
     }
 
     public static boolean isHeartbeatNamespace(ServiceUnitId ns) {
