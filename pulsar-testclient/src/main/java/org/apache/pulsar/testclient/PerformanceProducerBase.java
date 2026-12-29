@@ -88,6 +88,8 @@ public abstract class PerformanceProducerBase<ClientT, ProducerT, TxnT> {
     private final LongAdder messagesFailed = new LongAdder();
     private final LongAdder bytesSent = new LongAdder();
     private final AtomicReference<Throwable> firstWorkerFailure = new AtomicReference<>();
+    private final AtomicReference<Long> latestTestEndTime = new AtomicReference<>();
+    private static final long SHUTDOWN_GRACE_NANOS = TimeUnit.SECONDS.toNanos(1);
 
     private final LongAdder totalNumTxnOpenTxnFail = new LongAdder();
     private final LongAdder totalNumTxnOpenTxnSuccess = new LongAdder();
@@ -298,6 +300,7 @@ public abstract class PerformanceProducerBase<ClientT, ProducerT, TxnT> {
 
         int workerCount = workerCount();
         CountDownLatch doneLatch = new CountDownLatch(workerCount);
+        latestTestEndTime.set(null);
 
         final long numMessagesPerThread = arguments.numMessages / workerCount;
         final int msgRatePerThread = arguments.msgRate / workerCount;
@@ -335,9 +338,22 @@ public abstract class PerformanceProducerBase<ClientT, ProducerT, TxnT> {
             histogramLogWriter.outputLegend();
         }
 
+        long reportInterval = TimeUnit.SECONDS.toNanos(10);
         while (!Thread.currentThread().isInterrupted()) {
+            long now = System.nanoTime();
+            long waitNanos = reportInterval - (now - oldTime);
+            if (arguments.testTime > 0) {
+                // Each worker starts its clock after setup. Give the last one time to close its client,
+                // then let the shutdown hook interrupt any workers still blocked in a send.
+                Long deadline = latestTestEndTime.get();
+                long remaining = deadline == null ? TimeUnit.SECONDS.toNanos(arguments.testTime) : deadline - now;
+                if (remaining + SHUTDOWN_GRACE_NANOS <= 0) {
+                    break;
+                }
+                waitNanos = Math.min(waitNanos, remaining + SHUTDOWN_GRACE_NANOS);
+            }
             try {
-                if (doneLatch.await(10, TimeUnit.SECONDS)) {
+                if (doneLatch.await(waitNanos, NANOSECONDS)) {
                     break;
                 }
             } catch (InterruptedException e) {
@@ -345,7 +361,10 @@ public abstract class PerformanceProducerBase<ClientT, ProducerT, TxnT> {
                 break;
             }
 
-            long now = System.nanoTime();
+            now = System.nanoTime();
+            if (now - oldTime < reportInterval) {
+                continue;
+            }
             double elapsed = (now - oldTime) / 1e9;
             long total = totalMessagesSent.sum();
             long totalTxnOpSuccess = 0;
@@ -502,12 +521,10 @@ public abstract class PerformanceProducerBase<ClientT, ProducerT, TxnT> {
         try {
             client = createClient();
 
-            AtomicReference<TxnT> transactionAtomicReference;
+            TxnT transaction = null;
             if (arguments.isEnableTransaction) {
-                transactionAtomicReference = new AtomicReference<>(openFirstTransaction(client));
+                transaction = openFirstTransaction(client);
                 totalNumTxnOpenTxnSuccess.increment();
-            } else {
-                transactionAtomicReference = new AtomicReference<>(null);
             }
 
             List<CompletableFuture<ProducerT>> futures = new ArrayList<>();
@@ -535,7 +552,11 @@ public abstract class PerformanceProducerBase<ClientT, ProducerT, TxnT> {
 
             long startTime = System.nanoTime();
             long warmupEndTime = startTime + (long) (arguments.warmupTimeSeconds * 1e9);
-            long testEndTime = startTime + (long) (arguments.testTime * 1e9);
+            long testEndTime = startTime + TimeUnit.SECONDS.toNanos(arguments.testTime);
+            if (arguments.testTime > 0) {
+                latestTestEndTime.accumulateAndGet(testEndTime,
+                        (previous, next) -> previous == null || next - previous > 0 ? next : previous);
+            }
             MessageKeyGenerationMode msgKeyMode = null;
             if (isNotBlank(arguments.messageKeyGenerationMode)) {
                 try {
@@ -561,17 +582,16 @@ public abstract class PerformanceProducerBase<ClientT, ProducerT, TxnT> {
                 if (produceEnough) {
                     break;
                 }
-                for (int producerIndex = 0; producerIndex < producers.size(); producerIndex++) {
+                for (int producerIndex = 0; producerIndex < producers.size()
+                        && !Thread.currentThread().isInterrupted(); producerIndex++) {
                     ProducerT producer = producers.get(producerIndex);
-                    if (arguments.testTime > 0) {
-                        if (System.nanoTime() > testEndTime) {
-                            log.info()
-                                    .attr("duration", arguments.testTime)
-                                    .log("------------- DONE (reached the maximum duration:"
-                                            + " [ seconds] of production) --------------");
-                            produceEnough = true;
-                            break;
-                        }
+                    if (durationReached(testEndTime)) {
+                        log.info()
+                                .attr("duration", arguments.testTime)
+                                .log("------------- DONE (reached the maximum duration:"
+                                        + " [ seconds] of production) --------------");
+                        produceEnough = true;
+                        break;
                     }
 
                     if (numMessages > 0) {
@@ -584,8 +604,6 @@ public abstract class PerformanceProducerBase<ClientT, ProducerT, TxnT> {
                         }
                     }
                     rateLimiter.acquire();
-                    //if transaction is disable, transaction will be null.
-                    TxnT transaction = transactionAtomicReference.get();
                     final long sendTime = System.nanoTime();
 
                     byte[] payloadData;
@@ -604,9 +622,9 @@ public abstract class PerformanceProducerBase<ClientT, ProducerT, TxnT> {
                     if (arguments.isEnableTransaction && arguments.numMessagesPerTransaction > 0) {
                         try {
                             numMsgPerTxnLimit.acquire();
-                        } catch (InterruptedException exception){
-                            log.error().exception(exception).log("Get exception");
+                        } catch (InterruptedException exception) {
                             Thread.currentThread().interrupt();
+                            break;
                         }
                     }
                     Long deliverAfterSeconds = nextDeliverAfterSeconds();
@@ -632,7 +650,7 @@ public abstract class PerformanceProducerBase<ClientT, ProducerT, TxnT> {
                         });
                         if (++totalIssued == numMessages) {
                             if (arguments.isEnableTransaction) {
-                                awaitTransactionWork(List.of(round), "sends");
+                                awaitTransactionSends(List.of(round), testEndTime);
                             } else if (arguments.testTime > 0) {
                                 try {
                                     round.get(Math.max(0, testEndTime - System.nanoTime()), NANOSECONDS);
@@ -658,30 +676,21 @@ public abstract class PerformanceProducerBase<ClientT, ProducerT, TxnT> {
                     if (arguments.isEnableTransaction
                             && numMessageSend.incrementAndGet() == arguments.numMessagesPerTransaction) {
                         if (awaitSendsBeforeEndingTransaction()) {
-                            // Await all sends issued under this transaction before ending it, so the
-                            // txn coordinator has registered every send. The chain above already
-                            // swallows per-send failures, so this join never throws on a send error.
-                            try {
-                                CompletableFuture.allOf(pendingTxnSends.toArray(new CompletableFuture[0])).join();
-                            } catch (Exception awaitEx) {
-                                if (PerfClientUtils.hasInterruptedException(awaitEx)) {
-                                    Thread.currentThread().interrupt();
-                                }
-                            }
+                            awaitTransactionSends(pendingTxnSends, testEndTime);
                         }
                         pendingTxnSends.clear();
                         pendingTxnEnds.removeIf(CompletableFuture::isDone);
                         pendingTxnEnds.add(endTransaction(transaction));
+                        // A deadline or interrupt during rollover must not end this transaction twice.
+                        transaction = null;
                         if (numMessages > 0 && totalSent.get() >= numMessages) {
                             // Every message is sent and the next check stops the run, so a new
                             // transaction would never be used and only time out on the broker.
-                            transactionAtomicReference.set(null);
                             continue;
                         }
-                        while (!Thread.currentThread().isInterrupted()) {
+                        while (!Thread.currentThread().isInterrupted() && !durationReached(testEndTime)) {
                             try {
-                                TxnT newTransaction = newTransaction(client);
-                                transactionAtomicReference.compareAndSet(transaction, newTransaction);
+                                transaction = newTransaction(client);
                                 numMessageSend.set(0);
                                 numMsgPerTxnLimit.release(arguments.numMessagesPerTransaction);
                                 totalNumTxnOpenTxnSuccess.increment();
@@ -700,12 +709,11 @@ public abstract class PerformanceProducerBase<ClientT, ProducerT, TxnT> {
             }
             // The run can also stop inside a transaction: when -m is not a multiple of -nmt, or when
             // the test duration runs out. End that one too rather than leave it to time out.
-            TxnT openTransaction = transactionAtomicReference.get();
-            if (produceEnough && openTransaction != null) {
+            if (transaction != null) {
                 if (awaitSendsBeforeEndingTransaction()) {
-                    awaitTransactionWork(pendingTxnSends, "sends");
+                    awaitTransactionSends(pendingTxnSends, testEndTime);
                 }
-                pendingTxnEnds.add(endTransaction(openTransaction));
+                pendingTxnEnds.add(endTransaction(transaction));
             }
         } catch (Throwable t) {
             if (PerfClientUtils.hasInterruptedException(t)) {
@@ -717,7 +725,7 @@ public abstract class PerformanceProducerBase<ClientT, ProducerT, TxnT> {
                 log.error().exception(t).log("Got error");
             }
         } finally {
-            awaitTransactionWork(pendingTxnEnds, "transaction ends");
+            PerfClientUtils.awaitTransactionEnds(log, pendingTxnEnds, arguments.transactionTimeout);
             try {
                 closeClient(client);
             } finally {
@@ -728,26 +736,26 @@ public abstract class PerformanceProducerBase<ClientT, ProducerT, TxnT> {
         }
     }
 
-    /**
-     * Wait for the sends or ends of transactions at the end of a run. The wait is bounded by
-     * {@code --txn-timeout}, as a broker that stopped answering must not hang the tool (sends have no
-     * timeout by default), and an interrupt ends it, as it must not hold up stopping the tool either.
-     */
-    private void awaitTransactionWork(List<? extends CompletableFuture<?>> work, String description) {
+    private boolean durationReached(long testEndTime) {
+        return arguments.testTime > 0 && testEndTime - System.nanoTime() <= 0;
+    }
+
+    // Sends have no timeout by default. Let the last acknowledgements arrive during the grace
+    // period, but never wait longer than the transaction timeout or ignore a shutdown interrupt.
+    private void awaitTransactionSends(List<? extends CompletableFuture<?>> sends, long testEndTime) {
+        long timeout = TimeUnit.SECONDS.toNanos(arguments.transactionTimeout);
+        if (arguments.testTime > 0) {
+            timeout = Math.min(timeout, Math.max(0, testEndTime - System.nanoTime() + SHUTDOWN_GRACE_NANOS));
+        }
         try {
-            CompletableFuture.allOf(work.toArray(new CompletableFuture[0]))
-                    .get(arguments.transactionTimeout, TimeUnit.SECONDS);
+            CompletableFuture.allOf(sends.toArray(new CompletableFuture[0])).get(timeout, NANOSECONDS);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         } catch (TimeoutException e) {
-            log.warn()
-                    .attr("work", description)
-                    .attr("timeoutSeconds", arguments.transactionTimeout)
-                    .log("Gave up waiting for transactional work at the end of the run");
+            log.warn().attr("timeoutNanos", timeout).log("Gave up waiting for transactional sends");
         } catch (ExecutionException e) {
-            // The awaited stages handle send and end failures themselves, so only a failure of
-            // that handling lands here.
-            log.warn().exception(e).attr("work", description).log("Transactional work failed");
+            // The awaited stages handle send failures themselves.
+            log.warn().exception(e).log("Transactional send handling failed");
         }
     }
 
@@ -777,7 +785,16 @@ public abstract class PerformanceProducerBase<ClientT, ProducerT, TxnT> {
      */
     private CompletableFuture<Void> endTransaction(TxnT transaction) {
         final boolean abort = arguments.isAbortTransaction;
-        CompletableFuture<Void> endFuture = abort ? abortTransaction(transaction) : commitTransaction(transaction);
+        // A client may reject the end request immediately if the worker is still interrupted.
+        boolean interrupted = Thread.interrupted();
+        CompletableFuture<Void> endFuture;
+        try {
+            endFuture = abort ? abortTransaction(transaction) : commitTransaction(transaction);
+        } finally {
+            if (interrupted) {
+                Thread.currentThread().interrupt();
+            }
+        }
         return endFuture.thenRun(() -> {
             log.debug().log(abort ? "Abort transaction" : "Committed transaction");
             totalEndTxnOpSuccessNum.increment();
