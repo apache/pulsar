@@ -26,6 +26,7 @@ public class BatchMessageIdImpl extends MessageIdImpl {
     private static final long serialVersionUID = 1L;
     private final int batchIndex;
     private final int batchSize;
+    private final MessageIdAdv firstChunkMessageId;
 
     private final BitSet ackSet;
     private final transient DiscardedBatchIndexes discardedBatchIndexes;
@@ -37,27 +38,33 @@ public class BatchMessageIdImpl extends MessageIdImpl {
     }
 
     public BatchMessageIdImpl(long ledgerId, long entryId, int partitionIndex, int batchIndex) {
-        this(ledgerId, entryId, partitionIndex, batchIndex, 0, null, null);
+        this(ledgerId, entryId, partitionIndex, batchIndex, 0, null);
     }
 
     public BatchMessageIdImpl(long ledgerId, long entryId, int partitionIndex, int batchIndex, int batchSize,
                               BitSet ackSet) {
-        this(ledgerId, entryId, partitionIndex, batchIndex, batchSize, ackSet, null);
+        this(ledgerId, entryId, partitionIndex, batchIndex, batchSize, ackSet, null, null);
     }
 
     BatchMessageIdImpl(long ledgerId, long entryId, int partitionIndex, int batchIndex, int batchSize,
-                       BitSet ackSet, DiscardedBatchIndexes discardedBatchIndexes) {
+                       BitSet ackSet, DiscardedBatchIndexes discardedBatchIndexes, MessageIdAdv firstChunkMessageId) {
         super(ledgerId, entryId, partitionIndex);
         this.batchIndex = batchIndex;
         this.batchSize = batchSize;
         this.ackSet = ackSet;
         this.discardedBatchIndexes = discardedBatchIndexes;
+        this.firstChunkMessageId = firstChunkMessageId;
     }
 
     public BatchMessageIdImpl(MessageIdAdv other) {
         this(other.getLedgerId(), other.getEntryId(), other.getPartitionIndex(),
                 other.getBatchIndex(), other.getBatchSize(), other.getAckSet(),
-                discardedIndexesOf(other));
+                discardedIndexesOf(other), other.getFirstChunkMessageId());
+    }
+
+    @Override
+    public MessageIdAdv getFirstChunkMessageId() {
+        return firstChunkMessageId;
     }
 
     @Override
@@ -120,7 +127,7 @@ public class BatchMessageIdImpl extends MessageIdImpl {
     // have the correct hash code.
     @Deprecated
     public MessageIdImpl toMessageIdImpl() {
-        return (MessageIdImpl) MessageIdAdvUtils.discardBatch(this);
+        return MessageIdAdvUtils.discardBatch(this);
     }
 
     @Override

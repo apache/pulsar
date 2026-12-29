@@ -886,10 +886,15 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
     private static Set<MessageId> expandChunkedMessageIds(ConsumerImpl<?> consumer, Set<MessageId> messageIds) {
         Set<MessageId> expanded = new HashSet<>(messageIds.size());
         for (MessageId messageId : messageIds) {
-            MessageIdImpl[] chunkMsgIds = consumer.unAckedChunkedMessageIdSequenceMap.remove((MessageIdAdv) messageId);
+            MessageIdAdv id = (MessageIdAdv) messageId;
+            // Several indexes of one split payload can expire together. Only the first can take the
+            // sequence. Sending the remaining indexes would request the last chunk again on its own.
+            boolean split = MessageIdAdvUtils.isChunkedBatch(id);
+            MessageIdImpl[] chunkMsgIds = consumer.unAckedChunkedMessageIdSequenceMap.remove(
+                    split ? MessageIdAdvUtils.discardBatch(id) : id);
             if (chunkMsgIds != null && chunkMsgIds.length > 0) {
                 Collections.addAll(expanded, chunkMsgIds);
-            } else {
+            } else if (!split) {
                 expanded.add(messageId);
             }
         }

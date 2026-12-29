@@ -47,7 +47,7 @@ class NegativeAcksTracker implements Closeable {
     // different timestamp, there will be multiple entries in the map
     // RB Tree -> LongOpenHashMap -> Roaring64Bitmap
     private Long2ObjectSortedMap<Long2ObjectMap<Roaring64Bitmap>> nackedMessages = null;
-    private final Long2ObjectMap<Long2ObjectMap<MessageId>> nackedMessageIds = new Long2ObjectOpenHashMap<>();
+    private final Long2ObjectMap<Long2ObjectMap<MessageIdAdv>> nackedMessageIds = new Long2ObjectOpenHashMap<>();
 
     private final ConsumerImpl<?> consumer;
     private final Timer timer;
@@ -95,8 +95,8 @@ class NegativeAcksTracker implements Closeable {
                     long ledgerId = ledgerEntry.getLongKey();
                     Roaring64Bitmap entrySet = ledgerEntry.getValue();
                     entrySet.forEach(entryId -> {
-                        MessageId msgId = null;
-                        Long2ObjectMap<MessageId> entryMap = nackedMessageIds.get(ledgerId);
+                        MessageIdAdv msgId = null;
+                        Long2ObjectMap<MessageIdAdv> entryMap = nackedMessageIds.get(ledgerId);
                         if (entryMap != null) {
                             msgId = entryMap.remove(entryId);
                             if (entryMap.isEmpty()) {
@@ -107,7 +107,12 @@ class NegativeAcksTracker implements Closeable {
                             msgId = new MessageIdImpl(ledgerId, entryId, consumer.getPartitionIndex());
                         }
                         addChunkedMessageIdsAndRemoveFromSequenceMap(msgId, messagesToRedeliver, this.consumer);
-                        messagesToRedeliver.add(msgId);
+                        // Expansion already includes the last chunk. Only a tracing interceptor needs the
+                        // assembled id as well, to finish the span attached to it.
+                        if (msgId.getFirstChunkMessageId() == null
+                                || (msgId instanceof TraceableMessageId traced && traced.getTracingSpan() != null)) {
+                            messagesToRedeliver.add(msgId);
+                        }
                     });
                 }
             }
@@ -166,7 +171,7 @@ class NegativeAcksTracker implements Closeable {
             if (span != null || ((MessageIdAdv) messageId).getFirstChunkMessageId() != null) {
                 MessageIdAdv msgId = (MessageIdAdv) messageId;
                 nackedMessageIds.computeIfAbsent(msgId.getLedgerId(), k -> new Long2ObjectOpenHashMap<>())
-                        .put(msgId.getEntryId(), bindChunkDelivery(msgId));
+                        .put(msgId.getEntryId(), bindChunkDelivery(msgId, span));
             }
         }
 
@@ -200,7 +205,12 @@ class NegativeAcksTracker implements Closeable {
         }
     }
 
-    private MessageIdAdv bindChunkDelivery(MessageIdAdv id) {
+    private MessageIdAdv bindChunkDelivery(MessageIdAdv id, Span span) {
+        if (MessageIdAdvUtils.isChunkedBatch(id)) {
+            MessageIdImpl chunk = MessageIdAdvUtils.discardBatch(id);
+            chunk.setTracingSpan(span);
+            id = id instanceof TopicMessageIdImpl topic ? new TopicMessageIdImpl(topic.getOwnerTopic(), chunk) : chunk;
+        }
         if (id instanceof ChunkMessageIdImpl chunk && consumer.chunkRedeliveryTracker() != null) {
             // A deserialized ID lacks the first chunk reference that identifies this delivery at timeout.
             MessageIdImpl[] chunks = consumer.unAckedChunkedMessageIdSequenceMap.get(id);

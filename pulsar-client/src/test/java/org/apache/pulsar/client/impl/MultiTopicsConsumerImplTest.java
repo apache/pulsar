@@ -46,6 +46,7 @@ import static org.testng.Assert.assertThrows;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.expectThrows;
 import com.google.common.collect.Sets;
+import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
 import io.netty.channel.EventLoopGroup;
 import io.netty.util.HashedWheelTimer;
@@ -86,6 +87,7 @@ import org.apache.pulsar.client.api.SubscriptionType;
 import org.apache.pulsar.client.impl.conf.ClientConfigurationData;
 import org.apache.pulsar.client.impl.conf.ConsumerConfigurationData;
 import org.apache.pulsar.client.util.ExecutorProvider;
+import org.apache.pulsar.common.api.proto.MessageIdData;
 import org.apache.pulsar.common.api.proto.MessageMetadata;
 import org.apache.pulsar.common.lookup.GetTopicsResult;
 import org.apache.pulsar.common.partition.PartitionedTopicMetadata;
@@ -1375,6 +1377,38 @@ public class MultiTopicsConsumerImplTest {
         assertThat(redelivered.getValue()).as("message ids that the partition consumer redelivers")
                 .containsExactlyInAnyOrder(chunkIds[0], chunkIds[1], chunkIds[2], plainId);
         assertThat(partitionConsumer.unAckedChunkedMessageIdSequenceMap).doesNotContainKey(chunkedId);
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void testRedeliverSplitChunkedPayloadExpandsSequenceOnce() throws Exception {
+        String topic = "persistent://public/default/topic-partition-0";
+        ConsumerConfigurationData<byte[]> conf = new ConsumerConfigurationData<>();
+        conf.setSubscriptionName("sub");
+        conf.setSubscriptionType(SubscriptionType.Shared);
+        MultiTopicsConsumerImpl<byte[]> impl = createMultiTopicsConsumer(conf);
+        ConsumerImpl<byte[]> child = addPartitionConsumer(impl, topic, null, 10);
+        MessageIdImpl first = new MessageIdImpl(1, 5, 0);
+        MessageIdImpl last = new MessageIdImpl(2, 3, 0);
+        child.unAckedChunkedMessageIdSequenceMap.put(new ChunkMessageIdImpl(first, last),
+                new MessageIdImpl[]{first, last});
+
+        Set<MessageId> expired = new HashSet<>();
+        for (int i = 0; i < 2; i++) {
+            MessageIdData id = new MessageIdData().setLedgerId(2).setEntryId(3).setPartition(0)
+                    .setBatchIndex(i).setBatchSize(2);
+            id.setFirstChunkMessageId().setLedgerId(1).setEntryId(5).setPartition(0);
+            @Cleanup("release")
+            ByteBuf buf = Unpooled.buffer(id.getSerializedSize());
+            id.writeTo(buf);
+            expired.add(MessageId.fromByteArrayWithTopic(buf.array(), topic));
+        }
+        impl.redeliverUnacknowledgedMessages(expired);
+
+        ArgumentCaptor<Set<MessageId>> redelivered = ArgumentCaptor.forClass(Set.class);
+        verify(child).redeliverUnacknowledgedMessages(redelivered.capture());
+        assertThat(redelivered.getValue()).containsExactlyInAnyOrder(first, last);
+        assertThat(child.unAckedChunkedMessageIdSequenceMap).isEmpty();
     }
 
     @Test(timeOut = 10000)

@@ -107,26 +107,19 @@ public class MessageIdImpl implements MessageIdAdv, TraceableMessageId {
             throw new IOException(e);
         }
 
-        MessageIdImpl messageId;
-        if (idData.hasBatchIndex()) {
-            if (idData.hasBatchSize()) {
-                messageId = new BatchMessageIdImpl(idData.getLedgerId(), idData.getEntryId(), idData.getPartition(),
-                    idData.getBatchIndex(), idData.getBatchSize(), ackSetFor(idData));
-            } else {
-                messageId = new BatchMessageIdImpl(idData.getLedgerId(), idData.getEntryId(), idData.getPartition(),
-                    idData.getBatchIndex());
-            }
-        } else if (idData.hasFirstChunkMessageId()) {
+        MessageIdImpl firstChunk = null;
+        if (idData.hasFirstChunkMessageId()) {
             MessageIdData firstChunkIdData = idData.getFirstChunkMessageId();
-            messageId = new ChunkMessageIdImpl(
-                    new MessageIdImpl(firstChunkIdData.getLedgerId(), firstChunkIdData.getEntryId(),
-                            firstChunkIdData.getPartition()),
-                    new MessageIdImpl(idData.getLedgerId(), idData.getEntryId(), idData.getPartition()));
-        } else {
-            messageId = new MessageIdImpl(idData.getLedgerId(), idData.getEntryId(), idData.getPartition());
+            firstChunk = new MessageIdImpl(firstChunkIdData.getLedgerId(), firstChunkIdData.getEntryId(),
+                    firstChunkIdData.getPartition());
         }
-
-        return messageId;
+        if (idData.hasBatchIndex()) {
+            return new BatchMessageIdImpl(idData.getLedgerId(), idData.getEntryId(), idData.getPartition(),
+                    idData.getBatchIndex(), idData.hasBatchSize() ? idData.getBatchSize() : 0,
+                    idData.hasBatchSize() ? ackSetFor(idData) : null, null, firstChunk);
+        }
+        MessageIdImpl entry = new MessageIdImpl(idData.getLedgerId(), idData.getEntryId(), idData.getPartition());
+        return firstChunk == null ? entry : new ChunkMessageIdImpl(firstChunk, entry);
     }
 
     public static MessageId fromByteArrayWithTopic(byte[] data, String topicName) throws IOException {
@@ -176,6 +169,9 @@ public class MessageIdImpl implements MessageIdAdv, TraceableMessageId {
     // batchIndex is -1 if message is non-batched message and has the batchIndex for a batch message
     protected byte[] toByteArray(int batchIndex, int batchSize) {
         MessageIdData msgId = writeMessageIdData(null, batchIndex, batchSize);
+        if (getFirstChunkMessageId() instanceof MessageIdImpl firstChunk) {
+            firstChunk.writeMessageIdData(msgId.setFirstChunkMessageId(), -1, 0);
+        }
 
         int size = msgId.getSerializedSize();
         ByteBuf serialized = Unpooled.buffer(size, size);
