@@ -25,6 +25,8 @@ import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 import lombok.CustomLog;
 import org.apache.logging.log4j.Level;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.core.config.Configurator;
 import org.apache.pulsar.broker.auth.MockedPulsarServiceBaseTest;
 import org.apache.pulsar.broker.resourcegroup.ResourceGroup.BytesAndMessagesCount;
 import org.apache.pulsar.broker.resourcegroup.ResourceGroup.PerMonitoringClassFields;
@@ -265,6 +267,38 @@ public class ResourceGroupServiceTest extends MockedPulsarServiceBaseTest {
         Assert.assertEquals(rgs.getNumResourceGroups(), 0);
     }
 
+    @Test
+    public void testRemoteUsageLogKeepsPreviousReport() throws Exception {
+        String name = "rg-usage-log";
+        rgs.resourceGroupCreate(name, new org.apache.pulsar.common.policies.data.ResourceGroup());
+        ResourceGroup group = rgs.getResourceGroupInternal(name);
+        var logger = LogManager.getLogger(ResourceGroup.class);
+        Level previous = logger.getLevel();
+        Configurator.setLevel(logger.getName(), Level.DEBUG);
+        try (TestLogAppender appender = TestLogAppender.create(ResourceGroup.class)) {
+            ResourceUsage report = new ResourceUsage();
+            report.setPublish().setBytesPerPeriod(100).setMessagesPerPeriod(2);
+            group.rgResourceUsageListener("broker-1", report);
+            report.getPublish().setBytesPerPeriod(350).setMessagesPerPeriod(7);
+            group.rgResourceUsageListener("broker-1", report);
+
+            var updates = appender.getEvents().stream()
+                    .map(event -> event.getContextData())
+                    .filter(data -> name.equals(data.getValue("resourceGroup")) && data.containsKey("oldBytes"))
+                    .toList();
+            Assert.assertEquals(updates.size(), 2);
+            Assert.assertEquals(updates.get(0).getValue("oldBytes").toString(), "-1");
+            Assert.assertEquals(updates.get(0).getValue("oldMessages").toString(), "-1");
+            Assert.assertEquals(updates.get(1).getValue("oldBytes").toString(), "100");
+            Assert.assertEquals(updates.get(1).getValue("oldMessages").toString(), "2");
+            Assert.assertEquals(updates.get(1).getValue("newBytes").toString(), "350");
+            Assert.assertEquals(updates.get(1).getValue("newMessages").toString(), "7");
+        } finally {
+            Configurator.setLevel(logger.getName(), previous);
+            rgs.resourceGroupDelete(name);
+        }
+    }
+
     /**
      * Validates that ResourceGroupService#close() cancels scheduled tasks, clears futures and state.
      * Steps:
@@ -372,6 +406,15 @@ public class ResourceGroupServiceTest extends MockedPulsarServiceBaseTest {
             java.util.concurrent.ScheduledFuture<?> oldAgg = rgs.getAggregateLocalUsagePeriodicTask();
             java.util.concurrent.ScheduledFuture<?> oldCalc = rgs.getCalculateQuotaPeriodicTask();
 
+            // An invalid interval already in the metadata store must not cancel either task.
+            this.conf.setResourceUsageTransportPublishIntervalInSecs(0);
+            rgs.aggregateResourceGroupLocalUsages();
+            rgs.calculateQuotaForAllResourceGroups();
+            Assert.assertSame(rgs.getAggregateLocalUsagePeriodicTask(), oldAgg);
+            Assert.assertSame(rgs.getCalculateQuotaPeriodicTask(), oldCalc);
+            Assert.assertFalse(oldAgg.isDone());
+            Assert.assertFalse(oldCalc.isDone());
+
             // Change publish interval dynamically
             int newPeriod = oldInterval + 1;
             this.conf.setResourceUsageTransportPublishIntervalInSecs(newPeriod);
@@ -470,7 +513,10 @@ public class ResourceGroupServiceTest extends MockedPulsarServiceBaseTest {
     public void testStartOnTenantAttachment() throws Exception {
         final String rg = "rg-tenant-only";
         final String tenant = "t-attach";
+        final int oldInterval = conf.getResourceUsageTransportPublishIntervalInSecs();
 
+        // A stored override may already be invalid when the service starts.
+        conf.setResourceUsageTransportPublishIntervalInSecs(-1);
         try (ResourceGroupService rgs = createResourceGroupService()) {
             rgs.resourceGroupCreate(rg, new org.apache.pulsar.common.policies.data.ResourceGroup());
             rgs.registerTenant(rg, tenant);
@@ -493,6 +539,8 @@ public class ResourceGroupServiceTest extends MockedPulsarServiceBaseTest {
 
             rgs.resourceGroupDelete(rg);
             Assert.assertEquals(rgs.getNumResourceGroups(), 0, "Resource group should be deleted.");
+        } finally {
+            conf.setResourceUsageTransportPublishIntervalInSecs(oldInterval);
         }
     }
 

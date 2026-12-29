@@ -18,6 +18,7 @@
  */
 package org.apache.pulsar.common.util;
 
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertTrue;
@@ -148,6 +149,22 @@ public class FieldParserTest {
         Field optionalField = TestMap.class.getField("optional");
         Object optionalValue = FieldParser.value(null, optionalField);
         assertEquals(optionalValue, Optional.empty());
+    }
+
+    @Test
+    public void testOptionalValue() throws NoSuchFieldException {
+        class OptionalConfig {
+            public Optional<Integer> limit;
+            public Optional<List<String>> topics;
+        }
+
+        assertEquals(FieldParser.value("42", OptionalConfig.class.getField("limit")), Optional.of(42));
+
+        Field topics = OptionalConfig.class.getField("topics");
+        assertThatThrownBy(() -> FieldParser.value("a,b", topics))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("topics")
+                .hasMessageContaining("java.util.List<java.lang.String>");
     }
 
     @Test

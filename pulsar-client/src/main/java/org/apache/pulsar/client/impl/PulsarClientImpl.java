@@ -836,8 +836,7 @@ public class PulsarClientImpl implements PulsarClient {
             maxPendingMessages = Math.min(maxPendingMessages, maxPendingMessagesAcrossPartitions);
         }
 
-        // Resolve on a copy: the builder hands over its own configuration instance, so filling in a
-        // limit here would otherwise leak into the next producer built from the same builder.
+        // Resolve on a copy, so that filling in a limit here doesn't change the caller's configuration.
         ProducerConfigurationData resolved = conf.clone();
         resolved.setMaxPendingMessages(maxPendingMessages);
         resolved.setMaxPendingMessagesAcrossPartitions(maxPendingMessagesAcrossPartitions);
@@ -1125,6 +1124,15 @@ public class PulsarClientImpl implements PulsarClient {
         if (conf.getConsumerEventListener() != null && conf.getSubscriptionType() != SubscriptionType.Failover) {
             return failedSubscribeFuture(interceptors, new PulsarClientException.InvalidConfigurationException(
                     "Active consumer listener is only supported for failover subscription"));
+        }
+
+        if (conf.getAckTimeoutMillis() != 0) {
+            try {
+                UnAckedMessageTracker.getTimePartitionCount(conf.getAckTimeoutMillis(), conf.getTickDurationMillis());
+            } catch (IllegalArgumentException e) {
+                return failedSubscribeFuture(interceptors,
+                        new PulsarClientException.InvalidConfigurationException(e.getMessage()));
+            }
         }
 
         if (conf.getTopicsPattern() != null) {

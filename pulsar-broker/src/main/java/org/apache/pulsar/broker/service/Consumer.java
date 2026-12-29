@@ -37,6 +37,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicIntegerFieldUpdater;
 import java.util.concurrent.atomic.AtomicReferenceFieldUpdater;
 import java.util.concurrent.atomic.LongAdder;
@@ -104,6 +105,7 @@ public class Consumer {
     private final LongAdder messageAckCounter;
     private final Rate messageAckRate;
 
+    private final AtomicBoolean usageCountReleased = new AtomicBoolean();
     private volatile long firstMessagesSentTimestamp;
     private volatile long lastConsumedTimestamp;
     private volatile long lastAckedTimestamp;
@@ -448,6 +450,8 @@ public class Consumer {
                         // this happens when Key_Shared draining hashes contains the stickyKeyHash
                         // because of race conditions, it might be resolved at the time of sending
                         totalEntries--;
+                        // the entry never entered pendingAcks, so no ack can ever decrement it
+                        unackedMessages -= remainingUnacked;
                         entries.set(i, null);
                         entry.release();
                         log.debug()
@@ -528,12 +532,25 @@ public class Consumer {
         incrementUnackedMessages(unackedMessages);
     }
 
+    @VisibleForTesting
+    void decrementUnackedMessagesAndReconcileBlockedStateForTesting(int messagesToRemove) {
+        decrementUnackedMessagesAndReconcileBlockedState(messagesToRemove);
+    }
+
     void notifyChannelWritable() {
         subscription.notifyChannelWritable(this);
     }
 
     public boolean isWritable() {
         return cnx.isWritable();
+    }
+
+    /**
+     * Whether the caller is to take this consumer off its topic's usage count: true for the first caller only, as
+     * the consumer's removal from its subscription and a failed subscribe can both happen.
+     */
+    public boolean releaseUsageCount() {
+        return usageCountReleased.compareAndSet(false, true);
     }
 
     /**
@@ -782,7 +799,7 @@ public class Consumer {
         if (hasTxn) {
             CompletableFuture<Void> txnFuture = transactionIndividualAcknowledge(
                     ack.getTxnidMostBits(), ack.getTxnidLeastBits(),
-                    txnPositions.stream().map(Pair::getRight).collect(Collectors.toList()));
+                    txnPositions.stream().map(Pair::getRight).collect(Collectors.toCollection(ArrayList::new)));
             if (Subscription.isIndividualAckMode(subType)) {
                 txnFuture.whenComplete((v, e) ->
                         txnPositions.forEach(positionPair -> {
@@ -1026,9 +1043,22 @@ public class Consumer {
             long txnidMostBits,
             long txnidLeastBits,
             List<MutablePair<Position, Integer>> positionList) {
-        if (subscription instanceof PersistentSubscription) {
+        if (subscription instanceof PersistentSubscription persistentSubscription) {
+            if (readCompacted) {
+                // A non-durable compacted cursor can still acknowledge entries from a trimmed ledger.
+                // Exclude only positions that the cursor has already deleted before logging the pending ack.
+                var cursor = persistentSubscription.getCursor();
+                Position first = cursor.getManagedLedger().getFirstPosition();
+                if (first != null) {
+                    positionList.removeIf(pair -> pair.left.getLedgerId() < first.getLedgerId()
+                            && cursor.isMessageDeleted(pair.left));
+                    if (positionList.isEmpty()) {
+                        return CompletableFuture.completedFuture(null);
+                    }
+                }
+            }
             TxnID txnID = new TxnID(txnidMostBits, txnidLeastBits);
-            return ((PersistentSubscription) subscription).transactionIndividualAcknowledge(txnID, positionList);
+            return persistentSubscription.transactionIndividualAcknowledge(txnID, positionList);
         } else {
             String error = "Transaction acknowledge only support the `PersistentSubscription`.";
             log.error(error);
@@ -1218,8 +1248,20 @@ public class Consumer {
         return blockedConsumerOnUnackedMsgs;
     }
 
+    // A pending read and a cursor advance can both observe the end of the same subscription.
+    private static final AtomicIntegerFieldUpdater<Consumer> END_NOTIFIED =
+            AtomicIntegerFieldUpdater.newUpdater(Consumer.class, "endNotified");
+    private volatile int endNotified;
+
     public void reachedEndOfTopic() {
-        cnx.getCommandSender().sendReachedEndOfTopic(consumerId);
+        if (END_NOTIFIED.compareAndSet(this, 0, 1)) {
+            try {
+                cnx.getCommandSender().sendReachedEndOfTopic(consumerId);
+            } catch (RuntimeException e) {
+                END_NOTIFIED.set(this, 0);
+                throw e;
+            }
+        }
     }
 
     public void topicMigrated(Optional<ClusterUrl> clusterUrl) {

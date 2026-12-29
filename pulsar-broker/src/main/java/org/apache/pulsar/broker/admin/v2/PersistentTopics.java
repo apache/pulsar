@@ -1342,15 +1342,15 @@ public class PersistentTopics extends PersistentTopicsBase {
         validateTopicName(tenant, namespace, encodedTopic);
 
         getPulsarResources().getNamespaceResources().getPartitionedTopicResources()
-                .partitionedTopicExistsAsync(topicName).thenAccept(exists -> {
-            if (exists) {
-                RestException restException = new RestException(Response.Status.CONFLICT,
-                        String.format("%s is a partitioned topic, instead of calling delete topic, please call"
-                                + " delete-partitioned-topic.", topicName));
-                resumeAsyncResponseExceptionally(asyncResponse, restException);
-                return;
-            }
-            internalDeleteTopicAsync(authoritative, force)
+                .partitionedTopicExistsAsync(topicName)
+                .thenCompose(exists -> {
+                    if (exists) {
+                        throw new RestException(Response.Status.CONFLICT,
+                                String.format("%s is a partitioned topic, instead of calling delete topic, please call"
+                                        + " delete-partitioned-topic.", topicName));
+                    }
+                    return internalDeleteTopicAsync(authoritative, force);
+                })
                 .thenAccept(__ -> asyncResponse.resume(Response.noContent().build()))
                 .exceptionally(ex -> {
                     Throwable t = FutureUtil.unwrapCompletionException(ex);
@@ -1372,8 +1372,6 @@ public class PersistentTopics extends PersistentTopicsBase {
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
-        });
-
     }
 
     @DELETE
@@ -5103,7 +5101,9 @@ public class PersistentTopics extends PersistentTopicsBase {
                     + "subscriber is not authorized to access this operation"),
             @ApiResponse(responseCode = "403", description = "Don't have admin permission"),
             @ApiResponse(responseCode = "404", description = "Topic or subscription does not exist"),
-            @ApiResponse(responseCode = "405", description = "Operation not allowed on this topic"),
+            @ApiResponse(responseCode = "405",
+                    description = "Operation not allowed on this topic or subscription, "
+                    + "or replicated subscriptions are disabled on the broker"),
             @ApiResponse(responseCode = "412", description = "Can't find owner for topic"),
             @ApiResponse(responseCode = "500", description = "Internal server error"),
             @ApiResponse(responseCode = "503", description = "Failed to validate global cluster configuration")})

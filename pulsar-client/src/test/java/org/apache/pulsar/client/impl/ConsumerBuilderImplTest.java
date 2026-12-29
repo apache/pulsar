@@ -22,6 +22,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.spy;
@@ -37,15 +38,21 @@ import static org.testng.Assert.fail;
 import com.fasterxml.jackson.annotation.JsonIgnoreType;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Iterator;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.UnaryOperator;
 import java.util.regex.Pattern;
 import org.apache.pulsar.client.api.BatchReceivePolicy;
 import org.apache.pulsar.client.api.Consumer;
@@ -63,17 +70,23 @@ import org.apache.pulsar.client.api.MessagePayload;
 import org.apache.pulsar.client.api.MessagePayloadContext;
 import org.apache.pulsar.client.api.MessagePayloadProcessor;
 import org.apache.pulsar.client.api.PulsarClientException;
+import org.apache.pulsar.client.api.Range;
 import org.apache.pulsar.client.api.RedeliveryBackoff;
 import org.apache.pulsar.client.api.RegexSubscriptionMode;
 import org.apache.pulsar.client.api.Schema;
 import org.apache.pulsar.client.api.SubscriptionInitialPosition;
 import org.apache.pulsar.client.api.SubscriptionMode;
 import org.apache.pulsar.client.api.SubscriptionType;
+import org.apache.pulsar.client.api.TopicConsumerBuilder;
 import org.apache.pulsar.client.impl.conf.ClientConfigurationData;
 import org.apache.pulsar.client.impl.conf.ConsumerConfigurationData;
 import org.apache.pulsar.client.impl.conf.TopicConsumerConfigurationData;
 import org.apache.pulsar.client.impl.crypto.MessageCryptoBc;
+import org.apache.pulsar.common.partition.PartitionedTopicMetadata;
+import org.apache.pulsar.common.util.FutureUtil;
+import org.awaitility.Awaitility;
 import org.testng.annotations.BeforeMethod;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 /**
@@ -94,6 +107,23 @@ public class ConsumerBuilderImplTest {
         when(consumerConfigurationData.getTopicsPattern()).thenReturn(Pattern.compile("\\w+"));
         when(consumerConfigurationData.getSubscriptionName()).thenReturn("testSubscriptionName");
         consumerBuilderImpl = new ConsumerBuilderImpl<>(client, consumerConfigurationData, Schema.BYTES);
+    }
+
+    @Test
+    public void testPositiveSubMillisecondChunkExpirationStaysEnabled() {
+        ConsumerBuilderImpl<byte[]> consumer = new ConsumerBuilderImpl<>(null, Schema.BYTES);
+        ReaderBuilderImpl<byte[]> reader = new ReaderBuilderImpl<>(null, Schema.BYTES);
+        consumer.expireTimeOfIncompleteChunkedMessage(0, TimeUnit.MICROSECONDS);
+        reader.expireTimeOfIncompleteChunkedMessage(0, TimeUnit.MICROSECONDS);
+        assertEquals(consumer.getConf().getExpireTimeOfIncompleteChunkedMessageMillis(), 0L);
+        assertEquals(reader.getConf().getExpireTimeOfIncompleteChunkedMessageMillis(), 0L);
+
+        consumer.expireTimeOfIncompleteChunkedMessage(1, TimeUnit.MICROSECONDS);
+        reader.expireTimeOfIncompleteChunkedMessage(1, TimeUnit.MICROSECONDS);
+        assertThat(List.of(consumer.getConf().getExpireTimeOfIncompleteChunkedMessageMillis(),
+                reader.getConf().getExpireTimeOfIncompleteChunkedMessageMillis()))
+                .as("consumer and reader chunk expiration in milliseconds")
+                .containsExactly(1L, 1L);
     }
 
     @Test
@@ -347,6 +377,21 @@ public class ConsumerBuilderImplTest {
         consumerBuilderImpl.patternAutoDiscoveryPeriod(-1, TimeUnit.MINUTES);
     }
 
+    @Test
+    public void testPatternAutoDiscoveryPeriodDoesNotOverflow() {
+        ConsumerBuilderImpl<byte[]> builder = new ConsumerBuilderImpl<>(null, Schema.BYTES);
+        int maxWholeMinutes = Integer.MAX_VALUE / 60;
+        builder.patternAutoDiscoveryPeriod(maxWholeMinutes);
+        assertThat(builder.getConf().getPatternAutoDiscoveryPeriod()).isEqualTo(maxWholeMinutes * 60);
+
+        builder.patternAutoDiscoveryPeriod(maxWholeMinutes + 1);
+        assertThat(builder.getConf().getPatternAutoDiscoveryPeriod()).isEqualTo(Integer.MAX_VALUE);
+
+        // Narrowing directly to int would wrap this interval to a positive value.
+        builder.patternAutoDiscoveryPeriod(50_000, TimeUnit.DAYS);
+        assertThat(builder.getConf().getPatternAutoDiscoveryPeriod()).isEqualTo(Integer.MAX_VALUE);
+    }
+
     @Test(expectedExceptions = IllegalArgumentException.class)
     public void testConsumerBuilderImplWhenBatchReceivePolicyIsNull() {
         consumerBuilderImpl.batchReceivePolicy(null);
@@ -584,6 +629,407 @@ public class ConsumerBuilderImplTest {
         assertEquals(subscribed.get(1).getDeadLetterPolicy().getRetryLetterTopic(),
                 "persistent://public/default/topic-b-sub-b-RETRY");
         assertNull(((ConsumerBuilderImpl<byte[]>) template).getConf().getDeadLetterPolicy().getDeadLetterTopic());
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void testConsumerGetsItsOwnConfiguration() throws Exception {
+        PulsarClientImpl client = mock(PulsarClientImpl.class);
+        when(client.getCnxPool()).thenReturn(mock(ConnectionPool.class));
+        when(client.getConfiguration()).thenReturn(new ClientConfigurationData());
+        CompletableFuture<PartitionedTopicMetadata> lookup = new CompletableFuture<>();
+        when(client.getPartitionedTopicMetadata(anyString(), anyBoolean(), anyBoolean())).thenReturn(lookup);
+        List<ConsumerConfigurationData<byte[]>> subscribed = new ArrayList<>();
+        when(client.subscribeAsync(any(ConsumerConfigurationData.class), any(), any())).thenAnswer(invocation -> {
+            subscribed.add(invocation.getArgument(0));
+            return CompletableFuture.completedFuture(mock(Consumer.class));
+        });
+        DeadLetterPolicy policy = DeadLetterPolicy.builder().maxRedeliverCount(3).build();
+        ConsumerBuilderImpl<byte[]> builder = new ConsumerBuilderImpl<>(client, Schema.BYTES);
+        TopicConsumerBuilder<byte[]> topicBuilder = builder.topic("persistent://public/default/topic-a")
+                .subscriptionName("sub").enableRetry(true).deadLetterPolicy(policy)
+                .batchReceivePolicy(BatchReceivePolicy.builder().maxNumMessages(5000).build())
+                .topicConfiguration("persistent://public/default/topic-a").priorityLevel(1);
+        ConsumerConfigurationData<byte[]> before = builder.getConf().clone();
+
+        CompletableFuture<Consumer<byte[]>> future = builder.subscribeAsync();
+        before.setReceiverQueueSize(5000);
+        assertEquals(builder.getConf(), before);
+        // Subscribing waits for the lookup of the retry and dead letter topics
+        builder.topic("persistent://public/default/topic-b").subscriptionName("other").receiverQueueSize(1);
+        topicBuilder.priorityLevel(9);
+        lookup.completeExceptionally(new PulsarClientException.NotFoundException("not found"));
+        future.get();
+
+        ConsumerConfigurationData<byte[]> conf = subscribed.get(0);
+        // The default topics are named after the builder's subscription at the end of the lookup
+        assertEquals(conf.getTopicNames(), Set.of("persistent://public/default/topic-a",
+                "persistent://public/default/topic-a-other-RETRY"));
+        assertEquals(conf.getSubscriptionName(), "sub");
+        assertEquals(conf.getReceiverQueueSize(), 5000);
+        assertEquals(conf.getMatchingTopicConfiguration("persistent://public/default/topic-a").getPriorityLevel(), 1);
+    }
+
+    @SuppressWarnings("unchecked")
+    private static ConsumerBuilderImpl<byte[]> builderRecording(List<ConsumerConfigurationData<byte[]>> subscribed,
+            CompletableFuture<PartitionedTopicMetadata> lookup) {
+        PulsarClientImpl client = mock(PulsarClientImpl.class);
+        when(client.getCnxPool()).thenReturn(mock(ConnectionPool.class));
+        when(client.getConfiguration()).thenReturn(new ClientConfigurationData());
+        when(client.getPartitionedTopicMetadata(anyString(), anyBoolean(), anyBoolean())).thenReturn(lookup);
+        when(client.subscribeAsync(any(ConsumerConfigurationData.class), any(), any())).thenAnswer(invocation -> {
+            subscribed.add(invocation.getArgument(0));
+            return CompletableFuture.completedFuture(mock(Consumer.class));
+        });
+        return new ConsumerBuilderImpl<>(client, Schema.BYTES);
+    }
+
+    private static ConsumerBuilderImpl<byte[]> builderRecording(List<ConsumerConfigurationData<byte[]>> subscribed) {
+        return builderRecording(subscribed,
+                CompletableFuture.failedFuture(new PulsarClientException.NotFoundException("not found")));
+    }
+
+    /**
+     * The next consumers share the default topics of the first one, unless they get another policy. These names mustn't
+     * change, or a consumer no longer gets its waiting retries, and dead letters go to a topic without a subscription.
+     */
+    @Test
+    public void testDefaultRetryTopicsOfNextConsumers() throws Exception {
+        List<ConsumerConfigurationData<byte[]>> subscribed = new ArrayList<>();
+        ConsumerBuilderImpl<byte[]> builder = builderRecording(subscribed);
+        builder.topic("persistent://public/default/b").subscriptionName("sub").enableRetry(true).subscribe();
+        builder.subscriptionName("sub2").topic("persistent://public/default/a").subscribe();
+        builder.clone().subscriptionName("sub3").subscribe();
+        for (ConsumerConfigurationData<byte[]> conf : subscribed) {
+            assertDefaultTopics(conf, "persistent://public/default/b");
+        }
+        assertThat(subscribed.get(2).getTopicNames()).containsExactlyInAnyOrder("persistent://public/default/a",
+                "persistent://public/default/b", "persistent://public/default/b-sub-RETRY");
+
+        builder.subscriptionName("sub").deadLetterPolicy(DeadLetterPolicy.builder().maxRedeliverCount(3).build())
+                .subscribe();
+        assertDefaultTopics(subscribed.get(3), "persistent://public/default/a");
+    }
+
+    /**
+     * Without a policy to share, each consumer has the retry and dead letter topics of its own subscription. The
+     * builder keeps those of the last one, whichever lookup ends last.
+     */
+    @Test
+    public void testDefaultRetryTopicsOfSubscriptionsCreatedAtTheSameTime() throws Exception {
+        CompletableFuture<PartitionedTopicMetadata> lookup = new CompletableFuture<>();
+        List<ConsumerConfigurationData<byte[]>> subscribed = new ArrayList<>();
+        ConsumerBuilderImpl<byte[]> builder = builderRecording(subscribed, lookup);
+        builder.topic("persistent://public/default/a").enableRetry(true);
+        CompletableFuture<Consumer<byte[]>> first = builder.subscriptionName("sub1").subscribeAsync();
+        CompletableFuture<Consumer<byte[]>> second = builder.subscriptionName("sub2").subscribeAsync();
+        lookup.completeExceptionally(new PulsarClientException.NotFoundException("not found"));
+        first.get();
+        second.get();
+        assertThat(subscribed).hasSize(2);
+        assertThat(subscribed).extracting(ConsumerConfigurationData::getSubscriptionName)
+                .containsExactlyInAnyOrder("sub1", "sub2");
+        for (ConsumerConfigurationData<byte[]> conf : subscribed) {
+            String prefix = "persistent://public/default/a-" + conf.getSubscriptionName();
+            assertThat(conf.getTopicNames())
+                    .containsExactlyInAnyOrder("persistent://public/default/a", prefix + "-RETRY");
+            assertThat(conf.getDeadLetterPolicy().getRetryLetterTopic()).isEqualTo(prefix + "-RETRY");
+            assertThat(conf.getDeadLetterPolicy().getDeadLetterTopic()).isEqualTo(prefix + "-DLQ");
+        }
+        builder.subscribe();
+        assertRetryTopicsOfSecondSubscription(subscribed.get(2));
+    }
+
+    /** Retries that wait in the topic of the second subscription must not lose their consumer. */
+    @Test
+    public void testDefaultRetryTopicsOfSubscriptionStartedAfterTheLookupOfAnother() throws Exception {
+        CompletableFuture<PartitionedTopicMetadata> lookup = new CompletableFuture<>();
+        List<ConsumerConfigurationData<byte[]>> subscribed = new ArrayList<>();
+        ConsumerBuilderImpl<byte[]> builder = builderRecording(subscribed, lookup);
+        builder.topic("persistent://public/default/a").enableRetry(true);
+        CompletableFuture<Consumer<byte[]>> first = builder.subscriptionName("sub1").subscribeAsync();
+        builder.subscriptionName("sub2");
+        lookup.completeExceptionally(new PulsarClientException.NotFoundException("not found"));
+        first.get();
+        builder.subscribe();
+        assertThat(subscribed.get(0).getTopicNames()).containsExactlyInAnyOrder("persistent://public/default/a",
+                "persistent://public/default/a-sub1-RETRY");
+        assertRetryTopicsOfSecondSubscription(subscribed.get(1));
+    }
+
+    private static void assertRetryTopicsOfSecondSubscription(ConsumerConfigurationData<byte[]> conf) {
+        assertThat(conf.getTopicNames()).containsExactlyInAnyOrder("persistent://public/default/a",
+                "persistent://public/default/a-sub2-RETRY");
+        assertThat(conf.getDeadLetterPolicy().getRetryLetterTopic())
+                .isEqualTo("persistent://public/default/a-sub2-RETRY");
+        assertThat(conf.getDeadLetterPolicy().getDeadLetterTopic())
+                .isEqualTo("persistent://public/default/a-sub2-DLQ");
+    }
+
+    /** With a smaller queue, a policy without a timeout that only limits the bytes could wait forever. */
+    @Test
+    public void testReceiverQueueSizeOfNextConsumerWithAnotherBatchReceivePolicy() throws Exception {
+        List<ConsumerConfigurationData<byte[]>> subscribed = new ArrayList<>();
+        ConsumerBuilderImpl<byte[]> builder = builderRecording(subscribed);
+        builder.topic("persistent://public/default/a").subscriptionName("sub").receiverQueueSize(1)
+                .batchReceivePolicy(BatchReceivePolicy.builder().maxNumMessages(10).build()).subscribe();
+        builder.batchReceivePolicy(BatchReceivePolicy.builder().maxNumMessages(-1).maxNumBytes(100).build())
+                .subscribe();
+        assertThat(subscribed).extracting(ConsumerConfigurationData::getReceiverQueueSize).containsExactly(10, 10);
+    }
+
+    @Test(timeOut = 60_000)
+    public void testSubscriptionPropertiesChangeWhileSubscribing() throws Exception {
+        List<ConsumerConfigurationData<byte[]>> subscribed = new ArrayList<>();
+        ConsumerBuilderImpl<byte[]> builder = builderRecording(subscribed);
+        Map<String, String> properties = Collections.synchronizedMap(new HashMap<>(Map.of("key", "value")));
+        builder.topic("persistent://public/default/a").subscriptionName("sub").subscriptionProperties(properties);
+        AtomicBoolean stop = new AtomicBoolean();
+        CompletableFuture<Void> changes = CompletableFuture.runAsync(() -> {
+            while (!stop.get()) {
+                properties.put("other", "value");
+                properties.remove("other");
+            }
+        });
+        try {
+            for (int i = 0; i < 20_000; i++) {
+                builder.subscribeAsync().get();
+            }
+        } finally {
+            stop.set(true);
+        }
+        changes.get();
+        assertThat(subscribed).allSatisfy(conf ->
+                assertThat(conf.getSubscriptionProperties()).containsEntry("key", "value"));
+    }
+
+    /** The second consumer's own default names would apply later, when it is created. */
+    @Test
+    public void testDefaultDeadLetterTopicOfSharedPolicy() throws Exception {
+        CompletableFuture<PartitionedTopicMetadata> lookup = new CompletableFuture<>();
+        List<ConsumerConfigurationData<byte[]>> subscribed = new ArrayList<>();
+        DeadLetterPolicy policy = DeadLetterPolicy.builder().maxRedeliverCount(3).build();
+        CompletableFuture<Consumer<byte[]>> first = builderRecording(subscribed, lookup)
+                .topic("persistent://public/default/a").subscriptionName("sub").enableRetry(true)
+                .deadLetterPolicy(policy).subscribeAsync();
+        builderRecording(subscribed).topic("persistent://public/default/b").subscriptionName("sub")
+                .deadLetterPolicy(policy).subscribe();
+        assertThat(subscribed.get(0).getDeadLetterPolicy().getDeadLetterTopic()).isNull();
+        lookup.completeExceptionally(new PulsarClientException.NotFoundException("not found"));
+        first.get();
+        for (ConsumerConfigurationData<byte[]> conf : subscribed) {
+            assertDefaultTopics(conf, "persistent://public/default/a");
+        }
+    }
+
+    /** The lookup of the first consumer ends just before or after the second one copies the DeadLetterPolicy. */
+    @Test(dataProvider = "beforeCopy")
+    @SuppressWarnings("unchecked")
+    public void testDefaultRetryTopicsWrittenWhileSubscribing(boolean beforeCopy) throws Exception {
+        CompletableFuture<PartitionedTopicMetadata> lookup = new CompletableFuture<>();
+        List<ConsumerConfigurationData<byte[]>> subscribed = new ArrayList<>();
+        PulsarClientImpl client = builderRecording(subscribed, lookup).getClient();
+        ConsumerConfigurationData<byte[]> builderConf = spy(new ConsumerConfigurationData<>());
+        ConsumerBuilderImpl<byte[]> builder = new ConsumerBuilderImpl<>(client, builderConf, Schema.BYTES);
+        builder.topic("persistent://public/default/a").subscriptionName("sub").enableRetry(true);
+        CompletableFuture<Consumer<byte[]>> first = builder.subscribeAsync();
+        doAnswer(invocation -> {
+            if (beforeCopy) {
+                lookup.completeExceptionally(new PulsarClientException.NotFoundException("not found"));
+            }
+            ConsumerConfigurationData<byte[]> copy =
+                    (ConsumerConfigurationData<byte[]>) invocation.callRealMethod();
+            lookup.completeExceptionally(new PulsarClientException.NotFoundException("not found"));
+            return copy;
+        }).when(builderConf).cloneForSubscribe(any());
+        CompletableFuture<Consumer<byte[]>> second = builder.subscribeAsync();
+        assertThat(first).isCompleted();
+        assertThat(second).isCompleted();
+        assertThat(subscribed).hasSize(2);
+        for (ConsumerConfigurationData<byte[]> conf : subscribed) {
+            assertDefaultTopics(conf, "persistent://public/default/a");
+            assertThat(conf.getTopicNames()).containsExactlyInAnyOrder("persistent://public/default/a",
+                    "persistent://public/default/a-sub-RETRY");
+        }
+    }
+
+    @DataProvider
+    public Object[][] beforeCopy() {
+        return new Object[][] {{true}, {false}};
+    }
+
+    /** The client thread that ends the lookup must not need the builder's monitor. */
+    @Test(timeOut = 30_000)
+    public void testSubscribeWithRetryWhileHoldingTheBuildersMonitor() throws Exception {
+        CompletableFuture<PartitionedTopicMetadata> lookup = new CompletableFuture<>();
+        ConsumerBuilderImpl<byte[]> builder = builderRecording(new ArrayList<>(), lookup);
+        builder.topic("persistent://public/default/a").subscriptionName("sub").enableRetry(true);
+        synchronized (builder) {
+            CompletableFuture<Consumer<byte[]>> subscribing = builder.subscribeAsync();
+            CompletableFuture.runAsync(() ->
+                    lookup.completeExceptionally(new PulsarClientException.NotFoundException("not found")));
+            assertThat(subscribing).succeedsWithin(Duration.ofSeconds(10));
+        }
+    }
+
+    /** Nor may it wait for a thread that waits for an object of the application. */
+    @Test(timeOut = 60_000)
+    public void testSubscribeWithRetryWhileHoldingTheMonitorOfSubscriptionProperties() throws Exception {
+        CompletableFuture<PartitionedTopicMetadata> lookup = new CompletableFuture<>();
+        ConsumerBuilderImpl<byte[]> builder = builderRecording(new ArrayList<>(), lookup);
+        builder.topic("persistent://public/default/a").subscriptionName("sub").enableRetry(true);
+        CompletableFuture<Consumer<byte[]>> first = builder.subscribeAsync();
+        Map<String, String> properties = Collections.synchronizedMap(new HashMap<>(Map.of("key", "value")));
+        builder.subscriptionProperties(properties);
+        CompletableFuture<Consumer<byte[]>> second = new CompletableFuture<>();
+        Thread otherThread = new Thread(() -> FutureUtil.completeAfter(second, builder.subscribeAsync()));
+        otherThread.setDaemon(true);
+        synchronized (properties) {
+            otherThread.start();
+            // It copies the properties
+            Awaitility.await().until(() -> otherThread.getState() == Thread.State.BLOCKED);
+            CompletableFuture.runAsync(() ->
+                    lookup.completeExceptionally(new PulsarClientException.NotFoundException("not found")));
+            assertThat(first).succeedsWithin(Duration.ofSeconds(10));
+        }
+        assertThat(second).succeedsWithin(Duration.ofSeconds(10));
+    }
+
+    @Test
+    public void testCloneWhileRetryTopicIsAdded() {
+        assertThat(copyWhileRetryTopicIsAdded(builder -> (ConsumerBuilderImpl<byte[]>) builder.clone()))
+                .containsExactly("persistent://public/default/a");
+    }
+
+    @Test
+    public void testLoadConfWhileRetryTopicIsAdded() {
+        // The retry topic is added to the configuration that the builder has at that moment, the old or the new one
+        assertThat(copyWhileRetryTopicIsAdded(builder ->
+                (ConsumerBuilderImpl<byte[]>) builder.loadConf(Map.of("priorityLevel", 1))))
+                .contains("persistent://public/default/a")
+                .isSubsetOf("persistent://public/default/a", "persistent://public/default/a-sub-RETRY");
+    }
+
+    /**
+     * The lookup of a consumer ends while the builder's topic names are copied.
+     *
+     * @return the topic names of the copy, after the retry topic was added
+     */
+    private static Set<String> copyWhileRetryTopicIsAdded(UnaryOperator<ConsumerBuilderImpl<byte[]>> copyBuilder) {
+        CompletableFuture<PartitionedTopicMetadata> lookup = new CompletableFuture<>();
+        ConsumerBuilderImpl<byte[]> builder = builderRecording(new ArrayList<>(), lookup);
+        Thread clientThread = new Thread(() ->
+                lookup.completeExceptionally(new PulsarClientException.NotFoundException("not found")));
+        AtomicBoolean subscribing = new AtomicBoolean();
+        builder.getConf().setTopicNames(new LinkedHashSet<>(List.of("persistent://public/default/a")) {
+            @Override
+            public Iterator<String> iterator() {
+                Iterator<String> iterator = super.iterator();
+                if (subscribing.compareAndSet(true, false)) {
+                    clientThread.start();
+                    // It waits for the copy, or it has added the topic
+                    Awaitility.await().until(() -> clientThread.getState() == Thread.State.BLOCKED
+                            || !clientThread.isAlive());
+                }
+                return iterator;
+            }
+        });
+        CompletableFuture<Consumer<byte[]>> consumer =
+                builder.subscriptionName("sub").enableRetry(true).subscribeAsync();
+        subscribing.set(true);
+        ConsumerBuilderImpl<byte[]> copy = copyBuilder.apply(builder);
+        assertThat(consumer).succeedsWithin(Duration.ofSeconds(10));
+        return copy.getConf().getTopicNames();
+    }
+
+    @Test
+    public void testDefaultRetryTopicWithTopicNamesFromLoadConf() throws Exception {
+        List<ConsumerConfigurationData<byte[]>> subscribed = new ArrayList<>();
+        ConsumerBuilderImpl<byte[]> builder = builderRecording(subscribed);
+        builder.loadConf(Map.of("topicNames",
+                        List.of("persistent://public/default/a", "persistent://public/default/b")))
+                .subscriptionName("sub").enableRetry(true);
+        // The set that loadConf creates has no defined order
+        String first = builder.getConf().getTopicNames().iterator().next();
+        builder.subscribe();
+        assertDefaultTopics(subscribed.get(0), first);
+    }
+
+    @Test
+    public void testDefaultRetryTopicWithUnsortedTopicNames() throws Exception {
+        List<ConsumerConfigurationData<byte[]>> subscribed = new ArrayList<>();
+        ConsumerBuilderImpl<byte[]> builder = builderRecording(subscribed);
+        builder.getConf().setTopicNames(new LinkedHashSet<>(
+                List.of("persistent://public/default/b", "persistent://public/default/a")));
+        builder.subscriptionName("sub").enableRetry(true).subscribe();
+        assertDefaultTopics(subscribed.get(0), "persistent://public/default/b");
+    }
+
+    private static void assertDefaultTopics(ConsumerConfigurationData<byte[]> conf, String firstTopic) {
+        DeadLetterPolicy policy = conf.getDeadLetterPolicy();
+        assertEquals(policy.getRetryLetterTopic(), firstTopic + "-sub-RETRY");
+        assertEquals(policy.getDeadLetterTopic(), firstTopic + "-sub-DLQ");
+    }
+
+    @Test
+    public void testSubscribeWithNullTopicConfigurationFromLoadConf() {
+        List<ConsumerConfigurationData<byte[]>> subscribed = new ArrayList<>();
+        ConsumerBuilderImpl<byte[]> builder = builderRecording(subscribed);
+        builder.topic("topic").loadConf(Map.of("topicConfigurations", Collections.singletonList(null)))
+                .subscriptionName("sub");
+        // The client reads the entries and fails the returned future
+        assertThat(builder.subscribeAsync()).isCompleted();
+        assertThat(subscribed.get(0).getTopicConfigurations()).containsOnlyNulls();
+    }
+
+    @Test
+    public void testSubscribeWithNullTopicFromLoadConf() {
+        List<ConsumerConfigurationData<byte[]>> subscribed = new ArrayList<>();
+        ConsumerBuilderImpl<byte[]> builder = builderRecording(subscribed);
+        builder.loadConf(Map.of("topicNames", Collections.singletonList(null))).subscriptionName("sub");
+        // The client checks the names and fails the returned future
+        assertThat(builder.subscribeAsync()).isCompleted();
+        assertThat(subscribed.get(0).getTopicNames()).containsOnlyNulls();
+    }
+
+    @Test
+    public void testTopicConsumerBuilderStaysValidAfterLoadConf() throws Exception {
+        String topic = "persistent://public/default/topic";
+        List<ConsumerConfigurationData<byte[]>> subscribed = new ArrayList<>();
+        ConsumerBuilderImpl<byte[]> builder = builderRecording(subscribed);
+        TopicConsumerBuilder<byte[]> topicBuilder = builder.topic(topic).subscriptionName("sub")
+                .topicConfiguration(topic);
+        builder.loadConf(Map.of("receiverQueueSize", 100));
+        topicBuilder.priorityLevel(9);
+
+        builder.subscribe();
+
+        assertEquals(subscribed.get(0).getMatchingTopicConfiguration(topic).getPriorityLevel(), 9);
+    }
+
+    @Test
+    public void testConsumerKeepsSubscriptionPropertiesAndKeySharedPolicy() throws Exception {
+        List<ConsumerConfigurationData<byte[]>> subscribed = new ArrayList<>();
+        Map<String, String> properties = new HashMap<>(Map.of("name", "value"));
+        KeySharedPolicy.KeySharedPolicySticky sticky = KeySharedPolicy.stickyHashRange().ranges(Range.of(0, 99));
+        KeySharedPolicy autoSplit = KeySharedPolicy.autoSplitHashRange().setAllowOutOfOrderDelivery(true);
+        for (KeySharedPolicy policy : List.of(sticky, autoSplit)) {
+            builderRecording(subscribed).topic("topic").subscriptionName("sub")
+                    .subscriptionType(SubscriptionType.Key_Shared).subscriptionProperties(properties)
+                    .keySharedPolicy(policy).subscribe();
+        }
+        properties.put("name", "other");
+        sticky.ranges(Range.of(100, 199)).setAllowOutOfOrderDelivery(true);
+        autoSplit.setAllowOutOfOrderDelivery(false);
+
+        assertThat(subscribed).extracting(ConsumerConfigurationData::getSubscriptionProperties)
+                .containsOnly(Map.of("name", "value"));
+        KeySharedPolicy first = subscribed.get(0).getKeySharedPolicy();
+        assertThat(((KeySharedPolicy.KeySharedPolicySticky) first).getRanges()).containsExactly(Range.of(0, 99));
+        assertFalse(first.isAllowOutOfOrderDelivery());
+        KeySharedPolicy second = subscribed.get(1).getKeySharedPolicy();
+        assertThat(second).isInstanceOf(KeySharedPolicy.KeySharedPolicyAutoSplit.class);
+        assertTrue(second.isAllowOutOfOrderDelivery());
     }
 
     @Test
