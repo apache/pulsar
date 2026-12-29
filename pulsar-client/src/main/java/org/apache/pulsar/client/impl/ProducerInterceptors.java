@@ -20,6 +20,7 @@ package org.apache.pulsar.client.impl;
 
 import java.io.Closeable;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
 import lombok.CustomLog;
 import org.apache.pulsar.client.api.Message;
 import org.apache.pulsar.client.api.MessageId;
@@ -34,6 +35,7 @@ import org.apache.pulsar.client.api.interceptor.ProducerInterceptor;
 public class ProducerInterceptors implements Closeable {
 
     private final List<ProducerInterceptor> interceptors;
+    private final AtomicBoolean closed = new AtomicBoolean();
 
     public ProducerInterceptors(List<ProducerInterceptor> interceptors) {
         this.interceptors = interceptors;
@@ -114,6 +116,10 @@ public class ProducerInterceptors implements Closeable {
 
     @Override
     public void close() {
+        // A failed creation can also close the producer, for example when one of its partitions fails.
+        if (!closed.compareAndSet(false, true)) {
+            return;
+        }
         for (ProducerInterceptor interceptor : interceptors) {
             try {
                 interceptor.close();
