@@ -18,9 +18,11 @@
  */
 package org.apache.pulsar.broker.namespace;
 
-import static org.testng.AssertJUnit.assertTrue;
+import static org.assertj.core.api.Assertions.assertThat;
 import com.google.common.collect.Sets;
 import java.util.Random;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
 import lombok.CustomLog;
 import org.apache.pulsar.broker.PulsarService;
 import org.apache.pulsar.broker.service.BrokerService;
@@ -29,7 +31,6 @@ import org.apache.pulsar.common.naming.NamespaceBundle;
 import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.policies.data.ClusterData;
 import org.apache.pulsar.common.policies.data.TenantInfoImpl;
-import org.testng.Assert;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.Test;
@@ -59,35 +60,38 @@ public class OwnerShipCacheForCurrentServerTest extends OwnerShipForCurrentServe
         super.internalCleanup();
     }
 
-    @Test
+    @Test(timeOut = 30000)
     public void testOwnershipForCurrentServer() throws Exception {
-        for (int i = 0; i < getPulsarServiceList().size(); i++) {
-            String topicName = newTopicName();
-            admin.topics().createNonPartitionedTopic(topicName);
-            NamespaceService namespaceService = getPulsarServiceList().get(i).getNamespaceService();
+        String topicName = newTopicName();
+        admin.topics().createNonPartitionedTopic(topicName);
+        String owner = admin.lookups().lookupTopic(topicName);
+        for (PulsarService broker : getPulsarServiceList()) {
+            NamespaceService namespaceService = broker.getNamespaceService();
             NamespaceBundle bundle = namespaceService.getBundle(TopicName.get(topicName));
-            Assert.assertEquals(namespaceService.getOwnerAsync(bundle).get().get().getNativeUrl(),
-                    namespaceService.getOwnerAsync(bundle).get().get().getNativeUrl());
+            assertThat(namespaceService.getOwnerAsync(bundle).get(5, TimeUnit.SECONDS).orElseThrow().getNativeUrl())
+                    .isEqualTo(owner);
         }
     }
 
     @Test(timeOut = 30000)
-    public void testCreateTopicWithNotTopicNsOwnedBroker() {
+    public void testCreateTopicWithNotTopicNsOwnedBroker() throws Exception {
         String topicName = newTopicName();
-        int verifiedBrokerNum = 0;
-        for (PulsarService pulsarService : this.getPulsarServiceList()) {
-            BrokerService bs = pulsarService.getBrokerService();
-            if (bs.isTopicNsOwnedByBrokerAsync(TopicName.get(topicName)).join()) {
+        String owner = admin.lookups().lookupTopic(topicName);
+        int owners = 0;
+        for (PulsarService broker : getPulsarServiceList()) {
+            BrokerService bs = broker.getBrokerService();
+            boolean ownsTopic = bs.isTopicNsOwnedByBrokerAsync(TopicName.get(topicName)).get(5, TimeUnit.SECONDS);
+            assertThat(ownsTopic).isEqualTo(broker.getBrokerServiceUrl().equals(owner));
+            if (ownsTopic) {
+                owners++;
                 continue;
             }
-            verifiedBrokerNum++;
-            try {
-                bs.getOrCreateTopic(topicName).get();
-            } catch (Exception ex) {
-                assertTrue(ex.getCause() instanceof BrokerServiceException.ServiceUnitNotReadyException);
-            }
+            assertThat(bs.getOrCreateTopic(topicName)).failsWithin(5, TimeUnit.SECONDS)
+                    .withThrowableOfType(ExecutionException.class)
+                    .withCauseInstanceOf(BrokerServiceException.ServiceUnitNotReadyException.class);
+            assertThat(bs.getTopicReference(topicName)).isEmpty();
         }
-        assertTrue(verifiedBrokerNum > 0);
+        assertThat(owners).isOne();
     }
 
     protected String newTopicName() {
