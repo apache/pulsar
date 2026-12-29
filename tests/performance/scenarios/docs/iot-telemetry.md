@@ -717,6 +717,7 @@ topics:
       segmentsPerTopic: 1      # the active segments of each topic that a round splits; every one by default
       rounds: 1                # 1 by default
       intervalSeconds: 0       # from a round's start to the next one's, needed with several rounds
+      # mergeAfterSeconds: 40  # merge the two new segments of each split again, this long after the round's start
 ```
 
 A split seals a segment and creates two new ones for its keys. Its messages stay to be read. A stream consumer gets the
@@ -735,7 +736,7 @@ thread has its own share of the rate, so uneven segments take longer.
 - The run fails when an application that joins before a round hasn't opened all of its pods by then. Opening takes longer
   with a backlog, since a pod gets a segment only once the pod that had it has released it. Start the splits later then.
 - `segment-splits.json` has each split: the topic, the segment, its new segments, and when the launcher sent the request
-  and had the answer.
+  and had the answer. A merge has an entry for each of its two old segments, with the same new one.
 - `segment-receipts.csv` of each application has the number of measured messages of each segment, and when the first and
   the last one arrived, redeliveries aside. The time from an old segment's last message to its new segments' first ones
   is how long the application waited. It includes the acknowledgment, the controller's interval, moving segments between
@@ -762,6 +763,33 @@ W=workloads.iotTelemetry
 ```
 
 Such a run takes about 17 minutes, since the late applications read their backlog slowly.
+
+### Splitting and merging segments under load
+
+[`iot-scalable-telemetry-splits.yaml`](../iot-scalable-telemetry-splits.yaml) splits one segment of each topic 40 s into
+the measurement, and merges the two new segments of each split again 40 s later (`mergeAfterSeconds`). It shows what
+the gateways and queue consumers notice when a topic gets more segments under load, and fewer again.
+
+- Queue consumers promise no order of a key's messages, so the run doesn't check it. They read a new segment at once,
+  without waiting for the old one's end. With stream consumers, the run checks the order, for merges too, by the first
+  receipt of each message.
+- `segment-receipts.csv` has each segment's first and last message, and `segment-splits.json` the times of the changes.
+- The broker deduplicates within a segment, so a message that a gateway had in flight at a change can be stored twice.
+  `republished-segments.csv` of each application has the segments of such messages, and the launcher adds up how many
+  further copies the applications received. The run fails when one has a copy in the segment of another copy, or in one
+  of which neither comes from the other by a split or merge. As described in [Restarting pods](#restarting-pods), only
+  another copy of a device's latest message is noticed.
+- The launcher makes the changes one after the other, for each topic before the next one. The run fails when a round's
+  merges would start more than a second late, since its splits weren't finished. With several rounds,
+  `mergeAfterSeconds` has to be shorter than `intervalSeconds`.
+- `--set workloads.iotTelemetry.topics.scalable.splits.segmentsPerTopic=16` splits every segment. That is the extreme
+  case, which fills a 16-core host for some seconds. One segment per topic nearly fills it for about a second, so the
+  latencies right after the splits depend on the host as well.
+- A segment has at least one entry bucket, and a merged one has those of both old ones. With the scenario's budget of
+  one bucket, the merged segments have two, which can make smaller batches than before the split.
+- Partitions have no counterpart that keeps the order of keys, so the control is the same run without the changes. No
+  message may be stored twice there: `--set workloads.iotTelemetry.topics.scalable.splits=null
+  --set workloads.iotTelemetry.applications.failOnRepublishedDuplicates=true`.
 
 ### Acknowledging in transactions
 

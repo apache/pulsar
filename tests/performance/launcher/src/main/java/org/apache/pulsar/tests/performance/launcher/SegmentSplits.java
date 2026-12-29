@@ -23,7 +23,10 @@ import com.fasterxml.jackson.databind.SerializationFeature;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Deque;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
@@ -38,19 +41,24 @@ import java.util.function.Consumer;
 import java.util.stream.Collectors;
 import org.apache.pulsar.client.admin.PulsarAdmin;
 import org.apache.pulsar.client.admin.PulsarAdminException;
+import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.policies.data.ScalableTopicMetadata.SegmentInfo;
+import org.apache.pulsar.common.scalable.SegmentTopicName;
 import org.apache.pulsar.tests.performance.tools.IotScenario;
 import org.apache.pulsar.tests.performance.tools.MeasurementStartMarker;
 import org.apache.pulsar.tests.performance.tools.PodsOpenMarker;
 
 /**
  * Splits segments of the scalable topics at the times that {@code topics.scalable.splits} sets, one after the other,
- * and records each split in {@code segment-splits.json}. A split that fails fails the run.
+ * merges the new ones again when it says so, and records each change in {@code segment-splits.json}. One that fails
+ * fails the run.
  */
 final class SegmentSplits implements AutoCloseable {
     static final String FILE_NAME = "segment-splits.json";
     /** What each application received from each segment, which the applications write. */
     static final String RECEIPTS_FILE = "segment-receipts.csv";
+    /** The segments of the messages that each application received more than one stored copy of. */
+    static final String REPUBLISHED_FILE = "republished-segments.csv";
     // The measurement may wait for the host to cool down. The launcher closes this when the run ends without it
     private static final long MEASUREMENT_WAIT_SECONDS = TimeUnit.DAYS.toSeconds(1);
     private static final long LAYOUT_TIMEOUT_SECONDS = 30;
@@ -59,7 +67,8 @@ final class SegmentSplits implements AutoCloseable {
     private static final ObjectMapper MAPPER = new ObjectMapper().enable(SerializationFeature.INDENT_OUTPUT);
 
     /**
-     * A split.
+     * A segment that was sealed: by a split into two new segments, or by a merge with another one into a single new
+     * one. A merge has two of these, with the same new segment.
      *
      * @param requestedEpochMs when the launcher sent the request
      * @param completedEpochMs when it had the answer, with which the new segments are in the topic's layout
@@ -118,8 +127,16 @@ final class SegmentSplits implements AutoCloseable {
                 if (waitMillis > 0) {
                     Thread.sleep(waitMillis);
                 }
-                requirePodsOpen(coordinationDirectory, runId, round);
-                splitRound(round, measurementStart + TimeUnit.SECONDS.toMillis(settings.roundSeconds(round)));
+                requirePodsOpen(coordinationDirectory, runId, round, settings.roundSeconds(round));
+                List<Split> ofRound = splitRound(round,
+                        measurementStart + TimeUnit.SECONDS.toMillis(settings.roundSeconds(round)));
+                if (settings.mergeAfterSeconds() != null) {
+                    long mergeSeconds = settings.roundSeconds(round) + settings.mergeAfterSeconds();
+                    long dueEpochMs = measurementStart + TimeUnit.SECONDS.toMillis(mergeSeconds);
+                    Thread.sleep(Math.max(0, dueEpochMs - System.currentTimeMillis()));
+                    requirePodsOpen(coordinationDirectory, runId, round, mergeSeconds);
+                    mergeRound(round, ofRound, dueEpochMs);
+                }
             }
             made.complete(List.copyOf(splits));
         } catch (Exception e) {
@@ -131,13 +148,13 @@ final class SegmentSplits implements AutoCloseable {
     }
 
     /**
-     * Fails when an application that joins before the round hasn't opened all of its pods: opening them takes longer
-     * with a backlog, and the round would then measure that too.
+     * Fails when an application that joins before the round's splits or merges hasn't opened all of its pods: opening
+     * them takes longer with a backlog, and the round would then measure that too.
      */
-    private void requirePodsOpen(Path coordinationDirectory, String runId, int round) {
+    private void requirePodsOpen(Path coordinationDirectory, String runId, int round, long seconds) {
         for (int application = 0; application < scenario.applicationCount(); application++) {
             int joinSeconds = scenario.joinSeconds(application);
-            if (joinSeconds > 0 && joinSeconds < scenario.splits().roundSeconds(round)
+            if (joinSeconds > 0 && joinSeconds < seconds
                     && !PodsOpenMarker.isMarked(coordinationDirectory, runId, application)) {
                 throw new IllegalStateException("Round " + (round + 1) + " of topics.scalable.splits would start"
                         + " before " + scenario.subscriptionName(application) + " has opened its pods, which it began "
@@ -146,8 +163,8 @@ final class SegmentSplits implements AutoCloseable {
         }
     }
 
-    /** Splits the segments of a round in every topic. Its first split fails when it is late. */
-    private void splitRound(int round, long dueEpochMs) throws Exception {
+    /** Splits the segments of a round in every topic, and returns the splits. The first one fails when it is late. */
+    private List<Split> splitRound(int round, long dueEpochMs) throws Exception {
         long started = System.nanoTime();
         int before = splits.size();
         for (String topic : scenario.topicNames()) {
@@ -160,13 +177,12 @@ final class SegmentSplits implements AutoCloseable {
             }
             for (long segmentId : segments.stream().limit(scenario.splits().segments(segments.size())).toList()) {
                 long requested = System.currentTimeMillis();
-                if (splits.size() == before && requested - dueEpochMs > LATE_MILLIS) {
-                    throw new IllegalStateException("Round " + (round + 1) + " of topics.scalable.splits would start "
-                            + (requested - dueEpochMs) + " ms late");
+                if (splits.size() == before) {
+                    requireOnTime("Round " + (round + 1), requested - dueEpochMs);
                 }
                 admin.scalableTopics().splitSegment(topic, segmentId);
                 long completed = System.currentTimeMillis();
-                List<Long> children = awaitChildren(topic, segmentId);
+                List<Long> children = awaitSealed(topic, List.of(segmentId), 2);
                 segments.remove(segmentId);
                 segments.addAll(children);
                 splits.add(new Split(topic, segmentId, children, requested, completed));
@@ -177,10 +193,47 @@ final class SegmentSplits implements AutoCloseable {
         status.accept(String.format(Locale.ROOT, "Split %d segment(s) in %.1f s, round %d of %d",
                 splits.size() - before, TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started) / 1000.0,
                 round + 1, scenario.splits().rounds()));
+        return List.copyOf(splits.subList(before, splits.size()));
     }
 
-    // The broker that answers may have the layout from before the split for a moment
-    private List<Long> awaitChildren(String topic, long segmentId) throws Exception {
+    /** Merges the two new segments of each of the round's splits. The first merge fails when it is late. */
+    private void mergeRound(int round, List<Split> ofRound, long dueEpochMs) throws Exception {
+        long started = System.currentTimeMillis();
+        int before = splits.size();
+        for (Split split : ofRound) {
+            long first = split.children().get(0);
+            long second = split.children().get(1);
+            long requested = System.currentTimeMillis();
+            if (splits.size() == before) {
+                requireOnTime("The merges of round " + (round + 1), requested - dueEpochMs);
+            }
+            admin.scalableTopics().mergeSegments(split.topic(), first, second);
+            long completed = System.currentTimeMillis();
+            List<Long> merged = awaitSealed(split.topic(), List.of(first, second), 1);
+            TreeSet<Long> segments = active.get(split.topic());
+            split.children().forEach(segments::remove);
+            segments.addAll(merged);
+            split.children().forEach(segmentId ->
+                    splits.add(new Split(split.topic(), segmentId, merged, requested, completed)));
+            MAPPER.writeValue(file.toFile(), splits);
+        }
+        status.accept(String.format(Locale.ROOT, "Merged %d pair(s) of segments in %.1f s, round %d of %d",
+                ofRound.size(), (System.currentTimeMillis() - started) / 1000.0, round + 1,
+                scenario.splits().rounds()));
+    }
+
+    private static void requireOnTime(String what, long lateMillis) {
+        if (lateMillis > LATE_MILLIS) {
+            throw new IllegalStateException(what + " of topics.scalable.splits would start " + lateMillis
+                    + " ms late");
+        }
+    }
+
+    /**
+     * Waits until the segments are sealed, each with the same new ones, and returns the new ones. The broker that
+     * answers may have the layout from before the change for a moment.
+     */
+    private List<Long> awaitSealed(String topic, List<Long> segmentIds, int newSegments) throws Exception {
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(LAYOUT_TIMEOUT_SECONDS);
         while (true) {
             Map<Long, SegmentInfo> layout;
@@ -193,16 +246,19 @@ final class SegmentSplits implements AutoCloseable {
                 Thread.sleep(100);
                 continue;
             }
-            SegmentInfo parent = layout.get(segmentId);
-            if (parent != null && "SEALED".equals(parent.getState()) && parent.getChildIds() != null
-                    && parent.getChildIds().size() == 2 && Set.copyOf(parent.getChildIds()).size() == 2
-                    && parent.getChildIds().stream().allMatch(child ->
-                    layout.get(child) != null && layout.get(child).getParentIds().equals(List.of(segmentId)))) {
-                return List.copyOf(parent.getChildIds());
+            SegmentInfo parent = layout.get(segmentIds.get(0));
+            List<Long> children = parent != null ? parent.getChildIds() : null;
+            if (children != null && children.size() == newSegments && Set.copyOf(children).size() == newSegments
+                    && segmentIds.stream().map(layout::get).allMatch(segment -> segment != null
+                    && "SEALED".equals(segment.getState()) && children.equals(segment.getChildIds()))
+                    && children.stream().map(layout::get).allMatch(child -> child != null
+                    && Set.copyOf(child.getParentIds()).equals(Set.copyOf(segmentIds)))) {
+                return List.copyOf(children);
             }
             if (System.nanoTime() - deadline > 0) {
-                throw new IllegalStateException("After the split, segment " + segmentId + " of " + topic
-                        + " isn't sealed with two new ones: " + parent);
+                throw new IllegalStateException("After the split or merge, " + segmentIds + " of " + topic
+                        + " aren't sealed with " + newSegments + " new segment(s): "
+                        + segmentIds.stream().map(layout::get).toList());
             }
             Thread.sleep(100);
         }
@@ -235,7 +291,7 @@ final class SegmentSplits implements AutoCloseable {
         }
         for (Split split : done) {
             if (split.completedEpochMs() > measurementEndEpochMs) {
-                throw new IllegalStateException("Segment " + split.segmentId() + " of " + split.topic() + " was split "
+                throw new IllegalStateException("Segment " + split.segmentId() + " of " + split.topic() + " was sealed "
                         + (split.completedEpochMs() - measurementEndEpochMs) + " ms after the measurement's end");
             }
         }
@@ -273,23 +329,83 @@ final class SegmentSplits implements AutoCloseable {
                     if (first.firstEpochMs() < parent.lastEpochMs()) {
                         throw new IllegalStateException(name + " received a message of segment " + child + " of "
                                 + split.topic() + " " + (parent.lastEpochMs() - first.firstEpochMs())
-                                + " ms before the last one of segment " + split.segmentId() + ", from which it was"
-                                + " split");
+                                + " ms before the last one of segment " + split.segmentId() + ", from which it"
+                                + " comes");
                     }
                 }
                 if (scenario.joinSeconds(application) > 0 && parent.lastEpochMs() < split.requestedEpochMs()) {
                     status.accept("WARNING: " + name + " had read segment " + split.segmentId() + " of "
-                            + split.topic() + " before its split, so it had no backlog there");
+                            + split.topic() + " before its split or merge, so it had no backlog there");
                 }
             }
         }
+    }
+
+    /**
+     * Tells how often the applications received a further copy of a message stored more than once, and fails when the
+     * splits and merges don't explain one. The broker deduplicates within a segment, so a message in flight at a
+     * change can be stored in the old segment and again in a new one that comes from it. A copy in the segment of an
+     * earlier one, or in a segment of which neither comes from the other, has no such reason.
+     */
+    static void verifyRepublished(List<Split> splits, IotScenario scenario, Path applicationsDirectory,
+                                  Consumer<String> status) throws IOException {
+        Map<String, Set<Long>> parents = new HashMap<>();
+        splits.forEach(split -> split.children().forEach(child ->
+                parents.computeIfAbsent(key(split.topic(), child), ignored -> new TreeSet<>())
+                        .add(split.segmentId())));
+        long explained = 0;
+        long unexplained = 0;
+        String example = null;
+        for (int application = 0; application < scenario.applicationCount(); application++) {
+            String name = scenario.subscriptionName(application);
+            List<String> lines = Files.readAllLines(applicationsDirectory.resolve(name).resolve(REPUBLISHED_FILE));
+            for (String line : lines.subList(1, lines.size())) {
+                int comma = line.lastIndexOf(',');
+                long copies = Long.parseLong(line.substring(comma + 1));
+                // A topic's name may have spaces too
+                List<TopicName> segments = Arrays.stream(unquote(line.substring(0, comma)).split(" (?=segment://)"))
+                        .map(TopicName::get).toList();
+                TopicName last = segments.get(segments.size() - 1);
+                if (segments.subList(0, segments.size() - 1).stream().allMatch(earlier ->
+                        comesFrom(parents, last, earlier) || comesFrom(parents, earlier, last))) {
+                    explained += copies;
+                } else {
+                    unexplained += copies;
+                    example = name + " received copies of a message from " + segments;
+                }
+            }
+        }
+        status.accept(String.format(Locale.ROOT, "The applications received %,d further copies of messages stored"
+                + " more than once that a split or merge explains, and %,d others", explained, unexplained));
+        if (unexplained > 0) {
+            throw new IllegalStateException("The applications received " + unexplained + " further copies of messages"
+                    + " that were stored more than once, in segments that no split or merge explains: " + example);
+        }
+    }
+
+    // Whether the segment comes from the ancestor, over any number of splits and merges
+    private static boolean comesFrom(Map<String, Set<Long>> parents, TopicName segment, TopicName ancestor) {
+        String topic = SegmentTopicName.getParentTopicName(segment).toString();
+        if (!topic.equals(SegmentTopicName.getParentTopicName(ancestor).toString())) {
+            return false;
+        }
+        Set<Long> ancestors = new TreeSet<>();
+        Deque<Long> next = new ArrayDeque<>(List.of(SegmentTopicName.getSegmentId(segment)));
+        while (!next.isEmpty()) {
+            for (long parent : parents.getOrDefault(key(topic, next.remove()), Set.of())) {
+                if (ancestors.add(parent)) {
+                    next.add(parent);
+                }
+            }
+        }
+        return ancestors.contains(SegmentTopicName.getSegmentId(ancestor));
     }
 
     private static Receipts require(Map<String, Receipts> receipts, String application, String topic, long segment) {
         Receipts found = receipts.get(key(topic, segment));
         if (found == null) {
             throw new IllegalStateException(application + " received no measured message of segment " + segment
-                    + " of " + topic + ", which was split or comes from a split");
+                    + " of " + topic + ", which was split or merged, or comes from that");
         }
         return found;
     }

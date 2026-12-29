@@ -23,8 +23,10 @@ import java.io.DataOutputStream;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
@@ -62,6 +64,13 @@ final class DeviceSequenceTracker {
     private final long[] lastLedgerId;
     private final long[] lastEntryId;
     private final int[] lastBatchIndex;
+    // Each device's topic of that message, to tell which segments have a message that was persisted twice; null without
+    // splits
+    private final String[] lastTopic;
+    // The devices with a message that was persisted twice, and every copy of the last one. Guarded by the device's lock
+    private final ConcurrentHashMap<Integer, Copies> copies = new ConcurrentHashMap<>();
+    // How many copies came after the first one, by the topics of the message's copies so far, in the order received
+    private final ConcurrentHashMap<List<String>, AtomicLong> republishedTopics = new ConcurrentHashMap<>();
     private final Object[] locks = new Object[LOCK_COUNT];
     private final ConcurrentHashMap<Integer, Set<Long>> pending = new ConcurrentHashMap<>();
     private final AtomicLong uniqueMessages = new AtomicLong();
@@ -75,16 +84,26 @@ final class DeviceSequenceTracker {
     private final ConcurrentLinkedQueue<String> republishedSamples = new ConcurrentLinkedQueue<>();
     private final ConcurrentLinkedQueue<String> violationSamples = new ConcurrentLinkedQueue<>();
 
+    /** A message of a device that the broker persisted more than once. */
+    private record Copies(long sequence, List<MessageIdAdv> ids, List<String> topics) {
+    }
+
     DeviceSequenceTracker(int deviceCount) {
         this(deviceCount, false, true);
+    }
+
+    DeviceSequenceTracker(int deviceCount, boolean startAtFirstSequence, boolean checkOrdering) {
+        this(deviceCount, startAtFirstSequence, checkOrdering, false);
     }
 
     /**
      * @param startAtFirstSequence whether each device's messages are expected from the first one that it receives,
      *                             for a subscription whose position was moved past the start
      * @param checkOrdering whether each device's messages must arrive in order
+     * @param keepSegments whether to keep the segments of messages that the broker persisted twice
      */
-    DeviceSequenceTracker(int deviceCount, boolean startAtFirstSequence, boolean checkOrdering) {
+    DeviceSequenceTracker(int deviceCount, boolean startAtFirstSequence, boolean checkOrdering,
+                          boolean keepSegments) {
         started = startAtFirstSequence ? new boolean[deviceCount] : null;
         this.checkOrdering = checkOrdering;
         nextExpected = new long[deviceCount];
@@ -93,6 +112,7 @@ final class DeviceSequenceTracker {
         lastLedgerId = new long[deviceCount];
         lastEntryId = new long[deviceCount];
         lastBatchIndex = new int[deviceCount];
+        lastTopic = keepSegments ? new String[deviceCount] : null;
         for (int i = 0; i < locks.length; i++) {
             locks[i] = new Object();
         }
@@ -128,7 +148,7 @@ final class DeviceSequenceTracker {
                 boolean first = devicePending.add(sequence);
                 if (first) {
                     uniqueMessages.incrementAndGet();
-                    keepLatest(index, sequence, messageId);
+                    keepLatest(index, sequence, messageId, topic);
                     if (!checkOrdering) {
                         return Receipt.IN_ORDER;
                     }
@@ -144,7 +164,7 @@ final class DeviceSequenceTracker {
                 return first ? Receipt.OUT_OF_ORDER : Receipt.DUPLICATE;
             }
             uniqueMessages.incrementAndGet();
-            keepLatest(index, sequence, messageId);
+            keepLatest(index, sequence, messageId, topic);
             Set<Long> devicePending = pending.get(index);
             if (checkOrdering && devicePending != null && violationSamples.size() < MAX_VIOLATION_SAMPLES * 2) {
                 violationSamples.add("device=" + deviceId + " recovered=" + sequence
@@ -162,12 +182,15 @@ final class DeviceSequenceTracker {
         }
     }
 
-    private void keepLatest(int index, long sequence, Object messageId) {
+    private void keepLatest(int index, long sequence, Object messageId, String topic) {
         if (sequence > lastKeyedSequence[index] && messageId instanceof MessageIdAdv id) {
             lastKeyedSequence[index] = sequence;
             lastLedgerId[index] = id.getLedgerId();
             lastEntryId[index] = id.getEntryId();
             lastBatchIndex[index] = id.getBatchIndex();
+            if (lastTopic != null) {
+                lastTopic[index] = topic;
+            }
         }
     }
 
@@ -177,13 +200,33 @@ final class DeviceSequenceTracker {
         duplicates.incrementAndGet();
         if (messageId instanceof MessageIdAdv id && sequence == lastKeyedSequence[index]) {
             if (id.getLedgerId() == lastLedgerId[index] && id.getEntryId() == lastEntryId[index]
-                    && id.getBatchIndex() == lastBatchIndex[index]) {
+                    && id.getBatchIndex() == lastBatchIndex[index]
+                    || lastTopic != null && !newCopy(index, sequence, id, topic)) {
                 redeliveredDuplicates.incrementAndGet();
             } else if (republishedDuplicates.incrementAndGet() <= MAX_VIOLATION_SAMPLES) {
                 republishedSamples.add("device=" + index + " sequence=" + sequence
                         + formatContext(messageId, sentNanos, topic, thread, redeliveryCount, receivedEpochMs));
             }
         }
+    }
+
+    // Counts another copy of the device's latest message by the topics of all its copies, or returns false when this
+    // copy was received before
+    private boolean newCopy(int index, long sequence, MessageIdAdv id, String topic) {
+        Copies known = copies.get(index);
+        if (known == null || known.sequence() != sequence) {
+            known = new Copies(sequence, new ArrayList<>(), new ArrayList<>(List.of(lastTopic[index])));
+            copies.put(index, known);
+        }
+        if (known.ids().stream().anyMatch(other -> other.getLedgerId() == id.getLedgerId()
+                && other.getEntryId() == id.getEntryId() && other.getBatchIndex() == id.getBatchIndex())) {
+            return false;
+        }
+        known.ids().add(id);
+        known.topics().add(topic);
+        republishedTopics.computeIfAbsent(List.copyOf(known.topics()), ignored -> new AtomicLong())
+                .incrementAndGet();
+        return true;
     }
 
     long uniqueMessages() {
@@ -222,6 +265,17 @@ final class DeviceSequenceTracker {
         if (!republishedSamples.isEmpty()) {
             Files.write(path, republishedSamples);
         }
+    }
+
+    /**
+     * Writes in which segments the messages that the broker persisted more than once are: how many copies after the
+     * first one were received, by the segments of the message's copies until then, separated by spaces.
+     */
+    void writeRepublishedSegments(Path path) throws IOException {
+        List<String> lines = new ArrayList<>(List.of("segments,copies"));
+        republishedTopics.forEach((topics, count) ->
+                lines.add(DeliveryGaps.Result.csv(String.join(" ", topics)) + "," + count));
+        Files.write(path, lines);
     }
 
     private static String formatContext(Object messageId, long sentNanos, String topic, String thread,
