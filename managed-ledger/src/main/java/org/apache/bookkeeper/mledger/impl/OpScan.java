@@ -90,7 +90,9 @@ class OpScan implements ReadEntriesCallback {
             }
             // The operation owns its continuation even for an entirely filtered ledger.
             Position next = currentRead.getNextReadPosition();
-            if (next.compareTo(searchPosition) <= 0) {
+            // Reaching the limit at the tail is a complete scan, even when the last batch was full.
+            if (next.compareTo(searchPosition) <= 0
+                    || (remainingEntries.get() == 0 && !cursor.hasMoreEntries(next))) {
                 callback.scanComplete(lastSeenPosition, ScanOutcome.COMPLETED, this.ctx);
                 return;
             }

@@ -4911,9 +4911,18 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
         }
         assertEquals(contents.size(), numEntries);
 
+        assertEquals(c1.scan(Optional.empty(), entry -> true, batchSize, 0, Long.MAX_VALUE).get(),
+                ScanOutcome.ABORTED);
         if (numEntries <= 0) {
             return;
         }
+
+        // Hitting the limit on the final entry still completes the scan.
+        List<Position> scanned = new CopyOnWriteArrayList<>();
+        assertEquals(c1.scan(Optional.empty(), entry -> scanned.add(entry.getPosition()),
+                batchSize, numEntries, Long.MAX_VALUE).get(), ScanOutcome.COMPLETED);
+        assertEquals(scanned, positions);
+        assertEquals(c1.getPendingReadOpsCount(), 0);
 
         List<String> contentsFromHalf = new CopyOnWriteArrayList<>();
         int half = numEntries / 2;
