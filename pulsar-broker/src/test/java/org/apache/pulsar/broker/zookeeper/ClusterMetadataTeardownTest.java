@@ -25,8 +25,12 @@ import static org.testng.Assert.assertTrue;
 import java.util.SortedMap;
 import org.apache.pulsar.PulsarClusterMetadataSetup;
 import org.apache.pulsar.PulsarClusterMetadataTeardown;
+import org.apache.pulsar.broker.resources.PulsarResources;
 import org.apache.pulsar.common.policies.data.ClusterData;
+import org.apache.pulsar.common.policies.data.FailureDomainImpl;
 import org.apache.pulsar.common.util.ObjectMapperFactory;
+import org.apache.pulsar.metadata.api.MetadataStoreConfig;
+import org.apache.pulsar.metadata.api.extended.MetadataStoreExtended;
 import org.testng.annotations.AfterClass;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeClass;
@@ -50,6 +54,22 @@ public class ClusterMetadataTeardownTest {
     @AfterMethod(alwaysRun = true)
     void cleanup() {
         localZkS.clear();
+    }
+
+    @Test
+    public void testTeardownClusterWithFailureDomain() throws Exception {
+        String zk = "127.0.0.1:" + localZkS.getZookeeperPort();
+        try (MetadataStoreExtended store = MetadataStoreExtended.create(zk, MetadataStoreConfig.builder().build());
+             PulsarResources resources = new PulsarResources(store, store)) {
+            resources.getClusterResources().createCluster("cluster1", ClusterData.builder().build());
+            resources.getClusterResources().getFailureDomainResources()
+                    .setFailureDomainWithCreate("cluster1", "domain", ignored -> new FailureDomainImpl());
+        }
+
+        PulsarClusterMetadataTeardown.main(new String[]{
+                "--cluster", "cluster1", "--zookeeper", zk, "--configuration-store", zk
+        });
+        assertFalse(localZkS.dumpData().containsKey("/admin/clusters/cluster1"));
     }
 
     @Test

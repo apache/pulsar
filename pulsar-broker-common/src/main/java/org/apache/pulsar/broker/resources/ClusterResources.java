@@ -23,6 +23,9 @@ import java.util.List;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.stream.Collectors;
@@ -94,11 +97,26 @@ public class ClusterResources extends BaseResources<ClusterData> {
     }
 
     public void deleteCluster(String clusterName) throws MetadataStoreException {
-        delete(joinPath(BASE_CLUSTERS_PATH, clusterName));
+        try {
+            deleteClusterAsync(clusterName).get(getOperationTimeoutSec(), TimeUnit.SECONDS);
+        } catch (ExecutionException e) {
+            throw unwrapAsMetadataStoreException(e);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new MetadataStoreException(e);
+        } catch (TimeoutException e) {
+            throw new MetadataStoreException("Timed out deleting cluster " + clusterName, e);
+        }
     }
 
     public CompletableFuture<Void> deleteClusterAsync(String clusterName) {
-        return deleteAsync(joinPath(BASE_CLUSTERS_PATH, clusterName));
+        // Migration policies are local even when the cluster and its failure domains use a separate store.
+        CompletableFuture<Void> deletePolicies = clusterPoliciesResources == null
+                ? CompletableFuture.completedFuture(null)
+                : clusterPoliciesResources.deleteClusterPoliciesAsync(clusterName);
+        return deletePolicies.thenCompose(__ -> failureDomainResources.deleteFailureDomainsAsync(clusterName))
+                // Keep the final delete strict so a missing cluster still reports NotFound.
+                .thenCompose(__ -> deleteAsync(joinPath(BASE_CLUSTERS_PATH, clusterName)));
     }
 
     public CompletableFuture<Boolean> isClusterUsedAsync(String clusterName) {
@@ -178,18 +196,7 @@ public class ClusterResources extends BaseResources<ClusterData> {
         }
 
         public CompletableFuture<Void> deleteFailureDomainsAsync(String clusterName) {
-            String failureDomainPath = joinPath(BASE_CLUSTERS_PATH, clusterName, FAILURE_DOMAIN);
-            return existsAsync(failureDomainPath)
-                    .thenCompose(exists -> {
-                        if (!exists) {
-                            return CompletableFuture.completedFuture(null);
-                        }
-                        return getChildrenAsync(failureDomainPath)
-                                .thenCompose(children -> FutureUtil.waitForAll(children.stream()
-                                        .map(domain -> deleteAsync(joinPath(failureDomainPath, domain)))
-                                        .collect(Collectors.toList())))
-                                .thenCompose(__ -> deleteAsync(failureDomainPath));
-                    });
+            return getStore().deleteRecursive(joinPath(BASE_CLUSTERS_PATH, clusterName, FAILURE_DOMAIN));
         }
 
         public void deleteFailureDomains(String clusterName) throws MetadataStoreException {
@@ -246,6 +253,10 @@ public class ClusterResources extends BaseResources<ClusterData> {
 
         public CompletableFuture<Optional<ClusterPoliciesImpl>> getClusterPoliciesAsync(String clusterName) {
             return getAsync(joinPath(BASE_CLUSTERS_PATH, clusterName, LOCAL_POLICIES_PATH));
+        }
+
+        private CompletableFuture<Void> deleteClusterPoliciesAsync(String clusterName) {
+            return deleteIfExistsAsync(joinPath(BASE_CLUSTERS_PATH, clusterName, LOCAL_POLICIES_PATH));
         }
 
         public CompletableFuture<Void> setPoliciesWithCreateAsync(String clusterName,
