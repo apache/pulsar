@@ -595,6 +595,27 @@ public class PersistentTopicOwnBrokerTest extends BrokerTestBase {
                 TimeUnit.MINUTES.toMillis(1));
     }
 
+    @Test
+    public void testOutOfOrderPersistencePolicyUpdates() throws Exception {
+        String topicName = "persistent://" + newTopicName();
+        admin.lookups().lookupTopic(topicName);
+        BrokerService broker = spy(pulsar.getBrokerService());
+        PersistentTopic topic = (PersistentTopic) broker.getOrCreateTopic(topicName).get(30, TimeUnit.SECONDS);
+        CompletableFuture<ManagedLedgerConfig> olderRead = new CompletableFuture<>();
+        CompletableFuture<ManagedLedgerConfig> newerRead = new CompletableFuture<>();
+        doReturn(olderRead, newerRead).when(broker).getManagedLedgerConfig(TopicName.get(topicName));
+
+        CompletableFuture<Void> olderUpdate = topic.checkPersistencePolicies();
+        CompletableFuture<Void> newerUpdate = topic.checkPersistencePolicies();
+        // The newer policy is available before the first read finishes.
+        newerRead.complete(new ManagedLedgerConfig().setRetentionTime(100, TimeUnit.MINUTES));
+        olderRead.complete(new ManagedLedgerConfig().setRetentionTime(10, TimeUnit.MINUTES));
+        CompletableFuture.allOf(olderUpdate, newerUpdate).get(10, TimeUnit.SECONDS);
+
+        assertThat(topic.getManagedLedger().getConfig().getRetentionTimeMillis())
+                .isEqualTo(TimeUnit.MINUTES.toMillis(100));
+    }
+
     public static class InitializationTopicFactory implements TopicFactory {
         @Override
         public <T extends Topic> T create(String topic, ManagedLedger ledger, BrokerService brokerService,
