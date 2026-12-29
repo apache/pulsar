@@ -118,6 +118,8 @@ import org.apache.pulsar.broker.PulsarService;
 import org.apache.pulsar.broker.ServiceConfiguration;
 import org.apache.pulsar.broker.namespace.NamespaceService;
 import org.apache.pulsar.broker.namespace.TopicExistsInfo;
+import org.apache.pulsar.broker.service.nonpersistent.NonPersistentStickyKeyDispatcherMultipleConsumers;
+import org.apache.pulsar.broker.service.nonpersistent.NonPersistentTopic;
 import org.apache.pulsar.broker.service.persistent.AbstractPersistentDispatcherMultipleConsumers;
 import org.apache.pulsar.broker.service.persistent.GeoPersistentReplicator;
 import org.apache.pulsar.broker.service.persistent.PersistentDispatcherMultipleConsumers;
@@ -837,10 +839,21 @@ public class PersistentTopicTest extends MockedBookKeeperTestCase {
         assertThat(topic.currentUsageCount()).isZero();
     }
 
-    @Test
-    public void testSubscribeOfClosedConnectionLeavesUsageCount() throws Exception {
-        PersistentTopic topic = new PersistentTopic(successTopicName, ledgerMock, brokerService);
-        topic.initialize().join();
+    @DataProvider
+    public Object[][] topicDomains() {
+        return new Object[][]{{true}, {false}};
+    }
+
+    private AbstractTopic newTopic(boolean persistent) throws Exception {
+        AbstractTopic topic = persistent ? new PersistentTopic(successTopicName, ledgerMock, brokerService)
+                : new NonPersistentTopic("non-persistent://prop/ns-abc/successTopic", brokerService);
+        topic.initialize().get(30, TimeUnit.SECONDS);
+        return topic;
+    }
+
+    @Test(dataProvider = "topicDomains")
+    public void testSubscribeOfClosedConnectionLeavesUsageCount(boolean persistent) throws Exception {
+        AbstractTopic topic = newTopic(persistent);
         doReturn(false).when(serverCnx).isActive();
         CommandSubscribe cmd = new CommandSubscribe()
                 .setConsumerId(1)
@@ -858,14 +871,14 @@ public class PersistentTopicTest extends MockedBookKeeperTestCase {
 
     @DataProvider
     public Object[][] dispatcherFamilies() {
-        return new Object[][]{{SubType.Exclusive}, {SubType.Shared}};
+        return new Object[][]{{true, SubType.Exclusive}, {true, SubType.Shared},
+                {false, SubType.Exclusive}, {false, SubType.Shared}, {false, SubType.Key_Shared}};
     }
 
     /** As when a cursor reset or a topic close removes the consumer before the subscribe sees the closed connection. */
     @Test(dataProvider = "dispatcherFamilies")
-    public void testSubscribeOfRemovedConsumerLeavesUsageCount(SubType subType) throws Exception {
-        PersistentTopic topic = new PersistentTopic(successTopicName, ledgerMock, brokerService);
-        topic.initialize().join();
+    public void testSubscribeOfRemovedConsumerLeavesUsageCount(boolean persistent, SubType subType) throws Exception {
+        AbstractTopic topic = newTopic(persistent);
         AtomicInteger removed = new AtomicInteger();
         doAnswer(invocation -> {
             for (Consumer consumer : List.copyOf(topic.getSubscription(successSubName).getConsumers())) {
@@ -874,15 +887,8 @@ public class PersistentTopicTest extends MockedBookKeeperTestCase {
             }
             return false;
         }).when(serverCnx).isActive();
-        CommandSubscribe cmd = new CommandSubscribe()
-                .setConsumerId(1)
-                .setTopic(successTopicName)
-                .setSubscription(successSubName)
-                .setConsumerName("consumer-name")
-                .setRequestId(1)
-                .setSubType(subType);
 
-        assertThatThrownBy(() -> topic.subscribe(getSubscriptionOption(cmd)).get(30, TimeUnit.SECONDS))
+        assertThatThrownBy(() -> subscribe(topic, subType, 1))
                 .isInstanceOf(ExecutionException.class);
         assertThat(removed.get()).isEqualTo(1);
         Awaitility.await().untilAsserted(() -> assertThat(topic.currentUsageCount()).isZero());
@@ -890,16 +896,19 @@ public class PersistentTopicTest extends MockedBookKeeperTestCase {
 
     @DataProvider
     public Object[][] replacements() {
-        return new Object[][]{{SubType.Exclusive}, {SubType.Failover}};
+        return new Object[][]{{true, SubType.Exclusive, 0}, {true, SubType.Failover, 1},
+                {false, SubType.Exclusive, 0}, {false, SubType.Failover, 1},
+                {false, SubType.Shared, 0}, {false, SubType.Shared, 1},
+                {false, SubType.Key_Shared, 0}, {false, SubType.Key_Shared, 1}};
     }
 
     /** A replacement equals the consumer it replaces: same consumer ID and client address. */
     @Test(dataProvider = "replacements")
-    public void testLateCloseLeavesTheReplacement(SubType subType) throws Exception {
-        PersistentTopic topic = new PersistentTopic(successTopicName, ledgerMock, brokerService);
-        topic.initialize().get(30, TimeUnit.SECONDS);
-        // Keeps the subscription alive while the other consumer is away.
-        int others = subType == SubType.Exclusive ? 0 : 1;
+    public void testLateCloseLeavesTheReplacement(boolean persistent, SubType subType, int others) throws Exception {
+        AbstractTopic topic = newTopic(persistent);
+        // This selector looks consumers up by equality.
+        brokerService.getPulsar().getConfiguration().setSubscriptionKeySharedUseConsistentHashing(false);
+        // Another consumer keeps the subscription alive. Without one, a non-persistent topic gets a new subscription.
         if (others > 0) {
             subscribe(topic, subType, 2);
         }
@@ -915,20 +924,80 @@ public class PersistentTopicTest extends MockedBookKeeperTestCase {
         }
         Subscription subscription = topic.getSubscription(successSubName);
         assertThat(subscription.getConsumers()).anyMatch(attached -> attached == replacement);
+        if (subType == SubType.Key_Shared) {
+            assertThat(selectableConsumers(subscription)).anyMatch(attached -> attached == replacement);
+        }
         assertThat(topic.currentUsageCount()).isEqualTo(others + 1);
 
         replacement.close();
         assertThat(topic.currentUsageCount()).isEqualTo(others);
     }
 
+    private static Set<Consumer> selectableConsumers(Subscription subscription) {
+        return ((NonPersistentStickyKeyDispatcherMultipleConsumers) subscription.getDispatcher()).getSelector()
+                .getConsumerKeyHashRanges().keySet();
+    }
+
+    /** As when a client subscribes again on the same connection while the broker disconnects its consumer. */
+    @Test
+    public void testReplacementAddedBeforeTheRemovalIsRemovedAtItsClose() throws Exception {
+        AbstractTopic topic = newTopic(false);
+        Consumer other = subscribe(topic, SubType.Key_Shared, 2);
+        Consumer consumer = subscribe(topic, SubType.Key_Shared, 1);
+        Consumer replacement = subscribe(topic, SubType.Key_Shared, 1);
+
+        consumer.close();
+        Subscription subscription = topic.getSubscription(successSubName);
+        assertThat(subscription.getConsumers()).hasSize(2).anyMatch(attached -> attached == replacement);
+
+        replacement.close();
+        assertThat(subscription.getConsumers()).containsExactly(other);
+        assertThat(selectableConsumers(subscription)).containsExactly(other);
+        assertThat(topic.currentUsageCount()).isEqualTo(1);
+    }
+
+    /** The first consumer is closed while its range is being checked, and a replacement joins before the rejection. */
+    @Test
+    public void testRejectedStickyConsumerIsCountedOnceAndLeavesTheReplacement() throws Exception {
+        AbstractTopic topic = newTopic(false);
+        Consumer other = subscribeAsync(topic, SubType.Key_Shared, 2, stickyRange(0, 9)).get(30, TimeUnit.SECONDS);
+        CompletableFuture<Optional<Boolean>> livenessCheck = new CompletableFuture<>();
+        doReturn(livenessCheck).when(serverCnx).checkConnectionLiveness();
+        CompletableFuture<Consumer> rejected = subscribeAsync(topic, SubType.Key_Shared, 1, stickyRange(0, 9));
+        Subscription subscription = topic.getSubscription(successSubName);
+        Consumer pending = subscription.getConsumers().stream().filter(c -> c != other).findFirst().orElseThrow();
+        pending.close();
+        Consumer replacement =
+                subscribeAsync(topic, SubType.Key_Shared, 1, stickyRange(10, 19)).get(30, TimeUnit.SECONDS);
+        assertThat(replacement).isEqualTo(pending);
+
+        livenessCheck.complete(Optional.of(true));
+        assertThatThrownBy(() -> rejected.get(30, TimeUnit.SECONDS))
+                .hasRootCauseInstanceOf(BrokerServiceException.ConsumerAssignException.class);
+        assertThat(subscription.getConsumers()).hasSize(2).anyMatch(attached -> attached == replacement);
+        assertThat(topic.currentUsageCount()).isEqualTo(2);
+    }
+
+    private static KeySharedMeta stickyRange(int start, int end) {
+        KeySharedMeta meta = new KeySharedMeta().setKeySharedMode(KeySharedMode.STICKY);
+        meta.addHashRange().setStart(start).setEnd(end);
+        return meta;
+    }
+
     private Consumer subscribe(Topic topic, SubType subType, long consumerId) throws Exception {
+        return subscribeAsync(topic, subType, consumerId,
+                new KeySharedMeta().setKeySharedMode(KeySharedMode.AUTO_SPLIT)).get(30, TimeUnit.SECONDS);
+    }
+
+    private CompletableFuture<Consumer> subscribeAsync(Topic topic, SubType subType, long consumerId,
+                                                       KeySharedMeta keySharedMeta) {
         return topic.subscribe(SubscriptionOption.builder().cnx(serverCnx)
                 .subscriptionName(successSubName).consumerId(consumerId).subType(subType)
                 .consumerName("consumer-" + consumerId).isDurable(topic instanceof PersistentTopic)
                 .metadata(Collections.emptyMap()).initialPosition(InitialPosition.Latest)
                 .subscriptionProperties(Optional.empty())
-                .keySharedMeta(new KeySharedMeta().setKeySharedMode(KeySharedMode.AUTO_SPLIT))
-                .build()).get(30, TimeUnit.SECONDS);
+                .keySharedMeta(keySharedMeta)
+                .build());
     }
 
     /** A start message ID of a type that the non-durable subscribe doesn't take makes it throw. */

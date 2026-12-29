@@ -24,8 +24,10 @@ import static org.testng.Assert.assertNotEquals;
 import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertTrue;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
@@ -41,6 +43,7 @@ import org.apache.pulsar.metadata.BaseMetadataStoreTest;
 import org.apache.pulsar.metadata.api.MetadataStoreConfig;
 import org.apache.pulsar.metadata.api.extended.MetadataStoreExtended;
 import org.apache.zookeeper.KeeperException;
+import org.awaitility.Awaitility;
 import org.testng.annotations.Test;
 
 @CustomLog
@@ -258,5 +261,27 @@ public class PulsarLedgerIdGeneratorTest extends BaseMetadataStoreTest {
         log.info().attr("res2", res2).log("res2");
         assertNotEquals(res1, res2);
         assertTrue(res1.get() < res2.get());
+    }
+
+    /**
+     * The path of the store's connect string is the same as the first part of the generator's paths, so removing it
+     * from a returned path would cut a part of the generator's own path.
+     */
+    @Test(timeOut = 30_000)
+    public void testDeletesIdNodeWithZkPrefixThatMatchesLedgersPath() throws Exception {
+        @Cleanup
+        MetadataStoreExtended store = MetadataStoreExtended.create(zks.getConnectionString() + "/ledgers",
+                MetadataStoreConfig.builder().build());
+        @Cleanup
+        PulsarLedgerIdGenerator ledgerIdGenerator = new PulsarLedgerIdGenerator(store, "/ledgers");
+
+        for (int i = 0; i < 2; i++) {
+            CompletableFuture<Integer> generated = new CompletableFuture<>();
+            ledgerIdGenerator.generateLedgerId((rc, result) -> generated.complete(rc));
+            assertEquals(generated.get().intValue(), BKException.Code.OK);
+        }
+
+        Awaitility.await().untilAsserted(() ->
+                assertEquals(store.getChildren("/ledgers/idgen").get(), List.of()));
     }
 }

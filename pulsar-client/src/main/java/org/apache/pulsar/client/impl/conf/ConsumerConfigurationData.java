@@ -25,6 +25,7 @@ import com.google.common.collect.Sets;
 import io.swagger.v3.oas.annotations.media.Schema;
 import java.io.Serializable;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -453,9 +454,52 @@ public class ConsumerConfigurationData<T> implements Serializable, Cloneable {
     }
 
     public ConsumerConfigurationData<T> clone() {
+        return clone(topicNames);
+    }
+
+    /** Like {@link #clone()}, with these topic names, for a caller that has to guard reading its own ones. */
+    public ConsumerConfigurationData<T> clone(Set<String> topicNames) {
         ConsumerConfigurationData<T> c = shallowClone();
-        c.topicNames = Sets.newTreeSet(this.topicNames);
+        c.topicNames = Sets.newTreeSet(topicNames);
         return c;
+    }
+
+    /**
+     * Clones the configuration of a builder for a new consumer, which must not change when the builder or the
+     * objects that were passed to it are used again. The dead letter policy stays shared, since the default retry
+     * and dead letter topics are written into it for the next consumers too.
+     *
+     * @param topicNames the clone's topic names, which are used as they are
+     */
+    public ConsumerConfigurationData<T> cloneForSubscribe(Set<String> topicNames) {
+        ConsumerConfigurationData<T> c = shallowClone();
+        c.topicNames = topicNames;
+        // Not a copy: a consumer without names of its own uses the topics that another one writes into the policy
+        c.deadLetterPolicy = this.deadLetterPolicy;
+        // The TopicConsumerBuilder of an entry changes it in place. loadConf can bring in null, which mustn't make
+        // subscribeAsync throw.
+        c.topicConfigurations.replaceAll(topicConf -> topicConf == null ? null : new TopicConsumerConfigurationData(
+                topicConf.getTopicNameMatcher(), topicConf.getPriorityLevel()));
+        if (subscriptionProperties != null) {
+            // forEach, because it holds the lock of a synchronized map
+            Map<String, String> properties = new HashMap<>();
+            subscriptionProperties.forEach(properties::put);
+            c.subscriptionProperties = properties;
+        }
+        c.keySharedPolicy = copyOf(keySharedPolicy);
+        return c;
+    }
+
+    private static KeySharedPolicy copyOf(KeySharedPolicy policy) {
+        KeySharedPolicy copy;
+        if (policy instanceof KeySharedPolicy.KeySharedPolicySticky sticky) {
+            copy = KeySharedPolicy.stickyHashRange().ranges(sticky.getRanges());
+        } else if (policy instanceof KeySharedPolicy.KeySharedPolicyAutoSplit) {
+            copy = KeySharedPolicy.autoSplitHashRange();
+        } else {
+            return policy;
+        }
+        return copy.setAllowOutOfOrderDelivery(policy.isAllowOutOfOrderDelivery());
     }
 
     /**
