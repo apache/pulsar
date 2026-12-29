@@ -262,8 +262,19 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
         if (getState() == State.Ready) {
             newConsumers.forEach(consumer -> {
                 consumer.initializeReceiverQueuePermits();
-                internalPinnedExecutor.execute(() -> receiveMessageFromConsumer(consumer, true));
+                // Can be called again for a consumer that is being received from already, when a pattern consumer
+                // subscribes to another partition of its topic. One that isn't subscribed yet is started after that.
+                CompletableFuture<Consumer<T>> subscribed = consumer.subscribeFuture();
+                if (subscribed.isDone() && !subscribed.isCompletedExceptionally()) {
+                    internalPinnedExecutor.execute(() -> {
+                        if (consumer.markParentReceiveLoopStarted()) {
+                            receiveMessageFromConsumer(consumer, true);
+                        }
+                    });
+                }
             });
+            // A batch receive can have emptied the queue without resuming the consumers that were paused
+            internalPinnedExecutor.execute(this::resumeReceivingFromPausedConsumersIfNeeded);
         }
     }
 
@@ -354,6 +365,7 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
             if (ex instanceof PulsarClientException.AlreadyClosedException
                     || ex.getCause() instanceof PulsarClientException.AlreadyClosedException) {
                 // ignore the exception that happens when the consumer is closed
+                consumer.markParentReceiveLoopEnded();
                 return null;
             }
             log.error().attr("topic", consumer.getTopic())
@@ -815,7 +827,9 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
         internalConsumerConfig.setMessageListener(null);
         internalConsumerConfig.setDecryptFailListener(null);
         if (internalConsumerConfig.getCryptoFailureAction() == null) {
-            internalConsumerConfig.setCryptoFailureAction(ConsumerCryptoFailureAction.FAIL);
+            // Forward undecryptable messages to the parent's listener.
+            internalConsumerConfig.setCryptoFailureAction(decryptFailListener != null
+                    ? ConsumerCryptoFailureAction.CONSUME : ConsumerCryptoFailureAction.FAIL);
         }
         return internalConsumerConfig;
     }
@@ -1050,8 +1064,7 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
             if (getState() != State.Ready || consumers.get(topic) != consumer) {
                 return;
             }
-            // Discarded messages return their own permits; a successful seek of a persistent topic also reconnects
-            // and resets its permits, so no full receiver queue is granted here.
+            // Discarded messages return their own permits if still connected. Reconnecting resets permits.
             // Restart only the receive loops that stopped for the seek. A loop that still waits for a receive goes on
             // when the receive completes, and a second loop on the same consumer could hand its messages over out of
             // order.

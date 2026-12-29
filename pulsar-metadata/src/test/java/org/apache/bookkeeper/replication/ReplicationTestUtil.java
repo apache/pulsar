@@ -18,7 +18,7 @@
  */
 package org.apache.bookkeeper.replication;
 
-import java.util.List;
+import org.apache.pulsar.metadata.bookkeeper.PulsarLedgerUnderreplicationManager;
 import org.apache.zookeeper.KeeperException;
 import org.apache.zookeeper.ZooKeeper;
 
@@ -32,30 +32,6 @@ public class ReplicationTestUtil {
      */
     public static boolean isLedgerInUnderReplication(ZooKeeper zkc, long id,
             String basePath) throws KeeperException, InterruptedException {
-        List<String> children;
-        try {
-            children = zkc.getChildren(basePath, true);
-        } catch (KeeperException.NoNodeException nne) {
-            return false;
-        }
-
-        boolean isMatched = false;
-        for (String child : children) {
-            if (child.startsWith("urL") && child.contains(String.valueOf(id))) {
-                isMatched = true;
-                break;
-            } else {
-                String path = basePath + '/' + child;
-                try {
-                    if (zkc.getChildren(path, false).size() > 0) {
-                        isMatched = isLedgerInUnderReplication(zkc, id, path);
-                    }
-                } catch (KeeperException.NoNodeException nne) {
-                    return false;
-                }
-            }
-
-        }
-        return isMatched;
+        return zkc.exists(PulsarLedgerUnderreplicationManager.getUrLedgerPath(basePath, id), false) != null;
     }
 }
