@@ -932,6 +932,11 @@ public class CustomizedManagedLedgerStorageForTest extends ManagedLedgerClientFa
         }
 
         @Override
+        public void seek(Position newReadPosition, boolean force, Position expectedMarkDeletePosition) {
+            delegate.seek(newReadPosition, force, expectedMarkDeletePosition);
+        }
+
+        @Override
         public void clearBacklog() throws InterruptedException, ManagedLedgerException {
             delegate.clearBacklog();
         }

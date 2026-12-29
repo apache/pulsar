@@ -126,6 +126,30 @@ public class ManagedCursorConcurrencyTest extends MockedBookKeeperTestCase {
     }
 
     @Test
+    public void testSeekWithChangedMarkDeleteSnapshot() throws Exception {
+        ManagedLedger ledger = factory.open("seek_mark_delete_snapshot",
+                defaultConfig().setMaxEntriesPerLedger(10));
+        ManagedCursor cursor = ledger.openCursor("c1");
+        Position first = ledger.addEntry("first".getBytes());
+        Position second = ledger.addEntry("second".getBytes());
+        Position third = ledger.addEntry("third".getBytes());
+        ledger.addEntry("fourth".getBytes());
+
+        Position initialSnapshot = cursor.getMarkDeletedPosition();
+        cursor.markDelete(second);
+        Position advancedSnapshot = cursor.getMarkDeletedPosition();
+        assertEquals(advancedSnapshot, second);
+
+        // An unchanged snapshot preserves forced seeks.
+        cursor.seek(first, true, advancedSnapshot);
+        assertEquals(cursor.getReadPosition(), first);
+
+        // Once the mark-delete position changed, the seek is kept after it even when forced.
+        cursor.seek(first, true, initialSnapshot);
+        assertEquals(cursor.getReadPosition(), third);
+    }
+
+    @Test
     public void testCloseAndRead() throws Exception {
         ManagedLedger ledger = factory.open("my_test_ledger_test_close_and_read",
                 defaultConfig().setMaxEntriesPerLedger(2));
