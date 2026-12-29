@@ -26,6 +26,7 @@ import io.netty.util.TimerTask;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -64,7 +65,7 @@ public class PartitionedProducerImpl<T> extends ProducerBase<T> {
     private final MessageRouter routerPolicy;
     private final PartitionedTopicProducerStatsRecorderImpl stats;
     private final ProducerInterceptors internalProducerInterceptors;
-    private TopicMetadata topicMetadata;
+    private volatile TopicMetadata topicMetadata;
     private final int firstPartitionIndex;
     private String overrideProducerName;
 
@@ -76,7 +77,7 @@ public class PartitionedProducerImpl<T> extends ProducerBase<T> {
     public PartitionedProducerImpl(PulsarClientImpl client, String topic, ProducerConfigurationData conf,
                                    int numPartitions, CompletableFuture<Producer<T>> producerCreatedFuture,
                                    Schema<T> schema, ProducerInterceptors interceptors) {
-        super(client, topic, conf, producerCreatedFuture, schema, interceptors);
+        super(client, topic, partitionConfiguration(conf, numPartitions), producerCreatedFuture, schema, interceptors);
         this.log = LOG.with()
                 .attr("topic", topic)
                 .attr("producerName", () -> overrideProducerName)
@@ -89,27 +90,6 @@ public class PartitionedProducerImpl<T> extends ProducerBase<T> {
         stats = client.getConfiguration().getStatsIntervalSeconds() > 0
                 ? new PartitionedTopicProducerStatsRecorderImpl()
                 : null;
-
-        // The across-partitions budget is a total shared by every partition, so it is divided between
-        // them here, where the partition count is finally known. Both limits are read through their
-        // "configured" markers rather than by comparing against their unset value, because that value
-        // is 0 for both and 0 is also a meaningful explicit setting.
-        // MaxPendingMessagesAcrossPartitions doesn't support partial partition such as SinglePartition correctly
-        int maxPendingMessages = conf.getMaxPendingMessages();
-        int maxPendingMessagesAcrossPartitions = conf.getMaxPendingMessagesAcrossPartitions();
-        if (conf.isMaxPendingMessagesAcrossPartitionsConfigured() && maxPendingMessagesAcrossPartitions > 0) {
-            // Never divide down to 0: a budget smaller than the partition count still asks for the
-            // smallest possible queue, not for the queue bound to be removed altogether.
-            int maxPendingMsgsForOnePartition =
-                    Math.max(1, maxPendingMessagesAcrossPartitions / numPartitions);
-            // A per-producer limit the application set wins, including an explicit 0 ("no message-count
-            // limit"). Only a limit it left unset — or one filled in as a default — adopts the share.
-            maxPendingMessages = conf.isMaxPendingMessagesConfigured()
-                    ? Math.min(maxPendingMessages, maxPendingMsgsForOnePartition)
-                    : maxPendingMsgsForOnePartition;
-            conf.setMaxPendingMessages(maxPendingMessages);
-        }
-
 
         final List<Integer> indexList;
         if (conf.isLazyStartPartitionedProducers()
@@ -138,6 +118,28 @@ public class PartitionedProducerImpl<T> extends ProducerBase<T> {
                 timeout.cancel();
             }
         }
+    }
+
+    private static ProducerConfigurationData partitionConfiguration(ProducerConfigurationData conf, int numPartitions) {
+        int budget = conf.getMaxPendingMessagesAcrossPartitions();
+        if (!conf.isMaxPendingMessagesAcrossPartitionsConfigured() || budget <= 0) {
+            return conf;
+        }
+
+        // A share of zero would remove the queue bound. Only an explicit maxPendingMessages(0) does that.
+        int share = Math.max(1, budget / numPartitions);
+        int limit = conf.isMaxPendingMessagesConfigured() ? Math.min(conf.getMaxPendingMessages(), share) : share;
+        if (limit == conf.getMaxPendingMessages()) {
+            return conf;
+        }
+
+        // Existing producers still use their configuration to release permits against the original queue size.
+        ProducerConfigurationData copy = conf.clone();
+        // clone() sorts the encryption keys, but their order is visible on the wire.
+        copy.setEncryptionKeys(new LinkedHashSet<>(conf.getEncryptionKeys()));
+        copy.setMaxPendingMessages(limit);
+        copy.setMaxPendingMessagesConfigured(conf.isMaxPendingMessagesConfigured());
+        return copy;
     }
 
     private MessageRouter getMessageRouter() {
@@ -249,8 +251,10 @@ public class PartitionedProducerImpl<T> extends ProducerBase<T> {
     private ProducerImpl<T> createProducer(final int partitionIndex, final Optional<String> overrideProducerName) {
         return producers.computeIfAbsent(partitionIndex, (idx) -> {
             String partitionName = TopicName.get(topic).getPartition(idx).toString();
-            return client.newProducerImpl(partitionName, idx,
-                    conf, schema, internalProducerInterceptors, new CompletableFuture<>(), overrideProducerName);
+            // A lazy producer may start after the topic has grown.
+            ProducerConfigurationData partitionConf = partitionConfiguration(conf, topicMetadata.numPartitions());
+            return client.newProducerImpl(partitionName, idx, partitionConf, schema, internalProducerInterceptors,
+                    new CompletableFuture<>(), overrideProducerName);
         });
     }
 
@@ -484,13 +488,15 @@ public class PartitionedProducerImpl<T> extends ProducerBase<T> {
                         onPartitionsChange(topic, currentPartitionNumber);
                         return future;
                     } else {
+                        // The new partition count is published only after all the new producers are ready.
+                        ProducerConfigurationData partitionConf = partitionConfiguration(conf, currentPartitionNumber);
                         List<CompletableFuture<Producer<T>>> futureList = list
                                 .subList(oldPartitionNumber, currentPartitionNumber)
                                 .stream()
                                 .map(partitionName -> {
                                     int partitionIndex = TopicName.getPartitionIndex(partitionName);
                                     return producers.computeIfAbsent(partitionIndex, (idx) -> new ProducerImpl<>(
-                                            client, partitionName, conf, new CompletableFuture<>(),
+                                            client, partitionName, partitionConf, new CompletableFuture<>(),
                                             idx, schema, internalProducerInterceptors,
                                             Optional.ofNullable(overrideProducerName))).producerCreatedFuture();
                                 }).collect(Collectors.toList());

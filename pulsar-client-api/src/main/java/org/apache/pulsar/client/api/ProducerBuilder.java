@@ -191,12 +191,15 @@ public interface ProducerBuilder<T> extends Cloneable {
     ProducerBuilder<T> maxPendingMessages(int maxPendingMessages);
 
     /**
-     * Set the number of max pending messages across all partitions.
+     * Set the pending message budget for a partitioned producer.
      *
-     * <p>This setting will be used to lower the max pending messages for each partition
-     * ({@link #maxPendingMessages(int)}), if the total exceeds the configured value.
-     * The purpose of this setting is to have an upper-limit on the number
-     * of pending messages when publishing on a partitioned topic.
+     * <p>When the client creates a producer for a partition, it divides the configured budget by the
+     * current number of partitions, rounding down to a minimum of one message. A lower explicit
+     * {@link #maxPendingMessages(int)} takes precedence, including zero to disable the queue limit.
+     *
+     * <p>If the topic grows, only producers created after the client discovers the new partitions
+     * use the new share. Existing queues keep their original size, so the total number of pending
+     * messages can exceed the budget.
      *
      * <p>Default is 0, which disables the pending messages across partitions check. As with
      * {@link #maxPendingMessages(int)}, a producer that does not configure this setting on a client
