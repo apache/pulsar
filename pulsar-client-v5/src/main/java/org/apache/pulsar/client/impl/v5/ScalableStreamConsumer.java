@@ -421,9 +421,9 @@ final class ScalableStreamConsumer<T>
         if (future == null) {
             return;
         }
-        var position = SharedSegmentPosition.unwrap(vectorPosition);
         var unacked = sharedSegmentUnacked.get(segmentId);
         if (unacked == null) {
+            var position = SharedSegmentPosition.unwrap(vectorPosition);
             if (vectorPosition instanceof SharedSegmentPosition shared && shared.isAcked()) {
                 return;
             }
@@ -454,17 +454,7 @@ final class ScalableStreamConsumer<T>
             trackDrainAck(segmentId, ack);
             return;
         }
-        // Redeliveries can enqueue ids out of order, so scan the whole queue rather than stopping at
-        // the first id past the position. Concurrent acks may race on an id; individually re-acking
-        // an already-acked id is a harmless no-op.
-        List<org.apache.pulsar.client.api.MessageId> toAck = new ArrayList<>();
-        for (var it = unacked.iterator(); it.hasNext();) {
-            var msgId = it.next();
-            if (msgId.compareTo(position) <= 0) {
-                it.remove();
-                toAck.add(msgId);
-            }
-        }
+        var toAck = removeSharedSegmentPrefix(unacked, vectorPosition);
         if (toAck.isEmpty()) {
             return;
         }
@@ -485,6 +475,32 @@ final class ScalableStreamConsumer<T>
         // The drain of a release waits for the tracked future, so the acks are recorded when the segment changes hands.
         trackDrainAck(segmentId, v4Txn != null || deliveries == null ? ack
                 : ack.thenRun(() -> deliveries.acked(toAck)));
+    }
+
+    /**
+     * A redelivery can follow a higher ledger position. Only the queue prefix ending at this delivery is covered.
+     * Find it before removing anything, since another ack may already have covered it. Serialize removals per
+     * segment while the receive loop remains free to append.
+     */
+    private static List<org.apache.pulsar.client.api.MessageId> removeSharedSegmentPrefix(
+            ConcurrentLinkedQueue<org.apache.pulsar.client.api.MessageId> unacked,
+            org.apache.pulsar.client.api.MessageId position) {
+        synchronized (unacked) {
+            int count = 0;
+            for (var delivery : unacked) {
+                count++;
+                // Each delivery has its own wrapper, even when the same id is redelivered. A deserialized
+                // vector has only the plain id, so use its first occurrence.
+                if (position instanceof SharedSegmentPosition ? delivery == position : delivery.equals(position)) {
+                    List<org.apache.pulsar.client.api.MessageId> ids = new ArrayList<>(count);
+                    for (int i = 0; i < count; i++) {
+                        ids.add(SharedSegmentPosition.unwrap(unacked.remove()));
+                    }
+                    return ids;
+                }
+            }
+            return List.of();
+        }
     }
 
     /**
@@ -1115,8 +1131,8 @@ final class ScalableStreamConsumer<T>
                     deliveries.delivered(v4MsgId);
                 }
                 // Update the latest delivered position for this segment
-                var previous = latestDelivered.put(segmentId,
-                        deliveries != null ? new SharedSegmentPosition(v4MsgId, deliveries) : v4MsgId);
+                var position = deliveries != null ? new SharedSegmentPosition(v4MsgId, deliveries) : v4MsgId;
+                var previous = latestDelivered.put(segmentId, position);
                 if (previous != null && previous.compareTo(v4MsgId) >= 0) {
                     // Delivery went backwards: the broker is redelivering (reconnect, seek, nack).
                     // Acks issued before it may never have reached the broker, so forget what this
@@ -1127,7 +1143,7 @@ final class ScalableStreamConsumer<T>
                 // PIP-486 bucket-shared segment: remember the id so a cumulative ack can be translated
                 // into individual acks (Key_Shared consumers cannot ack cumulatively).
                 if (unacked != null) {
-                    unacked.add(v4MsgId);
+                    unacked.add(position);
                 }
 
                 // Snapshot the position vector (all segments, including this one). Already immutable,
