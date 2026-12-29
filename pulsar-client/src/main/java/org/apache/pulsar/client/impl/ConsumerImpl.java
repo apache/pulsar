@@ -2321,7 +2321,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                 }
                 return null;
             }
-            // means we lost the first chunk: should never happen
+            // A reader can start in the middle of a chunked message and never receive its first chunk.
             log.info().attr("messageId", msgId)
                     .attr("lastChunkId", (chunkedMsgCtx != null ? chunkedMsgCtx.lastChunkedMessageId : null))
                     .attr("chunkId", msgMetadata.getChunkId())
@@ -2348,9 +2348,15 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             if (msgMetadata.getChunkId() == (msgMetadata.getNumChunksFromMsg() - 1)) {
                 increaseAvailablePermits(cnx);
             }
-            if (expireTimeOfIncompleteChunkedMessageMillis > 0
-                    && System.currentTimeMillis() > (msgMetadata.getPublishTime()
-                            + expireTimeOfIncompleteChunkedMessageMillis)) {
+            // Without a first chunk there is no context to expire, and without an ack timeout trackMessage
+            // does nothing. Ack each discarded chunk individually so earlier unread messages stay unacknowledged.
+            boolean ackOrphanedChunk = chunkedMsgCtx == null && subscriptionMode == SubscriptionMode.NonDurable
+                    && conf.getSubscriptionType() == SubscriptionType.Exclusive && !readCompacted
+                    && !isAckTimeoutTrackingEnabled();
+            boolean expired = expireTimeOfIncompleteChunkedMessageMillis > 0
+                    && System.currentTimeMillis() > msgMetadata.getPublishTime()
+                            + expireTimeOfIncompleteChunkedMessageMillis;
+            if (ackOrphanedChunk || expired) {
                 deferredAcks.add(msgId);
             } else {
                 trackMessage(msgId);

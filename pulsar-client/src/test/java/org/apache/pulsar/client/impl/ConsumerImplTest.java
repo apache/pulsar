@@ -2425,6 +2425,37 @@ public class ConsumerImplTest {
         assertThat(interceptor.acked).containsExactly(new MessageIdImpl(1L, 0L, -1));
     }
 
+    @DataProvider
+    public Object[][] subscriptionsThatKeepOrphanedChunks() {
+        return new Object[][] {
+                {SubscriptionMode.Durable, SubscriptionType.Exclusive, false, 0L},
+                {SubscriptionMode.NonDurable, SubscriptionType.Shared, false, 0L},
+                {SubscriptionMode.NonDurable, SubscriptionType.Key_Shared, false, 0L},
+                {SubscriptionMode.NonDurable, SubscriptionType.Failover, false, 0L},
+                {SubscriptionMode.NonDurable, SubscriptionType.Exclusive, true, 0L},
+                {SubscriptionMode.NonDurable, SubscriptionType.Exclusive, false, 10000L}
+        };
+    }
+
+    @Test(dataProvider = "subscriptionsThatKeepOrphanedChunks")
+    public void testOrphanedChunkStaysUnacknowledged(SubscriptionMode mode, SubscriptionType type,
+                                                     boolean readCompacted, long ackTimeoutMillis) {
+        RecordingAckInterceptor interceptor = new RecordingAckInterceptor();
+        consumerConf.setSubscriptionMode(mode);
+        consumerConf.setSubscriptionType(type);
+        consumerConf.setReadCompacted(readCompacted);
+        consumerConf.setAckTimeoutMillis(ackTimeoutMillis);
+        consumerConf.setExpireTimeOfIncompleteChunkedMessageMillis(0);
+        createConsumer(consumerConf, PERSISTENT_TOPIC, interceptor);
+
+        sendChunk("partial", 1, 2);
+
+        assertThat(interceptor.acked).isEmpty();
+        if (ackTimeoutMillis > 0) {
+            assertThat(consumer.getUnAckedMessageTracker().isEmpty()).isFalse();
+        }
+    }
+
     /**
      * A first chunk arriving under a new message id for a uuid that still has an in-progress context means the earlier
      * chunks belong to a corrupted chunked message that will never be delivered. Replacing the context must ack those
