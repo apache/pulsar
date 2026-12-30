@@ -18,6 +18,7 @@
  */
 package org.apache.pulsar.client.admin.internal;
 
+import static com.google.common.base.Preconditions.checkArgument;
 import java.net.InetSocketAddress;
 import java.util.Collections;
 import java.util.IdentityHashMap;
@@ -193,7 +194,9 @@ public class PulsarAdminBuilderImpl implements PulsarAdminBuilder {
     public PulsarAdminBuilder loadConf(Map<String, Object> config) {
         // PIP-478: reject a stale, removed PIP-337 sslFactoryPlugin key with an actionable message.
         ConfigurationDataUtils.rejectRemovedPip337TlsFactoryKeys(config);
-        conf = ConfigurationDataUtils.updateData(config, conf.clone());
+        ClientConfigurationData updated = ConfigurationDataUtils.updateData(config, conf.clone());
+        checkConnectionTimeout(updated.getConnectionTimeoutMs(), TimeUnit.MILLISECONDS);
+        conf = updated;
         // The authentication set on the builder is kept, unless the map changes the properties it is created from
         if (ConfigurationDataUtils.containsAuthenticationKeys(config)) {
             conf.setAuthentication(null);
@@ -367,9 +370,15 @@ public class PulsarAdminBuilderImpl implements PulsarAdminBuilder {
 
     @Override
     public PulsarAdminBuilder connectionTimeout(int connectionTimeout, TimeUnit connectionTimeoutUnit) {
+        checkConnectionTimeout(connectionTimeout, connectionTimeoutUnit);
         this.conf.setConnectionTimeoutMs(
                 (int) convertKeepingPositive(connectionTimeout, connectionTimeoutUnit, TimeUnit.MILLISECONDS));
         return this;
+    }
+
+    private static void checkConnectionTimeout(int duration, TimeUnit unit) {
+        checkArgument(duration >= 0 && unit.toMillis(duration) <= Integer.MAX_VALUE,
+                "connectionTimeout must be between 0 and %s ms", Integer.MAX_VALUE);
     }
 
     @Override
