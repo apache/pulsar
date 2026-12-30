@@ -462,6 +462,7 @@ public final class RunReport {
             appendBrokerRestarts(report, mapper.readTree(brokerRestarts.toFile()), measurementStart);
         }
         appendDeliveryGaps(report, run.workload(), consumers);
+        appendSlowMessages(report, "Slow messages", run.workload(), consumers);
         appendCommits(report, run.workload(), consumers, measurementStart);
         if (lastMeasuredCommit(consumers) > 0) {
             appendMetadataOperations(report, runDirectory, measurementStart, lastMeasuredCommit(consumers));
@@ -1083,6 +1084,34 @@ public final class RunReport {
         }
     }
 
+    /** With {@code applications.slowMessageMillis}: each application's slow messages. Nothing without it. */
+    static void appendSlowMessages(StringBuilder report, String title, JsonNode workload,
+                                   List<JsonNode> consumers) {
+        List<JsonNode> recorded = consumers.stream().filter(consumer -> consumer.path("slowMessages").isObject())
+                .toList();
+        if (recorded.isEmpty()) {
+            return;
+        }
+        report.append(String.format(Locale.ROOT, "%n## %s%n%nThe measured messages whose end-to-end latency"
+                        + " was at least %,d ms. `slow-messages.csv` of each application lists them with their topic,"
+                        + " partition or segment, the pod that received them and the time.%n%n"
+                        + "| Application | Messages | Listed |%n|---|---:|---:|%n", title,
+                recorded.get(0).path("slowMessages").path("thresholdMillis").asInt()));
+        boolean cutOff = false;
+        for (JsonNode consumer : recorded) {
+            long messages = consumer.path("slowMessages").path("messages").asLong();
+            long listed = consumer.path("slowMessages").path("listed").asLong();
+            cutOff |= listed < messages;
+            report.append(String.format(Locale.ROOT, "| %s | %,d | %,d |%n",
+                    applicationName(workload, consumer.path("applicationIndex").asInt()), messages, listed));
+        }
+        if (cutOff) {
+            report.append(String.format(Locale.ROOT, "%n**A list is cut off** where fewer messages are listed than"
+                    + " there were: it has only the first ones recorded, so it doesn't show how the slow messages of"
+                    + " the whole run are spread over the topics, partitions or segments.%n"));
+        }
+    }
+
     /**
      * With processing failures: each application's failed attempts, and the messages that reached its dead letter
      * topic, against those that fail at every attempt. Nothing without them.
@@ -1202,6 +1231,7 @@ public final class RunReport {
                         HdrHistogramRenderer.readMerged(List.of(histogram))));
             }
         }
+        appendSlowMessages(report, "Slow messages of the remote applications", workload, consumers);
         List<String> links = new ArrayList<>();
         for (String name : REMOTE_FILES) {
             Path file = runDirectory.resolve(name);

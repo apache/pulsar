@@ -405,6 +405,8 @@ public record IotScenario(String serviceUrl, Warmup warmup, Measurement measurem
      * @param lateReceiveRate with scalable topics, the messages per second that each application that joins later
      *                        receives at most, divided evenly over its receiving threads, as one whose processing
      *                        limits it. It has to be above the rate for the application to catch up. Null for no limit
+     * @param slowMessageMillis lists, for each application, the measured messages whose end-to-end latency was at least
+     *                          this many milliseconds, with their topic, partition or segment; null to list none
      */
     public record Applications(int count, int podsPerApplication, String subscriptionPrefix, Client client,
                                Map<String, String> env, List<Integer> joinSeconds, Integer caughtUpLatencyMillis,
@@ -413,7 +415,7 @@ public record IotScenario(String serviceUrl, Warmup warmup, Measurement measurem
                                String scalableConsumer, Integer receiveThreads,
                                AcknowledgmentBatch acknowledgmentBatch, Integer drainCheckSeconds,
                                boolean failOnRepublishedDuplicates,
-                               Integer deliveryGapMillis, Integer lateReceiveRate) {
+                               Integer deliveryGapMillis, Integer lateReceiveRate, Integer slowMessageMillis) {
         /** The default of {@code caughtUpLatencyMillis}. */
         public static final int DEFAULT_CAUGHT_UP_LATENCY_MILLIS = 1000;
         /** The subscription types that the applications support. */
@@ -466,7 +468,7 @@ public record IotScenario(String serviceUrl, Warmup warmup, Measurement measurem
                             String scalableConsumer, Integer receiveThreads) {
             this(count, podsPerApplication, subscriptionPrefix, client, env, joinSeconds, caughtUpLatencyMillis,
                     skipMessages, unloadBeforeJoin, resetToMillis, subscriptionType, mode, clientCount,
-                    acknowledgment, scalableConsumer, receiveThreads, null, null, false, null, null);
+                    acknowledgment, scalableConsumer, receiveThreads, null, null, false, null, null, null);
         }
 
         public Applications(int count, int podsPerApplication, String subscriptionPrefix, Client client,
@@ -1158,6 +1160,13 @@ public record IotScenario(String serviceUrl, Warmup warmup, Measurement measurem
         require(applications.deliveryGapMillis() == null || applications.deliveryGapMillis() >= 1
                         && Applications.SUBSCRIPTION_MODE.equals(applications.mode()),
                 "applications.deliveryGapMillis must be at least 1, and needs applications.mode subscription");
+        // The latency log records higher latencies as its maximum
+        long maxLatencyMillis = TimeUnit.MICROSECONDS.toMillis(PerformanceTool.MAX_LATENCY_MICROS);
+        require(applications.slowMessageMillis() == null || applications.slowMessageMillis() >= 1
+                        && applications.slowMessageMillis() <= maxLatencyMillis
+                        && Applications.SUBSCRIPTION_MODE.equals(applications.mode()),
+                "applications.slowMessageMillis must be between 1 and " + maxLatencyMillis
+                        + ", and needs applications.mode subscription");
         int latestJoinSeconds = applications.joinSeconds().stream().mapToInt(Integer::intValue).max().orElse(0);
         require(podRestarts.startSeconds() == null || podRestarts.enabled()
                         && podRestarts.startSeconds() >= latestJoinSeconds

@@ -918,6 +918,20 @@ public class IotScenarioTest {
     }
 
     @Test
+    public void listsSlowMessagesOnlyWhenAsked() {
+        assertThat(scalable().applications().slowMessageMillis()).isNull();
+        assertThat(scalable("applications.slowMessageMillis", 100).applications().slowMessageMillis()).isEqualTo(100);
+        assertThatThrownBy(() -> scalable("applications.slowMessageMillis", 0))
+                .hasMessageContaining("applications.slowMessageMillis must be between 1 and 3600000");
+        assertThat(scalable("applications.slowMessageMillis", 3_600_000).applications().slowMessageMillis())
+                .isEqualTo(3_600_000);
+        assertThatThrownBy(() -> scalable("applications.slowMessageMillis", 3_600_001))
+                .hasMessageContaining("must be between 1 and 3600000");
+        assertThatThrownBy(() -> partitioned("applications.slowMessageMillis", 100, "applications.mode",
+                "compactedReaders")).hasMessageContaining("needs applications.mode subscription");
+    }
+
+    @Test
     public void crashesAPodThatHasItsOwnClient() {
         // 2 applications of 3 pods with 6 clients
         Object[] valid = {"applications.deliveryGapMillis", 100, "measurement", Map.of("seconds", 120, "messages", 0),

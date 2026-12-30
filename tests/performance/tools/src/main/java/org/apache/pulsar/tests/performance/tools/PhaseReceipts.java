@@ -39,17 +39,21 @@ final class PhaseReceipts {
     private final SourceGaps sourceGaps;
     private final DeliveryGaps gaps;
     private final SegmentReceipts segments;
+    private final SlowMessages slowMessages;
 
     /**
      * @param sourceGaps with behaviors.brokerRestarts; null without them
      * @param gaps with applications.deliveryGapMillis; null without it
      * @param segments with splits of scalable topics; null without them
+     * @param slowMessages with applications.slowMessageMillis; null without it
      */
-    PhaseReceipts(CatchUpTracker catchUp, SourceGaps sourceGaps, DeliveryGaps gaps, SegmentReceipts segments) {
+    PhaseReceipts(CatchUpTracker catchUp, SourceGaps sourceGaps, DeliveryGaps gaps, SegmentReceipts segments,
+                  SlowMessages slowMessages) {
         this.catchUp = catchUp;
         this.sourceGaps = sourceGaps;
         this.gaps = gaps;
         this.segments = segments;
+        this.slowMessages = slowMessages;
     }
 
     /**
@@ -57,15 +61,17 @@ final class PhaseReceipts {
      * and the warmup's new ones of the same kind.
      */
     static PhaseReceipts[] ofPhases(CatchUpTracker catchUp, SourceGaps sourceGaps, DeliveryGaps gaps,
-                                    SegmentReceipts segments, int sources, long warmupMessages,
-                                    Integer deliveryGapMillis) {
+                                    SegmentReceipts segments, SlowMessages slowMessages, int sources,
+                                    long warmupMessages, Integer deliveryGapMillis) {
         PhaseReceipts[] phases = new PhaseReceipts[2];
-        phases[TelemetryMessage.MEASUREMENT] = new PhaseReceipts(catchUp, sourceGaps, gaps, segments);
+        phases[TelemetryMessage.MEASUREMENT] = new PhaseReceipts(catchUp, sourceGaps, gaps, segments,
+                slowMessages);
         phases[TelemetryMessage.WARMUP] = new PhaseReceipts(
                 new CatchUpTracker(catchUp.topics(), catchUp.thresholdMillis()),
                 sourceGaps != null ? new SourceGaps(sources, warmupMessages) : null,
                 gaps != null ? new DeliveryGaps(deliveryGapMillis) : null,
-                segments != null ? new SegmentReceipts() : null);
+                segments != null ? new SegmentReceipts() : null,
+                slowMessages != null ? slowMessages.newList() : null);
         return phases;
     }
 
@@ -95,6 +101,18 @@ final class PhaseReceipts {
             gaps.received(source, podIndex, receivedEpochMs);
         }
         catchUp.received(source, publishEpochMs, receivedEpochMs, messages);
+    }
+
+    /** The phase's slow messages; null without them. */
+    SlowMessages slowMessages() {
+        return slowMessages;
+    }
+
+    /** Records the end-to-end latency of a message's first receipt from a source. */
+    void delivered(String source, int podIndex, long latencyMillis, long receivedEpochMs) {
+        if (slowMessages != null) {
+            slowMessages.received(source, podIndex, latencyMillis, receivedEpochMs);
+        }
     }
 
     /** Records the first receipt of a message from a segment. */

@@ -300,6 +300,7 @@ workloads:
       resetToMillis: []        # not set in the base file: the publish time each late application resets to, in ms
       # failOnRepublishedDuplicates: true  # fail the run when a message was persisted twice
       # deliveryGapMillis: 100  # record the times of at least this long without a message from a topic or partition
+      # slowMessageMillis: 100  # list the messages with at least this end-to-end latency, with their topic or segment
       # drainCheckSeconds: 60  # keep the pods open until no subscription has a backlog, at most this long
     behaviors:
       podRestarts:             # each application restarts this fraction of its pods every intervalSeconds
@@ -460,6 +461,16 @@ sides of a comparison: runs with and without it shouldn't be compared with each 
 counts the receipts that came too late to be put in order. It should be 0; otherwise the report says that the gaps aren't
 reliable. A source's last receiver counts as the pod that had it,
 which says something with Failover subscriptions and stream consumers only.
+
+`applications.slowMessageMillis` lists, for each application, the measured messages whose end-to-end latency was at
+least that long, in `slow-messages.csv`: the topic, partition or segment, the pod that received the message, the latency
+and the time of the receipt. The latency log counts the same first receipts, but doesn't tell where the messages came
+from; near the threshold, its three significant digits can make the counts differ. The pod is the one that received the
+message, which after a restart needn't be the one that had the segment before. The threshold is between 1 ms and an
+hour, the log's maximum; set it well above the usual latency. It needs `applications.mode: subscription`. The list is
+off by default, and has the first 100,000 slow messages that an application records, so that a run in which most
+messages are slow doesn't fill the heap. The summary and the report's Slow messages section have the number of all slow
+messages, and the report says when a list is cut off.
 
 `behaviors.podPauses` stalls pods as a garbage collection, a slow downstream or a debugger would: every
 `intervalSeconds`, each application pauses a random `fraction` of its pods' consumers for `pauseMillis`, shorter than
