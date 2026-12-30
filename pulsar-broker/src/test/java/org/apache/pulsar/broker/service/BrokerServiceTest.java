@@ -32,7 +32,6 @@ import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
-import static org.mockito.Mockito.reset;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
@@ -152,6 +151,7 @@ import org.apache.pulsar.common.naming.NamespaceBundleSplitAlgorithm;
 import org.apache.pulsar.common.naming.NamespaceName;
 import org.apache.pulsar.common.naming.SystemTopicNames;
 import org.apache.pulsar.common.naming.TopicName;
+import org.apache.pulsar.common.partition.PartitionedTopicMetadata;
 import org.apache.pulsar.common.policies.data.BundlesData;
 import org.apache.pulsar.common.policies.data.LocalPolicies;
 import org.apache.pulsar.common.policies.data.OffloadPolicies;
@@ -183,6 +183,7 @@ import org.testng.annotations.Test;
 public class BrokerServiceTest extends BrokerTestBase {
 
     private volatile PulsarResources migrationTestResources;
+    private final Map<TopicName, Answer<?>> bundleLookupAnswers = new ConcurrentHashMap<>();
     private final Map<TopicName, Answer<?>> ownershipCheckerAnswers = new ConcurrentHashMap<>();
 
     @Test
@@ -652,6 +653,11 @@ public class BrokerServiceTest extends BrokerTestBase {
                 Answer<?> answer = ownershipCheckerAnswers.get(topic);
                 return answer != null ? answer.answer(invocation) : invocation.callRealMethod();
             }).when(service).newTopicOwnershipChecker(any(TopicName.class));
+            doAnswer(invocation -> {
+                TopicName topic = invocation.getArgument(0);
+                Answer<?> answer = bundleLookupAnswers.get(topic);
+                return answer != null ? answer.answer(invocation) : invocation.callRealMethod();
+            }).when(service).getBundleAsync(any(TopicName.class));
             return service;
         };
         doReturn(namespaceServiceProvider).when(pulsar).getNamespaceServiceProvider();
@@ -3364,6 +3370,45 @@ public class BrokerServiceTest extends BrokerTestBase {
                 "cleanup should still remove a topic future that matches what was captured");
     }
 
+    @Test(dataProvider = "trueFalse")
+    public void testInlineNonPersistentTopicStatsUpdate(boolean delayLookupUntilCreated) throws Exception {
+        String name = "non-persistent://prop/ns-abc/inline-stats-" + UUID.randomUUID();
+        TopicName topicName = TopicName.get(name);
+        NamespaceBundle bundle = pulsar.getNamespaceService().getBundle(topicName);
+        BrokerService broker = spy(pulsar.getBrokerService());
+        NonPersistentTopic topic = spy(new NonPersistentTopic(name, broker));
+        // Finish the load inline so the stats update can run before getTopic returns.
+        doReturn(topic).when(broker).newTopic(name, null, broker, NonPersistentTopic.class);
+        doReturn(CompletableFuture.completedFuture(null)).when(broker).checkTopicNsOwnership(name);
+        doReturn(CompletableFuture.completedFuture(new PartitionedTopicMetadata()))
+                .when(broker).fetchPartitionedTopicMetadataAsync(topicName, false);
+        doReturn(CompletableFuture.completedFuture(null)).when(topic).initialize();
+        doReturn(CompletableFuture.completedFuture(null)).when(topic).checkReplication();
+
+        CompletableFuture<NamespaceBundle> lookup = new CompletableFuture<>();
+        if (!delayLookupUntilCreated) {
+            lookup.complete(bundle);
+        }
+        bundleLookupAnswers.put(topicName, invocation -> lookup);
+        TopicEventsListener listener = (topicString, event, stage, error) -> {
+            if (name.equals(topicString) && event == TopicEventsListener.TopicEvent.CREATE
+                    && stage == TopicEventsListener.EventStage.SUCCESS) {
+                // The creation future is already done, but the caller is still inside getTopic.
+                lookup.complete(bundle);
+            }
+        };
+        broker.addTopicEventListener(listener);
+        try {
+            assertThat(broker.getTopic(name, true).get(10, TimeUnit.SECONDS)).containsSame(topic);
+            assertThat(broker.getAllTopicsFromNamespaceBundle(topicName.getNamespace(), bundle.toString()))
+                    .contains(topic);
+        } finally {
+            broker.removeTopicEventListener(listener);
+            bundleLookupAnswers.remove(topicName);
+            topic.close(false).get(10, TimeUnit.SECONDS);
+        }
+    }
+
     @Test
     public void testDelayedTopicStatsUpdateAfterBundleSplit() throws Exception {
         final String namespace = "prop/delayedStats" + UUID.randomUUID().toString().replace("-", "");
@@ -3376,7 +3421,7 @@ public class BrokerServiceTest extends BrokerTestBase {
         final CompletableFuture<NamespaceBundle> capturedLookup = new CompletableFuture<>();
         final CompletableFuture<NamespaceBundle> delayedLookup = new CompletableFuture<>();
         final AtomicBoolean intercepted = new AtomicBoolean();
-        doAnswer(invocation -> {
+        bundleLookupAnswers.put(parsedTopic, invocation -> {
             @SuppressWarnings("unchecked")
             CompletableFuture<NamespaceBundle> real =
                     (CompletableFuture<NamespaceBundle>) invocation.callRealMethod();
@@ -3392,7 +3437,7 @@ public class BrokerServiceTest extends BrokerTestBase {
                 return delayedLookup;
             }
             return real;
-        }).when(namespaceService).getBundleAsync(parsedTopic);
+        });
 
         final AtomicReference<PersistentTopic> topicRef = new AtomicReference<>();
         try {
@@ -3431,7 +3476,7 @@ public class BrokerServiceTest extends BrokerTestBase {
             if (topic != null && brokerService.getTopicReference(topicName).isPresent()) {
                 topic.close(true, true).get(10, TimeUnit.SECONDS);
             }
-            reset(namespaceService);
+            bundleLookupAnswers.remove(parsedTopic);
         }
     }
 
@@ -3443,11 +3488,10 @@ public class BrokerServiceTest extends BrokerTestBase {
         final String topicName = "persistent://" + namespace + "/topic";
         final TopicName parsedTopic = TopicName.get(topicName);
         final BrokerService brokerService = pulsar.getBrokerService();
-        final NamespaceService namespaceService = pulsar.getNamespaceService();
         final CompletableFuture<NamespaceBundle> capturedLookup = new CompletableFuture<>();
         final CompletableFuture<NamespaceBundle> delayedLookup = new CompletableFuture<>();
         final AtomicBoolean intercepted = new AtomicBoolean();
-        doAnswer(invocation -> {
+        bundleLookupAnswers.put(parsedTopic, invocation -> {
             @SuppressWarnings("unchecked")
             CompletableFuture<NamespaceBundle> real =
                     (CompletableFuture<NamespaceBundle>) invocation.callRealMethod();
@@ -3462,7 +3506,7 @@ public class BrokerServiceTest extends BrokerTestBase {
                 return delayedLookup;
             }
             return real;
-        }).when(namespaceService).getBundleAsync(parsedTopic);
+        });
 
         try {
             try (Producer<byte[]> ignored = pulsarClient.newProducer().topic(topicName).create()) {
@@ -3480,7 +3524,7 @@ public class BrokerServiceTest extends BrokerTestBase {
                         bundle.getNamespaceObject().toString(), bundle.toString())).isEmpty();
             });
         } finally {
-            reset(namespaceService);
+            bundleLookupAnswers.remove(parsedTopic);
         }
     }
 

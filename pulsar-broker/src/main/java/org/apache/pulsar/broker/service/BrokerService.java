@@ -1626,7 +1626,7 @@ public class BrokerService implements Closeable {
      * 2. If the topic metadata exists, the topic is created regardless of {@code createIfMissing}.
      * 3. If the topic metadata not exists, and {@code createIfMissing} is false,
      *    returns an empty Optional in a CompletableFuture. And this empty future not be added to the map.
-     * 4. Otherwise, use computeIfAbsent. It returns the existing topic or creates and adds a new topicFuture.
+     * 4. Otherwise, return the existing topic future or atomically install a new one before loading.
      *    Any exceptions will remove the topicFuture from the map.
      *
      * @param topicName The name of the topic, potentially including partition information.
@@ -1775,25 +1775,7 @@ public class BrokerService implements Closeable {
                     topicEventsDispatcher.notify(topicName.toString(), TopicEvent.LOAD, EventStage.BEFORE);
                 }
                 if (topicName.isPartitioned() || createIfMissing) {
-                    return topics.computeIfAbsent(topicName.toString(), (name) -> {
-                        topicEventsDispatcher
-                                .notify(topicName.toString(), TopicEvent.CREATE, EventStage.BEFORE);
-
-                        CompletableFuture<Optional<Topic>> res = createNonPersistentTopic(name);
-                        CompletableFuture<Optional<Topic>> eventFuture = res.thenApply(optTopic -> {
-                            if (optTopic.isEmpty()) {
-                                throw new CompletionException(new BrokerServiceException.TopicNotFoundException(
-                                        "Non-persistent topic does not exist: " + name));
-                            }
-                            return optTopic;
-                        });
-
-                        eventFuture = topicEventsDispatcher
-                                .notifyOnCompletion(eventFuture, topicName.toString(), TopicEvent.CREATE);
-                        topicEventsDispatcher
-                                .notifyOnCompletion(eventFuture, topicName.toString(), TopicEvent.LOAD);
-                        return res;
-                    });
+                    return getOrCreateNonPersistentTopic(topicName.toString());
                 }
                 CompletableFuture<Optional<Topic>> topicFuture = topics.get(topicName.toString());
                 if (topicFuture == null) {
@@ -2142,13 +2124,29 @@ public class BrokerService implements Closeable {
                     });
     }
 
-    private CompletableFuture<Optional<Topic>> createNonPersistentTopic(String topic) {
+    private CompletableFuture<Optional<Topic>> getOrCreateNonPersistentTopic(String topic) {
+        // Publish the future before starting the load. Even an inline stats update must see its own cache entry.
         CompletableFuture<Optional<Topic>> topicFuture = new CompletableFuture<>();
+        var existing = topics.putIfAbsent(topic, topicFuture);
+        if (existing != null) {
+            return existing;
+        }
+        topicEventsDispatcher.notify(topic, TopicEvent.CREATE, EventStage.BEFORE);
         topicFuture.exceptionally(t -> {
             pulsarStats.recordTopicLoadFailed(TopicLoadFailureReason.OTHERS);
             pulsar.getExecutor().execute(() -> topics.remove(topic, topicFuture));
             return null;
         });
+        CompletableFuture<Optional<Topic>> eventFuture = topicFuture.thenApply(optTopic -> {
+            if (optTopic.isEmpty()) {
+                throw new CompletionException(new BrokerServiceException.TopicNotFoundException(
+                        "Non-persistent topic does not exist: " + topic));
+            }
+            return optTopic;
+        });
+        eventFuture = topicEventsDispatcher.notifyOnCompletion(eventFuture, topic, TopicEvent.CREATE);
+        topicEventsDispatcher.notifyOnCompletion(eventFuture, topic, TopicEvent.LOAD);
+
         final long topicCreateTimeMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime());
         NonPersistentTopic nonPersistentTopic;
         try {
@@ -2163,7 +2161,7 @@ public class BrokerService implements Closeable {
             topicFuture.completeExceptionally(e);
             return topicFuture;
         }
-        checkTopicNsOwnership(topic)
+        FutureUtil.supplySafely(() -> checkTopicNsOwnership(topic))
                 .thenCompose((__) -> validateTopicConsistency(TopicName.get(topic)))
                 .thenRun(() -> {
             nonPersistentTopic.initialize()
@@ -3297,8 +3295,10 @@ public class BrokerService implements Closeable {
             return false;
         }
         CompletableFuture<Optional<Topic>> createFuture = abstractTopic.getCreateFuture();
-        return createFuture != null && (topics.get(topicName.toString()) != createFuture
-                || topicCacheRemovalsInProgress.contains(createFuture));
+        // Cleanup evicts the future before clearing the removal marker. Check the marker first so that
+        // cleanup finishing between the two reads cannot make a removed topic look live.
+        return createFuture != null && (topicCacheRemovalsInProgress.contains(createFuture)
+                || topics.get(topicName.toString()) != createFuture);
     }
 
     public void refreshTopicToStatsMaps(NamespaceBundle oldBundle) {
