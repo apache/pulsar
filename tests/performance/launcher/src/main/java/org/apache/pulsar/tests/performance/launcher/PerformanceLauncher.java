@@ -478,9 +478,9 @@ public class PerformanceLauncher implements Callable<Integer> {
         // The gateways' measurement start and the backlog check's answer are only in the first cluster's too
         if (remote != null && (iotScenario.applications().drainCheckSeconds() != null
                 || iotScenario.behaviors().podRestarts().startSeconds() != null
-                || iotScenario.behaviors().podCrash() != null)) {
-            throw new IllegalArgumentException("applications.drainCheckSeconds, behaviors.podRestarts.startSeconds and"
-                    + " behaviors.podCrash don't support cluster.remote");
+                || iotScenario.behaviors().podCrash() != null || iotScenario.splits() != null)) {
+            throw new IllegalArgumentException("applications.drainCheckSeconds, behaviors.podRestarts.startSeconds,"
+                    + " behaviors.podCrash and topics.scalable.splits don't support cluster.remote");
         }
         IotScenario.AcknowledgmentBatch acknowledgmentBatch = iotScenario.applications().acknowledgmentBatch();
         if (acknowledgmentBatch != null && acknowledgmentBatch.transactionClient()
@@ -510,11 +510,11 @@ public class PerformanceLauncher implements Callable<Integer> {
         // The launcher's topic admin requests go through a proxy, which forwards each to the broker that owns the
         // topic: a broker redirects them to the owner's name in the cluster's network, which the launcher's host
         // can't resolve. Only offloading and the late applications' join preparation send them, which the random
-        // seeks are part of, and with several brokers the check of the backlog and the late applications' subscriptions
-        // on scalable topics
+        // seeks are part of, and with several brokers the check of the backlog, the splits, and the late applications'
+        // subscriptions on scalable topics
         boolean sendsTopicRequests = offloadSettings != null || iotScenario.preparesJoin()
                 || clusterSettings.brokers().replicas() > 1 && (iotScenario.backlogCheckSeconds() != null
-                || iotScenario.scalable() && iotScenario.hasLateApplications());
+                || iotScenario.splits() != null || iotScenario.scalable() && iotScenario.hasLateApplications());
         PulsarClusterSpec spec = PulsarClusterSpec.builder()
                 .clusterName(clusterName)
                 .numBrokers(clusterSettings.brokers().replicas())
@@ -612,6 +612,7 @@ public class PerformanceLauncher implements Callable<Integer> {
         NetworkImpairments network = null;
         JoinPreparation joinPreparation = null;
         BacklogCheck backlogCheck = null;
+        SegmentSplits segmentSplits = null;
         BrokerRestarts brokerRestarts = null;
         OxiaRecord oxiaRecord = null;
         Exception networkCleanupFailure = null;
@@ -791,6 +792,11 @@ public class PerformanceLauncher implements Callable<Integer> {
                     warmupMessageCount(workload), measurementMessageCount(workload), workload.path("rate").intValue(),
                     workload.path("gateways").path("count").intValue(),
                     workload.path("topics").path("count").intValue()));
+            if (iotScenario.splits() != null) {
+                // Before the gateways, so that it doesn't miss the measurement's start
+                segmentSplits = SegmentSplits.start(cluster.getHttpServiceUrl(), adminToken, iotScenario, runOutput,
+                        coordinationDirectory, runId, PerformanceLauncher::status);
+            }
             if (restartSettings != null) {
                 Set<String> sources = (layouts != null ? layouts.segmentNames() : partitionNames(iotScenario)).values()
                         .stream().flatMap(List::stream).collect(Collectors.toSet());
@@ -845,19 +851,30 @@ public class PerformanceLauncher implements Callable<Integer> {
             if (joinPreparation != null) {
                 runFailure = CompletableFuture.anyOf(runFailure, joinPreparation.failure());
             }
+            if (segmentSplits != null) {
+                runFailure = CompletableFuture.anyOf(runFailure, segmentSplits.failure());
+            }
             if (brokerRestarts != null) {
                 runFailure = CompletableFuture.anyOf(runFailure, brokerRestarts.failure());
             }
             if (iotScenario.backlogCheckSeconds() != null) {
                 // Its time starts with that of awaitWorkloads, after any wait for the host to cool down
                 backlogCheck = BacklogCheck.start(cluster.getHttpServiceUrl(), adminToken, iotScenario,
-                        coordinationDirectory, runId, workload.path("timeoutSeconds").intValue() + 60,
+                        coordinationDirectory, runId, workload.path("timeoutSeconds").intValue() + 60, segmentSplits,
                         PerformanceLauncher::status);
                 runFailure = CompletableFuture.anyOf(runFailure, backlogCheck.failure());
             }
             awaitWorkloads(workloads, workloadLimitSeconds(workload.path("timeoutSeconds").intValue(),
                     acknowledgmentBatch, iotScenario.applications().drainCheckSeconds(),
                     iotScenario.applicationCount()), runFailure);
+            List<SegmentSplits.Split> splits = null;
+            if (segmentSplits != null) {
+                splits = segmentSplits.requireDone(requiredLong(loader.mapper().readTree(runOutput
+                        .resolve(GATEWAYS_DIRECTORY).resolve("gateways-summary.json").toFile()),
+                        "measurementEndEpochMs"), TimeUnit.MINUTES.toMillis(1));
+                SegmentSplits.verifyReceipts(splits, iotScenario, runOutput.resolve(APPLICATIONS_DIRECTORY),
+                        PerformanceLauncher::status);
+            }
             if (brokerRestarts != null) {
                 JsonNode gatewaysSummary = loader.mapper().readTree(
                         runOutput.resolve(GATEWAYS_DIRECTORY).resolve("gateways-summary.json").toFile());
@@ -900,6 +917,11 @@ public class PerformanceLauncher implements Callable<Integer> {
             }
             if (layouts != null) {
                 recordLayoutsAfter(cluster, adminToken, layouts);
+                for (int i = 0; splits != null && i < 30 && !layouts.hasSplits(splits); i++) {
+                    // The broker that answered may still have a layout from before a split
+                    Thread.sleep(1_000);
+                    recordLayoutsAfter(cluster, adminToken, layouts);
+                }
                 // Taken, so that a failure below doesn't record them again
                 ScalableTopicLayouts recorded = layouts;
                 layouts = null;
@@ -907,7 +929,11 @@ public class PerformanceLauncher implements Callable<Integer> {
                 if (metricsSource && restartSettings == null) {
                     writeMessagesPerPartition(cluster, recorded.segmentNames(), runOutput);
                 }
-                recorded.verifyUnchanged();
+                if (splits != null) {
+                    recorded.verifySplits(splits);
+                } else {
+                    recorded.verifyUnchanged();
+                }
             } else if (metricsSource && restartSettings == null && iotScenario.topics().partitioned()) {
                 writeMessagesPerPartition(cluster, partitionNames(iotScenario), runOutput);
             }
@@ -944,6 +970,12 @@ public class PerformanceLauncher implements Callable<Integer> {
                 // So that no broker stops while the layouts are recorded
                 shutDown("stopping the broker restarts", brokerRestarts::close);
             }
+            if (segmentSplits != null) {
+                // So that no split changes the layouts while they're recorded
+                SegmentSplits running = segmentSplits;
+                segmentSplits = null;
+                shutDown("stopping the splits", running::close);
+            }
             if (layouts != null) {
                 // The segments may explain the failure
                 try {
@@ -970,6 +1002,12 @@ public class PerformanceLauncher implements Callable<Integer> {
             shutDown("stopping the broker restarts", () -> {
                 if (brokerRestartsToClose != null) {
                     brokerRestartsToClose.close();
+                }
+            });
+            SegmentSplits segmentSplitsToClose = segmentSplits;
+            shutDown("stopping the splits", () -> {
+                if (segmentSplitsToClose != null) {
+                    segmentSplitsToClose.close();
                 }
             });
             BacklogCheck backlogCheckToClose = backlogCheck;
@@ -1502,7 +1540,7 @@ public class PerformanceLauncher implements Callable<Integer> {
                                                                 int intervalSeconds, Path runOutput) {
         try {
             MetricsStatsSampler.Names currentNames = null;
-            if (scenario.scalable() && scenario.topics().scalable().autoScale()) {
+            if (scenario.scalable() && (scenario.topics().scalable().autoScale() || scenario.splits() != null)) {
                 String url = cluster.getHttpServiceUrl();
                 currentNames = topic -> {
                     try (PulsarAdmin admin = JwtSettings.adminBuilder(url, adminToken)
