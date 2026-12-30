@@ -425,4 +425,9 @@ public class BackoffTest {
         Backoff.builder().jitterPercent(101);
     }
 
+    @Test(expectedExceptions = IllegalArgumentException.class)
+    public void nanJitterIsRejected() {
+        Backoff.builder().jitterPercent(Double.NaN);
+    }
+
 }
