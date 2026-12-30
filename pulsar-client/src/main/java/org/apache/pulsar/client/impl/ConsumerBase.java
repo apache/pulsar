@@ -1501,15 +1501,23 @@ public abstract class ConsumerBase<T> extends HandlerState implements Consumer<T
     // it has been sent to the client before the user calls redeliverUnacknowledgedMessages, this message is invalid.
     // so we should release this message and receive again
     protected boolean isConsumerEpochValid(MessageImpl<T> message) {
+        return isConsumerEpochValid(message.getConsumerEpoch());
+    }
+
+    protected boolean isConsumerEpochValid(long messageConsumerEpoch) {
         return !((getSubType() == CommandSubscribe.SubType.Failover
                 || getSubType() == CommandSubscribe.SubType.Exclusive)
-                && message.getConsumerEpoch() != DEFAULT_CONSUMER_EPOCH
-                && message.getConsumerEpoch() < CONSUMER_EPOCH.get(this));
+                && messageConsumerEpoch != DEFAULT_CONSUMER_EPOCH
+                && messageConsumerEpoch < CONSUMER_EPOCH.get(this));
     }
 
     protected void logInvalidConsumerEpoch(MessageImpl<T> message) {
-        log.info().attr("messageId", message.getMessageId())
-                .attr("messageConsumerEpoch", message.getConsumerEpoch())
+        logInvalidConsumerEpoch(message.getMessageId(), message.getConsumerEpoch());
+    }
+
+    protected void logInvalidConsumerEpoch(MessageId messageId, long messageConsumerEpoch) {
+        log.info().attr("messageId", messageId)
+                .attr("messageConsumerEpoch", messageConsumerEpoch)
                 .attr("consumerEpoch", consumerEpoch)
                 .log("Consumer filter old epoch message");
     }

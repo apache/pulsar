@@ -88,6 +88,8 @@ public class MessageImpl<T> implements TraceableMessage, Message<T> {
     private long consumerEpoch;
     // The number of seeks that the consumer which received the message had completed when the message arrived
     private long consumerSeekCount;
+    // Chunk IDs registered for this assembled message copy so stale drops only remove their own mapping.
+    private MessageIdImpl[] chunkedMessageIds;
 
     /**
      * OpenTelemetry tracing span associated with this message.
@@ -114,6 +116,7 @@ public class MessageImpl<T> implements TraceableMessage, Message<T> {
         msg.schema = schema;
         msg.schemaHash = SchemaHash.of(schema);
         msg.uncompressedSize = payload.remaining();
+        msg.chunkedMessageIds = null;
         return msg;
     }
 
@@ -205,6 +208,7 @@ public class MessageImpl<T> implements TraceableMessage, Message<T> {
         msg.encryptionCtx = encryptionCtx;
         msg.schema = schema;
         msg.consumerEpoch = consumerEpoch;
+        msg.chunkedMessageIds = null;
 
         msg.poolMessage = poolMessage;
         // If it's not pool message then need to make a copy since the passed payload is
@@ -296,6 +300,7 @@ public class MessageImpl<T> implements TraceableMessage, Message<T> {
         this.redeliveryCount = other.redeliveryCount;
         this.consumerEpoch = other.consumerEpoch;
         this.consumerSeekCount = other.consumerSeekCount;
+        this.chunkedMessageIds = other.chunkedMessageIds;
         if (other.brokerEntryMetadata != null) {
             this.brokerEntryMetadata = new BrokerEntryMetadata().copyFrom(other.brokerEntryMetadata);
         }
@@ -749,6 +754,14 @@ public class MessageImpl<T> implements TraceableMessage, Message<T> {
         this.consumerSeekCount = consumerSeekCount;
     }
 
+    MessageIdImpl[] getChunkedMessageIds() {
+        return chunkedMessageIds;
+    }
+
+    void setChunkedMessageIds(MessageIdImpl[] chunkedMessageIds) {
+        this.chunkedMessageIds = chunkedMessageIds;
+    }
+
     public void recycle() {
         if (msgMetadata != null) {
             msgMetadata.clear();
@@ -769,6 +782,7 @@ public class MessageImpl<T> implements TraceableMessage, Message<T> {
         poolMessage = false;
         consumerEpoch = DEFAULT_CONSUMER_EPOCH;
         consumerSeekCount = 0;
+        chunkedMessageIds = null;
 
         if (recyclerHandle != null) {
             recyclerHandle.recycle(this);
