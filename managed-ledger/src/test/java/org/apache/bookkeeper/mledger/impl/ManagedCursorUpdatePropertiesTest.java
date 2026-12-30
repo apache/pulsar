@@ -443,9 +443,11 @@ public class ManagedCursorUpdatePropertiesTest extends MockedBookKeeperTestCase 
     public void testCursorPropertiesStayUnchangedWhenOwnershipIsLost() throws Exception {
         String ledgerName = "ownership-lost-refresh-ledger";
         String cursorName = "c1";
+        AtomicBoolean owns = new AtomicBoolean(true);
         ManagedLedger ownedLedger = openLedgerWithOwnershipChecker(ledgerName,
-                () -> CompletableFuture.completedFuture(false));
+                () -> CompletableFuture.completedFuture(owns.get()));
         ManagedCursor ownedCursor = ownedLedger.openCursor(cursorName);
+        owns.set(false);
         @Cleanup("shutdown")
         ManagedLedgerFactory externalFactory = new ManagedLedgerFactoryImpl(metadataStore, bkc);
         ManagedCursor externalCursor = externalFactory.open(ledgerName).openCursor(cursorName);
@@ -463,9 +465,12 @@ public class ManagedCursorUpdatePropertiesTest extends MockedBookKeeperTestCase 
     public void testCursorPropertiesStayUnchangedWhenOwnershipCheckFails() throws Exception {
         String ledgerName = "ownership-check-failed-refresh-ledger";
         String cursorName = "c1";
+        AtomicBoolean ownershipAvailable = new AtomicBoolean(true);
         ManagedLedger ownedLedger = openLedgerWithOwnershipChecker(ledgerName,
-                () -> FutureUtil.failedFuture(new RuntimeException("ownership check unavailable")));
+                () -> ownershipAvailable.get() ? CompletableFuture.completedFuture(true)
+                        : FutureUtil.failedFuture(new RuntimeException("ownership check unavailable")));
         ManagedCursor ownedCursor = ownedLedger.openCursor(cursorName);
+        ownershipAvailable.set(false);
         @Cleanup("shutdown")
         ManagedLedgerFactory externalFactory = new ManagedLedgerFactoryImpl(metadataStore, bkc);
         ManagedCursor externalCursor = externalFactory.open(ledgerName).openCursor(cursorName);
@@ -916,8 +921,7 @@ public class ManagedCursorUpdatePropertiesTest extends MockedBookKeeperTestCase 
             AtomicBoolean delayNextPut = new AtomicBoolean();
             CompletableFuture<Void> releaseFirstReply = new CompletableFuture<>();
             CompletableFuture<Boolean> ownershipCheck = new CompletableFuture<>();
-            AtomicReference<CompletableFuture<Boolean>> firstOwnershipCheck =
-                    new AtomicReference<>(ownershipCheck);
+            AtomicReference<CompletableFuture<Boolean>> firstOwnershipCheck = new AtomicReference<>();
             FaultInjectionMetadataStore spyStore = spy(metadataStore);
             @Cleanup("shutdown")
             ManagedLedgerFactoryImpl isolatedFactory = new ManagedLedgerFactoryImpl(spyStore, bkc);
@@ -927,6 +931,7 @@ public class ManagedCursorUpdatePropertiesTest extends MockedBookKeeperTestCase 
                         return first != null ? first : CompletableFuture.completedFuture(true);
                     });
             ManagedCursor isolatedCursor = isolatedLedger.openCursor(cursorName);
+            firstOwnershipCheck.set(ownershipCheck);
             doAnswer(invocation -> {
                 @SuppressWarnings("unchecked")
                 CompletableFuture<Stat> real = (CompletableFuture<Stat>) invocation.callRealMethod();

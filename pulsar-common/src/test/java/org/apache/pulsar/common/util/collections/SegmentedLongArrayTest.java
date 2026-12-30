@@ -287,6 +287,30 @@ public class SegmentedLongArrayTest {
     }
 
     @Test
+    public void testOutOfBoundsOffsetCannotWrapToFirstSegment() {
+        @Cleanup
+        SegmentedLongArray a = new SegmentedLongArray(TEST_SEGMENT_SIZE, TEST_SEGMENT_SIZE);
+        a.writeLong(1, 42L);
+        // Segment 2^32 becomes segment zero when narrowed to int.
+        long offset = ((long) TEST_SEGMENT_SIZE << Integer.SIZE) + 1;
+        assertThrows(IndexOutOfBoundsException.class, () -> a.writeLong(offset, 99L));
+        assertEquals(a.readLong(1), 42L);
+        assertThrows(IndexOutOfBoundsException.class, () -> a.readLong(offset));
+    }
+
+    @Test
+    public void testOutOfBoundsOffsetAfterShrink() {
+        @Cleanup
+        SegmentedLongArray a = new SegmentedLongArray(TEST_SEGMENT_SIZE, TEST_SEGMENT_SIZE);
+        a.increaseCapacity();
+        a.writeLong(TEST_SEGMENT_SIZE, 42L);
+        a.shrink(TEST_SEGMENT_SIZE);
+
+        assertThrows(IndexOutOfBoundsException.class, () -> a.readLong(TEST_SEGMENT_SIZE));
+        assertThrows(IndexOutOfBoundsException.class, () -> a.writeLong(TEST_SEGMENT_SIZE, 99L));
+    }
+
+    @Test
     public void testSmallInitialCapacityDoesNotAllocateFullSegment() {
         @Cleanup
         SegmentedLongArray a = new SegmentedLongArray(48, TEST_SEGMENT_SIZE);
