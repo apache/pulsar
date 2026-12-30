@@ -1524,6 +1524,35 @@ public class ConsumerImplTest {
     }
 
     @Test
+    public void testCompactedReaderKeepsRollbackAfterFailedSeek() {
+        consumerConf.setSubscriptionMode(SubscriptionMode.NonDurable);
+        consumerConf.setReadCompacted(true);
+        ConsumerImpl<byte[]> reader = ConsumerImpl.newConsumerImpl(consumer.getClient(), PERSISTENT_TOPIC,
+                consumerConf, executorProvider, -1, false, false, new CompletableFuture<>(), MessageId.earliest,
+                Schema.BYTES, null, true, 7200);
+        List<String> startPositions = new ArrayList<>();
+        ClientCnx initial = mockSeekConnection(startPositions,
+                CompletableFuture.failedFuture(new PulsarClientException("seek rejected")));
+        reader.connectionOpened(initial).join();
+        assertThat(reader.seekAsync(1L)).isCompletedExceptionally();
+        reader.connectionClosed(initial, Optional.of(0L), Optional.empty());
+
+        CompletableFuture<ProducerResponse> response = new CompletableFuture<>();
+        ClientCnx reconnected = mockSeekConnection(startPositions, response);
+        reader.connectionOpened(reconnected).join();
+        assertThat(startPositions).containsExactly("rollback:7200", "rollback:7200");
+
+        // Once another seek is sent, reconnect at its position even before the broker responds.
+        CompletableFuture<Void> seek = reader.seekAsync(MessageId.earliest);
+        reader.connectionClosed(reconnected, Optional.of(0L), Optional.empty());
+        reader.connectionOpened(mockSeekConnection(startPositions, new CompletableFuture<>())).join();
+        assertThat(seek).isNotDone();
+        response.complete(null);
+        assertThat(seek).isCompleted();
+        assertThat(startPositions).endsWith("-1:-1");
+    }
+
+    @Test
     public void testFailedSeekWhileDisconnectedKeepsStartPosition() {
         ScheduledExecutorService scheduler = mock(ScheduledExecutorService.class);
         ConsumerImpl<byte[]> reader = createNonDurableConsumer(scheduler, new MessageIdImpl(5, 7, -1));
@@ -1595,6 +1624,10 @@ public class ConsumerImplTest {
                     return seekResponse;
                 }
                 CommandSubscribe subscribe = command.getSubscribe();
+                if (subscribe.hasStartMessageRollbackDurationSec()) {
+                    startPositions.add("rollback:" + subscribe.getStartMessageRollbackDurationSec());
+                    return CompletableFuture.completedFuture(null);
+                }
                 startPositions.add(subscribe.hasStartMessageId()
                         ? subscribe.getStartMessageId().getLedgerId() + ":" + subscribe.getStartMessageId().getEntryId()
                         : "none");

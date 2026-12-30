@@ -271,7 +271,10 @@ public class ScenarioFilesTest {
     @DataProvider
     public static Object[][] scalableScenarios() {
         return new Object[][] {{"iot-scalable-telemetry", "queue"}, {"iot-scalable-telemetry-max-rate", "queue"},
-                {"iot-scalable-telemetry-stream-max-rate", "stream"}};
+                {"iot-scalable-telemetry-stream-max-rate", "stream"},
+                {"iot-scalable-telemetry-restarts", "queue"}, {"iot-scalable-telemetry-stream-restarts", "stream"},
+                {"iot-scalable-telemetry-stream-crash", "stream"}, {"iot-scalable-telemetry-catch-up", "queue"},
+                {"iot-scalable-telemetry-broker-restarts", "queue"}};
     }
 
     @Test(dataProvider = "scalableScenarios")
@@ -305,6 +308,38 @@ public class ScenarioFilesTest {
             ((ObjectNode) workload.path("applications").path("client")).remove("maxTotalReceiverQueueSize");
         }
         assertThat(scalable).isEqualTo(control);
+    }
+
+    @Test
+    public void theScalableRestartScenariosRestartPodsOnScheduleAndCheckTheDrain() throws IOException {
+        // An application restarts 2 of 20 pods, or 1 of 4, in each of the 4 rounds from 15 s to 105 s
+        for (String scenario : List.of("iot-scalable-telemetry-restarts", "iot-scalable-telemetry-restarts-control",
+                "iot-scalable-telemetry-stream-restarts", "iot-scalable-telemetry-stream-restarts-control")) {
+            IotScenario workload = workload(resolve(SCENARIOS.resolve(scenario + ".yaml"), List.of()));
+            IotScenario.PodRestarts restarts = workload.behaviors().podRestarts();
+            assertThat(restarts.startSeconds()).as(scenario).isEqualTo(15);
+            assertThat(restarts.intervalSeconds()).as(scenario).isEqualTo(30);
+            assertThat(restarts.fraction() * workload.podsPerApplication()).as(scenario)
+                    .isEqualTo(scenario.contains("stream") ? 1 : 2);
+            assertThat(workload.backlogCheckSeconds()).as(scenario).isEqualTo(60);
+        }
+    }
+
+    @Test
+    public void theBrokerRestartScenariosRestartBothBrokersWithinTheMeasurement() throws IOException {
+        for (String scenario : List.of("iot-scalable-telemetry-broker-restarts",
+                "iot-scalable-telemetry-broker-restarts-control")) {
+            ObjectNode resolved = resolve(SCENARIOS.resolve(scenario + ".yaml"), List.of());
+            IotScenario workload = workload(resolved);
+            IotScenario.BrokerRestarts restarts = workload.behaviors().brokerRestarts();
+            assertThat(restarts).as(scenario).isEqualTo(new IotScenario.BrokerRestarts(60, 60, 90));
+            BrokerRestarts.requireSupported(restarts,
+                    ClusterSettings.read(loader.mapper(), resolved.path("cluster")), false);
+            assertThat(workload.topicNamespace()).as(scenario).isEqualTo("public/broker-restarts");
+            assertThat(workload.podsPerApplication()).as(scenario).isEqualTo(4);
+            assertThat(workload.topics().namespaceBundles()).as(scenario).isEqualTo(128);
+            assertThat(workload.backlogCheckSeconds()).as(scenario).isEqualTo(60);
+        }
     }
 
     @Test

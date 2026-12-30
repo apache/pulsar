@@ -23,6 +23,7 @@ import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import org.testng.annotations.Test;
@@ -37,15 +38,37 @@ public class BacklogCheckMarkersTest {
         Path directory = Files.createTempDirectory("coordination");
         // The launcher would find no backlog, but the applications don't ask for it after the workload's timeout
         BacklogCheckMarkers.markDrained(directory, "run-1");
+        BacklogCheckMarkers.markSent(directory, "run-1");
+        BacklogCheckMarkers.markSent(directory, "run-2");
 
-        assertThat(BacklogCheckMarkers.check(false, directory, "run-1", 10)).isFalse();
+        assertThat(BacklogCheckMarkers.check(false, directory, "run-1", deadline(10_000), 10)).isFalse();
         assertThatThrownBy(() -> BacklogCheckMarkers.awaitCommitted(directory, "run-1", deadline(50)))
                 .isInstanceOf(TimeoutException.class);
 
-        assertThat(BacklogCheckMarkers.check(true, directory, "run-1", 10)).isTrue();
+        assertThat(BacklogCheckMarkers.check(true, directory, "run-1", deadline(10_000), 10)).isTrue();
         BacklogCheckMarkers.awaitCommitted(directory, "run-1", deadline(10_000));
-        assertThatThrownBy(() -> BacklogCheckMarkers.check(true, directory, "run-2", 0))
+        assertThatThrownBy(() -> BacklogCheckMarkers.check(true, directory, "run-2", deadline(10_000), 0))
                 .isInstanceOf(TimeoutException.class);
+    }
+
+    @Test
+    public void asksForTheCheckOnlyOnceTheGatewaysHaveSentEverything() throws Exception {
+        Path directory = Files.createTempDirectory("coordination");
+        BacklogCheckMarkers.markDrained(directory, "run-1");
+        // A gateway may still repeat a send whose answer it lost, although every message has been received
+        assertThat(BacklogCheckMarkers.check(true, directory, "run-1", deadline(50), 10)).isFalse();
+        CompletableFuture<Boolean> check = CompletableFuture.supplyAsync(() -> {
+            try {
+                return BacklogCheckMarkers.check(true, directory, "run-1", deadline(10_000), 10);
+            } catch (Exception e) {
+                throw new IllegalStateException(e);
+            }
+        });
+        assertThatThrownBy(() -> BacklogCheckMarkers.awaitCommitted(directory, "run-1", deadline(200)))
+                .isInstanceOf(TimeoutException.class);
+        BacklogCheckMarkers.markSent(directory, "run-1");
+        assertThat(check.get(10, TimeUnit.SECONDS)).isTrue();
+        BacklogCheckMarkers.awaitCommitted(directory, "run-1", deadline(10_000));
     }
 
     @Test

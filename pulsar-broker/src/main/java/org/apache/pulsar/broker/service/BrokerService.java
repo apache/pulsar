@@ -57,6 +57,7 @@ import java.io.IOException;
 import java.lang.reflect.Field;
 import java.net.InetSocketAddress;
 import java.net.SocketAddress;
+import java.net.URI;
 import java.time.Clock;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -118,6 +119,7 @@ import org.apache.pulsar.broker.PulsarServerException;
 import org.apache.pulsar.broker.PulsarService;
 import org.apache.pulsar.broker.ServiceConfiguration;
 import org.apache.pulsar.broker.ServiceConfiguration.RequestFrameMemoryMode;
+import org.apache.pulsar.broker.ServiceConfigurationUtils;
 import org.apache.pulsar.broker.TransactionMetadataStoreService;
 import org.apache.pulsar.broker.authentication.AuthenticationService;
 import org.apache.pulsar.broker.authorization.AuthorizationService;
@@ -795,7 +797,8 @@ public class BrokerService implements Closeable {
             boolean isTls = "pulsar+ssl".equals(a.getAddress().getScheme());
             PulsarChannelInitializer.PulsarChannelOptions opts = PulsarChannelInitializer.PulsarChannelOptions.builder()
                             .enableTLS(isTls)
-                            .listenerName(a.getListenerName()).build();
+                            .listenerName(a.getListenerName())
+                            .defaultBinding(isLegacyPortBinding(serviceConfig, a)).build();
 
             ServerBootstrap b = defaultServerBootstrap.clone();
             PulsarChannelInitializer channelInitializer =
@@ -845,6 +848,29 @@ public class BrokerService implements Closeable {
         this.startSegmentLoadReporter();
         this.startClearInvalidateTopicNameCacheTask();
     }
+
+    private static boolean isLegacyPortBinding(ServiceConfiguration config, BindAddress bindAddress) {
+        String internalListenerName = StringUtils.defaultIfBlank(config.getInternalListenerName(),
+                ServiceConfiguration.DEFAULT_INTERNAL_LISTENER_NAME);
+        if (!StringUtils.equals(bindAddress.getListenerName(), internalListenerName)) {
+            return false;
+        }
+        URI address = bindAddress.getAddress();
+        if (config.getBrokerServicePort().isPresent()) {
+            URI legacy = URI.create(ServiceConfigurationUtils.brokerUrl(config.getBindAddress(),
+                    config.getBrokerServicePort().get()));
+            if (legacy.equals(address)) {
+                return true;
+            }
+        }
+        if (config.getBrokerServicePortTls().isPresent()) {
+            URI legacy = URI.create(ServiceConfigurationUtils.brokerUrlTls(config.getBindAddress(),
+                    config.getBrokerServicePortTls().get()));
+            return legacy.equals(address);
+        }
+        return false;
+    }
+
 
     /**
      * Start the periodic per-segment load reporter (PIP-483). On each tick this broker sweeps
@@ -3571,9 +3597,12 @@ public class BrokerService implements Closeable {
         return FutureUtil.supplySafely(() -> {
             // Size eviction waits for BookKeeper, so run it on the quota checker before the backlog age read.
             if (topic.isSizeBacklogExceeded()) {
-                getBacklogQuotaManager().handleExceededBacklogQuota(topic,
+                var quotaManager = getBacklogQuotaManager();
+                quotaManager.handleExceededBacklogQuota(topic,
                         BacklogQuota.BacklogQuotaType.destination_storage, false);
-                return topic.updateOldPositionInfo();
+                if (!quotaManager.shouldCheckAgeAfterSizeEviction(topic)) {
+                    return topic.updateOldPositionInfo();
+                }
             }
             var timeQuotaExceeded = topic.updateOldPositionInfo()
                     .thenCompose(__ -> topic.checkTimeBacklogExceeded(false));

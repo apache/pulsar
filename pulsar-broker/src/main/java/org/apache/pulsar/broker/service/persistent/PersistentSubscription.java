@@ -1113,9 +1113,9 @@ public class PersistentSubscription extends AbstractSubscription {
                             : new BrokerServiceException(exception));
                 }
             });
-            return found.thenApply(position -> {
+            return found.thenCompose(position -> {
                 if (position != null) {
-                    return new ResetPosition(position.getNext());
+                    return CompletableFuture.completedFuture(new ResetPosition(position.getNext()));
                 }
                 // The requested timestamp can predate the retained messages.
                 Position first = cursor.getFirstPosition();
@@ -1125,19 +1125,33 @@ public class PersistentSubscription extends AbstractSubscription {
                 }
                 log.info().attr("timestamp", timestamp).attr("finalPosition", first)
                         .log("Unable to find position for timestamp. Resetting cursor to first position in ledger");
-                // The cursor starts at the first retained entry, but a compacted read can replay earlier
-                // entries from trimmed ledgers. An explicit reset to that same entry must not replay them.
-                return new ResetPosition(first, PositionFactory.EARLIEST);
+                if (cursor.isDurable()) {
+                    // The cursor starts at the first retained entry, but a compacted read can replay earlier
+                    // entries from trimmed ledgers. An explicit reset to that same entry must not replay them.
+                    return CompletableFuture.completedFuture(new ResetPosition(first, PositionFactory.EARLIEST));
+                }
+                // A search of the original ledgers cannot find messages retained only by compaction.
+                if (cursor instanceof NonDurableCursorImpl reader && reader.isReadCompacted()) {
+                    var service = topic.getTopicCompactionService();
+                    if (service != null) {
+                        // Never advance past a qualifying entry in the original ledger.
+                        return service.findEntryByTimestamp(timestamp)
+                                .thenApply(start -> new ResetPosition(
+                                        start != null && start.compareTo(first) < 0 ? start : first));
+                    }
+                }
+                return CompletableFuture.completedFuture(new ResetPosition(first));
             });
-        });
+        }, true);
     }
 
     @Override
     public CompletableFuture<Void> resetCursor(Position finalPosition) {
-        return resetCursor(() -> CompletableFuture.completedFuture(new ResetPosition(finalPosition)));
+        return resetCursor(() -> CompletableFuture.completedFuture(new ResetPosition(finalPosition)), false);
     }
 
-    private CompletableFuture<Void> resetCursor(Supplier<CompletableFuture<ResetPosition>> findPosition) {
+    private CompletableFuture<Void> resetCursor(Supplier<CompletableFuture<ResetPosition>> findPosition,
+                                                boolean byTimestamp) {
         CompletableFuture<Void> future = new CompletableFuture<>();
         // Publish reset admission atomically with the terminal non-durable cleanup check.
         synchronized (this) {
@@ -1151,7 +1165,9 @@ public class PersistentSubscription extends AbstractSubscription {
 
         // Keep both asynchronous callbacks and their continuations on the same completion path.
         CompletableFuture<ResetPosition> positionLookup = FutureUtil.supplySafely(findPosition);
-        positionLookup.thenCompose(this::resetCursorInternal).whenComplete((ignore, error) -> {
+        CompletableFuture<Void> reset = positionLookup.thenCompose(position ->
+                resetCursorInternal(position, byTimestamp));
+        reset.whenComplete((ignore, error) -> {
             synchronized (this) {
                 inProgressResetCursorFuture = null;
                 // A concurrent close owns its own fence.
@@ -1184,15 +1200,18 @@ public class PersistentSubscription extends AbstractSubscription {
         return result;
     }
 
-    private CompletableFuture<Void> resetCursorInternal(ResetPosition resetPosition) {
+    private CompletableFuture<Void> resetCursorInternal(ResetPosition resetPosition, boolean byTimestamp) {
         Position finalPosition = resetPosition.cursorPosition();
+        final Consumer resetReader;
+        final CompletableFuture<Void> disconnectFuture;
         // Lock the Subscription object before locking the Dispatcher object to avoid deadlocks.
-        return FutureUtil.supplySafely(() -> {
-            synchronized (this) {
-                return dispatcher != null && dispatcher.isConsumerConnected()
-                        ? dispatcher.disconnectActiveConsumers(true) : CompletableFuture.completedFuture(null);
-            }
-        })
+        synchronized (this) {
+            resetReader = dispatcher instanceof AbstractDispatcherSingleActiveConsumer single
+                    ? single.getActiveConsumer() : null;
+            disconnectFuture = FutureUtil.supplySafely(() -> dispatcher != null && dispatcher.isConsumerConnected()
+                    ? dispatcher.disconnectActiveConsumers(true) : CompletableFuture.completedFuture(null));
+        }
+        return disconnectFuture
                 .handle((ignore, throwable) -> {
                     if (dispatcher != null) {
                         dispatcher.resetCloseFuture();
@@ -1264,6 +1283,10 @@ public class PersistentSubscription extends AbstractSubscription {
                 })
                 .thenRun(() -> {
                     log.debug().attr("finalPosition", finalPosition).log("Successfully reset subscription to position");
+                    if (cursor instanceof NonDurableCursorImpl reader && reader.isReadCompacted()) {
+                        reader.recordReset(byTimestamp, resetReader == null ? null : resetReader.cnx(),
+                                resetReader == null ? -1 : resetReader.consumerId());
+                    }
                     pendingAckHandle.rebuildIndividualAckPositionsAfterReset();
                     if (dispatcher != null) {
                         dispatcher.cursorIsReset(resetPosition.dispatcherPosition());
