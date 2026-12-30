@@ -153,11 +153,15 @@ final class ProducerBuilderV5<T> implements ProducerBuilder<T> {
 
     @Override
     public ProducerBuilderV5<T> batchingPolicy(BatchingPolicy policy) {
+        long maxBytes = policy.maxSize().bytes();
+        if (maxBytes > Integer.MAX_VALUE) {
+            throw new IllegalArgumentException("BatchingPolicy.maxSize must be <= " + Integer.MAX_VALUE + " bytes");
+        }
         conf.setBatchingEnabled(policy.enabled());
         conf.setBatchingMaxPublishDelayMicros(
                 policy.maxPublishDelay().toNanos() / 1000, TimeUnit.MICROSECONDS);
         conf.setBatchingMaxMessages(policy.maxMessages());
-        conf.setBatchingMaxBytes((int) policy.maxSize().bytes());
+        conf.setBatchingMaxBytes((int) maxBytes);
         return this;
     }
 
