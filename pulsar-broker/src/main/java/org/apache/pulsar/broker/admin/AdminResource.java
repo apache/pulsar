@@ -960,14 +960,19 @@ public abstract class AdminResource extends PulsarWebResource {
                 });
     }
 
+    protected CompletableFuture<Optional<SchemaCompatibilityStrategy>> getTopicSchemaCompatibilityStrategyAsync(
+            boolean applied, boolean isGlobal) {
+        return getTopicPolicyValueAsyncWithRetry(topicName, applied, isGlobal, policies -> {
+            SchemaCompatibilityStrategy strategy = policies.getSchemaCompatibilityStrategy();
+            return SchemaCompatibilityStrategy.isUndefined(strategy) ? null : strategy;
+        });
+    }
+
     @SuppressWarnings("deprecation")
     protected CompletableFuture<SchemaCompatibilityStrategy> getSchemaCompatibilityStrategyAsyncWithoutAuth() {
-        CompletableFuture<SchemaCompatibilityStrategy> future = getTopicPoliciesAsyncWithRetry(topicName)
-                .thenApply(op -> op.map(TopicPolicies::getSchemaCompatibilityStrategy).orElse(null));
-
-        return future.thenCompose((topicSchemaCompatibilityStrategy) -> {
-            if (!SchemaCompatibilityStrategy.isUndefined(topicSchemaCompatibilityStrategy)) {
-                return CompletableFuture.completedFuture(topicSchemaCompatibilityStrategy);
+        return getTopicSchemaCompatibilityStrategyAsync(true, false).thenCompose(topicStrategy -> {
+            if (topicStrategy.isPresent()) {
+                return CompletableFuture.completedFuture(topicStrategy.get());
             }
             return getNamespacePoliciesAsync(namespaceName).thenApply(policies -> {
                 SchemaCompatibilityStrategy schemaCompatibilityStrategy =
