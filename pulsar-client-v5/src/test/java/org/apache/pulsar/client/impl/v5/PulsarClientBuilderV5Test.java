@@ -60,6 +60,7 @@ import org.apache.pulsar.tls.TlsFactoryInitContext;
 import org.apache.pulsar.tls.TlsHandle;
 import org.apache.pulsar.tls.TlsPolicy;
 import org.apache.pulsar.tls.TlsPurpose;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 /**
@@ -158,6 +159,28 @@ public class PulsarClientBuilderV5Test {
                 "initial reconnection backoff must come from BackoffPolicy");
         assertEquals(conf.getMaxBackoffIntervalNanos(), Duration.ofSeconds(30).toNanos(),
                 "max reconnection backoff must come from BackoffPolicy");
+    }
+
+    @DataProvider
+    public Object[][] nonPositiveMaxIntervals() {
+        return new Object[][]{{Duration.ZERO}, {Duration.ofNanos(-1)}};
+    }
+
+    @Test(dataProvider = "nonPositiveMaxIntervals")
+    public void connectionBackoffRejectsNonPositiveMaxInterval(Duration maxInterval) {
+        BackoffPolicy backoff = BackoffPolicy.exponential(Duration.ofMillis(100), maxInterval);
+        assertThatThrownBy(() -> ConnectionPolicy.builder().connectionBackoff(backoff).build())
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("maxInterval");
+    }
+
+    @Test
+    public void connectionBackoffAcceptsOneNanosecondMaxInterval() {
+        PulsarClientBuilderV5 builder = new PulsarClientBuilderV5();
+        builder.connectionPolicy(ConnectionPolicy.builder()
+                .connectionBackoff(BackoffPolicy.exponential(Duration.ofNanos(1), Duration.ofNanos(1)))
+                .build());
+        assertThat(builder.getConfForTesting().getMaxBackoffIntervalNanos()).isEqualTo(1L);
     }
 
     @Test
