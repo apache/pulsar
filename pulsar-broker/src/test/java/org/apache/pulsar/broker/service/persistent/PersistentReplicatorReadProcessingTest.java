@@ -25,6 +25,8 @@ import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import io.netty.channel.EventLoopGroup;
 import java.util.ArrayList;
@@ -36,6 +38,7 @@ import java.util.concurrent.TimeUnit;
 import org.apache.bookkeeper.mledger.AsyncCallbacks.ReadEntriesCallback;
 import org.apache.bookkeeper.mledger.Entry;
 import org.apache.bookkeeper.mledger.ManagedCursor;
+import org.apache.bookkeeper.mledger.ManagedLedgerException;
 import org.apache.bookkeeper.mledger.PositionFactory;
 import org.apache.pulsar.broker.PulsarServerException;
 import org.apache.pulsar.broker.PulsarService;
@@ -160,6 +163,119 @@ public class PersistentReplicatorReadProcessingTest {
         assertThat(requests).hasSize(2);
     }
 
+    @DataProvider
+    public Object[][] stoppedProducerStates() {
+        return new Object[][] {{State.Disconnected}, {State.Disconnecting}};
+    }
+
+    @Test(dataProvider = "stoppedProducerStates")
+    public void testReadFailureWhileProducerStoppedRestartsProducerAndRetriesRead(State state) throws Exception {
+        TestReplicatorFixture fixture = newTestReplicatorFixture(new ServiceConfiguration());
+        TestPersistentReplicator replicator = fixture.replicator;
+        List<ReadRequest> requests = new ArrayList<>();
+        doAnswer(invocation -> {
+            synchronized (requests) {
+                requests.add(new ReadRequest(invocation.getArgument(2), invocation.getArgument(3)));
+            }
+            return null;
+        }).when(fixture.cursor).asyncReadEntriesOrWait(anyInt(), anyLong(), any(), any(), any());
+
+        replicator.readMoreEntries();
+        ReadRequest failedRead;
+        synchronized (requests) {
+            assertThat(requests).hasSize(1);
+            failedRead = requests.get(0);
+        }
+        replicator.markState(state);
+        replicator.producerStartAction = () -> {
+            replicator.markState(State.Started);
+            replicator.readMoreEntries();
+        };
+
+        failedRead.callback.readEntriesFailed(new ManagedLedgerException("read failed"), failedRead.context);
+
+        assertThat(replicator.getProducerStartCount()).isEqualTo(1);
+        assertThat(replicator.getState()).isEqualTo(State.Started);
+        verify(fixture.executor, never()).schedule(any(Runnable.class), anyLong(), any(TimeUnit.class));
+        synchronized (requests) {
+            assertThat(requests).hasSize(2);
+        }
+    }
+
+    @DataProvider
+    public Object[][] nonRestartingStates() {
+        return new Object[][] {{State.Starting}, {State.Terminating}, {State.Terminated}};
+    }
+
+    @Test(dataProvider = "nonRestartingStates")
+    public void testReadFailureWhileNotStartedDoesNotRestartProducer(State state) throws Exception {
+        TestReplicatorFixture fixture = newTestReplicatorFixture(new ServiceConfiguration());
+        TestPersistentReplicator replicator = fixture.replicator;
+        List<ReadRequest> requests = new ArrayList<>();
+        doAnswer(invocation -> {
+            synchronized (requests) {
+                requests.add(new ReadRequest(invocation.getArgument(2), invocation.getArgument(3)));
+            }
+            return null;
+        }).when(fixture.cursor).asyncReadEntriesOrWait(anyInt(), anyLong(), any(), any(), any());
+
+        replicator.readMoreEntries();
+        ReadRequest failedRead;
+        synchronized (requests) {
+            assertThat(requests).hasSize(1);
+            failedRead = requests.get(0);
+        }
+        replicator.markState(state);
+
+        failedRead.callback.readEntriesFailed(new ManagedLedgerException("read failed"), failedRead.context);
+
+        assertThat(replicator.getProducerStartCount()).isZero();
+        verify(fixture.executor, never()).schedule(any(Runnable.class), anyLong(), any(TimeUnit.class));
+        synchronized (requests) {
+            assertThat(requests).hasSize(1);
+        }
+        if (state == State.Starting) {
+            // The in-progress producer start resumes reads once it completes.
+            replicator.markState(State.Started);
+            replicator.readMoreEntries();
+            synchronized (requests) {
+                assertThat(requests).hasSize(2);
+            }
+        }
+    }
+
+    @Test
+    public void testCursorClosedReadFailureWhileDisconnectedTerminatesWithoutRestart() throws Exception {
+        TestReplicatorFixture fixture = newTestReplicatorFixture(new ServiceConfiguration());
+        TestPersistentReplicator replicator = fixture.replicator;
+        List<ReadRequest> requests = new ArrayList<>();
+        doAnswer(invocation -> {
+            synchronized (requests) {
+                requests.add(new ReadRequest(invocation.getArgument(2), invocation.getArgument(3)));
+            }
+            return null;
+        }).when(fixture.cursor).asyncReadEntriesOrWait(anyInt(), anyLong(), any(), any(), any());
+
+        replicator.readMoreEntries();
+        ReadRequest failedRead;
+        synchronized (requests) {
+            assertThat(requests).hasSize(1);
+            failedRead = requests.get(0);
+        }
+        replicator.markState(State.Disconnected);
+
+        failedRead.callback.readEntriesFailed(new ManagedLedgerException.CursorAlreadyClosedException("cursor closed"),
+                failedRead.context);
+
+        assertThat(replicator.getProducerStartCount()).isZero();
+        assertThat(replicator.getState()).isEqualTo(State.Terminated);
+        verify(fixture.executor, never()).schedule(any(Runnable.class), anyLong(), any(TimeUnit.class));
+        verify(fixture.cursor).setInactive();
+        synchronized (requests) {
+            assertThat(requests).hasSize(1);
+        }
+    }
+
     @SuppressWarnings("unchecked")
     private static TestReplicatorFixture newTestReplicatorFixture(ServiceConfiguration configuration) throws Exception {
         configuration.setClusterName("local");
@@ -206,7 +322,7 @@ public class PersistentReplicatorReadProcessingTest {
 
         TestPersistentReplicator replicator = new TestPersistentReplicator(topic, cursor, brokerService,
                 replicationClient, mock(PulsarAdmin.class));
-        return new TestReplicatorFixture(replicator, cursor, queuedWork);
+        return new TestReplicatorFixture(replicator, cursor, queuedWork, executor);
     }
 
     private record ReadRequest(ReadEntriesCallback callback, Object context) {
@@ -216,12 +332,14 @@ public class PersistentReplicatorReadProcessingTest {
         private final TestPersistentReplicator replicator;
         private final ManagedCursor cursor;
         private final Queue<Runnable> queuedWork;
+        private final EventLoopGroup executor;
 
         private TestReplicatorFixture(TestPersistentReplicator replicator, ManagedCursor cursor,
-                                      Queue<Runnable> queuedWork) {
+                                      Queue<Runnable> queuedWork, EventLoopGroup executor) {
             this.replicator = replicator;
             this.cursor = cursor;
             this.queuedWork = queuedWork;
+            this.executor = executor;
         }
 
         private void runQueuedWork() {
@@ -239,17 +357,33 @@ public class PersistentReplicatorReadProcessingTest {
     private static final class TestPersistentReplicator extends PersistentReplicator {
         private volatile boolean writable = true;
 
+        private int producerStartCount;
+        private Runnable producerStartAction;
+
         private TestPersistentReplicator(PersistentTopic topic, ManagedCursor cursor, BrokerService brokerService,
                                          PulsarClientImpl replicationClient, PulsarAdmin replicationAdmin)
                 throws PulsarServerException {
             super("local", topic, cursor, "remote", topic.getName(), brokerService, replicationClient,
                     replicationAdmin);
+            // Ignore the producer start issued by the PersistentReplicator constructor.
+            producerStartCount = 0;
             state = State.Started;
         }
 
         @Override
         protected void startProducer() {
-            // The test drives read scheduling directly.
+            producerStartCount++;
+            if (producerStartAction != null) {
+                producerStartAction.run();
+            }
+        }
+
+        private int getProducerStartCount() {
+            return producerStartCount;
+        }
+
+        private void markState(State state) {
+            this.state = state;
         }
 
         @Override
