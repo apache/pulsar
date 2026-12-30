@@ -22,6 +22,8 @@ import static org.apache.commons.lang3.StringUtils.isEmpty;
 import static org.apache.commons.lang3.StringUtils.isNotBlank;
 import static org.apache.commons.lang3.StringUtils.isNotEmpty;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.fasterxml.jackson.databind.util.RawValue;
 import com.google.protobuf.util.JsonFormat;
 import io.prometheus.client.hotspot.BufferPoolsExports;
 import io.prometheus.client.hotspot.ClassLoadingExports;
@@ -136,6 +138,18 @@ public class RuntimeUtils {
                                                 String stateStorageServiceUrl,
                                                 String pulsarWebServiceUrl,
                                                 boolean k8sRuntime) throws IOException {
+        return getGoInstanceCmd(instanceConfig, authConfig, originalCodeFileName, pulsarServiceUrl,
+                stateStorageServiceUrl, pulsarWebServiceUrl, k8sRuntime, null);
+    }
+
+    private static List<String> getGoInstanceCmd(InstanceConfig instanceConfig,
+                                                 AuthenticationConfig authConfig,
+                                                 String originalCodeFileName,
+                                                 String pulsarServiceUrl,
+                                                 String stateStorageServiceUrl,
+                                                 String pulsarWebServiceUrl,
+                                                 boolean k8sRuntime,
+                                                 String shardId) throws IOException {
         final List<String> args = new LinkedList<>();
         GoInstanceConfig goInstanceConfig = new GoInstanceConfig();
 
@@ -290,7 +304,17 @@ public class RuntimeUtils {
 
         // Parse the contents of goInstanceConfig into json form string
         ObjectMapper objectMapper = ObjectMapperFactory.getMapper().getObjectMapper();
-        String configContent = objectMapper.writeValueAsString(goInstanceConfig);
+        String configContent;
+        if (k8sRuntime && goInstanceConfig.getInstanceID() == -1) {
+            // The worker assigns -1 to the entire StatefulSet. Close and reopen the single quotes
+            // around the shard variable so the pod shell expands just this field to a JSON number.
+            String podShardId = StringUtils.defaultIfBlank(shardId, "$SHARD_ID");
+            ObjectNode config = objectMapper.valueToTree(goInstanceConfig);
+            config.putRawValue("instanceID", new RawValue("'\"" + podShardId + "\"'"));
+            configContent = objectMapper.writeValueAsString(config);
+        } else {
+            configContent = objectMapper.writeValueAsString(goInstanceConfig);
+        }
 
         args.add(originalCodeFileName);
         args.add("-instance-conf");
@@ -329,7 +353,7 @@ public class RuntimeUtils {
         if (instanceConfig.getFunctionDetails().getRuntime() == Function.FunctionDetails.Runtime.GO) {
             return getGoInstanceCmd(instanceConfig, authConfig, originalCodeFileName,
                     pulsarServiceUrl, stateStorageServiceUrl, pulsarWebServiceUrl,
-                    k8sRuntime);
+                    k8sRuntime, shardId);
         }
 
         if (instanceConfig.getFunctionDetails().getRuntime() == Function.FunctionDetails.Runtime.JAVA) {
