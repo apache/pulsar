@@ -531,7 +531,7 @@ final class MultiTopicStreamConsumer<T> implements StreamConsumer<T> {
     private static final class PerTopic<T> {
         /**
          * Completes with the per-topic consumer before it starts delivery. Cancelled by
-         * {@code closeTopic} if the topic leaves the matching set first.
+         * {@code closeTopic} if the topic leaves the matching set or the namespace consumer closes first.
          */
         private final CompletableFuture<ScalableStreamConsumer<T>> consumer = new CompletableFuture<>();
         private volatile Timeout retry;

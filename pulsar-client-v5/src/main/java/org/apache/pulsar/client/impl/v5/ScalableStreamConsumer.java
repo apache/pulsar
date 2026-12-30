@@ -314,7 +314,8 @@ final class ScalableStreamConsumer<T>
 
     /**
      * Publish the consumer for ack routing once every initial subscribe has succeeded, before any receive
-     * loop can deliver a message. If the topic left the matching set meanwhile, close it without delivering.
+     * loop can deliver a message. If the topic left the matching set or the namespace consumer is closing,
+     * close the per-topic consumer without starting delivery.
      */
     static <T> CompletableFuture<ScalableStreamConsumer<T>> createAsyncImpl(
             PulsarClientV5 client,
