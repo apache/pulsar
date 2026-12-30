@@ -197,8 +197,21 @@ public final class WorkerUtils {
         return URI.create(String.format("distributedlog://%s/pulsar/functions", zookeeperServers));
     }
 
+    static URI getInitializedDlogNamespaceUri(InternalConfigurationData internalConf) {
+        String serviceUri = internalConf.getBookkeeperMetadataServiceUri();
+        if (serviceUri != null && serviceUri.startsWith("metadata-store:")) {
+            // The metadata-store driver uses the ZooKeeper path as its chroot and appends /ledgers itself.
+            String storeUrl = StringUtils.substringBefore(serviceUri.substring("metadata-store:".length()), "?");
+            return newDlogNamespaceURI(removeIdentifierFromMetadataURL(storeUrl).replace(';', ','));
+        }
+        return resolveDlogNamespace(internalConf).uri();
+    }
+
+    private record DlogNamespace(String ledgersStoreServers, String ledgersRootPath, URI uri) {
+    }
+
     @SuppressWarnings("deprecation")
-    public static URI initializeDlogNamespace(InternalConfigurationData internalConf) throws IOException {
+    private static DlogNamespace resolveDlogNamespace(InternalConfigurationData internalConf) {
         final String ledgersRootPath;
         final String ledgersStoreServers;
         final String chrootPath;
@@ -232,13 +245,18 @@ public final class WorkerUtils {
             }
         }
 
-        BKDLConfig dlConfig = new BKDLConfig(ledgersStoreServers, ledgersRootPath);
+        return new DlogNamespace(ledgersStoreServers, ledgersRootPath,
+                newDlogNamespaceURI(ledgersStoreServers + chrootPath));
+    }
+
+    public static URI initializeDlogNamespace(InternalConfigurationData internalConf) throws IOException {
+        DlogNamespace namespace = resolveDlogNamespace(internalConf);
+        BKDLConfig dlConfig = new BKDLConfig(namespace.ledgersStoreServers(), namespace.ledgersRootPath());
         DLMetadata dlMetadata = DLMetadata.create(dlConfig);
+        URI dlogUri = namespace.uri();
 
-        final URI dlogUri = newDlogNamespaceURI(ledgersStoreServers + chrootPath);
-
-        log.info().attr("ledgersStoreServers", ledgersStoreServers)
-                .attr("ledgersRootPath", ledgersRootPath)
+        log.info().attr("ledgersStoreServers", namespace.ledgersStoreServers())
+                .attr("ledgersRootPath", namespace.ledgersRootPath())
                 .attr("uri", dlogUri)
                 .log("Initialize DistributedLog Namespace");
         try {

@@ -19,7 +19,6 @@
 package org.apache.pulsar.functions.worker;
 
 import static org.apache.pulsar.common.policies.data.PoliciesUtil.getBundles;
-import static org.apache.pulsar.metadata.impl.MetadataStoreFactoryImpl.removeIdentifierFromMetadataURL;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.Sets;
 import io.netty.util.concurrent.DefaultThreadFactory;
@@ -278,24 +277,23 @@ public class PulsarWorkerService implements WorkerService {
             admin.close();
         }
 
-        // DistributedLog needs ZooKeeper. This is where the namespace is initialized below: BookKeeper can still use
-        // ZooKeeper if the brokers don't.
+        // DistributedLog needs ZooKeeper. BookKeeper can still use ZooKeeper if the brokers don't.
         String bookkeeperMetadataServiceUri = internalConf.getBookkeeperMetadataServiceUri();
-        String dlogMetadataUrl = workerConfig.isInitializedDlogMetadata() || bookkeeperMetadataServiceUri == null
+        String dlogMetadataUrl = bookkeeperMetadataServiceUri == null
                 ? internalConf.getMetadataStoreUrl() : bookkeeperMetadataServiceUri;
         if (isCertainlyNotZooKeeper(dlogMetadataUrl)) {
             return null;
         }
+        return getDlogNamespaceUri(workerConfig, internalConf);
+    }
 
-        // initialize the dlog namespace
-        URI dlogURI;
+    private static URI getDlogNamespaceUri(WorkerConfig workerConfig, InternalConfigurationData internalConf)
+            throws IOException {
+        if (workerConfig.isInitializedDlogMetadata()) {
+            return WorkerUtils.getInitializedDlogNamespaceUri(internalConf);
+        }
         try {
-            if (workerConfig.isInitializedDlogMetadata()) {
-                String metadataStoreUrl = removeIdentifierFromMetadataURL(internalConf.getMetadataStoreUrl());
-                dlogURI = WorkerUtils.newDlogNamespaceURI(metadataStoreUrl);
-            } else {
-                dlogURI = WorkerUtils.initializeDlogNamespace(internalConf);
-            }
+            return WorkerUtils.initializeDlogNamespace(internalConf);
         } catch (IOException ioe) {
             log.error().attr("metadataStoreUrl", internalConf.getMetadataStoreUrl())
                     .attr("metadataServiceUri",
@@ -304,8 +302,6 @@ public class PulsarWorkerService implements WorkerService {
                     .log("Failed to initialize dlog namespace for storing function packages");
             throw ioe;
         }
-
-        return dlogURI;
     }
 
     /**
@@ -394,28 +390,11 @@ public class PulsarWorkerService implements WorkerService {
             throw e;
         }
 
-        URI dlogURI = null;
-        if (brokerConfig.isMetadataStoreBackedByZookeeper()) {
-            try {
-                // initializing dlog namespace for function worker
-                if (workerConfig.isInitializedDlogMetadata()) {
-                    String metadataStoreUrl = removeIdentifierFromMetadataURL(internalConf.getMetadataStoreUrl());
-                    dlogURI = WorkerUtils.newDlogNamespaceURI(metadataStoreUrl);
-                } else {
-                    dlogURI = WorkerUtils.initializeDlogNamespace(internalConf);
-                }
-            } catch (IOException ioe) {
-                log.error().attr("metadataStoreUrl",
-                        internalConf.getMetadataStoreUrl())
-                        .attr("metadataServiceUri",
-                                internalConf.getBookkeeperMetadataServiceUri())
-                        .exception(ioe)
-                        .log("Failed to initialize dlog namespace for storing function packages");
-                throw ioe;
-            }
-        }
-
-        init(workerConfig, dlogURI, false);
+        String bookkeeperMetadataServiceUri = internalConf.getBookkeeperMetadataServiceUri();
+        boolean useZooKeeper = workerConfig.isInitializedDlogMetadata() && bookkeeperMetadataServiceUri != null
+                ? !isCertainlyNotZooKeeper(bookkeeperMetadataServiceUri)
+                : brokerConfig.isMetadataStoreBackedByZookeeper();
+        init(workerConfig, useZooKeeper ? getDlogNamespaceUri(workerConfig, internalConf) : null, false);
 
         log.info("Function worker service setup completed");
     }
