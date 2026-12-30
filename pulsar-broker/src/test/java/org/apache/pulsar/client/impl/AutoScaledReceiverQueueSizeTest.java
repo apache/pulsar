@@ -220,6 +220,52 @@ public class AutoScaledReceiverQueueSizeTest extends SharedPulsarBaseTest {
         Assert.assertEquals(batch.size(), 10);
     }
 
+    @Test(timeOut = 20000)
+    public void testBatchReceiveGrowsPastFirstProducerBatch() throws Exception {
+        String topic = newTopicName();
+        @Cleanup
+        Producer<byte[]> producer = pulsarClient.newProducer().topic(topic).enableBatching(true)
+                .batchingMaxMessages(10).batchingMaxPublishDelay(1, TimeUnit.MINUTES).create();
+        List<CompletableFuture<MessageId>> sends = new ArrayList<>();
+        for (int i = 0; i < 100; i++) {
+            sends.add(producer.sendAsync(new byte[100]));
+        }
+        FutureUtil.waitForAll(sends).get(10, TimeUnit.SECONDS);
+        @Cleanup
+        ConsumerImpl<byte[]> consumer = (ConsumerImpl<byte[]>) pulsarClient.newConsumer()
+                .topic(topic).subscriptionName("my-sub")
+                .subscriptionInitialPosition(SubscriptionInitialPosition.Earliest)
+                .autoScaledReceiverQueueSizeEnabled(true)
+                .batchReceivePolicy(BatchReceivePolicy.builder().maxNumMessages(-1).maxNumBytes(5000).build())
+                .subscribe();
+
+        // The first permit delivers ten messages. One doubling still leaves the queue full.
+        Awaitility.await().until(() -> consumer.numMessagesInQueue() == 10);
+        Assert.assertEquals(consumer.getCurrentReceiverQueueSize(), 1);
+        Assert.assertEquals(consumer.batchReceiveAsync().get(10, TimeUnit.SECONDS).size(), 50);
+    }
+
+    @Test(timeOut = 20000)
+    public void testPausedBatchReceiveTimesOutWithLargeQueueLimit() throws Exception {
+        String topic = newTopicName();
+        @Cleanup
+        ConsumerImpl<byte[]> consumer = (ConsumerImpl<byte[]>) pulsarClient.newConsumer()
+                .topic(topic).subscriptionName("my-sub")
+                .receiverQueueSize(Integer.MAX_VALUE)
+                .autoScaledReceiverQueueSizeEnabled(true)
+                .batchReceivePolicy(BatchReceivePolicy.builder().maxNumMessages(-1).maxNumBytes(1000)
+                        .timeout(100, TimeUnit.MILLISECONDS).build())
+                .subscribe();
+        @Cleanup
+        Producer<byte[]> producer = pulsarClient.newProducer().topic(topic).enableBatching(false).create();
+        producer.send(new byte[100]);
+        Awaitility.await().until(consumer.scaleReceiverQueueHint::get);
+        consumer.pause();
+
+        // Pausing keeps all new permits local, so a pending receive can grow the queue up to its limit.
+        Assert.assertEquals(consumer.batchReceiveAsync().get(5, TimeUnit.SECONDS).size(), 1);
+    }
+
     @DataProvider(name = "multiTopicsConsumerType")
     public Object[][] multiTopicsConsumerType() {
         return new Object[][] {{"topics"}, {"partitioned"}, {"pattern"}};

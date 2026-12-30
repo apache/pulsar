@@ -276,7 +276,7 @@ public abstract class ConsumerBase<T> extends HandlerState implements Consumer<T
         }
         while (scaleReceiverQueueHint.compareAndSet(true, false)) {
             int oldSize = getCurrentReceiverQueueSize();
-            int newSize = Math.min(maxReceiverQueueSize, oldSize * 2);
+            int newSize = (int) Math.min(maxReceiverQueueSize, oldSize * 2L);
             if (newSize == oldSize) {
                 break;
             }
