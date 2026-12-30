@@ -124,6 +124,7 @@ import org.apache.pulsar.common.policies.data.ClusterData;
 import org.apache.pulsar.common.policies.data.PersistentTopicInternalStats;
 import org.apache.pulsar.common.policies.data.Policies;
 import org.apache.pulsar.common.policies.data.RetentionPolicies;
+import org.apache.pulsar.common.policies.data.SubscriptionStats;
 import org.apache.pulsar.common.policies.data.TenantInfoImpl;
 import org.apache.pulsar.common.policies.data.TopicOperation;
 import org.apache.pulsar.common.policies.data.TopicStats;
@@ -543,20 +544,24 @@ public class PersistentTopicsTest extends MockedPulsarServiceBaseTest {
     @DataProvider(name = "partitionCreateSubscriptionErrors")
     public Object[][] partitionCreateSubscriptionErrors() {
         PulsarAdminException conflict = new PulsarAdminException.ConflictException(
-                new RuntimeException("Subscription already exists"), "Subscription already exists", 409);
+                new RuntimeException("Conflict"), "Conflict", 409);
         PulsarAdminException unavailable = new PulsarAdminException.ServerSideErrorException(
                 new RuntimeException("Service unavailable"), "Service unavailable", "Service unavailable", 503);
         return new Object[][]{
                 // A partition that already has the subscription must not hide the failure of the other partition
-                {List.of(unavailable, conflict), 503},
-                {List.of(conflict, unavailable), 503},
+                {List.of(unavailable, conflict), true, 503},
+                {List.of(conflict, unavailable), true, 503},
+                // Neither must a partition that refuses the subscription
+                {List.of(unavailable, conflict), false, 503},
+                {List.of(conflict, unavailable), false, 503},
                 // The subscription already exists on every partition
-                {List.of(conflict, conflict), 409},
+                {List.of(conflict, conflict), true, 409},
         };
     }
 
     @Test(dataProvider = "partitionCreateSubscriptionErrors")
     public void testCreateSubscriptionWhenAllPartitionsFail(List<PulsarAdminException> partitionErrors,
+                                                            boolean existsAfterConflict,
                                                             int expectedStatus) throws Exception {
         String testLocalTopicName = "topic-create-subscription-failed-partitions";
         AsyncResponse response = mock(AsyncResponse.class);
@@ -574,6 +579,8 @@ public class PersistentTopicsTest extends MockedPulsarServiceBaseTest {
             String topic = invocation.getArgument(0);
             return CompletableFuture.failedFuture(partitionErrors.get(TopicName.get(topic).getPartitionIndex()));
         }).when(mockTopics).createSubscriptionAsync(anyString(), anyString(), any(), anyBoolean(), any());
+        doReturn(CompletableFuture.completedFuture(existsAfterConflict ? List.of("test") : List.of()))
+                .when(mockTopics).getSubscriptionsAsync(anyString());
         doReturn(mockAdmin).when(pulsar).getAdminClient();
 
         response = mock(AsyncResponse.class);
@@ -583,8 +590,58 @@ public class PersistentTopicsTest extends MockedPulsarServiceBaseTest {
         ArgumentCaptor<RestException> errorCaptor = ArgumentCaptor.forClass(RestException.class);
         verify(response, timeout(5000).times(1)).resume(errorCaptor.capture());
         assertThat(errorCaptor.getValue().getResponse().getStatus())
-                .as("status of the response when the partitions fail with %s", partitionErrors)
+                .as("status of the response when the partitions fail with %s and the subscription exists after a"
+                        + " conflict: %s", partitionErrors, existsAfterConflict)
                 .isEqualTo(expectedStatus);
+    }
+
+    @DataProvider(name = "refusingAndUnavailablePartitions")
+    public Object[][] refusingAndUnavailablePartitions() {
+        return new Object[][]{{1, 2}, {2, 1}};
+    }
+
+    @Test(dataProvider = "refusingAndUnavailablePartitions")
+    public void testCopySubscriptionsReportsFailureOverRefusal(int refusingPartition, int unavailablePartition)
+            throws Exception {
+        TopicName topic = TopicName.get("persistent", testTenant, testNamespace, "topic-copy-subscription-failures");
+        AsyncResponse response = mock(AsyncResponse.class);
+        persistentTopics.createPartitionedTopic(response, testTenant, testNamespace, topic.getLocalName(), 3, true);
+        ArgumentCaptor<Response> responseCaptor = ArgumentCaptor.forClass(Response.class);
+        verify(response, timeout(5000).times(1)).resume(responseCaptor.capture());
+        assertEquals(responseCaptor.getValue().getStatus(), Response.Status.NO_CONTENT.getStatusCode());
+
+        SubscriptionStats subscription = ownMock(mock(SubscriptionStats.class));
+        doReturn(true).when(subscription).isDurable();
+        TopicStats stats = ownMock(mock(TopicStats.class));
+        doReturn(Map.of("test", subscription)).when(stats).getSubscriptions();
+        PulsarAdmin mockAdmin = ownMock(mock(PulsarAdmin.class));
+        Topics mockTopics = ownMock(mock(Topics.class));
+        doReturn(mockTopics).when(mockAdmin).topics();
+        doReturn(CompletableFuture.completedFuture(stats))
+                .when(mockTopics).getStatsAsync(topic.getPartition(0).toString());
+        // Copying the subscription of partition 0 answers a conflict for every partition
+        doReturn(CompletableFuture.failedFuture(new PulsarAdminException.ConflictException(
+                new RuntimeException("Conflict"), "Conflict", 409)))
+                .when(mockTopics).createSubscriptionAsync(anyString(), anyString(), any(), anyBoolean(), any());
+        doReturn(CompletableFuture.completedFuture(List.of("test")))
+                .when(mockTopics).getSubscriptionsAsync(topic.getPartition(0).toString());
+        doReturn(CompletableFuture.completedFuture(List.of()))
+                .when(mockTopics).getSubscriptionsAsync(topic.getPartition(refusingPartition).toString());
+        doReturn(CompletableFuture.failedFuture(new PulsarAdminException.ServerSideErrorException(
+                new RuntimeException("Service unavailable"), "Service unavailable", "Service unavailable", 503)))
+                .when(mockTopics).getSubscriptionsAsync(topic.getPartition(unavailablePartition).toString());
+        doReturn(mockAdmin).when(pulsar).getAdminClient();
+
+        response = mock(AsyncResponse.class);
+        persistentTopics.updatePartitionedTopic(response, testTenant, testNamespace, topic.getLocalName(), true, true,
+                true, 3);
+
+        ArgumentCaptor<RestException> errorCaptor = ArgumentCaptor.forClass(RestException.class);
+        verify(response, timeout(5000).times(1)).resume(errorCaptor.capture());
+        assertThat(errorCaptor.getValue().getResponse().getStatus())
+                .as("status when partition %s refuses the subscription and partition %s is unavailable",
+                        refusingPartition, unavailablePartition)
+                .isEqualTo(503);
     }
 
     @Test
