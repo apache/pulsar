@@ -71,6 +71,8 @@ import org.apache.pulsar.broker.loadbalance.extensions.ExtensibleLoadManagerImpl
 import org.apache.pulsar.broker.loadbalance.extensions.channel.ServiceUnitStateMetadataStoreTableViewImpl;
 import org.apache.pulsar.broker.loadbalance.impl.ModularLoadManagerImpl;
 import org.apache.pulsar.broker.namespace.OwnershipCache;
+import org.apache.pulsar.broker.resourcegroup.ResourceUsageTopicTransportManager;
+import org.apache.pulsar.broker.service.persistent.PersistentTopic;
 import org.apache.pulsar.broker.service.scalable.PrometheusSamples;
 import org.apache.pulsar.broker.testcontext.PulsarTestContext;
 import org.apache.pulsar.broker.testcontext.SpyConfig;
@@ -83,6 +85,7 @@ import org.apache.pulsar.client.impl.PulsarClientImpl;
 import org.apache.pulsar.common.naming.NamespaceName;
 import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.policies.data.OffloadPoliciesImpl;
+import org.apache.pulsar.common.policies.data.ResourceGroup;
 import org.apache.pulsar.functions.worker.WorkerConfig;
 import org.apache.pulsar.functions.worker.WorkerService;
 import org.apache.pulsar.metadata.api.MetadataCacheConfig;
@@ -179,6 +182,38 @@ public class PulsarServiceTest extends MockedPulsarServiceBaseTest {
 
         WorkerService actualWorkerService = pulsarService.getWorkerService();
         assertSame(expectedWorkerService, actualWorkerService);
+    }
+
+    @Test
+    public void testLoadResourceGroupTopicWhenBrokerBecomesReady() throws Exception {
+        setup();
+        setupDefaultTenantAndNamespace();
+        String topic = "persistent://public/default/resource-group-startup";
+        ResourceGroup group = new ResourceGroup();
+        group.setPublishRateInMsgs(10);
+        admin.resourcegroups().createResourceGroup("startup", group);
+        admin.namespaces().setNamespaceResourceGroup("public/default", "startup");
+        admin.topics().createNonPartitionedTopic(topic);
+        stopBroker();
+
+        // Load the topic as soon as requests are accepted, before start() returns.
+        conf.setResourceUsageTransportClassName(ResourceUsageTopicTransportManager.class.getName());
+        @Cleanup
+        PulsarTestContext restarted = PulsarTestContext.builder()
+                .config(conf)
+                .reuseMockBookkeeperAndMetadataStores(pulsarTestContext)
+                .pulsarServiceCustomizer(service -> service.runWhenReadyForIncomingRequests(() -> {
+                    try {
+                        service.getAdminClient().lookups().lookupTopic(topic);
+                        service.getBrokerService().getTopicIfExists(topic).get(10, TimeUnit.SECONDS).orElseThrow();
+                    } catch (Exception e) {
+                        throw new RuntimeException(e);
+                    }
+                }))
+                .build();
+
+        PersistentTopic loaded = (PersistentTopic) restarted.getBrokerService().getTopicReference(topic).orElseThrow();
+        Awaitility.await().untilAsserted(() -> assertThat(loaded.isResourceGroupRateLimitingEnabled()).isTrue());
     }
 
     /**

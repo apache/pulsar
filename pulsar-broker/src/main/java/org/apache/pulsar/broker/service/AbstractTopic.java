@@ -26,6 +26,7 @@ import static org.apache.pulsar.compaction.Compactor.COMPACTION_SUBSCRIPTION;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.MoreObjects;
 import io.github.merlimat.slog.Logger;
+import java.lang.ref.WeakReference;
 import java.time.Clock;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -161,7 +162,9 @@ public abstract class AbstractTopic implements Topic, TopicPolicyListener {
     protected volatile ResourceGroupPublishLimiter resourceGroupPublishLimiter;
 
     @Getter
-    protected boolean resourceGroupRateLimitingEnabled;
+    protected volatile boolean resourceGroupRateLimitingEnabled;
+    // Accessed on the topic's policy notification thread.
+    private String pendingResourceGroupName;
 
     private LongAdder bytesInCounter = new LongAdder();
     private LongAdder msgInCounter = new LongAdder();
@@ -381,6 +384,9 @@ public abstract class AbstractTopic implements Topic, TopicPolicyListener {
     }
 
     protected void updateTopicPolicyByNamespacePolicy(Policies namespacePolicies) {
+        if (pendingResourceGroupName != null) {
+            pendingResourceGroupName = namespacePolicies.resource_group_name;
+        }
         log.debug()
                 .attr("namespacePolicies", namespacePolicies)
                 .log("updateTopicPolicyByNamespacePolicy,data");
@@ -1441,14 +1447,24 @@ public abstract class AbstractTopic implements Topic, TopicPolicyListener {
 
     public void updateResourceGroupLimiter(@NonNull Policies namespacePolicies) {
         requireNonNull(namespacePolicies);
-        // attach the resource-group level rate limiters, if set
-        String rgName = namespacePolicies.resource_group_name;
+        applyResourceGroupLimiter(namespacePolicies.resource_group_name);
+    }
+
+    private void applyResourceGroupLimiter(String rgName) {
         if (rgName != null) {
-            final ResourceGroup resourceGroup =
-                    brokerService.getPulsar().getResourceGroupServiceManager().resourceGroupGet(rgName);
+            var pulsar = brokerService.getPulsar();
+            // Check readiness before the lookup so we cannot miss completion between the two.
+            var ready = pulsar.getResourceGroupsReady();
+            boolean loading = !ready.isDone();
+            var service = pulsar.getResourceGroupServiceManager();
+            ResourceGroup resourceGroup = service != null ? service.resourceGroupGet(rgName) : null;
+            if (resourceGroup == null && loading) {
+                deferResourceGroupLimiter(rgName, ready);
+                return;
+            }
             if (resourceGroup != null) {
-                this.resourceGroupRateLimitingEnabled = true;
                 this.resourceGroupPublishLimiter = resourceGroup.getResourceGroupPublishLimiter();
+                this.resourceGroupRateLimitingEnabled = true;
                 log.info()
                         .attr("resourceGroup", rgName)
                         .log("Using resource group rate limiter for topic");
@@ -1459,7 +1475,23 @@ public abstract class AbstractTopic implements Topic, TopicPolicyListener {
                 this.resourceGroupRateLimitingEnabled = false;
             }
         }
+        pendingResourceGroupName = null;
         updateActiveRateLimiters();
+    }
+
+    private void deferResourceGroupLimiter(String rgName, CompletableFuture<Void> ready) {
+        boolean alreadyPending = pendingResourceGroupName != null;
+        pendingResourceGroupName = rgName;
+        if (!alreadyPending) {
+            // Metadata loading can retry indefinitely. Don't keep an unloaded topic alive while waiting.
+            var reference = new WeakReference<>(this);
+            ready.thenRunAsync(() -> {
+                var topic = reference.get();
+                if (topic != null && topic.pendingResourceGroupName != null) {
+                    topic.applyResourceGroupLimiter(topic.pendingResourceGroupName);
+                }
+            }, getPoliciesNotifyThread());
+        }
     }
 
     private void updateBrokerEntryFilterNames() {

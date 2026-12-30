@@ -53,6 +53,7 @@ public class ResourceGroupConfigListener implements Consumer<Notification>, Auto
     private final PulsarService pulsarService;
     private final ResourceGroupResources rgResources;
     private final Runnable cancelListener;
+    final CompletableFuture<Void> initialLoad = new CompletableFuture<>();
     // Guarded by this
     private ResourceGroupNamespaceConfigListener rgNamespaceConfigListener;
     // Guarded by this
@@ -74,6 +75,7 @@ public class ResourceGroupConfigListener implements Consumer<Notification>, Auto
                             new ResourceGroupNamespaceConfigListener(rgService, pulsarService, this);
                 }
             }
+            initialLoad.complete(null);
         }).exceptionally(e -> {
             long nextRetry = retry + 1;
             long delay = 500 * nextRetry;
@@ -207,6 +209,7 @@ public class ResourceGroupConfigListener implements Consumer<Notification>, Auto
     @Override
     public synchronized void close() {
         closed = true;
+        initialLoad.cancel(false);
         cancelListener.run();
         if (rgNamespaceConfigListener != null) {
             rgNamespaceConfigListener.close();

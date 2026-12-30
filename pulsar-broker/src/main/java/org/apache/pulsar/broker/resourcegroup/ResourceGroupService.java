@@ -70,6 +70,10 @@ public class ResourceGroupService implements AutoCloseable{
         this.initialize();
     }
 
+    public void onResourceGroupsLoaded(Runnable action) {
+        rgConfigListener.initialLoad.thenRun(action);
+    }
+
     // For testing only.
     public ResourceGroupService(PulsarService pulsar, TimeUnit timescale,
                                 ResourceUsageTopicTransportManager transportMgr,

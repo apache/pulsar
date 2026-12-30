@@ -241,7 +241,8 @@ public class PulsarService implements AutoCloseable, ShutdownService {
     protected CompactionServiceFactory compactionServiceFactory;
     private StrategicTwoPhaseCompactor strategicCompactor;
     private ResourceUsageTransportManager resourceUsageTransportManager;
-    private ResourceGroupService resourceGroupServiceManager;
+    private volatile ResourceGroupService resourceGroupServiceManager;
+    private final CompletableFuture<Void> resourceGroupsReady = new CompletableFuture<>();
     private final Clock clock;
 
     private final ScheduledExecutorService executor;
@@ -577,6 +578,7 @@ public class PulsarService implements AutoCloseable, ShutdownService {
                 }
                 this.resourceUsageTransportManager = null;
             }
+            resourceGroupsReady.cancel(false);
             if (this.resourceGroupServiceManager != null) {
                 try {
                     this.resourceGroupServiceManager.close();
@@ -1213,7 +1215,10 @@ public class PulsarService implements AutoCloseable, ShutdownService {
                 Object object = ctor.newInstance(this);
                 this.resourceUsageTransportManager = (ResourceUsageTopicTransportManager) object;
             }
+            // The usage transport connects back to this broker, so it can only start after requests are accepted.
+            // Topics loaded in the meantime need the groups from the initial metadata read.
             this.resourceGroupServiceManager = new ResourceGroupService(this);
+            resourceGroupServiceManager.onResourceGroupsLoaded(() -> resourceGroupsReady.complete(null));
             if (localMetadataSynchronizer != null) {
                 localMetadataSynchronizer.start();
             }
@@ -1241,6 +1246,7 @@ public class PulsarService implements AutoCloseable, ShutdownService {
             log.error().exception(e).log("Failed to start Pulsar service");
             PulsarServerException startException = PulsarServerException.from(e);
             readyForIncomingRequestsFuture.completeExceptionally(startException);
+            resourceGroupsReady.completeExceptionally(startException);
             throw startException;
         } finally {
             mutex.unlock();
