@@ -18,6 +18,7 @@
  */
 package org.apache.pulsar.broker.transaction.buffer.impl;
 
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.RETURNS_DEEP_STUBS;
 import static org.mockito.Mockito.mock;
@@ -33,6 +34,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import org.apache.pulsar.broker.service.BrokerServiceException;
 import org.apache.pulsar.broker.service.persistent.PersistentTopic;
 import org.apache.pulsar.broker.transaction.buffer.impl.SnapshotSegmentAbortedTxnProcessorImpl.PersistentWorker;
 import org.testng.annotations.AfterMethod;
@@ -113,6 +115,39 @@ public class SnapshotSegmentAbortedTxnProcessorWorkerTest {
         appendedWhileOperating.get().get(5, TimeUnit.SECONDS);
         worker.appendTask(PersistentWorker.OperationType.WriteSegment,
                 () -> CompletableFuture.completedFuture(null)).get(5, TimeUnit.SECONDS);
+    }
+
+    /** A failed write stays in the queue, and the ones behind it wait for the next operation. */
+    @Test(timeOut = 10_000)
+    public void testClearCancelsQueuedTasksWithoutRunningThem() throws Exception {
+        CompletableFuture<Void> firstWrite = new CompletableFuture<>();
+        AtomicInteger firstRuns = new AtomicInteger();
+        AtomicInteger secondRuns = new AtomicInteger();
+        CompletableFuture<Void> firstResult = worker.appendTask(PersistentWorker.OperationType.WriteSegment, () -> {
+            firstRuns.incrementAndGet();
+            return firstWrite;
+        });
+        CompletableFuture<Void> secondResult = worker.appendTask(PersistentWorker.OperationType.DeleteSegment, () -> {
+            secondRuns.incrementAndGet();
+            return new CompletableFuture<>();
+        });
+        firstWrite.completeExceptionally(new IllegalStateException("injected"));
+        assertThatThrownBy(() -> firstResult.get(5, TimeUnit.SECONDS))
+                .hasCauseInstanceOf(IllegalStateException.class);
+        assertFalse(secondResult.isDone());
+
+        AtomicBoolean cleared = new AtomicBoolean();
+        worker.appendTask(PersistentWorker.OperationType.Clear, () -> {
+            cleared.set(true);
+            return CompletableFuture.completedFuture(null);
+        }).get(5, TimeUnit.SECONDS);
+
+        assertTrue(cleared.get());
+        assertThatThrownBy(() -> secondResult.get(5, TimeUnit.SECONDS))
+                .hasCauseInstanceOf(BrokerServiceException.ServiceUnitNotReadyException.class);
+        assertEquals(firstRuns.get(), 1, "The failed write must not be started again");
+        assertEquals(secondRuns.get(), 0, "The queued operation must not be started");
+        assertTrue(worker.taskQueue.isEmpty());
     }
 
     @AfterMethod(alwaysRun = true)

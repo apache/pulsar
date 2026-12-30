@@ -30,6 +30,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.function.Function;
 import lombok.CustomLog;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.distributedlog.DistributedLogConfiguration;
@@ -37,6 +38,7 @@ import org.apache.distributedlog.DistributedLogConstants;
 import org.apache.distributedlog.api.DistributedLogManager;
 import org.apache.distributedlog.api.namespace.Namespace;
 import org.apache.distributedlog.api.namespace.NamespaceBuilder;
+import org.apache.distributedlog.exceptions.LogNotFoundException;
 import org.apache.distributedlog.exceptions.ZKException;
 import org.apache.distributedlog.impl.metadata.BKDLConfig;
 import org.apache.distributedlog.metadata.DLMetadata;
@@ -174,11 +176,43 @@ public class BookKeeperPackagesStorage implements PackagesStorage {
     @Override
     public CompletableFuture<Void> deleteAsync(String path) {
         return namespace.getNamespaceDriver().getLogMetadataStore().getLogLocation(path)
-            .thenCompose(uri -> uri.map(value -> namespace.getNamespaceDriver()
-                .getLogStreamMetadataStore(NamespaceDriver.Role.WRITER).deleteLog(value, path))
-                .orElse(null));
+            .thenCompose(uri -> uri.map(value -> deleteLog(value, path)).orElse(null));
     }
 
+    @Override
+    public CompletableFuture<Boolean> deleteIfExistsAsync(String path) {
+        return namespace.getNamespaceDriver().getLogMetadataStore().getLogLocation(path).thenComposeAsync(uri -> {
+            if (uri.isEmpty()) {
+                return CompletableFuture.completedFuture(false);
+            }
+            return deleteLog(uri.get(), path).<CompletableFuture<Boolean>>handle((ignored, error) -> {
+                if (error == null) {
+                    return CompletableFuture.completedFuture(true);
+                }
+                if (error instanceof ZKException zkError
+                        && zkError.getKeeperExceptionCode() == KeeperException.Code.NONODE) {
+                    // Recursive deletion can also report NONODE when one of the log's children has disappeared.
+                    return confirmLogMissing(uri.get(), path, error);
+                }
+                return CompletableFuture.failedFuture(error);
+            }).thenCompose(Function.identity());
+        }, executor);
+    }
+
+    private CompletableFuture<Void> deleteLog(URI uri, String path) {
+        return namespace.getNamespaceDriver().getLogStreamMetadataStore(NamespaceDriver.Role.WRITER)
+                .deleteLog(uri, path);
+    }
+
+    private CompletableFuture<Boolean> confirmLogMissing(URI uri, String path, Throwable deleteError) {
+        return namespace.getNamespaceDriver().getLogStreamMetadataStore(NamespaceDriver.Role.WRITER)
+            .logExists(uri, path).<CompletableFuture<Boolean>>handle((ignored, error) -> {
+                if (error instanceof LogNotFoundException) {
+                    return CompletableFuture.completedFuture(false);
+                }
+                return CompletableFuture.failedFuture(error == null ? deleteError : error);
+            }).thenCompose(Function.identity());
+    }
 
     @Override
     public CompletableFuture<List<String>> listAsync(String path) {
