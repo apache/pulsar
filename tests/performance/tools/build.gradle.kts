@@ -25,6 +25,9 @@ plugins {
 dependencies {
     implementation(project(":tests:performance:common"))
     implementation(project(":pulsar-client-original"))
+    // The client of the scalable topics
+    implementation(project(":pulsar-client-v5"))
+    implementation(project(":pulsar-tls-factory-api"))
     implementation(libs.hdrHistogram)
     implementation(libs.picocli)
     // The Pulsar client's warnings, such as its reconnections, into a file in the workload's output directory

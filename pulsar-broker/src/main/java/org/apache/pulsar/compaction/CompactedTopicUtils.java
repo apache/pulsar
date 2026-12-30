@@ -76,9 +76,12 @@ public class CompactedTopicUtils {
             readPosition = cursor.getReadPosition();
         }
 
-        // Once retention has trimmed the original ledger at that position, only the compacted ledger has the data.
-        final Position originalLedgerLimit = originalLedgerReadPosition != null
-                && isRetained(cursor, originalLedgerReadPosition) ? originalLedgerReadPosition : null;
+        // Fall back to the compacted ledger only if retention removed unread entries.
+        Position reached = originalLedgerReadPosition;
+        if (reached != null && readPosition.compareTo(reached) > 0) {
+            reached = readPosition;
+        }
+        final Position originalLedgerLimit = reached == null ? null : originalLedgerLimit(cursor, reached);
         if (originalLedgerLimit != null && readPosition.compareTo(originalLedgerLimit) >= 0) {
             return readOriginalLedger(cursor, maxEntries, bytesToRead, maxReadPosition, wait);
         }
@@ -181,8 +184,28 @@ public class CompactedTopicUtils {
         }
     }
 
-    private static boolean isRetained(ManagedCursor cursor, Position position) {
+    private static Position originalLedgerLimit(ManagedCursor cursor, Position position) {
+        Position lastTrimmed = cursor.getManagedLedger().getLastTrimmedPosition();
         Position firstPosition = cursor.getManagedLedger().getFirstPosition();
-        return firstPosition == null || position.compareTo(firstPosition) > 0;
+        // With only an empty current ledger left, getFirstPosition() can report the last confirmed ledger
+        // with entry id -1 even after it was trimmed.
+        if ((lastTrimmed == null || position.compareTo(lastTrimmed) > 0)
+                && (firstPosition == null || position.compareTo(firstPosition) > 0)) {
+            return position;
+        }
+        if (lastTrimmed == null) {
+            return null;
+        }
+        // On redelivery, read only the trimmed prefix from the snapshot. The retained log can contain
+        // tombstones that a later compaction removed.
+        if (lastTrimmed.getEntryId() == Long.MAX_VALUE) {
+            // A source update can restore all or part of a shadow's locally trimmed prefix.
+            Long retained = cursor.getManagedLedger().getLedgersInfo().ceilingKey(position.getLedgerId());
+            if (retained == null) {
+                return null;
+            }
+            return retained == position.getLedgerId() ? position : PositionFactory.create(retained, 0);
+        }
+        return lastTrimmed.getNext();
     }
 }

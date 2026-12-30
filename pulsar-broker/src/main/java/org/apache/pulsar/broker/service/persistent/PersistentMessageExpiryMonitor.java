@@ -235,6 +235,9 @@ public class PersistentMessageExpiryMonitor implements FindEntryCallback, Messag
             msgExpired.recordMultipleEvents(numMessagesExpired, 0 /* no value stats */);
             totalMsgExpired.add(numMessagesExpired);
             notifyMarkDeletePositionMoveForward();
+            if (subscription != null) {
+                subscription.checkEndOfTopic();
+            }
             expirationCheckInProgress = FALSE;
             log.debug()
                     .attr("numMessagesExpired", numMessagesExpired)
