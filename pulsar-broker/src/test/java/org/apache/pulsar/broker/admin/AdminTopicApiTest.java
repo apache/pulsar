@@ -67,6 +67,7 @@ import org.apache.pulsar.common.naming.TopicDomain;
 import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.partition.PartitionedTopicMetadata;
 import org.apache.pulsar.common.policies.data.ErrorData;
+import org.apache.pulsar.common.policies.data.PartitionedTopicStats;
 import org.apache.pulsar.common.policies.data.TopicStats;
 import org.apache.pulsar.common.policies.data.stats.NonPersistentTopicStatsImpl;
 import org.apache.pulsar.common.policies.data.stats.TopicStatsImpl;
@@ -260,6 +261,36 @@ public class AdminTopicApiTest extends SharedPulsarBaseTest {
     }
 
     @Test
+    public void testGetInternalInfoForNonPartitionedTopic() throws Exception {
+        String existingTopic = newTopicName();
+        admin.topics().createNonPartitionedTopic(existingTopic);
+        assertThat(admin.topics().getInternalInfo(existingTopic)).isNotBlank();
+
+        String missingTopic = newTopicName();
+        assertThatThrownBy(() -> admin.topics().getInternalInfo(missingTopic))
+                .isInstanceOf(PulsarAdminException.NotFoundException.class)
+                .hasMessageContaining("Topic " + missingTopic + " not found");
+    }
+
+    @Test
+    public void testGetInternalInfoForPartitionedTopicWithMissingPartition() throws Exception {
+        String topic = newTopicName();
+        String missingPartition = TopicName.get(topic).getPartition(1).toString();
+        admin.topics().createPartitionedTopic(topic, 2);
+        for (int i = 0; i < 2; i++) {
+            try (Producer<String> producer = pulsarClient.newProducer(Schema.STRING)
+                    .topic(TopicName.get(topic).getPartition(i).toString()).enableBatching(false).create()) {
+                producer.send("message");
+            }
+        }
+        admin.topics().delete(missingPartition, true);
+
+        assertThatThrownBy(() -> admin.topics().getInternalInfo(topic))
+                .isInstanceOf(PulsarAdminException.NotFoundException.class)
+                .hasMessageContaining("Topic " + missingPartition + " not found");
+    }
+
+    @Test
     public void testGetPartitionedInternalStatsWhenAllPartitionsAreMissing() throws Exception {
         String topic = newTopicName();
         getPulsar().getPulsarResources().getNamespaceResources().getPartitionedTopicResources()
@@ -270,6 +301,21 @@ public class AdminTopicApiTest extends SharedPulsarBaseTest {
                 .as("internal stats of a partitioned topic without any partition must fail with HTTP 404")
                 .isInstanceOf(PulsarAdminException.NotFoundException.class)
                 .hasMessage("Internal topics have not been generated yet");
+    }
+
+    @Test
+    public void testGetPartitionedStatsWhenAllPartitionsAreMissing() throws Exception {
+        String topic = newTopicName();
+        getPulsar().getPulsarResources().getNamespaceResources().getPartitionedTopicResources()
+                .createPartitionedTopicAsync(TopicName.get(topic), new PartitionedTopicMetadata(2))
+                .get(5, TimeUnit.SECONDS);
+
+        PartitionedTopicStats stats = admin.topics().getPartitionedStats(topic, false);
+        assertThat(stats.getMetadata().partitions).as("partitions in the metadata").isEqualTo(2);
+        assertThat(stats.getPartitions()).as("partitions without perPartition").isEmpty();
+
+        assertThat(admin.topics().getPartitionedStats(topic, true).getPartitions())
+                .as("placeholder for the partitions that have not been created yet").containsOnlyKeys(topic);
     }
 
     @Test
