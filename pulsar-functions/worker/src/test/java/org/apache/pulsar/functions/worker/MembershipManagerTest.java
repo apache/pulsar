@@ -18,6 +18,7 @@
  */
 package org.apache.pulsar.functions.worker;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.any;
 import static org.mockito.Mockito.anyString;
 import static org.mockito.Mockito.argThat;
@@ -29,23 +30,32 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertNotNull;
+import static org.testng.Assert.expectThrows;
+import jakarta.ws.rs.WebApplicationException;
+import java.net.URI;
 import java.util.LinkedList;
 import java.util.List;
 import java.util.Map;
 import lombok.Cleanup;
 import org.apache.distributedlog.api.namespace.Namespace;
 import org.apache.pulsar.client.admin.PulsarAdmin;
+import org.apache.pulsar.client.admin.Topics;
 import org.apache.pulsar.client.api.ConsumerBuilder;
 import org.apache.pulsar.client.api.ConsumerEventListener;
 import org.apache.pulsar.client.api.PulsarClient;
 import org.apache.pulsar.client.api.PulsarClientException;
 import org.apache.pulsar.client.api.Reader;
 import org.apache.pulsar.client.api.ReaderBuilder;
+import org.apache.pulsar.client.api.Schema;
 import org.apache.pulsar.client.api.SubscriptionType;
 import org.apache.pulsar.client.impl.ConnectionPool;
+import org.apache.pulsar.client.impl.ConsumerBuilderImpl;
 import org.apache.pulsar.client.impl.ConsumerImpl;
 import org.apache.pulsar.client.impl.PulsarClientImpl;
 import org.apache.pulsar.common.functions.WorkerInfo;
+import org.apache.pulsar.common.policies.data.stats.ConsumerStatsImpl;
+import org.apache.pulsar.common.policies.data.stats.SubscriptionStatsImpl;
+import org.apache.pulsar.common.policies.data.stats.TopicStatsImpl;
 import org.apache.pulsar.common.util.ObjectMapperFactory;
 import org.apache.pulsar.functions.proto.Assignment;
 import org.apache.pulsar.functions.proto.FunctionMetaData;
@@ -53,7 +63,9 @@ import org.apache.pulsar.functions.proto.Instance;
 import org.apache.pulsar.functions.runtime.thread.ThreadRuntimeFactory;
 import org.apache.pulsar.functions.runtime.thread.ThreadRuntimeFactoryConfig;
 import org.apache.pulsar.functions.utils.FunctionCommon;
+import org.apache.pulsar.functions.worker.rest.api.WorkerImpl;
 import org.mockito.Mockito;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 public class MembershipManagerTest {
@@ -121,6 +133,89 @@ public class MembershipManagerTest {
         instance.setFunctionMetaData().copyFrom(function);
         instance.setInstanceId(instanceId);
         return instance;
+    }
+
+    @DataProvider
+    public Object[][] workerRedirects() {
+        return new Object[][] {
+                {false, "https", 8443},
+                {true, "http", 8080},
+                {false, "http", 8080},
+                {true, "https", 8443}
+        };
+    }
+
+    @SuppressWarnings("deprecation")
+    private static ConsumerStatsImpl remoteWorker(PulsarClientImpl client, boolean tlsEnabled)
+            throws PulsarClientException {
+        WorkerConfig remoteConfig = new WorkerConfig().setWorkerId("worker-2").setWorkerHostname("remote")
+                .setWorkerPort(8080).setWorkerPortTls(8443).setTlsEnabled(tlsEnabled);
+        WorkerService remote = mock(WorkerService.class);
+        when(remote.getWorkerConfig()).thenReturn(remoteConfig);
+        ConsumerBuilderImpl<byte[]> builder = spy(new ConsumerBuilderImpl<>(client, Schema.BYTES));
+        doReturn(mock(ConsumerImpl.class)).when(builder).subscribe();
+        when(client.newConsumer()).thenReturn(builder);
+        try (LeaderService leader = new LeaderService(remote, client, null, null, null, null, null, null)) {
+            leader.start();
+        }
+
+        // Use the coordination consumer's actual metadata as the broker would expose it to another worker.
+        ConsumerStatsImpl consumer = new ConsumerStatsImpl();
+        consumer.setConsumerName(builder.getConf().getConsumerName());
+        consumer.setMetadata(builder.getConf().getProperties());
+        return consumer;
+    }
+
+    @Test(dataProvider = "workerRedirects")
+    public void testWorkerRedirectUsesRequestScheme(boolean tlsEnabled, String scheme, int expectedPort)
+            throws Exception {
+        PulsarClientImpl client = mock(PulsarClientImpl.class);
+        ConsumerStatsImpl consumer = remoteWorker(client, tlsEnabled);
+        int legacyPort = tlsEnabled ? 8443 : 8080;
+        assertThat(consumer.getMetadata()).containsEntry("id", "worker-2:remote:" + legacyPort);
+        SubscriptionStatsImpl subscription = new SubscriptionStatsImpl();
+        subscription.setActiveConsumerName(consumer.getConsumerName());
+        subscription.getConsumers().add(consumer);
+        TopicStatsImpl stats = new TopicStatsImpl();
+        stats.subscriptions.put(LeaderService.COORDINATION_TOPIC_SUBSCRIPTION, subscription);
+        PulsarAdmin admin = mock(PulsarAdmin.class);
+        Topics topics = mock(Topics.class);
+        when(admin.topics()).thenReturn(topics);
+        when(topics.getStats(workerConfig.getClusterCoordinationTopic())).thenReturn(stats);
+        PulsarWorkerService local = mock(PulsarWorkerService.class);
+        when(local.getWorkerConfig()).thenReturn(workerConfig);
+        when(local.isInitialized()).thenReturn(true);
+        when(local.getLeaderService()).thenReturn(mock(LeaderService.class));
+        MembershipManager membership = new MembershipManager(local, client, admin);
+        when(local.getMembershipManager()).thenReturn(membership);
+
+        WorkerImpl workers = new WorkerImpl(() -> local);
+        assertThat(workers.getClusterLeader(null).getPort()).isEqualTo(legacyPort);
+        assertThat(workers.getCluster(null)).extracting(WorkerInfo::getPort).containsExactly(legacyPort);
+        String path = "/admin/v2/worker/rebalance?key=value";
+        URI request = URI.create(scheme + "://local:9090" + path);
+        WebApplicationException redirect = expectThrows(WebApplicationException.class,
+                () -> workers.rebalance(request, null));
+        assertThat(redirect.getResponse().getStatus()).isEqualTo(307);
+        assertThat(redirect.getResponse().getLocation())
+                .isEqualTo(URI.create(scheme + "://remote:" + expectedPort + path));
+
+        @Cleanup
+        FunctionRuntimeManager runtime = new FunctionRuntimeManager(workerConfig, local, null, membership,
+                mock(ConnectorsManager.class), mock(FunctionsManager.class), null, null, null);
+        runtime.setAssignment(createAssignment("worker-2", createFunctionMetaData("tenant", "ns", "fn"), 0));
+        String statsPath = "/admin/v3/functions/tenant/ns/fn/0/stats";
+        URI statsRequest = URI.create(scheme + "://local:9090" + statsPath);
+        WebApplicationException statsRedirect = expectThrows(WebApplicationException.class,
+                () -> runtime.getFunctionInstanceStats("tenant", "ns", "fn", 0, statsRequest));
+        assertThat(statsRedirect.getResponse().getLocation())
+                .isEqualTo(URI.create(scheme + "://remote:" + expectedPort + statsPath));
+
+        // Older peers only publish the three-part identifier.
+        consumer.setMetadata(Map.of("id", consumer.getMetadata().get("id")));
+        WebApplicationException legacyRedirect = expectThrows(WebApplicationException.class,
+                () -> workers.rebalance(request, null));
+        assertThat(legacyRedirect.getResponse().getLocation().getPort()).isEqualTo(legacyPort);
     }
 
     @Test

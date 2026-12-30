@@ -20,6 +20,7 @@ package org.apache.pulsar.functions.worker;
 
 import static org.apache.pulsar.functions.worker.SchedulerManager.checkHeartBeatFunction;
 import com.google.common.annotations.VisibleForTesting;
+import java.net.URI;
 import java.util.Collection;
 import java.util.HashMap;
 import java.util.Iterator;
@@ -29,6 +30,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.stream.Collectors;
 import lombok.CustomLog;
+import org.apache.commons.lang3.math.NumberUtils;
 import org.apache.pulsar.client.admin.PulsarAdmin;
 import org.apache.pulsar.client.admin.PulsarAdminException;
 import org.apache.pulsar.client.api.PulsarClient;
@@ -51,8 +53,6 @@ public class MembershipManager implements AutoCloseable {
 
     static final String COORDINATION_TOPIC_SUBSCRIPTION = "participants";
 
-    private static final String WORKER_IDENTIFIER = "id";
-
     // How long functions have remained assigned or scheduled on a failed node
     // FullyQualifiedInstanceId (String) -> time in millis
     // Uses String key instead of Instance to avoid relying on LightProto's identity-based hashCode/equals
@@ -65,6 +65,10 @@ public class MembershipManager implements AutoCloseable {
     }
 
     public List<WorkerInfo> getCurrentMembership() {
+        return getCurrentMembership(null);
+    }
+
+    public List<WorkerInfo> getCurrentMembership(URI requestUri) {
 
         List<WorkerInfo> workerIds = new LinkedList<>();
         TopicStats topicStats = null;
@@ -80,13 +84,16 @@ public class MembershipManager implements AutoCloseable {
 
         for (ConsumerStats consumerStats : topicStats.getSubscriptions()
                 .get(COORDINATION_TOPIC_SUBSCRIPTION).getConsumers()) {
-            WorkerInfo workerInfo = WorkerInfo.parseFrom(consumerStats.getMetadata().get(WORKER_IDENTIFIER));
-            workerIds.add(workerInfo);
+            workerIds.add(getWorkerInfo(consumerStats, requestUri));
         }
         return workerIds;
     }
 
     public WorkerInfo getLeader() {
+        return getLeader(null);
+    }
+
+    public WorkerInfo getLeader(URI requestUri) {
         TopicStats topicStats = null;
         try {
             topicStats = this.pulsarAdmin.topics().getStats(this.workerConfig.getClusterCoordinationTopic());
@@ -104,13 +111,36 @@ public class MembershipManager implements AutoCloseable {
         for (ConsumerStats consumerStats : topicStats.getSubscriptions()
                 .get(COORDINATION_TOPIC_SUBSCRIPTION).getConsumers()) {
             if (consumerStats.getConsumerName().equals(activeConsumerName)) {
-                leader = WorkerInfo.parseFrom(consumerStats.getMetadata().get(WORKER_IDENTIFIER));
+                leader = getWorkerInfo(consumerStats, requestUri);
             }
         }
         if (leader == null) {
             log.warn("Failed to determine leader in functions cluster");
         }
         return leader;
+    }
+
+    private static WorkerInfo getWorkerInfo(ConsumerStats consumer, URI requestUri) {
+        Map<String, String> metadata = consumer.getMetadata();
+        WorkerInfo worker = WorkerInfo.parseFrom(metadata.get(LeaderService.WORKER_IDENTIFIER));
+        if (requestUri == null) {
+            return worker;
+        }
+
+        // The id contains the default port. Only dual-listener workers advertise an alternate port.
+        String port;
+        if ("https".equalsIgnoreCase(requestUri.getScheme())) {
+            port = metadata.get(LeaderService.WORKER_HTTPS_PORT);
+        } else if ("http".equalsIgnoreCase(requestUri.getScheme())) {
+            port = metadata.get(LeaderService.WORKER_HTTP_PORT);
+        } else {
+            return worker;
+        }
+        int redirectPort = NumberUtils.toInt(port);
+        if (redirectPort <= 0 || redirectPort > 65535) {
+            return worker;
+        }
+        return WorkerInfo.of(worker.getWorkerId(), worker.getWorkerHostname(), redirectPort);
     }
 
     @Override

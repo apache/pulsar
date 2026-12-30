@@ -25,6 +25,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.function.Supplier;
 import lombok.CustomLog;
 import org.apache.pulsar.client.api.Consumer;
+import org.apache.pulsar.client.api.ConsumerBuilder;
 import org.apache.pulsar.client.api.ConsumerEventListener;
 import org.apache.pulsar.client.api.Producer;
 import org.apache.pulsar.client.api.PulsarClient;
@@ -56,7 +57,9 @@ public class LeaderService implements AutoCloseable, ConsumerEventListener {
 
     static final String COORDINATION_TOPIC_SUBSCRIPTION = "participants";
 
-    private static final String WORKER_IDENTIFIER = "id";
+    static final String WORKER_IDENTIFIER = "id";
+    static final String WORKER_HTTP_PORT = "workerPort";
+    static final String WORKER_HTTPS_PORT = "workerPortTls";
 
     public LeaderService(WorkerService workerService,
                          PulsarClient pulsarClient,
@@ -84,18 +87,31 @@ public class LeaderService implements AutoCloseable, ConsumerEventListener {
     }
 
     public void start() throws PulsarClientException {
+        start(false);
+    }
+
+    void start(boolean runAsStandalone) throws PulsarClientException {
         // the leaders service is using a `coordination` topic for leader election.
         // we don't produce any messages into this topic, we only use the `failover` subscription
         // to elect an active consumer as the leader worker. The leader worker will be responsible
         // for scheduling snapshots for FMT and doing task assignment.
-        consumer = (ConsumerImpl<byte[]>) pulsarClient.newConsumer()
+        ConsumerBuilder<byte[]> builder = pulsarClient.newConsumer()
                 .topic(workerConfig.getClusterCoordinationTopic())
                 .subscriptionName(COORDINATION_TOPIC_SUBSCRIPTION)
                 .subscriptionType(SubscriptionType.Failover)
                 .consumerEventListener(this)
                 .property(WORKER_IDENTIFIER, consumerName)
-                .consumerName(consumerName)
-                .subscribe();
+                .consumerName(consumerName);
+        // Keep the three-part id for older workers and advertise the other listener separately.
+        if (workerConfig.getWorkerPort() != null && workerConfig.getWorkerPortTls() != null) {
+            if (workerConfig.getTlsEnabled()) {
+                builder.property(WORKER_HTTP_PORT, workerConfig.getWorkerPort().toString());
+            } else if (!runAsStandalone) {
+                // Only the broker binds the configured HTTPS port independently of tlsEnabled.
+                builder.property(WORKER_HTTPS_PORT, workerConfig.getWorkerPortTls().toString());
+            }
+        }
+        consumer = (ConsumerImpl<byte[]>) builder.subscribe();
     }
 
     @Override

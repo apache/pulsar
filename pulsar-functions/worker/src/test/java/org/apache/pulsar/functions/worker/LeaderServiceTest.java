@@ -20,8 +20,10 @@ package org.apache.pulsar.functions.worker;
 
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
@@ -135,6 +137,22 @@ public class LeaderServiceTest {
         if (leaderService != null) {
             leaderService.close();
             leaderService = null;
+        }
+    }
+
+    @Test
+    public void testStandaloneDoesNotAdvertiseDisabledTlsPort() throws PulsarClientException {
+        WorkerConfig config = new WorkerConfig().setWorkerId("worker-2").setWorkerHostname("remote")
+                .setWorkerPort(6750).setWorkerPortTls(6751);
+        WorkerService worker = mock(WorkerService.class);
+        when(worker.getWorkerConfig()).thenReturn(config);
+        try (LeaderService standalone = new LeaderService(worker, mockClient, functionAssignmentTailer,
+                schedulerManager, functionRuntimeManager, functionMetadataManager, membershipManager,
+                ErrorNotifier.getDefaultImpl())) {
+            standalone.start(true);
+            ConsumerBuilder<byte[]> builder = mockClient.newConsumer();
+            verify(builder).property("id", "worker-2:remote:6750");
+            verify(builder, never()).property(eq(LeaderService.WORKER_HTTPS_PORT), anyString());
         }
     }
 

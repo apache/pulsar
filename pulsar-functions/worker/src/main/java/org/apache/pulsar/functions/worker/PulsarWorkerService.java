@@ -32,6 +32,7 @@ import java.util.Map;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.function.Supplier;
+import lombok.AccessLevel;
 import lombok.CustomLog;
 import lombok.Getter;
 import org.apache.commons.lang3.StringUtils;
@@ -86,6 +87,8 @@ public class PulsarWorkerService implements WorkerService {
     }
 
     private WorkerConfig workerConfig;
+    @Getter(AccessLevel.NONE)
+    private boolean runAsStandalone;
 
     private PulsarClient client;
     private FunctionRuntimeManager functionRuntimeManager;
@@ -190,6 +193,7 @@ public class PulsarWorkerService implements WorkerService {
         this.metricsGenerator = new MetricsGenerator(this.statsUpdater, workerConfig);
         this.openTelemetry = new PulsarWorkerOpenTelemetry(workerConfig);
         this.workerConfig = workerConfig;
+        this.runAsStandalone = runAsStandalone;
         this.dlogUri = dlogUri;
         this.workerStatsManager = new WorkerStatsManager(workerConfig, runAsStandalone, openTelemetry.getMeter());
         this.functions = new FunctionsImpl(() -> PulsarWorkerService.this);
@@ -576,7 +580,7 @@ public class PulsarWorkerService implements WorkerService {
               errorNotifier);
 
             log.info("/** Start Leader Service **/");
-            leaderService.start();
+            leaderService.start(runAsStandalone);
 
             // initialize function metadata manager
             log.info("/** Initializing Metadata Manager **/");
