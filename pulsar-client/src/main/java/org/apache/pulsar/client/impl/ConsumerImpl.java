@@ -1792,6 +1792,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         // if the conf.getReceiverQueueSize() is 0 then discard message if no one is waiting for it.
         // if asyncReceive is waiting then notify callback without adding to incomingMessages queue
         final long seekCountOnArrival = seekCount.get();
+        final long connectionEpochOnArrival = listener == null ? 0 : connectionHandler.getEpoch();
         internalPinnedExecutor.execute(() -> {
             MessageId messageId = message.getMessageId();
             if (!isValidConsumerEpoch(message)) {
@@ -1800,8 +1801,9 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                 return;
             }
             Message<T> interceptMsg = onArrival(message);
-            if (interceptMsg instanceof MessageImpl) {
-                ((MessageImpl<T>) interceptMsg).setConsumerSeekCount(seekCountOnArrival);
+            if (interceptMsg instanceof MessageImpl<?> msg) {
+                msg.setConsumerSeekCount(seekCountOnArrival);
+                msg.setConsumerConnectionEpoch(connectionEpochOnArrival);
             }
             boolean epochValid = isConsumerEpochValid(message);
             boolean seekStale = seekCount.get() != seekCountOnArrival;
@@ -1852,6 +1854,34 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             return true;
         }
         return message.getConsumerSeekCount() != seekCount.get();
+    }
+
+    // A seek can clear the receiver queue after the message has already moved to the listener executor.
+    boolean discardListenerMessageAfterSeek(MessageImpl<?> message) {
+        if (message.getConsumerSeekCount() == getSeekCount()) {
+            return false;
+        }
+        try {
+            if (message.getMessageId() instanceof ChunkMessageIdImpl id) {
+                // A replay of the same message may already have registered a new set of chunk ids.
+                unAckedChunkedMessageIdSequenceMap.computeIfPresent(id,
+                        (key, chunks) -> chunks[0] == id.getFirstChunkMessageId() ? null : chunks);
+            }
+            // MultiTopicsConsumerImpl.afterSeek refills the partition's queue. For a standalone consumer,
+            // return the permit only if the subscription that spent it is still current.
+            if (!hasParentConsumer) {
+                synchronized (this) {
+                    ClientCnx cnx = message.getCnx();
+                    if (cnx != null
+                            && !connectionHandler.isSupersededAttempt(cnx, message.getConsumerConnectionEpoch())) {
+                        increaseAvailablePermits(cnx);
+                    }
+                }
+            }
+        } finally {
+            message.release();
+        }
+        return true;
     }
 
     private void removeChunkMapping(MessageId messageId) {

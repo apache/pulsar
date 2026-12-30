@@ -88,6 +88,8 @@ public class MessageImpl<T> implements TraceableMessage, Message<T> {
     private long consumerEpoch;
     // The number of seeks that the consumer which received the message had completed when the message arrived
     private long consumerSeekCount;
+    // A resubscription can reuse the same ClientCnx but grants a fresh set of permits.
+    private long consumerConnectionEpoch;
 
     /**
      * OpenTelemetry tracing span associated with this message.
@@ -296,6 +298,7 @@ public class MessageImpl<T> implements TraceableMessage, Message<T> {
         this.redeliveryCount = other.redeliveryCount;
         this.consumerEpoch = other.consumerEpoch;
         this.consumerSeekCount = other.consumerSeekCount;
+        this.consumerConnectionEpoch = other.consumerConnectionEpoch;
         if (other.brokerEntryMetadata != null) {
             this.brokerEntryMetadata = new BrokerEntryMetadata().copyFrom(other.brokerEntryMetadata);
         }
@@ -749,6 +752,14 @@ public class MessageImpl<T> implements TraceableMessage, Message<T> {
         this.consumerSeekCount = consumerSeekCount;
     }
 
+    long getConsumerConnectionEpoch() {
+        return consumerConnectionEpoch;
+    }
+
+    void setConsumerConnectionEpoch(long consumerConnectionEpoch) {
+        this.consumerConnectionEpoch = consumerConnectionEpoch;
+    }
+
     public void recycle() {
         if (msgMetadata != null) {
             msgMetadata.clear();
@@ -769,6 +780,7 @@ public class MessageImpl<T> implements TraceableMessage, Message<T> {
         poolMessage = false;
         consumerEpoch = DEFAULT_CONSUMER_EPOCH;
         consumerSeekCount = 0;
+        consumerConnectionEpoch = 0;
 
         if (recyclerHandle != null) {
             recyclerHandle.recycle(this);
