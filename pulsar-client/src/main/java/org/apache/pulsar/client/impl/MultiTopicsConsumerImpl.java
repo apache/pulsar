@@ -695,14 +695,22 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
 
     @Override
     public CompletableFuture<Void> closeAsync() {
+        return closeTopicConsumers();
+    }
+
+    private CompletableFuture<Void> closeTopicConsumers() {
         CompletableFuture<Void> closeFuture = new CompletableFuture<>();
         CompletableFuture<Void> publications = beginClosing(closeFuture);
         if (publications == null) {
             if (unAckedMessageTracker != null) {
                 unAckedMessageTracker.close();
             }
+            // If an unsubscribe is in progress and fails, the consumers are still open and have to be closed. This must
+            // not call closeAsync(): the pattern consumer overrides it and returns the future that waits for this one.
             return getState() == State.Closed ? CompletableFuture.completedFuture(null)
-                    : closeCompletion.thenApply(v -> v);
+                    : closeCompletion.handle((ignored, ex) -> ex == null
+                            ? CompletableFuture.<Void>completedFuture(null) : closeTopicConsumers())
+                            .thenCompose(Function.identity());
         }
 
         publications.thenCompose(__ -> FutureUtil.waitForAll(consumers.values().stream()
