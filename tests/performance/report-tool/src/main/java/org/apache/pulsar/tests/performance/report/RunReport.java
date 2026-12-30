@@ -1722,7 +1722,7 @@ public final class RunReport {
             return;
         }
         // Each application's first message from each segment
-        List<Map<String, Long>> received = new ArrayList<>();
+        Map<Integer, Map<String, Long>> received = new TreeMap<>();
         for (int application = 0; Files.isDirectory(applicationDirectory(runDirectory, workload, application));
                 application++) {
             Path receipts = applicationDirectory(runDirectory, workload, application).resolve("segment-receipts.csv");
@@ -1737,7 +1737,7 @@ public final class RunReport {
                         ? fields[0].substring(1, fields[0].length() - 1).replace("\"\"", "\"") : fields[0];
                 first.put(topic + "," + fields[1], Long.parseLong(fields[3]));
             }
-            received.add(first);
+            received.put(application, first);
         }
         Map<String, List<JsonNode>> rounds = new LinkedHashMap<>();
         Set<String> requests = new HashSet<>();
@@ -1751,37 +1751,46 @@ public final class RunReport {
             }
         }
         report.append("\n## Splits and merges\n\nThe launcher asked for one split or merge after the other. A")
-                .append(" request's time is until its answer, and a first message's from the request until an")
-                .append(" application received a measured message from the new segment that it hadn't received before,")
-                .append(" over all applications. ([Every split")
+                .append(" request's time is until its answer. ([Every split")
                 .append(" and merge](").append(SEGMENT_SPLITS_FILE).append("))\n\n| Change | Started at | Requests |")
-                .append(" All answered after | Request, median | Longest | First message, median | Longest |")
-                .append(" Without a message |\n|---|---:|---:|---:|---:|---:|---:|---:|---:|\n");
+                .append(" All answered after | Request, median | Longest |\n|---|---:|---:|---:|---:|---:|\n");
+        StringBuilder firstMessages = new StringBuilder();
         rounds.forEach((name, changes) -> {
             List<Long> answers = new ArrayList<>();
-            List<Long> waits = new ArrayList<>();
-            int missing = 0;
             long end = 0;
             for (JsonNode change : changes) {
                 long requested = change.path("requestedEpochMs").asLong();
                 end = Math.max(end, change.path("completedEpochMs").asLong());
                 answers.add(change.path("completedEpochMs").asLong() - requested);
-                for (JsonNode segment : change.path("children")) {
-                    for (Map<String, Long> first : received) {
+            }
+            long start = changes.get(0).path("requestedEpochMs").asLong();
+            report.append(String.format(Locale.ROOT, "| %s | %.1f s | %,d | %.1f s | %s |%n", name,
+                    (start - measurementStart) / 1000.0, changes.size(), (end - start) / 1000.0,
+                    medianAndLongest(answers)));
+            received.forEach((application, first) -> {
+                List<Long> waits = new ArrayList<>();
+                int segments = 0;
+                for (JsonNode change : changes) {
+                    for (JsonNode segment : change.path("children")) {
+                        segments++;
                         Long epochMs = first.get(change.path("topic").asText() + "," + segment.asText());
                         if (epochMs != null) {
-                            waits.add(epochMs - requested);
-                        } else {
-                            missing++;
+                            waits.add(epochMs - change.path("requestedEpochMs").asLong());
                         }
                     }
                 }
-            }
-            long start = changes.get(0).path("requestedEpochMs").asLong();
-            report.append(String.format(Locale.ROOT, "| %s | %.1f s | %,d | %.1f s | %s | %s | %,d of %,d |%n", name,
-                    (start - measurementStart) / 1000.0, changes.size(), (end - start) / 1000.0,
-                    medianAndLongest(answers), medianAndLongest(waits), missing, missing + waits.size()));
+                firstMessages.append(String.format(Locale.ROOT, "| %s | %d | %s | %,d of %,d |%n", name, application,
+                        medianAndLongest(waits), segments - waits.size(), segments));
+            });
         });
+        if (!firstMessages.isEmpty()) {
+            report.append("\nHow long each application waited for the first message of a new segment, from the request")
+                    .append(" until it received a measured message from there that it hadn't received before. With")
+                    .append(" stream consumers, that includes reading the old segment to its end, so an application")
+                    .append(" with a backlog waits longer.\n\n")
+                    .append("| Change | Application | First message, median | Longest | Without a message |\n")
+                    .append("|---|---:|---:|---:|---:|\n").append(firstMessages);
+        }
     }
 
     private static String medianAndLongest(List<Long> millis) {

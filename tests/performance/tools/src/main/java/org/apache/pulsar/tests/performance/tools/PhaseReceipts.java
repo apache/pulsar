@@ -28,11 +28,12 @@ import java.util.function.LongSupplier;
  * deoptimize it and link its lambdas, in all receiving threads at once, which inflates the reported latency.
  */
 final class PhaseReceipts {
-    private static final LongBinaryOperator EARLIEST = (current, received) ->
-            current == 0 ? received : Math.min(current, received);
+    private static final LongBinaryOperator EARLIEST = Math::min;
     private static final LongBinaryOperator LATEST = Math::max;
 
-    private final AtomicLong firstEpochMs = new AtomicLong();
+    // Without a branch for the first receipt, which the measurement's first messages would be the first to take after
+    // the warmup, since its records are new
+    private final AtomicLong firstEpochMs = new AtomicLong(Long.MAX_VALUE);
     private final AtomicLong lastEpochMs = new AtomicLong();
     private final CatchUpTracker catchUp;
     private final SourceGaps sourceGaps;
@@ -49,6 +50,23 @@ final class PhaseReceipts {
         this.sourceGaps = sourceGaps;
         this.gaps = gaps;
         this.segments = segments;
+    }
+
+    /**
+     * The records of an application's phases, by the phase of a decoded message. The measurement's get the trackers,
+     * and the warmup's new ones of the same kind.
+     */
+    static PhaseReceipts[] ofPhases(CatchUpTracker catchUp, SourceGaps sourceGaps, DeliveryGaps gaps,
+                                    SegmentReceipts segments, int sources, long warmupMessages,
+                                    Integer deliveryGapMillis) {
+        PhaseReceipts[] phases = new PhaseReceipts[2];
+        phases[TelemetryMessage.MEASUREMENT] = new PhaseReceipts(catchUp, sourceGaps, gaps, segments);
+        phases[TelemetryMessage.WARMUP] = new PhaseReceipts(
+                new CatchUpTracker(catchUp.topics(), catchUp.thresholdMillis()),
+                sourceGaps != null ? new SourceGaps(sources, warmupMessages) : null,
+                gaps != null ? new DeliveryGaps(deliveryGapMillis) : null,
+                segments != null ? new SegmentReceipts() : null);
+        return phases;
     }
 
     /** Tells when the application joined, from which on it catches up. */
@@ -88,7 +106,8 @@ final class PhaseReceipts {
 
     /** When the first message was received, or 0. */
     long firstEpochMs() {
-        return firstEpochMs.get();
+        long first = firstEpochMs.get();
+        return first == Long.MAX_VALUE ? 0 : first;
     }
 
     /** When the last message was received, or 0. */

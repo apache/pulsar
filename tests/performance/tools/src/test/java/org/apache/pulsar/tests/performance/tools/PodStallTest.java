@@ -20,10 +20,13 @@ package org.apache.pulsar.tests.performance.tools;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.TimeUnit;
 import org.testng.annotations.Test;
 
 public class PodStallTest {
@@ -55,6 +58,26 @@ public class PodStallTest {
         // Published after the pod went on
         stall.processed(ended + 1_000, ended + 1_010);
         assertThat(stall.toJson()).contains("\"heldMessages\": 2", "\"longestWaitMillis\": " + (ended - begun));
+    }
+
+    @Test(timeOut = TIMEOUT_MILLIS)
+    public void leavesItToTheApplicationsWhenTheMeasurementDoesntStart() throws Exception {
+        PodStall stall = new PodStall();
+        IotScenario.PodStall settings = new IotScenario.PodStall(0, 0);
+        Path directory = Files.createTempDirectory("pod-stall");
+        try {
+            assertThat(stall.runInMeasurement(directory, "run", System.nanoTime(), settings)).isFalse();
+            assertThat(stall.done()).isFalse();
+            assertThat(stall.toJson()).startsWith("{\"startEpochMs\": null, \"endEpochMs\": null,");
+            // Any other fault still fails the run
+            MeasurementStartMarker.mark(directory, "run", System.currentTimeMillis());
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(20);
+            assertThatThrownBy(() -> stall.runInMeasurement(directory, "run", deadline, settings))
+                    .hasMessageContaining("received no message");
+        } finally {
+            Files.deleteIfExists(directory.resolve("measurement-start-run"));
+            Files.deleteIfExists(directory);
+        }
     }
 
     @Test(timeOut = TIMEOUT_MILLIS)

@@ -18,9 +18,11 @@
  */
 package org.apache.pulsar.tests.performance.tools;
 
+import java.nio.file.Path;
 import java.util.Locale;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 
 /**
  * A pod that stops processing for some time, as one that hangs: its threads or listeners wait with the message that
@@ -36,6 +38,23 @@ final class PodStall {
     // Guarded by this
     private long heldMessages;
     private long longestWaitMillis;
+
+    /**
+     * Hangs as the settings say after the measurement's start, and returns whether it did. It doesn't when the
+     * measurement hasn't started before the deadline: the applications' own timeout fails the run then, and still
+     * writes their summaries.
+     */
+    boolean runInMeasurement(Path coordinationDirectory, String runId, long deadlineNanos,
+                             IotScenario.PodStall settings) throws Exception {
+        long measurementStart;
+        try {
+            measurementStart = MeasurementStartMarker.await(coordinationDirectory, runId, deadlineNanos);
+        } catch (TimeoutException notStarted) {
+            return false;
+        }
+        run(measurementStart + TimeUnit.SECONDS.toMillis(settings.startSeconds()), settings.seconds());
+        return true;
+    }
 
     /** Hangs for the time, once its start has come, and goes on in any case. Fails when no message had to wait. */
     void run(long dueEpochMs, long seconds) throws InterruptedException {
@@ -91,7 +110,9 @@ final class PodStall {
     }
 
     synchronized String toJson() {
-        return String.format(Locale.ROOT, "{\"startEpochMs\": %d, \"endEpochMs\": %d, \"heldMessages\": %d,"
-                + " \"longestWaitMillis\": %d}", startEpochMs, endEpochMs, heldMessages, longestWaitMillis);
+        // Null for a time that didn't come
+        return String.format(Locale.ROOT, "{\"startEpochMs\": %s, \"endEpochMs\": %s, \"heldMessages\": %d,"
+                + " \"longestWaitMillis\": %d}", startEpochMs == Long.MAX_VALUE ? null : startEpochMs,
+                endEpochMs == Long.MAX_VALUE ? null : endEpochMs, heldMessages, longestWaitMillis);
     }
 }

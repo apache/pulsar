@@ -405,12 +405,13 @@ public class ScenarioFilesTest {
             ObjectNode resolved = resolve(SCENARIOS.resolve(scenario + ".yaml"), List.of());
             IotScenario workload = workload(resolved);
             IotScenario.BrokerRestarts restarts = workload.behaviors().brokerRestarts();
-            assertThat(restarts).as(scenario).isEqualTo(new IotScenario.BrokerRestarts(60, 60, 90));
+            int start = workload.keepsDeviceOrder() ? 75 : 60;
+            assertThat(restarts).as(scenario).isEqualTo(new IotScenario.BrokerRestarts(start, 60, 90));
             BrokerRestarts.requireSupported(restarts,
                     ClusterSettings.read(loader.mapper(), resolved.path("cluster")), false);
             assertThat(resolved.at("/cluster/brokers/replicas").asInt()).as(scenario).isEqualTo(2);
-            // The second broker stops 120 s into the measurement at the earliest, and has up to 90 s to stop
-            assertThat(workload.measurement().seconds()).as(scenario).isGreaterThanOrEqualTo(120 + 90 + 10);
+            // The second broker stops 60 s after the first one at the earliest, and has up to 90 s to stop
+            assertThat(workload.measurement().seconds()).as(scenario).isEqualTo(start + 180);
             assertThat(workload.topicNamespace()).as(scenario).isEqualTo("public/broker-restarts");
             // Several applications of stream consumers that start together on new topics can fail at their start
             assertThat(workload.applicationCount()).as(scenario).isEqualTo(workload.keepsDeviceOrder() ? 1 : 4);
@@ -428,17 +429,22 @@ public class ScenarioFilesTest {
                 ObjectNode resolved = resolve(SCENARIOS.resolve(scenario + ".yaml"), List.of());
                 IotScenario workload = workload(resolved);
                 IotScenario.BrokerRestarts restarts = workload.behaviors().brokerRestarts();
-                assertThat(restarts).as(scenario).isEqualTo(new IotScenario.BrokerRestarts(60, 60, 90, true));
+                assertThat(restarts).as(scenario).isEqualTo(new IotScenario.BrokerRestarts(120, 60, 90, true));
                 BrokerRestarts.requireSupported(restarts,
                         ClusterSettings.read(loader.mapper(), resolved.path("cluster")), false);
                 assertThat(workload.rate()).as(scenario).isEqualTo(5_000);
                 assertThat(resolved.at("/cluster/brokers/replicas").asInt()).as(scenario).isEqualTo(2);
                 // Each kill has up to 180 s until every application receives without the broker
-                assertThat(workload.measurement().seconds()).as(scenario).isEqualTo(420);
+                assertThat(workload.measurement().seconds()).as(scenario).isEqualTo(480);
                 assertThat(workload.timeoutSeconds()).as(scenario).isEqualTo(1_200);
                 // 60 s of the rate, and a device has at most one message in flight
                 assertThat(workload.gateways().producer().maxOutstanding()).as(scenario).isEqualTo(300_000)
                         .isEqualTo(workload.deviceCount());
+                // Each client has room for its part of them, and half as much again since the parts differ. A V5 client
+                // counts 1,024 bytes besides the payload
+                assertThat(workload.gateways().producer().memoryLimitMb() * 1024L * 1024).as(scenario)
+                        .isGreaterThan(300_000L / workload.gateways().clientCount()
+                                * (1_024 + workload.payload().size()) * 3 / 2);
                 assertThat(resolved.at("/workloads/iotTelemetry/gateways/env/PULSAR_MEM").asText()).as(scenario)
                         .contains("-Xmx1536m");
                 IotScenario restartScenario = workload(resolve(SCENARIOS.resolve(

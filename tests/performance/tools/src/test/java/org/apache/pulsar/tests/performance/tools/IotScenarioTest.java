@@ -790,6 +790,16 @@ public class IotScenarioTest {
         // 10 pods, one after the other
         assertThatThrownBy(() -> scalable(with(enough, "applications.podsPerApplication", 20)))
                 .hasMessageContaining("the round needs 10 s");
+        // No other length of the measurement would do with these
+        for (int interval : new int[] {2, 4}) {
+            assertThatThrownBy(() -> scalable(with(enough, "behaviors.podRestarts",
+                    Map.of("startSeconds", 15, "intervalSeconds", interval, "fraction", 0.5))))
+                    .hasMessageContaining("intervalSeconds is " + interval + ", but with startSeconds it must be at"
+                            + " least 5");
+        }
+        assertThat(scalable(with(enough, "behaviors.podRestarts",
+                Map.of("startSeconds", 15, "intervalSeconds", 5, "fraction", 0.5))).scheduledRestartRounds())
+                .isEqualTo(7);
     }
 
     @Test

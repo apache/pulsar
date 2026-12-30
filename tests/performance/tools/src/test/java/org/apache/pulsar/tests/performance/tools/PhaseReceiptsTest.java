@@ -69,6 +69,51 @@ public class PhaseReceiptsTest {
     }
 
     @Test
+    public void theWarmupHasRecordsOfItsOwn() throws Exception {
+        CatchUpTracker catchUp = new CatchUpTracker(1, 100);
+        SourceGaps sourceGaps = new SourceGaps(1, 10);
+        DeliveryGaps gaps = new DeliveryGaps(500);
+        SegmentReceipts segments = new SegmentReceipts();
+        PhaseReceipts[] phases = PhaseReceipts.ofPhases(catchUp, sourceGaps, gaps, segments, 1, 10, 500);
+        long now = System.currentTimeMillis();
+        for (PhaseReceipts phase : phases) {
+            phase.joined(now);
+        }
+        Path file = Files.createTempFile("segment-receipts", ".csv");
+        try {
+            for (int phase : new int[] {TelemetryMessage.WARMUP, TelemetryMessage.MEASUREMENT}) {
+                boolean measured = phase == TelemetryMessage.MEASUREMENT;
+                // The second one ends a time without messages, in which the warmup's second one would be
+                long received = now + (measured ? 520 : 20);
+                phases[phase].received(received);
+                phases[phase].receivedFrom(SOURCE, 0, received - 10, received, true, () -> 7);
+                phases[phase].receivedFrom(SOURCE, 0, received + 990, received + 1_000, true, () -> 8);
+                phases[phase].receivedFromSegment(SOURCE, received);
+
+                segments.write(file);
+                assertThat(phases[TelemetryMessage.MEASUREMENT].firstEpochMs()).isEqualTo(measured ? now + 520 : 0);
+                assertThat(catchUp.caughtUpEpochMs() > 0).isEqualTo(measured);
+                assertThat(sourceGaps.recoveredEpochMs(now) > 0).isEqualTo(measured);
+                assertThat(Files.readAllLines(file)).hasSize(measured ? 2 : 1);
+            }
+        } finally {
+            Files.deleteIfExists(file);
+        }
+        assertThat(gaps.result().toJson()).contains("\"gaps\": 1", "\"longestMillis\": 1000");
+    }
+
+    @Test
+    public void countsOnlyFirstReceiptsForTheRecoveryOfASource() {
+        SourceGaps sourceGaps = new SourceGaps(1, 10);
+        PhaseReceipts receipts = new PhaseReceipts(new CatchUpTracker(1, 100), sourceGaps, null, null);
+        long now = System.currentTimeMillis();
+        receipts.receivedFrom(SOURCE, 0, now + 10, now + 20, false, () -> 7);
+        assertThat(sourceGaps.recoveredEpochMs(now)).isZero();
+        receipts.receivedFrom(SOURCE, 0, now + 10, now + 30, true, () -> 7);
+        assertThat(sourceGaps.recoveredEpochMs(now)).isEqualTo(now + 30);
+    }
+
+    @Test
     public void passesReceiptsToTheTrackersOfItsPhase() throws Exception {
         CatchUpTracker catchUp = new CatchUpTracker(1, 100);
         SourceGaps sourceGaps = new SourceGaps(1, 10);
