@@ -50,6 +50,16 @@ public class BrokerRestartsTest {
     }
 
     @Test
+    public void acceptsOnlyAKillAsTheEndOfAKilledBroker() {
+        String killed = "2026-12-30 01:00:00,000 WARN exited: broker (terminated by SIGKILL; not expected)\n";
+        assertThat(BrokerRestarts.killOutcome(killed, "INFO other\n")).isEqualTo("killed");
+        assertThat(BrokerRestarts.killOutcome(killed, "INFO PulsarService - Closing PulsarService\n")).isNull();
+        assertThat(BrokerRestarts.killOutcome(killed.replace("SIGKILL", "SIGABRT"), "")).isNull();
+        assertThat(BrokerRestarts.killOutcome("INFO exited: broker (exit status 1; not expected)\n", "")).isNull();
+        assertThat(BrokerRestarts.killOutcome("", "")).isNull();
+    }
+
+    @Test
     public void readsHowLongTheUnloadingTook() {
         assertThat(BrokerRestarts.unloadSeconds("INFO other\nINFO BrokerService - Unloading namespace-bundles completed"
                 + " in seconds {closeTopicsTimeSeconds=2.25, size=70}")).isEqualTo(2.25);

@@ -1012,6 +1012,9 @@ public final class RunReport {
                 + " every source, a partition or segment, delivers again when each application has received a message"
                 + " from it that was published after the process had ended. `broker-stop-<n>.log.txt` has what the"
                 + " supervisor and the broker logged for the n-th stop.\n\n"
+                + (restarts.path(0).path("exit").asText().equals("killed") ? "**The brokers' processes were killed**"
+                + " rather than stopped, as in a crash, and each was started again only when every source delivered"
+                + " without it. That isn't a lost host or network, where the connections stay open.\n\n" : "")
                 + "| Broker | Stopped at | Sources | Bundles with sources | Process ended | How | Unloading | Ready"
                 + " | Every source delivers |\n|---|---:|---:|---:|---:|---|---:|---:|---:|\n");
         for (JsonNode restart : restarts) {

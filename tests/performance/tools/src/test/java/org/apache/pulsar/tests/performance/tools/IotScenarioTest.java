@@ -882,6 +882,9 @@ public class IotScenarioTest {
                 "timeoutSeconds", 600, "behaviors.brokerRestarts", Map.of("startSeconds", 60, "intervalSeconds", 60)};
         IotScenario restarts = scalable(with(valid, "applications.scalableConsumer", "queue"));
         assertThat(restarts.behaviors().brokerRestarts()).isEqualTo(new IotScenario.BrokerRestarts(60, 60, 90));
+        assertThat(scalable(with(valid, "behaviors.brokerRestarts",
+                Map.of("startSeconds", 60, "intervalSeconds", 60, "kill", true))).behaviors().brokerRestarts().kill())
+                .isTrue();
         assertThat(restarts.awaitsMeasurementStart()).isTrue();
         assertThat(scalable(with(valid, "applications.scalableConsumer", "stream")).streamConsumers()).isTrue();
         for (String type : List.of("Shared", "Failover")) {

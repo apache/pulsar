@@ -58,7 +58,9 @@ import org.apache.pulsar.tests.performance.tools.MeasurementStartMarker;
 /**
  * Stops each broker once and starts it again, one after the other, as {@code behaviors.brokerRestarts} sets. The next
  * one stops only when the last is ready and every application has received a message published after its stop from
- * every partition or segment. A stop that ends with a kill, or a restart that takes too long, fails the run.
+ * every partition or segment. A stop that ends with a kill, or a restart that takes too long, fails the run. With
+ * {@code kill}, each broker's process is killed instead, and started again only when every application receives from
+ * every partition or segment without it.
  */
 final class BrokerRestarts implements AutoCloseable {
     /** The part of the brokers' supervisor that replaces the image's. */
@@ -67,12 +69,16 @@ final class BrokerRestarts implements AutoCloseable {
     static final String GAPS_FILE = "source-gaps.csv";
     // Of each step that isn't the stop
     private static final long STEP_TIMEOUT_SECONDS = 90;
+    // The other brokers take over once a killed broker's metadata session has expired, 30 s by default, and the clients
+    // that wait between two attempts by then come back later
+    private static final long RECOVERY_WITHOUT_BROKER_SECONDS = 180;
     // The windows go on for this long after the last source has delivered again
     private static final long AFTER_RECOVERY_MILLIS = 10_000;
     private static final String SUPERVISOR_LOG = "/var/log/supervisord.log";
     private static final String BROKER_LOG = "/var/log/pulsar/broker.log";
     private static final Pattern UNLOADED = Pattern.compile("closeTopicsTimeSeconds\\W+([0-9.]+)");
     private static final Pattern EXIT = Pattern.compile("stopped: broker \\(exit status (\\d+)");
+    private static final String KILLED = "exited: broker (terminated by SIGKILL";
     private static final Pattern CLOSED = Pattern.compile(
             "PulsarService - (Closed(?: \\(shutdown \\w+\\)| with errors)?)(?: \\{.*)?$", Pattern.MULTILINE);
     private static final ObjectMapper MAPPER = new ObjectMapper().enable(SerializationFeature.INDENT_OUTPUT);
@@ -187,7 +193,7 @@ final class BrokerRestarts implements AutoCloseable {
                     + " cluster.brokers.bootstrap all, and doesn't support cluster.remote, tls and jwt, profiling the"
                     + " brokers or PULSAR_PROCESS_USER");
         }
-        if (TimeUnit.SECONDS.toMillis(restarts.stopTimeoutSeconds()) <= shutdownMillis) {
+        if (!restarts.kill() && TimeUnit.SECONDS.toMillis(restarts.stopTimeoutSeconds()) <= shutdownMillis) {
             throw new IllegalArgumentException("behaviors.brokerRestarts.stopTimeoutSeconds must be more than the"
                     + " brokers' brokerShutdownTimeoutMs, " + shutdownMillis + " ms, or a slow stop ends with a kill");
         }
@@ -254,27 +260,38 @@ final class BrokerRestarts implements AutoCloseable {
         long supervisorLines = lines(broker, SUPERVISOR_LOG);
         long brokerLines = lines(broker, BROKER_LOG);
         long signal = System.currentTimeMillis();
-        // Returns once the process has ended
-        execute(broker, scenario.behaviors().brokerRestarts().stopTimeoutSeconds() + STEP_TIMEOUT_SECONDS,
-                "supervisorctl", "stop", "broker");
+        long killDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(RECOVERY_WITHOUT_BROKER_SECONDS);
+        boolean kill = scenario.behaviors().brokerRestarts().kill();
+        if (kill) {
+            execute(broker, STEP_TIMEOUT_SECONDS, "supervisorctl", "signal", "KILL", "broker");
+            awaitExit(broker, supervisorLines);
+        } else {
+            // Returns once the process has ended
+            execute(broker, scenario.behaviors().brokerRestarts().stopTimeoutSeconds() + STEP_TIMEOUT_SECONDS,
+                    "supervisorctl", "stop", "broker");
+        }
         long stopped = System.currentTimeMillis();
         BrokerRestartMarkers.markStopped(coordinationDirectory, runId, index, stopped);
         // The stop's part of the logs, before anything else can fail
         String supervisorLog = after(broker, SUPERVISOR_LOG, supervisorLines);
         String brokerLog = after(broker, BROKER_LOG, brokerLines);
         Files.writeString(runOutput.resolve("broker-stop-" + index + ".log.txt"), supervisorLog + "\n" + brokerLog);
-        String exit = outcome(supervisorLog, brokerLog);
+        String exit = kill ? killOutcome(supervisorLog, brokerLog) : outcome(supervisorLog, brokerLog);
         if (exit == null) {
-            throw new IllegalStateException("The stop of " + name + " ended with a kill, or it isn't known how:"
+            throw new IllegalStateException((kill ? "The kill of " + name + " didn't end its process, or the broker"
+                    + " was closing already:" : "The stop of " + name + " ended with a kill, or it isn't known how:")
                     + " see broker-stop-" + index + ".log.txt");
+        }
+        long recovered = 0;
+        if (kill) {
+            recovered = awaitRecovered(index, killDeadline, RECOVERY_WITHOUT_BROKER_SECONDS + " s of the kill");
         }
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(STEP_TIMEOUT_SECONDS);
         execute(broker, STEP_TIMEOUT_SECONDS, "supervisorctl", "start", "broker");
         awaitReady(index, deadline);
         long ready = System.currentTimeMillis();
-        long recovered = 0;
-        for (int application = 0; application < scenario.applicationCount(); application++) {
-            recovered = Math.max(recovered, awaitRecovered(index, application, deadline));
+        if (!kill) {
+            recovered = awaitRecovered(index, deadline, STEP_TIMEOUT_SECONDS + " s of the start");
         }
         return new Restart(name, signal, stopped, ready, recovered, exit, unloadSeconds(brokerLog), owned.bundles(),
                 owned.loadedBundles(), owned.sources(), null, null);
@@ -288,6 +305,18 @@ final class BrokerRestarts implements AutoCloseable {
                     + " didn't end within " + timeoutSeconds + " s");
         } catch (ExecutionException e) {
             throw e.getCause() instanceof ContainerExecException failed ? failed : e;
+        }
+    }
+
+    // The supervisor logs the end of a process that it didn't stop
+    private static void awaitExit(BrokerContainer broker, long supervisorLines) throws Exception {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(STEP_TIMEOUT_SECONDS);
+        while (!after(broker, SUPERVISOR_LOG, supervisorLines).contains("exited: broker")) {
+            if (System.nanoTime() - deadline > 0) {
+                throw new IllegalStateException("The process of " + broker.getHostName() + " didn't end within "
+                        + STEP_TIMEOUT_SECONDS + " s of its kill");
+            }
+            Thread.sleep(100);
         }
     }
 
@@ -311,6 +340,11 @@ final class BrokerRestarts implements AutoCloseable {
             return null;
         }
         return closed.group(1).equals("Closed") ? "graceful" : closed.group(1);
+    }
+
+    /** How a broker ended that was to be killed, or null when something else ended it, or it had begun to close. */
+    static String killOutcome(String supervisorLog, String brokerLog) {
+        return supervisorLog.contains(KILLED) && !brokerLog.contains("Closing PulsarService") ? "killed" : null;
     }
 
     /** How long the broker unloaded its bundles by its log, or null when it doesn't tell. */
@@ -343,7 +377,16 @@ final class BrokerRestarts implements AutoCloseable {
                 + STEP_TIMEOUT_SECONDS + " s of its start: " + last);
     }
 
-    private long awaitRecovered(int restart, int application, long deadline) throws Exception {
+    /** Waits until the last application receives from every source again, and returns when it did. */
+    private long awaitRecovered(int restart, long deadline, String limit) throws Exception {
+        long recovered = 0;
+        for (int application = 0; application < scenario.applicationCount(); application++) {
+            recovered = Math.max(recovered, awaitRecovered(restart, application, deadline, limit));
+        }
+        return recovered;
+    }
+
+    private long awaitRecovered(int restart, int application, long deadline, String limit) throws Exception {
         boolean inTime;
         do {
             inTime = System.nanoTime() - deadline < 0;
@@ -354,7 +397,7 @@ final class BrokerRestarts implements AutoCloseable {
             Thread.sleep(100);
         } while (inTime);
         throw new IllegalStateException(scenario.subscriptionName(application) + " didn't receive from every partition"
-                + " or segment within " + STEP_TIMEOUT_SECONDS + " s of the start of "
+                + " or segment within " + limit + " of "
                 + brokers.get(restart).getHostName());
     }
 

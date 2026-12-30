@@ -278,6 +278,8 @@ public class ScenarioFilesTest {
                 {"iot-scalable-telemetry-stream-crash", "stream"}, {"iot-scalable-telemetry-catch-up", "queue"},
                 {"iot-scalable-telemetry-broker-restarts", "queue"},
                 {"iot-scalable-telemetry-stream-broker-restarts", "stream"},
+                {"iot-scalable-telemetry-broker-crashes", "queue"},
+                {"iot-scalable-telemetry-stream-broker-crashes", "stream"},
                 {"iot-scalable-telemetry-reconnects", "queue"},
                 {"iot-scalable-telemetry-stuck-pod", "queue"}, {"iot-scalable-telemetry-failures", "queue"}};
     }
@@ -415,6 +417,35 @@ public class ScenarioFilesTest {
             assertThat(workload.applicationCount() * workload.podsPerApplication()).as(scenario).isEqualTo(16);
             assertThat(workload.topics().namespaceBundles()).as(scenario).isEqualTo(128);
             assertThat(workload.backlogCheckSeconds()).as(scenario).isEqualTo(60);
+        }
+    }
+
+    @Test
+    public void theBrokerCrashScenariosKillBothBrokersOfTheRestartScenarios() throws IOException {
+        for (String kind : List.of("", "stream-")) {
+            for (String side : List.of("", "-control")) {
+                String scenario = "iot-scalable-telemetry-" + kind + "broker-crashes" + side;
+                ObjectNode resolved = resolve(SCENARIOS.resolve(scenario + ".yaml"), List.of());
+                IotScenario workload = workload(resolved);
+                IotScenario.BrokerRestarts restarts = workload.behaviors().brokerRestarts();
+                assertThat(restarts).as(scenario).isEqualTo(new IotScenario.BrokerRestarts(60, 60, 90, true));
+                BrokerRestarts.requireSupported(restarts,
+                        ClusterSettings.read(loader.mapper(), resolved.path("cluster")), false);
+                assertThat(workload.rate()).as(scenario).isEqualTo(5_000);
+                assertThat(resolved.at("/cluster/brokers/replicas").asInt()).as(scenario).isEqualTo(2);
+                // Each kill has up to 180 s until every application receives without the broker
+                assertThat(workload.measurement().seconds()).as(scenario).isEqualTo(420);
+                assertThat(workload.timeoutSeconds()).as(scenario).isEqualTo(1_200);
+                // 60 s of the rate, and a device has at most one message in flight
+                assertThat(workload.gateways().producer().maxOutstanding()).as(scenario).isEqualTo(300_000)
+                        .isEqualTo(workload.deviceCount());
+                assertThat(resolved.at("/workloads/iotTelemetry/gateways/env/PULSAR_MEM").asText()).as(scenario)
+                        .contains("-Xmx1536m");
+                IotScenario restartScenario = workload(resolve(SCENARIOS.resolve(
+                        scenario.replace("crashes", "restarts") + ".yaml"), List.of()));
+                assertThat(workload.topics()).as(scenario).isEqualTo(restartScenario.topics());
+                assertThat(workload.applications()).as(scenario).isEqualTo(restartScenario.applications());
+            }
         }
     }
 
