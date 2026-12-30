@@ -55,6 +55,7 @@ import org.apache.pulsar.client.api.v5.config.ConnectionPolicy;
 import org.apache.pulsar.client.api.v5.config.MemorySize;
 import org.apache.pulsar.client.impl.auth.v5.LegacyV4AuthenticationAdapter;
 import org.apache.pulsar.client.impl.conf.ClientConfigurationData;
+import org.apache.pulsar.common.util.Backoff;
 import org.apache.pulsar.tls.PulsarTlsFactory;
 import org.apache.pulsar.tls.TlsFactoryInitContext;
 import org.apache.pulsar.tls.TlsHandle;
@@ -175,12 +176,29 @@ public class PulsarClientBuilderV5Test {
     }
 
     @Test
-    public void connectionBackoffAcceptsOneNanosecondMaxInterval() {
+    public void connectionBackoffRoundsSubMillisecondMaxIntervalUpToOneMillisecond() {
         PulsarClientBuilderV5 builder = new PulsarClientBuilderV5();
         builder.connectionPolicy(ConnectionPolicy.builder()
-                .connectionBackoff(BackoffPolicy.exponential(Duration.ofNanos(1), Duration.ofNanos(1)))
+                .connectionBackoff(BackoffPolicy.exponential(Duration.ofMillis(100), Duration.ofNanos(1)))
                 .build());
-        assertThat(builder.getConfForTesting().getMaxBackoffIntervalNanos()).isEqualTo(1L);
+
+        ClientConfigurationData conf = builder.getConfForTesting();
+        Backoff backoff = Backoff.builder()
+                .initialDelay(Duration.ofNanos(conf.getInitialBackoffIntervalNanos()))
+                .maxBackoff(Duration.ofNanos(conf.getMaxBackoffIntervalNanos()))
+                .jitterPercent(0)
+                .build();
+        assertThat(backoff.next()).isEqualTo(Duration.ofMillis(1));
+    }
+
+    @Test
+    public void connectionBackoffPreservesMaxIntervalAboveOneMillisecond() {
+        PulsarClientBuilderV5 builder = new PulsarClientBuilderV5();
+        Duration maxInterval = Duration.ofNanos(1_500_000);
+        builder.connectionPolicy(ConnectionPolicy.builder()
+                .connectionBackoff(BackoffPolicy.exponential(Duration.ofMillis(1), maxInterval))
+                .build());
+        assertThat(builder.getConfForTesting().getMaxBackoffIntervalNanos()).isEqualTo(maxInterval.toNanos());
     }
 
     @Test

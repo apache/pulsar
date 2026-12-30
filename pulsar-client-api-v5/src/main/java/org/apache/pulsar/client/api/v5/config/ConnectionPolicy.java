@@ -272,6 +272,7 @@ public final class ConnectionPolicy {
 
         /**
          * Backoff strategy for broker reconnection attempts. The maximum interval must be positive.
+         * The client rounds a positive maximum below 1 ms up to 1 ms.
          *
          * @param connectionBackoff the backoff policy to use when reconnecting to the broker
          * @return this builder
