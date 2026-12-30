@@ -49,6 +49,7 @@ public class PulsarChannelInitializer extends ChannelInitializer<SocketChannel> 
 
     private final PulsarService pulsar;
     private final String listenerName;
+    private final boolean defaultBinding;
     private final boolean enableTls;
     private final RequestFrameMemoryController requestMemory;
     private final ServiceConfiguration brokerConf;
@@ -67,6 +68,7 @@ public class PulsarChannelInitializer extends ChannelInitializer<SocketChannel> 
         super();
         this.pulsar = pulsar;
         this.listenerName = opts.getListenerName();
+        this.defaultBinding = opts.isDefaultBinding();
         this.enableTls = opts.isEnableTLS();
         ServiceConfiguration serviceConfig = pulsar.getConfiguration();
         if (this.enableTls) {
@@ -151,12 +153,20 @@ public class PulsarChannelInitializer extends ChannelInitializer<SocketChannel> 
         // PulsarFlowControlHandler is used instead of Netty's FlowControlHandler since Netty 4.2.15 changed the
         // behavior to ignore setAutoRead(false) made by a downstream handler while queued messages are being
         // delivered, which breaks throttling of already buffered messages. See PulsarFlowControlHandler javadoc.
-        ServerCnx cnx = newServerCnx(pulsar, listenerName);
+        ServerCnx cnx = newServerCnx(pulsar, listenerName, defaultBinding);
         var flowControl = requestMemory != null
                 && brokerConf.getInProgressRequestFrameMemoryLimitEnabled() == RequestFrameMemoryMode.ENABLED
                 ? cnx.configureRequestMemory(requestMemory) : new PulsarFlowControlHandler();
         ch.pipeline().addLast("flowController", flowControl);
         ch.pipeline().addLast("handler", cnx);
+    }
+
+    @VisibleForTesting
+    protected ServerCnx newServerCnx(PulsarService pulsar, String listenerName, boolean defaultBinding)
+            throws Exception {
+        ServerCnx cnx = newServerCnx(pulsar, listenerName);
+        cnx.setDefaultBinding(defaultBinding);
+        return cnx;
     }
 
     @VisibleForTesting
@@ -184,5 +194,10 @@ public class PulsarChannelInitializer extends ChannelInitializer<SocketChannel> 
          * The name of the listener to associate with the channel (optional).
          */
         private String listenerName;
+
+        /**
+         * Whether this channel was bound from the legacy brokerServicePort/brokerServicePortTls properties.
+         */
+        private boolean defaultBinding;
     }
 }
