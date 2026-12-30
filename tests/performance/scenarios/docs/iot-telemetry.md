@@ -1102,7 +1102,9 @@ subscription, from one request of each broker's Prometheus metrics per sample. T
 doesn't have a segment's message counters. A value that couldn't be read is empty, and the report and its charts leave out
 a sum that lacks one, rather than count it as 0. With `autoScale` or `splits`, a sample in which a topic's layout changed, or couldn't
 be read, has nothing of the topic. The broker that answers can have an older layout in its cache for a while after a
-split, so the samples just after one can lack the new segments without showing it.
+split, so the samples just after one can lack the new segments without showing it. With more than 64 topics, a
+sample reads at most 64 layouts, of the topics whose segments in the metrics aren't the known ones, and has nothing of a
+topic with a new segment until its layout has it.
 
 The report's backlog when the gateways finished is that of the first sample afterwards, up to an interval later, by
 which time the applications may have received much of it. The report shows how much later the sample was: compare the
