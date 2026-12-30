@@ -25,6 +25,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
 import java.util.regex.Pattern;
+import java.util.stream.IntStream;
 import org.apache.pulsar.client.api.SubscriptionType;
 import org.apache.pulsar.common.naming.TopicName;
 
@@ -1283,6 +1284,13 @@ public record IotScenario(String serviceUrl, Warmup warmup, Measurement measurem
                         && applications.joinSeconds().stream().anyMatch(seconds -> seconds == 0),
                 "behaviors.brokerRestarts with applications.joinSeconds needs an application that is there from the"
                         + " start, which tells when a restart is over, and a startSeconds after the last one joins");
+        // A broker that doesn't lead a topic's controller can refuse a stream consumer's first subscribe. The client
+        // doesn't repeat it, which ends the application at its start
+        require(brokerRestarts == null || !Applications.STREAM_CONSUMER.equals(applications.scalableConsumer())
+                        || IntStream.range(0, applications.count()).filter(i -> applications.joinSeconds().isEmpty()
+                        || applications.joinSeconds().get(i) == 0).count() <= 1,
+                "behaviors.brokerRestarts supports only one application of stream consumers from the start:"
+                        + " several that subscribe to new topics at once can be refused");
         require(topics.namespaceBundles() == null || topics.namespaceBundles() >= 1,
                 "topics.namespaceBundles must be at least 1");
         require(podPauses.intervalSeconds() >= 0 && podPauses.fraction() >= 0 && podPauses.fraction() <= 1

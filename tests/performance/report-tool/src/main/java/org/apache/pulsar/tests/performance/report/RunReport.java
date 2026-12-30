@@ -168,9 +168,20 @@ public final class RunReport {
      */
     public static final String APPLICATIONS_DIRECTORY = "applications";
     private static final String DELIVERY_DETAILS_FILE = "delivery-details.csv";
-    // The first one is for anything else too
-    private static final List<String> DELIVERY_OUTCOMES = List.of("UNKNOWN", "WENT_ON", "CLOSED_LATER", "CLOSING",
-            "ACKNOWLEDGING", "ACKNOWLEDGED_LATER", "NEVER", "CRASHED");
+    // The table's columns with their outcomes in the applications' files. The last one is for anything else too
+    private static final Map<String, String> DELIVERY_OUTCOMES = new LinkedHashMap<>();
+
+    static {
+        DELIVERY_OUTCOMES.put("WENT_ON", "Pod went on");
+        DELIVERY_OUTCOMES.put("CRASHED", "Pod crashed");
+        DELIVERY_OUTCOMES.put("CLOSED_LATER", "Pod closed later");
+        DELIVERY_OUTCOMES.put("CLOSING", "Pod was closing");
+        DELIVERY_OUTCOMES.put("ACKNOWLEDGING", "Acknowledging");
+        DELIVERY_OUTCOMES.put("ACKNOWLEDGED_LATER", "Acknowledged later");
+        DELIVERY_OUTCOMES.put("NEVER", "Never acknowledged");
+        DELIVERY_OUTCOMES.put("UNKNOWN", "Unknown");
+    }
+
     /** The remote applications' outputs in a run with a remote cluster, laid out as the applications'. */
     public static final String REMOTE_APPLICATIONS_DIRECTORY = "remote-applications";
     /** The remote applications' configuration: the resolved one with their service URL and their settings. */
@@ -904,20 +915,23 @@ public final class RunReport {
                 continue;
             }
             for (String kind : List.of("DUPLICATE", "OUT_OF_ORDER")) {
-                int[] counts = new int[DELIVERY_OUTCOMES.size()];
+                Map<String, Integer> counts = new LinkedHashMap<>();
+                DELIVERY_OUTCOMES.keySet().forEach(outcome -> counts.put(outcome, 0));
                 int recorded = 0;
                 for (String line : Files.readAllLines(file)) {
                     if (line.startsWith(kind + ",")) {
                         recorded++;
                         // The outcome is before the topic, whose name can have a comma
-                        counts[Math.max(0, DELIVERY_OUTCOMES.indexOf(line.split(",", 3)[1]))]++;
+                        String outcome = line.split(",", 3)[1];
+                        counts.merge(counts.containsKey(outcome) ? outcome : "UNKNOWN", 1, Integer::sum);
                     }
                 }
                 if (recorded > 0) {
-                    rows.append(String.format(Locale.ROOT, "| %s | %s | %d | %d | %d | %d | %d | %d | %d | %d | %d |%n",
-                            applicationName(workload, application),
-                            kind.equals("DUPLICATE") ? "Duplicates" : "Out of order", recorded, counts[1], counts[7],
-                            counts[2], counts[3], counts[4], counts[5], counts[6], counts[0]));
+                    rows.append("| ").append(applicationName(workload, application)).append(" | ")
+                            .append(kind.equals("DUPLICATE") ? "Duplicates" : "Out of order").append(" | ")
+                            .append(recorded);
+                    counts.values().forEach(count -> rows.append(" | ").append(count));
+                    rows.append(" |\n");
                 }
             }
         }
@@ -930,9 +944,8 @@ public final class RunReport {
                     + " acknowledgment succeeded isn't known. Only the pods of scalable topics keep their last"
                     + " deliveries. Each application's `" + DELIVERY_DETAILS_FILE + "` has the messages, pods and"
                     + " times.\n\n"
-                    + "| Application | Kind | Recorded | Pod went on | Pod crashed | Pod closed later |"
-                    + " Pod was closing | Acknowledging | Acknowledged later | Never acknowledged | Unknown |\n"
-                    + "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n").append(rows);
+                    + "| Application | Kind | Recorded | " + String.join(" | ", DELIVERY_OUTCOMES.values()) + " |\n"
+                    + "|---|---|---:|" + "---:|".repeat(DELIVERY_OUTCOMES.size()) + "\n").append(rows);
         }
     }
 

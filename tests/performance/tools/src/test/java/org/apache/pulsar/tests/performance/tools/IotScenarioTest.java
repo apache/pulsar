@@ -897,7 +897,15 @@ public class IotScenarioTest {
                 Map.of("startSeconds", 60, "intervalSeconds", 60, "kill", true))).behaviors().brokerRestarts().kill())
                 .isTrue();
         assertThat(restarts.awaitsMeasurementStart()).isTrue();
-        assertThat(scalable(with(valid, "applications.scalableConsumer", "stream")).streamConsumers()).isTrue();
+        // Several that subscribe at once can fail at their start
+        Object[] stream = with(valid, "applications.scalableConsumer", "stream");
+        for (List<Integer> join : List.of(List.<Integer>of(), List.of(0, 0))) {
+            assertThatThrownBy(() -> scalable(with(stream, "applications.joinSeconds", join)))
+                    .hasMessageContaining("supports only one application of stream consumers from the start");
+        }
+        assertThat(scalable(with(stream, "applications.count", 1, "applications.clientCount", 3)).streamConsumers())
+                .isTrue();
+        assertThat(scalable(with(stream, "applications.joinSeconds", List.of(0, 30))).streamConsumers()).isTrue();
         for (String type : List.of("Shared", "Failover")) {
             assertThat(partitioned(with(valid, "applications.subscriptionType", type)).topicNamespace())
                     .isEqualTo("public/default");

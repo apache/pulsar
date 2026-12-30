@@ -758,12 +758,15 @@ The gateways send from one thread. Check in the report that both runs reached 30
 `behaviors.brokerRestarts` stops each broker once and starts it again, as a rolling upgrade does, with the partitioned or
 scalable topics' layout fixed. It needs at least two brokers with `cluster.brokers.bootstrap: all` and
 `applications.drainCheckSeconds`, and doesn't go with Key_Shared subscriptions, profiling the brokers, TLS, JWT or
-other behaviors.
+other behaviors. With stream consumers, only one application can be there from the start: when several subscribe to new
+topics at once, a broker that doesn't lead a topic's controller can refuse the first subscribe, which the client doesn't
+repeat.
 
-- The next broker stops when the last one is ready, another broker lists all of them, and every application has received
-  a message published after its stop from every partition or segment, but not before `intervalSeconds`. The run fails
-  when that takes more than about 90 s after the start (the last requests may take longer), when the
-  measurement ends less than 10 s after the last restart, or when a broker was killed or it isn't known how it stopped.
+- The next broker stops when the last one is ready, another broker lists all of them, and every application that is
+  there from the start has received a message published after its stop from every partition or segment, but not before
+  `intervalSeconds`. The run fails when that takes more than about 90 s after the start (the last requests may take
+  longer), when the measurement ends less than 10 s after the last restart, or when a broker was killed or it isn't
+  known how it stopped.
   A broker that ran out of its own time to stop doesn't fail it, but the report says so. The test image's supervisor
   kills a broker after 15 s, so the launcher replaces its settings in these runs.
 - `kill: true` kills each broker's process with SIGKILL instead, as a crash does. The kernel closes its connections, so
@@ -814,8 +817,8 @@ With scalable topics, the launcher creates the late applications' subscriptions 
 applications with stream consumers join 60 s into the measurement and receive slowly (`applications.lateReceiveRate`)
 while its 4 pods open one after the other. A pod gets a segment only once the pod that had it has released it.
 `openedEpochMs` minus `joinEpochMs` in the application's `application-summary.json` is how long opening them all took,
-and `source-receipts.csv` has when each segment's first message arrived. It has no control: a listener of the v4 client
-has no such rate.
+and `source-receipts.csv` has when each segment's first message arrived. This scenario has no control
+with partitioned topics.
 
 ### Splitting segments with a backlog
 

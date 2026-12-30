@@ -203,7 +203,10 @@ public class RunReportTest {
                 "OUT_OF_ORDER,NEVER" + topic));
         StringBuilder report = new StringBuilder();
         RunReport.appendDeliveryDetails(report, run, workload, consumers);
-        assertThat(report.toString()).contains("| app-0 | Duplicates | 14 | 2 | 4 | 1 | 3 | 1 | 1 | 1 | 1 |",
+        assertThat(report.toString()).contains("| Application | Kind | Recorded | Pod went on | Pod crashed |"
+                        + " Pod closed later | Pod was closing | Acknowledging | Acknowledged later |"
+                        + " Never acknowledged | Unknown |\n|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n",
+                "| app-0 | Duplicates | 14 | 2 | 4 | 1 | 3 | 1 | 1 | 1 | 1 |",
                 "| app-0 | Out of order | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 0 |");
     }
 

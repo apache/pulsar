@@ -28,8 +28,9 @@ workloads:
       # 15 s more, by which the first restart is later
       seconds: 255
     applications:
-      # Only one application: when several start together on new topics, a broker that doesn't lead a scalable topic's
-      # controller can refuse a stream consumer's first subscribe. The client doesn't repeat it, and the run fails.
+      # As many as in iot-scalable-telemetry-stream-broker-restarts.yaml, which supports only one: when several
+      # applications with stream consumers start together on new topics, a broker that doesn't lead a scalable topic's
+      # controller can refuse the first subscribe. The client doesn't repeat it, and the run fails.
       count: 1
       podsPerApplication: 16
       subscriptionType: Failover
