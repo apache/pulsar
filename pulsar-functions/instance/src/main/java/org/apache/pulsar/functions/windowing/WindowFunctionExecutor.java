@@ -57,7 +57,7 @@ public class WindowFunctionExecutor<T, X> implements Function<T, X> {
     protected WindowFunction<T, X> windowFunction;
 
     public void initialize(Context context) {
-        this.windowConfig = this.getWindowConfigs(context);
+        this.windowConfig = getWindowConfigs(context);
         initializeUserFunction(this.windowConfig);
         log.info().attr("windowConfig", this.windowConfig).log("Window Config");
         this.windowManager = this.getWindowManager(this.windowConfig, context);
@@ -87,7 +87,16 @@ public class WindowFunctionExecutor<T, X> implements Function<T, X> {
         }
     }
 
-    private WindowConfig getWindowConfigs(Context context) {
+    public static boolean isTimeTriggeredCountWindow(Context context) {
+        return isTimeTriggeredCountWindow(getWindowConfigs(context));
+    }
+
+    private static boolean isTimeTriggeredCountWindow(WindowConfig config) {
+        return config.getWindowLengthCount() != null && config.getSlidingIntervalCount() == null
+                && config.getSlidingIntervalDurationMs() != null;
+    }
+
+    private static WindowConfig getWindowConfigs(Context context) {
 
         if (!context.getUserConfigValue(WindowConfig.WINDOW_CONFIG_KEY).isPresent()) {
             throw new IllegalArgumentException("Window Configs cannot be found");
@@ -99,6 +108,7 @@ public class WindowFunctionExecutor<T, X> implements Function<T, X> {
         return windowConfig;
     }
 
+    @SuppressWarnings("deprecation")
     private WindowManager<Record<T>> getWindowManager(WindowConfig windowConfig, Context context) {
 
         WindowLifecycleListener<Event<Record<T>>> lifecycleListener = newWindowLifecycleListener(context);
@@ -122,6 +132,10 @@ public class WindowFunctionExecutor<T, X> implements Function<T, X> {
                 evictionPolicy, context);
         manager.setEvictionPolicy(evictionPolicy);
         manager.setTriggerPolicy(triggerPolicy);
+        if (isTimeTriggeredCountWindow(windowConfig)
+                && windowConfig.getProcessingGuarantees() == WindowConfig.ProcessingGuarantees.ATLEAST_ONCE) {
+            manager.setOnSkippedEvent(Record::ack);
+        }
 
         return manager;
     }
@@ -233,10 +247,12 @@ public class WindowFunctionExecutor<T, X> implements Function<T, X> {
         } catch (Exception e) {
             throw new RuntimeException(e);
         }
+        // A timer can repeatedly activate the same records. Only their first publication owns the ack.
+        List<Record<T>> recordsToAck = isTimeTriggeredCountWindow(windowConfig) ? newTuples : tuples;
         if (output != null) {
             context.publish(context.getOutputTopic(), output, context.getOutputSchemaType()).thenAccept(__ -> {
                 if (windowConfig.getProcessingGuarantees() == WindowConfig.ProcessingGuarantees.ATLEAST_ONCE) {
-                    for (Record<T> record : tuples) {
+                    for (Record<T> record : recordsToAck) {
                         record.ack();
                     }
                 }
@@ -244,7 +260,7 @@ public class WindowFunctionExecutor<T, X> implements Function<T, X> {
         } else {
             // When window function return null, needs to be acked directly.
             if (windowConfig.getProcessingGuarantees() == WindowConfig.ProcessingGuarantees.ATLEAST_ONCE) {
-                for (Record<T> record : tuples) {
+                for (Record<T> record : recordsToAck) {
                     record.ack();
                 }
             }
@@ -267,6 +283,11 @@ public class WindowFunctionExecutor<T, X> implements Function<T, X> {
 
         log.debug("Starting trigger policy");
         this.windowManager.triggerPolicy.start();
+    }
+
+    @Override
+    public void close() {
+        shutdown();
     }
 
     public void shutdown() {

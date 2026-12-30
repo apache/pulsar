@@ -119,6 +119,7 @@ import org.apache.pulsar.functions.utils.CryptoUtils;
 import org.apache.pulsar.functions.utils.FunctionCommon;
 import org.apache.pulsar.functions.utils.MessagePayloadProcessorUtils;
 import org.apache.pulsar.functions.utils.io.ConnectorUtils;
+import org.apache.pulsar.functions.windowing.WindowFunctionExecutor;
 import org.apache.pulsar.io.core.Sink;
 import org.apache.pulsar.io.core.Source;
 import org.slf4j.Logger;
@@ -296,8 +297,7 @@ public class JavaInstanceRunnable implements AutoCloseable, Runnable {
         }
 
         Object object;
-        if (instanceConfig.getFunctionDetails().getClassName()
-                .equals(org.apache.pulsar.functions.windowing.WindowFunctionExecutor.class.getName())) {
+        if (instanceConfig.getFunctionDetails().getClassName().equals(WindowFunctionExecutor.class.getName())) {
             object = Reflections.createInstance(
                     instanceConfig.getFunctionDetails().getClassName(),
                     instanceClassLoader);
@@ -320,7 +320,9 @@ public class JavaInstanceRunnable implements AutoCloseable, Runnable {
         // start the output producer
         setupOutput(contextImpl);
         // start the input consumer
-        setupInput(contextImpl);
+        boolean disablePooling = object instanceof WindowFunctionExecutor<?, ?>
+                && WindowFunctionExecutor.isTimeTriggeredCountWindow(contextImpl);
+        setupInput(contextImpl, disablePooling);
         // start any log topic handler
         setupLogHandler();
 
@@ -935,7 +937,7 @@ public class JavaInstanceRunnable implements AutoCloseable, Runnable {
     }
 
     @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
-    private void setupInput(ContextImpl contextImpl) throws Exception {
+    private void setupInput(ContextImpl contextImpl, boolean disablePooling) throws Exception {
 
         SourceSpec sourceSpec = this.instanceConfig.getFunctionDetails().getSource();
         Object object;
@@ -955,6 +957,10 @@ public class JavaInstanceRunnable implements AutoCloseable, Runnable {
                 consumerConfig.setSchemaProperties(schemaProperties);
                 Map<String, String> consumerProperties = new HashMap<>();
                 conf.forEachConsumerProperties(consumerProperties::put);
+                // A time-triggered count window can read a message again after ack has released it.
+                if (disablePooling) {
+                    consumerProperties.remove("poolMessages");
+                }
                 consumerConfig.setConsumerProperties(consumerProperties);
                 if (conf.hasReceiverQueueSize()) {
                     consumerConfig.setReceiverQueueSize(conf.getReceiverQueueSize().getValue());
@@ -966,7 +972,7 @@ public class JavaInstanceRunnable implements AutoCloseable, Runnable {
                     consumerConfig.setMessagePayloadProcessorConfig(
                             MessagePayloadProcessorUtils.convertFromSpec(conf.getMessagePayloadProcessorSpec()));
                 }
-                consumerConfig.setPoolMessages(conf.isPoolMessages());
+                consumerConfig.setPoolMessages(!disablePooling && conf.isPoolMessages());
 
                 topicSchema.put(topic, consumerConfig);
             });
