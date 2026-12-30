@@ -119,12 +119,13 @@ final class BrokerRestarts implements AutoCloseable {
      * Percentiles over each application's sources.
      *
      * @param count the sources of all the applications that had delivered before the window's end
+     * @param longestCutOff whether the longest time went on at the window's end, so that it was longer
      */
-    record Gaps(int count, long medianMillis, long p99Millis, long longestMillis) {
-        static Gaps of(List<Long> millis) {
+    record Gaps(int count, long medianMillis, long p99Millis, long longestMillis, boolean longestCutOff) {
+        static Gaps of(List<Long> millis, boolean longestCutOff) {
             long[] sorted = millis.stream().mapToLong(Long::longValue).sorted().toArray();
-            return sorted.length == 0 ? new Gaps(0, 0, 0, 0) : new Gaps(sorted.length, percentile(sorted, 50),
-                    percentile(sorted, 99), sorted[sorted.length - 1]);
+            return sorted.length == 0 ? new Gaps(0, 0, 0, 0, false) : new Gaps(sorted.length, percentile(sorted, 50),
+                    percentile(sorted, 99), sorted[sorted.length - 1], longestCutOff);
         }
 
         private static long percentile(long[] sorted, int percentile) {
@@ -573,6 +574,8 @@ final class BrokerRestarts implements AutoCloseable {
      */
     static Gaps gaps(List<Path> files, long startEpochMs, long endEpochMs) throws IOException {
         List<Long> longest = new ArrayList<>();
+        long longestEnded = 0;
+        long longestCutOff = 0;
         for (Path file : files) {
             try (BufferedReader reader = Files.newBufferedReader(file)) {
                 reader.readLine();
@@ -583,21 +586,27 @@ final class BrokerRestarts implements AutoCloseable {
                     if (received > endEpochMs) {
                         continue;
                     }
-                    long most = 0;
+                    long ended = 0;
+                    long cutOff = 0;
                     StringTokenizer gaps = new StringTokenizer(line.substring(gapsAt + 1), " ");
                     while (gaps.hasMoreTokens() && received < endEpochMs) {
                         long next = received + Long.parseLong(gaps.nextToken());
-                        if (next > startEpochMs) {
-                            most = Math.max(most, Math.min(next, endEpochMs) - received);
+                        if (next > endEpochMs) {
+                            cutOff = endEpochMs - received;
+                        } else if (next > startEpochMs) {
+                            ended = Math.max(ended, next - received);
                         }
                         received = next;
                     }
-                    // After its last message
-                    longest.add(Math.max(most, endEpochMs - received));
+                    // Or after its last message
+                    cutOff = Math.max(cutOff, endEpochMs - received);
+                    longest.add(Math.max(ended, cutOff));
+                    longestEnded = Math.max(longestEnded, ended);
+                    longestCutOff = Math.max(longestCutOff, cutOff);
                 }
             }
         }
-        return Gaps.of(longest);
+        return Gaps.of(longest, longestCutOff > 0 && longestCutOff >= longestEnded);
     }
 
     /** Completes exceptionally when a restart fails. */

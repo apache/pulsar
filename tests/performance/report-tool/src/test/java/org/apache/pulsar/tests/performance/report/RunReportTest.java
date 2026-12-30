@@ -174,9 +174,10 @@ public class RunReportTest {
         assertThat(report.toString()).doesNotContain("applications that read a backlog |");
         StringBuilder late = new StringBuilder();
         RunReport.appendBrokerRestarts(late, mapper.readTree("[{\"broker\": \"b\", \"gaps\": {\"medianMillis\": 1},"
-                + " \"lateGaps\": {\"medianMillis\": 20, \"p99Millis\": 30, \"longestMillis\": 40}}]"), 0);
+                + " \"lateGaps\": {\"medianMillis\": 20, \"p99Millis\": 30, \"longestMillis\": 40,"
+                + " \"longestCutOff\": true}}]"), 0);
         assertThat(late.toString()).contains("| b | Restart | 1 ms |",
-                "| b | Restart, applications that read a backlog | 20 ms | 30 ms | 40 ms |",
+                "| b | Restart, applications that read a backlog | 20 ms | 30 ms | ≥ 40 ms |",
                 "| b | Undisturbed, applications that read a backlog | – | – | – |");
         StringBuilder killed = new StringBuilder();
         RunReport.appendBrokerRestarts(killed, mapper.readTree("[{\"exit\": \"killed\"}]"), 0);

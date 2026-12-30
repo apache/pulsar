@@ -1048,7 +1048,8 @@ public final class RunReport {
         report.append("\nThe longest time that an application received no new message from a source, from the stop's"
                 + " request until 10 s after the broker was ready and every source delivered again. The"
                 + " sources of the brokers that stayed count too. \"Undisturbed\" is as long a time right before the"
-                + " first restart, since a source has such times without a cause.\n\n"
+                + " first restart, since a source has such times without a cause. A time that goes on at a"
+                + " window's end counts only up to it, and \"≥\" marks a longest one that did.\n\n"
                 + "| Broker | Window | Median source | p99 source | Longest |\n|---|---|---:|---:|---:|\n");
         for (JsonNode restart : restarts) {
             appendGaps(report, restart.path("broker").asText(), "Restart", restart.path("gaps"));
@@ -1064,8 +1065,9 @@ public final class RunReport {
 
     private static void appendGaps(StringBuilder report, String broker, String window, JsonNode gaps) {
         report.append(gaps.isObject()
-                ? String.format(Locale.ROOT, "| %s | %s | %,d ms | %,d ms | %,d ms |%n", broker, window,
+                ? String.format(Locale.ROOT, "| %s | %s | %,d ms | %,d ms | %s%,d ms |%n", broker, window,
                         gaps.path("medianMillis").asLong(), gaps.path("p99Millis").asLong(),
+                        gaps.path("longestCutOff").asBoolean() ? "≥ " : "",
                         gaps.path("longestMillis").asLong())
                 : String.format(Locale.ROOT, "| %s | %s | – | – | – |%n", broker, window));
     }

@@ -624,8 +624,8 @@ application with `lateReceiveRate` receives on one thread of each pod instead, w
 
 - A pod with more than 64 receiving threads, as with many topics, uses `receiveAsync()` after all, and processes the
   messages on `applications.client.listenerThreads` threads. Each of the threads would wake up 10 times a second, which
-  costs more than handing the messages over does. A pod with `acknowledgmentBatch` or `lateReceiveRate` keeps its
-  threads.
+  costs more than handing the messages over does. Its threads are named `<pod>-receive-<n>`. A pod with
+  `acknowledgmentBatch`, or of an application that joins later with `lateReceiveRate`, keeps a thread for each receiver.
 
 ### Restarting pods
 
@@ -784,6 +784,9 @@ repeat.
   message in memory, the warmup's too, 8 bytes a message with room for a quarter more, allocated before the
   measurement: 26 MB for each application at 10,000 msg/s, 20 s of warmup and 240 s, 104 MB for the scenario's four, of
   the 1.5 GB heap that they share.
+- A time without a message that goes on at a window's end counts only up to it, and the report marks a longest one with
+  "≥" then. The window doesn't wait for an application that reads a backlog, so this shows when its reading stalls;
+  `source-gaps.csv` has the whole time, if another message came.
 - An application with `joinSeconds` can read a backlog during the restarts. At least one has to be there from the start,
   and the last one has to join before the first stop. Only those that are there from the start tell when a restart is
   over, and the report has the times without a message separately for the others. The run fails unless each of these had
@@ -1128,9 +1131,10 @@ These limits are the workload's, for both clients:
   maximum rate the gateways of a faster thread send more. The setting can be at most `gateways.count`, `devices.count`
   and `maxOutstanding`. Compare only runs with the same number of threads.
 - The checks of the received messages share state between an application's pods: the sequence per device, the counters and
-  the latency histogram. When they're the limit, the receiving threads, `<pod>-topic-<n>-receive-<n>` for the V5 client
-  and `pulsar-external-listener-*` for the v4 one, use close to a whole CPU each or wait for each other's locks, and the
-  backlog grows. With `--extends configs/profile-applications`, look for `TelemetryConsumer`'s `recordReceipt` and
+  the latency histogram. When they're the limit, the receiving threads, `<pod>-topic-<n>-receive-<n>` for the V5 client,
+  or `<pod>-receive-<n>` where a pod uses `receiveAsync()`, and `pulsar-external-listener-*` for the v4 one,
+  use close to a whole CPU each or wait for each other's locks, and the backlog grows. With
+  `--extends configs/profile-applications`, look for `TelemetryConsumer`'s `recordReceipt` and
   `DeviceSequenceTracker.received` in the CPU and off-CPU flame graphs. If throughput grows with more
   receiving or listener threads, the applications were the limit, not the broker.
 - A received message is checked for its length, its header and its key, not for the rest of its payload, nor for the

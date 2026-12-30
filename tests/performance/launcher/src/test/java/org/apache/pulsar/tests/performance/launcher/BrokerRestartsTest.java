@@ -87,13 +87,16 @@ public class BrokerRestartsTest {
         Files.write(file, List.of("topic,firstEpochMs,gapsMillis", "p0,100,900 40 300 8000", "p1,1950,100"));
         // The first gap ended at the window's start, and the last ones go on at its end
         assertThat(BrokerRestarts.gaps(List.of(file, file), 1_000, 2_000))
-                .isEqualTo(new BrokerRestarts.Gaps(4, 50, 660, 660));
+                .isEqualTo(new BrokerRestarts.Gaps(4, 50, 660, 660, true));
         assertThat(BrokerRestarts.gaps(List.of(file), 1_020, 1_500))
-                .isEqualTo(new BrokerRestarts.Gaps(1, 300, 300, 300));
+                .isEqualTo(new BrokerRestarts.Gaps(1, 300, 300, 300, false));
+        // One that ended is as long as the one that goes on
+        assertThat(BrokerRestarts.gaps(List.of(file), 1_000, 1_640))
+                .isEqualTo(new BrokerRestarts.Gaps(1, 300, 300, 300, true));
         // One without a message in the window
         assertThat(BrokerRestarts.gaps(List.of(file), 5_000, 6_000))
-                .isEqualTo(new BrokerRestarts.Gaps(2, 3_950, 4_660, 4_660));
-        assertThat(BrokerRestarts.gaps(List.of(file), 0, 50)).isEqualTo(new BrokerRestarts.Gaps(0, 0, 0, 0));
+                .isEqualTo(new BrokerRestarts.Gaps(2, 3_950, 4_660, 4_660, true));
+        assertThat(BrokerRestarts.gaps(List.of(file), 0, 50)).isEqualTo(new BrokerRestarts.Gaps(0, 0, 0, 0, false));
         Files.delete(file);
     }
 
@@ -117,14 +120,14 @@ public class BrokerRestartsTest {
 
         // The window ends 10 s after the last source delivered again, so the time before the restart is too short
         BrokerRestarts.Restart kept = BrokerRestarts.withGaps(List.of(restart), scenario, 1, 0, directory).get(0);
-        assertThat(kept.gaps()).isEqualTo(new BrokerRestarts.Gaps(2, 200, 200, 200));
-        assertThat(kept.lateGaps()).isEqualTo(new BrokerRestarts.Gaps(1, 3_000, 3_000, 3_000));
+        assertThat(kept.gaps()).isEqualTo(new BrokerRestarts.Gaps(2, 200, 200, 200, false));
+        assertThat(kept.lateGaps()).isEqualTo(new BrokerRestarts.Gaps(1, 3_000, 3_000, 3_000, false));
         assertThat(kept.undisturbed()).isNull();
         assertThat(kept.lateUndisturbed()).isNull();
 
         // Long enough for the applications that were there from the start, but not for the one that joined later
         kept = BrokerRestarts.withGaps(List.of(restart), scenario, 1, -6_300, directory).get(0);
-        assertThat(kept.undisturbed()).isEqualTo(new BrokerRestarts.Gaps(2, 100, 100, 100));
+        assertThat(kept.undisturbed()).isEqualTo(new BrokerRestarts.Gaps(2, 100, 100, 100, false));
         assertThat(kept.lateUndisturbed()).isNull();
 
         // Each restart has a window of its own
@@ -137,7 +140,7 @@ public class BrokerRestartsTest {
         BrokerRestarts.Restart later = new BrokerRestarts.Restart("b", 13_000, 13_010, 13_020, 13_030, "graceful",
                 null, 1, 1, 1, null, null, null, null);
         kept = BrokerRestarts.withGaps(List.of(later), scenario, 1, 0, directory).get(0);
-        assertThat(kept.lateUndisturbed()).isEqualTo(new BrokerRestarts.Gaps(1, 3_000, 3_000, 3_000));
+        assertThat(kept.lateUndisturbed()).isEqualTo(new BrokerRestarts.Gaps(1, 3_000, 3_000, 3_000, false));
 
         // It has to have opened, received from every source at the first stop, and be behind at the last one
         Path summary = directory.resolve("app-2").resolve("application-summary.json");

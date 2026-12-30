@@ -124,9 +124,34 @@ public class TelemetryConsumerTest {
         assertThat(receiveAtPace(3, new ReceivePace(1_000, System.nanoTime()), new AtomicBoolean(), message -> { }))
                 .isInstanceOf(PulsarClientException.AlreadyClosedException.class);
         IllegalStateException invalid = new IllegalStateException("invalid message");
-        assertThat(receiveAtPace(3, new ReceivePace(1_000, System.nanoTime()), new AtomicBoolean(true), message -> {
+        assertThat(receiveAtPace(3, new ReceivePace(1_000, System.nanoTime()), new AtomicBoolean(), message -> {
             throw invalid;
         })).isSameAs(invalid);
+    }
+
+    @Test
+    public void receivesNothingUnpacedWhenTheApplicationStops() throws Exception {
+        List<Message<byte[]>> received = new ArrayList<>();
+        assertThat(receiveAtPace(3, new ReceivePace(1_000, System.nanoTime()), new AtomicBoolean(true), received::add))
+                .isNull();
+        assertThat(received).isEmpty();
+        // While it receives: the one in work is the last one
+        AtomicBoolean stopping = new AtomicBoolean();
+        assertThat(receiveAtPace(3, new ReceivePace(1_000, System.nanoTime()), stopping, message -> {
+            received.add(message);
+            stopping.set(true);
+        })).isNull();
+        assertThat(received).hasSize(1);
+        // While it waits for a message
+        AtomicBoolean waiting = new AtomicBoolean();
+        Consumer<byte[]> consumer = mock();
+        when(consumer.receive(anyInt(), any())).thenAnswer(call -> {
+            waiting.set(true);
+            return null;
+        }).thenReturn(mock());
+        TelemetryConsumer.Application.receiveAtPace(consumer, (source, message) -> received.add(message),
+                new ReceivePace(1_000, System.nanoTime()), waiting, new AtomicReference<>());
+        assertThat(received).hasSize(1);
     }
 
     // The failure after receiving from a consumer that has the messages, each after 50 timeouts without one, and closes

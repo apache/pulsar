@@ -1176,18 +1176,25 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
             thread.start();
         }
 
-        /** Passes the consumer's messages to the listener, no faster than the pace, until the consumer closes. */
+        /**
+         * Passes the consumer's messages to the listener, no faster than the pace, until the application stops or the
+         * consumer closes.
+         */
         @VisibleForTesting
         static void receiveAtPace(Consumer<byte[]> consumer, MessageListener<byte[]> listener, ReceivePace pace,
                                   AtomicBoolean stopping, AtomicReference<Throwable> receiveFailure) {
             try {
                 while (true) {
                     pace.await(stopping::get);
-                    // With a timeout, after which a closed consumer is noticed
-                    Message<byte[]> message;
-                    do {
+                    Message<byte[]> message = null;
+                    while (message == null) {
+                        if (stopping.get()) {
+                            // The pace has ended: the rest, received at once, would hide that the application was short
+                            return;
+                        }
+                        // With a timeout, after which a stop or a closed consumer is noticed
                         message = consumer.receive(100, TimeUnit.MILLISECONDS);
-                    } while (message == null);
+                    }
                     listener.received(consumer, message);
                 }
             } catch (PulsarClientException.AlreadyClosedException e) {
