@@ -206,7 +206,8 @@ public class AvgShedder implements LoadSheddingStrategy, ModularLoadManagerStrat
             if (reachedUnloadBundleLimit(selectedBundlesCache, maxUnloadBundleNum)) {
                 return;
             }
-            if (traffic > 0 && traffic <= trafficMarkedToOffload.doubleValue()) {
+            if (traffic > 0 && traffic <= trafficMarkedToOffload.doubleValue()
+                    && loadData.canUnloadBundle(overloadedBroker, bundle.getKey())) {
                 selectedBundlesCache.put(overloadedBroker, bundle.getKey());
                 pendingBundleToUnload.put(bundle.getKey(), new PendingUnload(overloadedBroker, underloadedBroker));
                 trafficMarkedToOffload.add(-traffic);

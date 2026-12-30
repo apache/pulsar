@@ -20,6 +20,7 @@ package org.apache.pulsar.broker.loadbalance;
 
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.BiPredicate;
 import java.util.stream.Collectors;
 import org.apache.pulsar.broker.namespace.NamespaceService;
 import org.apache.pulsar.common.naming.NamespaceBundle;
@@ -44,6 +45,7 @@ public class LoadData {
      * Map from recently unloaded bundles to the timestamp of when they were last loaded.
      */
     private final Map<String, Long> recentlyUnloadedBundles;
+    private final BiPredicate<String, String> unloadFilter;
 
     /**
      * Initialize a LoadData.
@@ -52,6 +54,24 @@ public class LoadData {
         this.brokerData = new ConcurrentHashMap<>();
         this.bundleData = new ConcurrentHashMap<>();
         this.recentlyUnloadedBundles = new ConcurrentHashMap<>();
+        this.unloadFilter = (broker, bundle) -> true;
+    }
+
+    /**
+     * Share the load reports and unload history, with a policy filter for one shedding attempt.
+     */
+    public LoadData(LoadData source, BiPredicate<String, String> unloadFilter) {
+        this.brokerData = source.brokerData;
+        this.bundleData = source.bundleData;
+        this.recentlyUnloadedBundles = source.recentlyUnloadedBundles;
+        this.unloadFilter = unloadFilter;
+    }
+
+    /**
+     * Check policies only when the bundle would otherwise be selected, before charging the unload budget.
+     */
+    public boolean canUnloadBundle(String broker, String bundle) {
+        return unloadFilter.test(broker, bundle);
     }
 
     public Map<String, BrokerData> getBrokerData() {

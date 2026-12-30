@@ -772,7 +772,7 @@ public class ModularLoadManagerImpl implements ModularLoadManager {
         Set<String> sheddingExcludedNamespaces = conf.getLoadBalancerSheddingExcludedNamespaces();
         try {
             final Multimap<String, String> bundlesToUnload =
-                    loadSheddingStrategy.findBundlesForUnloading(loadData, conf);
+                    loadSheddingStrategy.findBundlesForUnloading(loadDataForShedding(), conf);
 
             boolean leadershipLost = false;
             for (Map.Entry<String, Collection<String>> entry : bundlesToUnload.asMap().entrySet()) {
@@ -791,11 +791,8 @@ public class ModularLoadManagerImpl implements ModularLoadManager {
                                 .log("Skipping load shedding for namespace");
                         continue;
                     }
-                    if (!shouldNamespacePoliciesUnload(namespaceName, bundleRange, broker)) {
-                        continue;
-                    }
-
-                    if (!shouldAntiAffinityNamespaceUnload(namespaceName, bundleRange, broker)) {
+                    // Recheck before unloading in case policies changed or a custom shedder did not check them.
+                    if (!policiesAllowUnload(namespaceName, bundleRange, broker)) {
                         continue;
                     }
                     NamespaceBundle bundleToUnload = LoadManagerShared.getNamespaceBundle(pulsar, bundle);
@@ -843,6 +840,27 @@ public class ModularLoadManagerImpl implements ModularLoadManager {
         }
 
         updateBundleUnloadingMetrics();
+    }
+
+    private LoadData loadDataForShedding() {
+        // Both policies are per namespace and source broker. Avoid repeated metadata lookups when many bundles
+        // from the same namespace are vetoed, and discard the decisions at the end of this attempt.
+        record BrokerNamespace(String broker, String namespace) {
+        }
+        Map<BrokerNamespace, Boolean> decisions = new ConcurrentHashMap<>();
+        return new LoadData(loadData, (broker, bundle) -> {
+            if (!isLeader()) {
+                return false;
+            }
+            String namespace = LoadManagerShared.getNamespaceNameFromBundleName(bundle);
+            return decisions.computeIfAbsent(new BrokerNamespace(broker, namespace), __ ->
+                    policiesAllowUnload(namespace, LoadManagerShared.getBundleRangeFromBundleName(bundle), broker));
+        });
+    }
+
+    private boolean policiesAllowUnload(String namespace, String bundleRange, String broker) {
+        return shouldNamespacePoliciesUnload(namespace, bundleRange, broker)
+                && shouldAntiAffinityNamespaceUnload(namespace, bundleRange, broker);
     }
 
     @VisibleForTesting

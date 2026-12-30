@@ -21,6 +21,7 @@ package org.apache.pulsar.broker.loadbalance.impl;
 import static java.lang.Thread.sleep;
 import static org.apache.pulsar.broker.resources.LoadBalanceResources.BROKER_TIME_AVERAGE_BASE_PATH;
 import static org.apache.pulsar.broker.resources.LoadBalanceResources.BUNDLE_DATA_BASE_PATH;
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doNothing;
@@ -126,6 +127,7 @@ import org.mockito.Mockito;
 import org.testng.Assert;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 @CustomLog
@@ -445,6 +447,69 @@ public class ModularLoadManagerImplTest {
                             .contains("leader-only operations will be skipped"))
                     .count(), 1L);
         }
+    }
+
+    @DataProvider
+    public Object[][] sheddingStrategies() {
+        return new Object[][] {
+                {AvgShedder.class}, {ThresholdShedder.class}, {OverloadShedder.class}, {UniformLoadShedder.class}
+        };
+    }
+
+    @Test(dataProvider = "sheddingStrategies")
+    public void testPolicyVetoDoesNotConsumeSheddingBudget(Class<? extends LoadSheddingStrategy> strategy)
+            throws Exception {
+        ServiceConfiguration conf = pulsar1.getConfiguration();
+        conf.setLoadBalancerLoadSheddingStrategy(strategy.getName());
+        conf.setLoadBalancerAvgShedderHitCountHighThreshold(1);
+        conf.setMaxUnloadBundleNumPerShedding(1);
+        @Cleanup("stop")
+        var manager = spy(new LoadManagerWithoutNotifications());
+        manager.initialize(pulsar1);
+        doReturn(true).when(manager).isLeader();
+        doReturn(Set.of(primaryBrokerId, secondaryBrokerId)).when(manager).getAvailableBrokers();
+        doReturn(Optional.of(secondaryBrokerId)).when(manager).selectBroker(any());
+        doNothing().when(manager).unloadNamespaceBundle(any(), any(), any());
+
+        LoadData loadData = manager.getLoadData();
+        LocalBrokerData busy = new LocalBrokerData();
+        busy.setCpu(new ResourceUsage(90, 100));
+        busy.setMsgThroughputIn(100 * 1024 * 1024);
+        loadData.getBrokerData().put(primaryBrokerId, new BrokerData(busy));
+        LocalBrokerData idle = new LocalBrokerData();
+        idle.setCpu(new ResourceUsage(10, 100));
+        idle.setMsgThroughputIn(10 * 1024 * 1024);
+        loadData.getBrokerData().put(secondaryBrokerId, new BrokerData(idle));
+
+        // The largest bundle alone would exhaust the traffic target or the one-bundle limit.
+        String range = "0x00000000_0xffffffff";
+        Map.of("public/isolated", 40, "public/anti-affinity", 35, "public/movable", 25).forEach((namespace, mib) -> {
+            String bundle = namespace + "/" + range;
+            BundleData data = new BundleData(1, 1);
+            data.getShortTermData().setMsgThroughputIn(mib * 1024 * 1024);
+            data.getShortTermData().setMsgRateIn(mib * 100);
+            loadData.getBundleData().put(bundle, data);
+            busy.getBundles().add(bundle);
+        });
+        doReturn(false).when(manager).shouldNamespacePoliciesUnload("public/isolated", range, primaryBrokerId);
+        doReturn(false).when(manager).shouldAntiAffinityNamespaceUnload("public/anti-affinity", range, primaryBrokerId);
+
+        manager.doLoadShedding();
+
+        verify(manager).shouldNamespacePoliciesUnload("public/isolated", range, primaryBrokerId);
+        assertThat(loadData.getRecentlyUnloadedBundles()).containsOnlyKeys("public/movable/" + range);
+        verify(manager).shouldAntiAffinityNamespaceUnload("public/anti-affinity", range, primaryBrokerId);
+        verify(manager).unloadNamespaceBundle("public/movable", range, secondaryBrokerId);
+
+        // Reconsider the previously vetoed bundle next round, this time with a message rate imbalance.
+        doReturn(true).when(manager).shouldAntiAffinityNamespaceUnload("public/anti-affinity", range, primaryBrokerId);
+        busy.setMsgRateIn(10_000);
+        idle.setMsgRateIn(1_000);
+        manager.doLoadShedding();
+
+        verify(manager).unloadNamespaceBundle("public/anti-affinity", range, secondaryBrokerId);
+        assertThat(loadData.getRecentlyUnloadedBundles())
+                .containsOnlyKeys("public/movable/" + range, "public/anti-affinity/" + range);
     }
 
     @Test
