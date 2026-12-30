@@ -790,6 +790,14 @@ public interface ManagedLedger {
     Position getFirstPosition();
 
     /**
+     * Last entry trimmed during this managed ledger's lifetime, or null if unknown.
+     * An entry id of Long.MAX_VALUE denotes a removed shadow ledger whose final size is unknown.
+     */
+    default Position getLastTrimmedPosition() {
+        return null;
+    }
+
+    /**
      * Get the timestamp in milliseconds of the last successful add entry operation.
      *
      * @return the last add entry time in milliseconds

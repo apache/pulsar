@@ -149,6 +149,15 @@ public class FileSystemPackagesStorage implements PackagesStorage {
     }
 
     @Override
+    public CompletableFuture<Boolean> deleteIfExistsAsync(String path) {
+        try {
+            return CompletableFuture.completedFuture(Files.deleteIfExists(getPath(path).toPath()));
+        } catch (IOException | RuntimeException e) {
+            return CompletableFuture.failedFuture(e);
+        }
+    }
+
+    @Override
     public CompletableFuture<List<String>> listAsync(String path) {
         try {
             String[] files = getPath(path).list();
