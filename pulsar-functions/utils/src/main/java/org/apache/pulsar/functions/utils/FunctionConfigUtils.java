@@ -129,7 +129,7 @@ public class FunctionConfigUtils {
             functionConfig.getCustomSerdeInputs().forEach((topicName, serdeClassName) -> {
                 sourceSpec.putInputSpecs(topicName)
                         .setSerdeClassName(serdeClassName)
-                        .setIsRegexPattern(false);
+                        .setIsRegexPattern(topicName.equals(functionConfig.getTopicsPattern()));
             });
         }
         if (functionConfig.getCustomSchemaInputs() != null) {
@@ -138,7 +138,7 @@ public class FunctionConfigUtils {
                     ConsumerConfig consumerConfig = OBJECT_MAPPER.readValue(conf, ConsumerConfig.class);
                     ConsumerSpec cs = sourceSpec.putInputSpecs(topicName)
                             .setSchemaType(consumerConfig.getSchemaType())
-                            .setIsRegexPattern(false);
+                            .setIsRegexPattern(topicName.equals(functionConfig.getTopicsPattern()));
                     if (consumerConfig.getSchemaProperties() != null) {
                         consumerConfig.getSchemaProperties().forEach(cs::putSchemaProperties);
                     }
@@ -154,7 +154,8 @@ public class FunctionConfigUtils {
         if (functionConfig.getInputSpecs() != null) {
             functionConfig.getInputSpecs().forEach((topicName, consumerConf) -> {
                 ConsumerSpec bldr = sourceSpec.putInputSpecs(topicName)
-                        .setIsRegexPattern(consumerConf.isRegexPattern());
+                        .setIsRegexPattern(consumerConf.isRegexPattern()
+                                || topicName.equals(functionConfig.getTopicsPattern()));
                 if (isNotBlank(consumerConf.getSchemaType())) {
                     bldr.setSchemaType(consumerConf.getSchemaType());
                 } else if (isNotBlank(consumerConf.getSerdeClassName())) {
@@ -485,6 +486,9 @@ public class FunctionConfigUtils {
         functionConfig.setSubscriptionPosition(
                 convertFromFunctionDetailsSubscriptionPosition(functionDetails.getSource().getSubscriptionPosition()));
 
+        if (functionDetails.getSource().isSkipToLatest()) {
+            functionConfig.setSkipToLatest(true);
+        }
         if (!isEmpty(functionDetails.getSource().getTypeClassName())) {
             functionConfig.setInputTypeClassName(functionDetails.getSource().getTypeClassName());
         }
@@ -1086,13 +1090,16 @@ public class FunctionConfigUtils {
         }
         if (newConfig.getCustomSerdeInputs() != null) {
             newConfig.getCustomSerdeInputs().forEach((topicName, serdeClassName) ->
-                    inputSpecs.merge(topicName, ConsumerConfig.builder().serdeClassName(serdeClassName).build(),
+                    inputSpecs.merge(topicName, ConsumerConfig.builder().serdeClassName(serdeClassName)
+                                    .isRegexPattern(preservesTopicsPattern(newConfig, topicName)).build(),
                             FunctionConfigUtils::mergeInputEncoding));
         }
         if (newConfig.getCustomSchemaInputs() != null) {
-            newConfig.getCustomSchemaInputs().forEach((topicName, conf) ->
-                    inputSpecs.merge(topicName, parseCustomSchemaInput(topicName, conf),
-                            FunctionConfigUtils::mergeInputEncoding));
+            newConfig.getCustomSchemaInputs().forEach((topicName, conf) -> {
+                ConsumerConfig customSchema = parseCustomSchemaInput(topicName, conf);
+                customSchema.setRegexPattern(preservesTopicsPattern(newConfig, topicName));
+                inputSpecs.merge(topicName, customSchema, FunctionConfigUtils::mergeInputEncoding);
+            });
         }
         if (!inputSpecs.isEmpty()) {
             // toBuilder() shares the map with the existing config used to detect changes.
@@ -1191,6 +1198,11 @@ public class FunctionConfigUtils {
         if (newConfig.getCleanupSubscription() != null) {
             mergedConfig.setCleanupSubscription(newConfig.getCleanupSubscription());
         }
+        // convertFromDetails leaves skipToLatest unset when the stored value is false.
+        if (newConfig.getSkipToLatest() != null
+                && newConfig.getSkipToLatest() != Boolean.TRUE.equals(existingConfig.getSkipToLatest())) {
+            mergedConfig.setSkipToLatest(newConfig.getSkipToLatest());
+        }
         if (!StringUtils.isEmpty(newConfig.getRuntimeFlags())) {
             mergedConfig.setRuntimeFlags(newConfig.getRuntimeFlags());
         }
@@ -1200,10 +1212,29 @@ public class FunctionConfigUtils {
         if (newConfig.getProducerConfig() != null) {
             mergedConfig.setProducerConfig(newConfig.getProducerConfig());
         }
+        if (!StringUtils.isEmpty(newConfig.getBatchBuilder()) && !newConfig.getBatchBuilder()
+                .equals(getBatchBuilder(mergedConfig.getBatchBuilder(), mergedConfig.getProducerConfig()))) {
+            mergedConfig.setBatchBuilder(newConfig.getBatchBuilder());
+        }
         if (newConfig.getPulsarClientMemoryLimit() != null) {
             mergedConfig.setPulsarClientMemoryLimit(newConfig.getPulsarClientMemoryLimit());
         }
         return mergedConfig;
+    }
+
+    private static boolean preservesTopicsPattern(FunctionConfig config, String topicName) {
+        return topicName.equals(config.getTopicsPattern());
+    }
+
+    /**
+     * Get the batch builder that a function or source config resolves to. The top-level value takes precedence, but
+     * convertFromDetails only restores the one in the producer config.
+     */
+    static String getBatchBuilder(String batchBuilder, ProducerConfig producerConfig) {
+        if (batchBuilder != null) {
+            return batchBuilder;
+        }
+        return producerConfig != null ? producerConfig.getBatchBuilder() : null;
     }
 
     /**

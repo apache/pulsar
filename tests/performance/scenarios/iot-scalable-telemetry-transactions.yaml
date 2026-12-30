@@ -1,0 +1,54 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# Stream processors that acknowledge in transactions: 5,000 msg/s from iot-scalable-telemetry.yaml's 50 gateways to one
+# scalable topic of 16 segments, read by 2 applications of 16 pods with the V5 client's stream consumers, one segment
+# for each pod. A pod acknowledges once for up to 10 messages, in a transaction, and waits for its commit before it
+# receives more. The metadata store is Oxia, which transactions of scalable topics are designed for.
+# A host with 8 cores didn't keep up with this rate at 10 messages per transaction. A lower one:
+# --set workloads.iotTelemetry.rate=2000
+# Larger transactions: --set workloads.iotTelemetry.applications.acknowledgmentBatch.messages=100. The control, which
+# makes the same acknowledgments without transactions: --set
+# workloads.iotTelemetry.applications.acknowledgmentBatch.mode=plain. The transaction coordinator is on in each of them,
+# and the clients connect to it.
+extends: iot-scalable-telemetry.yaml
+cluster:
+  metadataStore: oxia
+  brokers:
+    env:
+      transactionCoordinatorEnabled: "true"
+workloads:
+  iotTelemetry:
+    topics:
+      count: 1
+    applications:
+      count: 2
+      podsPerApplication: 16
+      scalableConsumer: stream
+      client:
+        # Each acknowledgment is sent at once, as in a transaction. By default the client groups those without one for
+        # 100 ms, and the control would send fewer
+        acknowledgmentGroupMillis: 0
+      acknowledgmentBatch:
+        mode: transaction
+        messages: 10
+        # A pod gets about 312 messages per second, so 100 of them take about 320 ms: only the last messages before a
+        # pause are acknowledged by this time
+        maxMillis: 1000
+        timeoutSeconds: 60
+        # Also in mode plain. false only without a transaction coordinator, or to leave out the clients' part of it
+        transactionClient: true

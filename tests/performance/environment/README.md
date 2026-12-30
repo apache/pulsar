@@ -33,6 +33,12 @@ Ubuntu and Pop!_OS; on other distributions, install TuneD first. It updates Dock
 and fails before changing anything when Docker is installed and `jq` isn't. `start` and `stop` work
 on any Linux distribution where TuneD and the profile are installed.
 
+The profile is written to the directory that the installed TuneD searches for the host's own profiles:
+`/etc/tuned/profiles`, or `/etc/tuned` with versions that don't have it, unless `profile_dirs` in
+`/etc/tuned/tuned-main.conf` sets another; `install` fails when that setting has no directory under `/etc`. When an
+upgrade of TuneD changes the directory, `start` and `validate` fail with the files that are missing there; run `install`
+again.
+
 | Command | What it does |
 |---|---|
 | `install` | Installs TuneD when it is missing (Debian based distributions), disables TuneD's dynamic tuning, installs the `performance-testing` TuneD profile without activating it, limits the size of Docker's container logs and leaves the TuneD daemon disabled; when the profile is active, it applies the updated profile. Run once, and again after the profile changes. |

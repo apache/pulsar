@@ -141,20 +141,20 @@ public class SinkConfigUtils {
             sinkConfig.getTopicToSerdeClassName().forEach((topicName, serde) -> {
                 sourceSpec.putInputSpecs(topicName)
                         .setSerdeClassName(serde == null ? "" : serde)
-                        .setIsRegexPattern(false);
+                        .setIsRegexPattern(topicName.equals(sinkConfig.getTopicsPattern()));
             });
         }
         if (sinkConfig.getTopicToSchemaType() != null) {
             sinkConfig.getTopicToSchemaType().forEach((topicName, schemaType) -> {
                 sourceSpec.putInputSpecs(topicName)
                         .setSchemaType(schemaType == null ? "" : schemaType)
-                        .setIsRegexPattern(false);
+                        .setIsRegexPattern(topicName.equals(sinkConfig.getTopicsPattern()));
             });
         }
         if (sinkConfig.getInputSpecs() != null) {
             sinkConfig.getInputSpecs().forEach((topic, spec) -> {
                 ConsumerSpec bldr = sourceSpec.putInputSpecs(topic)
-                        .setIsRegexPattern(spec.isRegexPattern());
+                        .setIsRegexPattern(spec.isRegexPattern() || topic.equals(sinkConfig.getTopicsPattern()));
                 if (StringUtils.isNotBlank(spec.getSchemaType())) {
                     bldr.setSchemaType(spec.getSchemaType());
                 } else if (StringUtils.isNotBlank(spec.getSerdeClassName())) {
@@ -679,6 +679,7 @@ public class SinkConfigUtils {
                 ConsumerConfig spec = literalInputSpec(explicitSpecs.get(topicName), mergedConfig, topicName);
                 spec.setSerdeClassName(serdeClassName);
                 spec.setSchemaType(null);
+                spec.setRegexPattern(preservesTopicsPattern(pattern, topicName));
                 newConfig.getInputSpecs().put(topicName, spec);
             });
         }
@@ -687,6 +688,7 @@ public class SinkConfigUtils {
                 ConsumerConfig spec = literalInputSpec(explicitSpecs.get(topicName), mergedConfig, topicName);
                 spec.setSchemaType(schemaType);
                 spec.setSerdeClassName(null);
+                spec.setRegexPattern(preservesTopicsPattern(pattern, topicName));
                 newConfig.getInputSpecs().put(topicName, spec);
             });
         }
@@ -774,6 +776,10 @@ public class SinkConfigUtils {
             mergedConfig.setNegativeAckRedeliveryDelayMs(newConfig.getNegativeAckRedeliveryDelayMs());
         }
         return mergedConfig;
+    }
+
+    private static boolean preservesTopicsPattern(String pattern, String topicName) {
+        return topicName.equals(pattern);
     }
 
     private static ConsumerConfig literalInputSpec(ConsumerConfig spec, SinkConfig merged, String topic) {

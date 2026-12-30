@@ -974,7 +974,7 @@ public class CmdFunctions extends CmdBase {
                     getAdmin().functions()
                             .restartFunction(tenant, namespace, functionName, Integer.parseInt(instanceId));
                 } catch (NumberFormatException e) {
-                    System.err.println("instance-id must be a number");
+                    throw new ParameterException("instance-id must be a number");
                 }
             } else {
                 getAdmin().functions().restartFunction(tenant, namespace, functionName);
@@ -996,7 +996,7 @@ public class CmdFunctions extends CmdBase {
                 try {
                     getAdmin().functions().stopFunction(tenant, namespace, functionName, Integer.parseInt(instanceId));
                 } catch (NumberFormatException e) {
-                    System.err.println("instance-id must be a number");
+                    throw new ParameterException("instance-id must be a number");
                 }
             } else {
                 getAdmin().functions().stopFunction(tenant, namespace, functionName);
@@ -1018,7 +1018,7 @@ public class CmdFunctions extends CmdBase {
                 try {
                     getAdmin().functions().startFunction(tenant, namespace, functionName, Integer.parseInt(instanceId));
                 } catch (NumberFormatException e) {
-                    System.err.println("instance-id must be a number");
+                    throw new ParameterException("instance-id must be a number");
                 }
             } else {
                 getAdmin().functions().startFunction(tenant, namespace, functionName);
