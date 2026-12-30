@@ -21,10 +21,7 @@ package org.apache.bookkeeper.mledger.impl;
 import static org.apache.bookkeeper.mledger.util.ManagedLedgerTestUtil.defaultConfig;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
-import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
-import static org.mockito.Mockito.doReturn;
-import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.spy;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
@@ -39,12 +36,10 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
-import org.apache.bookkeeper.common.util.OrderedScheduler;
 import org.apache.bookkeeper.mledger.AsyncCallbacks.ReadEntriesCallback;
 import org.apache.bookkeeper.mledger.Entry;
 import org.apache.bookkeeper.mledger.ManagedLedgerConfig;
@@ -329,12 +324,10 @@ public class ManagedCursorTerminalReadTest extends MockedBookKeeperTestCase {
         ledger.terminate();
         List<Runnable> checks = new ArrayList<>();
         if (delayed) {
-            OrderedScheduler scheduler = mock(OrderedScheduler.class);
-            doReturn(scheduler).when(ledger).getScheduledExecutor();
             doAnswer(invocation -> {
                 checks.add(invocation.getArgument(0));
-                return mock(ScheduledFuture.class);
-            }).when(scheduler).schedule(any(Runnable.class), anyLong(), eq(TimeUnit.MILLISECONDS));
+                return null;
+            }).when(ledger).scheduleNewEntriesCheck(any(Runnable.class), anyLong());
         }
         return new Fixture(ledger, cursor, checks);
     }

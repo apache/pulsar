@@ -22,6 +22,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
 import lombok.CustomLog;
 import org.apache.bookkeeper.mledger.Position;
 import org.apache.bookkeeper.mledger.PositionFactory;
@@ -93,11 +94,25 @@ public class SingleSnapshotAbortedTxnProcessorImpl extends AbstractSnapshotAbort
         final var pulsar = topic.getBrokerService().getPulsar();
         final var snapshot = pulsar.getTransactionBufferSnapshotServiceFactory().getTxnBufferSnapshotService()
                 .getTableView(executor).readLatest(topic.getName());
-        if (isClosed() || snapshot == null) {
+        if (isClosed()) {
             return null;
         }
-        handleSnapshot(snapshot);
-        return PositionFactory.create(snapshot.getMaxReadPositionLedgerId(), snapshot.getMaxReadPositionEntryId());
+        if (snapshot != null) {
+            handleSnapshot(snapshot);
+            return PositionFactory.create(snapshot.getMaxReadPositionLedgerId(), snapshot.getMaxReadPositionEntryId());
+        }
+
+        // Check the index only if it already exists, to avoid creating a system topic in single-snapshot mode.
+        var namespace = TopicName.get(topic.getName()).getNamespaceObject();
+        if (!NamespaceEventsSystemTopicFactory.checkSystemTopicExists(namespace,
+                EventType.TRANSACTION_BUFFER_SNAPSHOT_INDEXES, pulsar)
+                .get(pulsar.getConfig().getMetadataStoreOperationTimeoutSeconds(), TimeUnit.SECONDS) || isClosed()) {
+            return null;
+        }
+        var index = pulsar.getTransactionBufferSnapshotServiceFactory().getTxnBufferSnapshotIndexService()
+                .getTableView(executor).readLatest(topic.getName());
+        // A segmented index has transaction IDs but lacks the individual abort marker positions.
+        return index == null ? null : PositionFactory.EARLIEST;
     }
 
     @Override
