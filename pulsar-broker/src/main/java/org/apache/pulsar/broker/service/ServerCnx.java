@@ -246,6 +246,7 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
     private final ServiceConfiguration conf;
     private final SchemaRegistryService schemaService;
     private final String listenerName;
+    private boolean defaultBinding;
     private final Map<Long, Long> recentlyClosedProducers;
     private final ConcurrentLongHashMap<CompletableFuture<Producer>> producers;
     /** Producers under creation (including WaitForExclusive while not yet completed on this connection). */
@@ -838,6 +839,10 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
                 : service.getTopic(topicName.toString(), false);
     }
 
+    void setDefaultBinding(boolean defaultBinding) {
+        this.defaultBinding = defaultBinding;
+    }
+
     @Override
     protected void handleLookup(CommandLookupTopic lookup) {
         checkArgument(state == State.Connected);
@@ -845,10 +850,16 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
         final long requestId = lookup.getRequestId();
         final boolean authoritative = lookup.isAuthoritative();
 
-        // use the connection-specific listener name by default.
-        final String advertisedListenerName =
-                lookup.hasAdvertisedListenerName() && StringUtils.isNotBlank(lookup.getAdvertisedListenerName())
-                        ? lookup.getAdvertisedListenerName() : this.listenerName;
+        final String advertisedListenerName;
+        if (lookup.hasAdvertisedListenerName() && StringUtils.isNotBlank(lookup.getAdvertisedListenerName())) {
+            advertisedListenerName = lookup.getAdvertisedListenerName();
+        } else if (defaultBinding) {
+            // Connections accepted on the legacy port bindings must look up older brokers that publish only
+            // their default URLs; explicit bindAddresses sockets stay strict.
+            advertisedListenerName = null;
+        } else {
+            advertisedListenerName = listenerName;
+        }
         log.debug()
                 .attr("topic", lookup.getTopic())
                 .attr("requestId", requestId)
