@@ -60,7 +60,8 @@ public class UniformLoadShedder implements LoadSheddingStrategy {
     public Multimap<String, String> findBundlesForUnloading(final LoadData loadData, final ServiceConfiguration conf) {
         selectedBundlesCache.clear();
         Map<String, BrokerData> brokersData = loadData.getBrokerData();
-        Map<String, BundleData> loadBundleData = loadData.getBundleDataForLoadShedding();
+        Map<String, BundleData> loadBundleData =
+                loadData.getBundleDataForLoadShedding(conf.getLoadBalancerSheddingExcludedNamespaces());
         Map<String, Long> recentlyUnloadedBundles = loadData.getRecentlyUnloadedBundles();
 
         MutableObject<String> msgRateOverloadedBroker = new MutableObject<>();

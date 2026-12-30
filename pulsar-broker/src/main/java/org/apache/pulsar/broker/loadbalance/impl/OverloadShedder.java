@@ -21,6 +21,7 @@ package org.apache.pulsar.broker.loadbalance.impl;
 import com.google.common.collect.ArrayListMultimap;
 import com.google.common.collect.Multimap;
 import java.util.Map;
+import java.util.Set;
 import lombok.CustomLog;
 import org.apache.commons.lang3.mutable.MutableBoolean;
 import org.apache.commons.lang3.mutable.MutableDouble;
@@ -64,6 +65,7 @@ public class OverloadShedder implements LoadSheddingStrategy {
         selectedBundlesCache.clear();
         final double overloadThreshold = conf.getLoadBalancerBrokerOverloadedThresholdPercentage() / 100.0;
         final Map<String, Long> recentlyUnloadedBundles = loadData.getRecentlyUnloadedBundles();
+        final Set<String> excludedNamespaces = conf.getLoadBalancerSheddingExcludedNamespaces();
 
         // Check every broker and select
         loadData.getBrokerData().forEach((broker, brokerData) -> {
@@ -100,7 +102,7 @@ public class OverloadShedder implements LoadSheddingStrategy {
                 // Sort bundles by throughput, then pick the biggest N which combined
                 // make up for at least the minimum throughput to offload
 
-                loadData.getBundleDataForLoadShedding().entrySet().stream()
+                loadData.getBundleDataForLoadShedding(excludedNamespaces).entrySet().stream()
                     .filter(e -> localData.getBundles().contains(e.getKey()))
                     .map((e) -> {
                         // Map to throughput value
