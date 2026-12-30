@@ -611,7 +611,7 @@ public class SnapshotSegmentAbortedTxnProcessorImpl extends AbstractSnapshotAbor
                         executeTask();
                         return cancelUpdateIndexTask();
                     } else if (STATE_UPDATER.compareAndSet(this, OperationState.None, OperationState.Operating)) {
-                        return task.get().whenComplete((ignore, throwable) -> {
+                        return FutureUtil.supplySafely(task).whenComplete((ignore, throwable) -> {
                             if (throwable != null) {
                                 log.debug()
                                         .exception(throwable)
@@ -691,7 +691,7 @@ public class SnapshotSegmentAbortedTxnProcessorImpl extends AbstractSnapshotAbor
                 }
                 Pair<OperationType, Pair<CompletableFuture<Void>, Supplier<CompletableFuture<Void>>>> firstTask =
                         taskQueue.getFirst();
-                firstTask.getValue().getRight().get().whenComplete((ignore, throwable) -> {
+                FutureUtil.supplySafely(firstTask.getValue().getRight()).whenComplete((ignore, throwable) -> {
                     if (throwable != null) {
                         log.debug()
                                 .attr("operation", firstTask.getKey().name())
@@ -782,31 +782,29 @@ public class SnapshotSegmentAbortedTxnProcessorImpl extends AbstractSnapshotAbor
             }
         }
 
-        // update index after delete all segment.
         private CompletableFuture<Void> deleteSnapshotSegment(List<Position> positionNeedToDeletes) {
-            List<CompletableFuture<Void>> results = new ArrayList<>();
+            List<CompletableFuture<Position>> results = new ArrayList<>();
             for (Position positionNeedToDelete : positionNeedToDeletes) {
-                long sequenceIdNeedToDelete = indexes.get(positionNeedToDelete).getSequenceID();
-                CompletableFuture<Void> res = snapshotSegmentsWriter.getFuture()
+                TransactionBufferSnapshotIndex index = indexes.get(positionNeedToDelete);
+                if (index == null) {
+                    // A previous attempt deleted this segment before another delete or the index write failed.
+                    continue;
+                }
+                long sequenceIdNeedToDelete = index.getSequenceID();
+                CompletableFuture<Position> res = snapshotSegmentsWriter.getFuture()
                         .thenCompose(writer -> writer.deleteAsync(buildKey(sequenceIdNeedToDelete), null))
-                        .thenCompose(messageId -> {
+                        .thenApply(messageId -> {
                             log.debug()
                                     .attr("topic", this.topic.getName())
-                                    .attr("sequenceId", this.sequenceID)
+                                    .attr("sequenceId", sequenceIdNeedToDelete)
                                     .attr("maxReadPosition", positionNeedToDelete)
                                     .log("Successfully deleted snapshot segment");
-                            // The index may fail to update but the processor
-                            // will check whether the snapshot segment is null,
-                            // and update the index when recovering.
-                            // And if the task is not the newest in the queue,
-                            // it is no need to update the index.
-                            indexes.remove(positionNeedToDelete);
-                            return updateIndexWhenExecuteTheLatestTask();
+                            return positionNeedToDelete;
                         });
                 res.exceptionally(e -> {
                     log.warn()
                             .attr("topic", this.topic.getName())
-                            .attr("sequenceId", this.sequenceID)
+                            .attr("sequenceId", sequenceIdNeedToDelete)
                             .attr("maxReadPosition", positionNeedToDelete)
                             .exception(e)
                             .log("Failed to delete snapshot segment");
@@ -814,7 +812,14 @@ public class SnapshotSegmentAbortedTxnProcessorImpl extends AbstractSnapshotAbor
                 });
                 results.add(res);
             }
-            return FutureUtil.waitForAll(results);
+            return FutureUtil.waitForAll(results).whenComplete((ignored, error) -> {
+                // Apply successful deletes together, even on partial failure. Callbacks can run on different threads.
+                for (var deletion : results) {
+                    if (!deletion.isCompletedExceptionally()) {
+                        indexes.remove(deletion.getNow(null));
+                    }
+                }
+            }).thenCompose(ignored -> updateIndexWhenExecuteTheLatestTask());
         }
 
         private CompletableFuture<Void> updateSnapshotIndex(TransactionBufferSnapshotIndexesMetadata snapshotSegment) {
