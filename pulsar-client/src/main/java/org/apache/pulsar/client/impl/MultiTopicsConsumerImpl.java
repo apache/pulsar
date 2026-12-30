@@ -1009,8 +1009,10 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
             // seeking, even while other partitions are still seeking.
             seeks.add(seek.whenComplete((__, e) -> afterSeek(topic, target.consumer())));
         });
-        // Cancelling the aggregate future leaves each child's cleanup scheduled.
-        return FutureUtil.waitForAll(seeks);
+        // Log once for all targets, even if the caller cancels its copy of the future.
+        return FutureUtil.waitForAll(seeks).whenComplete((__, error) ->
+                log.info().attr("topics", targets.keySet()).attr("success", error == null)
+                        .log("Multi-topic seek finished")).copy();
     }
 
     private void beforeSeek(Map<String, SeekTarget<T>> targets) {
