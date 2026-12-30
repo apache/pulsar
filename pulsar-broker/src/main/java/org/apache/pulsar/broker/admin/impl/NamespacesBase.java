@@ -113,6 +113,7 @@ import org.apache.pulsar.common.policies.data.impl.AutoTopicCreationOverrideImpl
 import org.apache.pulsar.common.policies.data.impl.DispatchRateImpl;
 import org.apache.pulsar.common.util.Codec;
 import org.apache.pulsar.common.util.FutureUtil;
+import org.apache.pulsar.compaction.Compactor;
 import org.apache.pulsar.metadata.api.MetadataStoreException;
 import org.apache.pulsar.metadata.api.MetadataStoreException.BadVersionException;
 import org.apache.pulsar.metadata.api.MetadataStoreException.NotFoundException;
@@ -1874,6 +1875,7 @@ public abstract class NamespacesBase extends AdminResource {
                         .filter(topic -> !pulsar().getBrokerService().isSystemTopic(TopicName.get(topic)))
                         .map(topic -> ignoreNotFound(admin.topics().getSubscriptionsAsync(topic), List.<String>of())
                                 .thenCompose(subscriptions -> FutureUtil.waitForAll(subscriptions.stream()
+                                        .filter(sub -> !Compactor.COMPACTION_SUBSCRIPTION.equals(sub))
                                         .map(sub -> allowed.computeIfAbsent(sub,
                                                         this::canClearSubscriptionBacklogAsync)
                                                 .thenCompose(canClear -> canClear
@@ -1948,10 +1950,14 @@ public abstract class NamespacesBase extends AdminResource {
                         Map<String, CompletableFuture<Boolean>> allowed = new HashMap<>();
                         List<CompletableFuture<Void>> futures = new ArrayList<>();
                         for (PersistentTopic topic : persistentTopics) {
-                            topic.getSubscriptions().forEach((name, sub) -> futures.add(
-                                    allowed.computeIfAbsent(name, this::canClearSubscriptionBacklogAsync)
-                                            .thenCompose(canClear -> canClear ? sub.clearBacklog()
-                                                    : CompletableFuture.completedFuture(null))));
+                            topic.getSubscriptions().forEach((name, sub) -> {
+                                if (Compactor.COMPACTION_SUBSCRIPTION.equals(name)) {
+                                    return;
+                                }
+                                futures.add(allowed.computeIfAbsent(name, this::canClearSubscriptionBacklogAsync)
+                                        .thenCompose(canClear -> canClear ? sub.clearBacklog()
+                                                : CompletableFuture.completedFuture(null)));
+                            });
                         }
                         return FutureUtil.waitForAll(futures);
                     }
