@@ -720,6 +720,12 @@ public class ClusterMigrationTest extends TestRetrySupport {
         // create subscriptions
         admin1.topics().createSubscription(topicName, "s1", MessageId.earliest);
         admin1.topics().createSubscription(topicName, "s2", MessageId.earliest);
+        String readerSubscription = "reader-sub";
+        Reader<byte[]> reader = client1.newReader().topic(topicName).subscriptionName(readerSubscription)
+                .startMessageId(MessageId.earliest).create();
+        assertThat(admin1.topics().getStats(topicName).getSubscriptions().get(readerSubscription).isDurable())
+                .as("Reader subscription %s should be non-durable on the source cluster", readerSubscription)
+                .isFalse();
 
         ClusterUrl migratedUrl = new ClusterUrl(pulsar2.getWebServiceAddress(), pulsar2.getWebServiceAddressTls(),
                 pulsar2.getBrokerServiceUrl(), pulsar2.getBrokerServiceUrlTls());
@@ -735,10 +741,35 @@ public class ClusterMigrationTest extends TestRetrySupport {
         assertTrue(subLists.contains("s1"));
         assertTrue(subLists.contains("s2"));
 
+        var targetSubscriptions = Awaitility.await().atMost(10, TimeUnit.SECONDS)
+                .until(() -> admin2.topics().getStats(topicName).getSubscriptions(),
+                        subscriptions -> subscriptions.containsKey(readerSubscription));
+        assertThat(targetSubscriptions.get("s1").isDurable())
+                .as("Subscription s1 should be durable on the destination cluster")
+                .isTrue();
+        assertThat(targetSubscriptions.get("s2").isDurable())
+                .as("Subscription s2 should be durable on the destination cluster")
+                .isTrue();
+        assertThat(targetSubscriptions.get(readerSubscription).isDurable())
+                .as("Reader subscription %s should remain non-durable after migration", readerSubscription)
+                .isFalse();
+        Awaitility.await().atMost(10, TimeUnit.SECONDS).untilAsserted(() -> {
+            var subscription = admin2.topics().getStats(topicName).getSubscriptions().get(readerSubscription);
+            assertThat(subscription).isNotNull();
+            assertThat(subscription.getConsumers()).isNotEmpty();
+        });
+
         int n = 5;
         for (int i = 0; i < n; i++) {
             producer1.send("test1".getBytes());
         }
+
+        Message<byte[]> message = reader.readNext(5, TimeUnit.SECONDS);
+        assertThat(message).isNotNull();
+        assertThat(message.getData()).isEqualTo("test1".getBytes());
+        reader.close();
+        Awaitility.await().atMost(10, TimeUnit.SECONDS).untilAsserted(() ->
+                assertThat(admin2.topics().getSubscriptions(topicName)).doesNotContain(readerSubscription));
 
         Consumer<byte[]> consumer1 = client1.newConsumer().topic(topicName).subscriptionName("s1").subscribe();
         for (int i = 0; i < n; i++) {
