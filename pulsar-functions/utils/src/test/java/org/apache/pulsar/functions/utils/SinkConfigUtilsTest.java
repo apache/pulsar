@@ -44,8 +44,10 @@ import org.apache.pulsar.client.api.SubscriptionInitialPosition;
 import org.apache.pulsar.common.functions.ConsumerConfig;
 import org.apache.pulsar.common.functions.FunctionConfig;
 import org.apache.pulsar.common.functions.Resources;
+import org.apache.pulsar.common.functions.Utils;
 import org.apache.pulsar.common.io.ConnectorDefinition;
 import org.apache.pulsar.common.io.SinkConfig;
+import org.apache.pulsar.common.util.ObjectMapperFactory;
 import org.apache.pulsar.config.validation.ConfigValidationAnnotations;
 import org.apache.pulsar.functions.api.Record;
 import org.apache.pulsar.functions.proto.ConsumerSpec;
@@ -153,6 +155,8 @@ public class SinkConfigUtilsTest {
                 new SinkConfigUtils.ExtractedSinkDetails(null, null, null));
         assertEquals(SubscriptionType.SHARED, functionDetails.getSource().getSubscriptionType());
         SinkConfig convertedConfig = SinkConfigUtils.convertFromDetails(functionDetails);
+        // Registration resolves an omitted subscription position to Latest.
+        sinkConfig.setSourceSubscriptionPosition(SubscriptionInitialPosition.Latest);
         JSONAssert.assertEquals(
                 new Gson().toJson(convertedConfig),
                 new Gson().toJson(sinkConfig),
@@ -184,6 +188,68 @@ public class SinkConfigUtilsTest {
                 new Gson().toJson(sinkConfig),
                 JSONCompareMode.STRICT
         );
+    }
+
+    @Test
+    public void testConvertTopicsPatternWithInputSpec() throws IOException {
+        String pattern = "persistent://public/default/in-.*";
+        SinkConfig config = SinkConfig.builder().name("test-sink").className(NopSink.class.getName())
+                .topicsPattern(pattern)
+                .inputSpecs(Map.of(pattern, ConsumerConfig.builder().receiverQueueSize(10).build())).build();
+        Utils.inferMissingArguments(config);
+        var details = SinkConfigUtils.validateAndExtractDetails(config,
+                new LoadedFunctionPackage(getClass().getClassLoader(), ConnectorDefinition.class), null, true);
+        SinkConfig stored = SinkConfigUtils.convertFromDetails(SinkConfigUtils.convert(config, details));
+
+        config.setParallelism(2);
+        assertThat(SinkConfigUtils.validateUpdate(stored, config).getParallelism()).isEqualTo(2);
+        assertThat(stored.getInputSpecs().get(pattern).isRegexPattern()).isTrue();
+        assertThat(stored.getInputSpecs().get(pattern).getReceiverQueueSize()).isEqualTo(10);
+    }
+
+    @Test
+    public void testUpdateTopicsPatternWithCustomSerdeAndInputSpec() throws IOException {
+        String pattern = "persistent://public/default/in-.*";
+        String serde = "org.apache.pulsar.functions.api.utils.DefaultSerDe";
+        SinkConfig config = SinkConfig.builder().name("test-sink").className(NopSink.class.getName())
+                .topicsPattern(pattern)
+                .inputSpecs(Map.of(pattern, ConsumerConfig.builder().receiverQueueSize(10).build()))
+                .topicToSerdeClassName(Map.of(pattern, serde)).build();
+        Utils.inferMissingArguments(config);
+        var details = SinkConfigUtils.validateAndExtractDetails(config,
+                new LoadedFunctionPackage(getClass().getClassLoader(), ConnectorDefinition.class), null, true);
+        SinkConfig stored = SinkConfigUtils.convertFromDetails(SinkConfigUtils.convert(config, details));
+        config.setParallelism(2);
+        assertThat(SinkConfigUtils.validateUpdate(stored, config).getInputSpecs().get(pattern).isRegexPattern())
+                .isTrue();
+        assertThat(stored.getInputSpecs().get(pattern).getSerdeClassName()).isEqualTo(serde);
+        config.setInputSpecs(null);
+        var withoutSpecs = SinkConfigUtils.convertFromDetails(SinkConfigUtils.convert(config, details));
+        assertThat(withoutSpecs.getInputSpecs().get(pattern).isRegexPattern()).isTrue();
+        assertThat(SinkConfigUtils.validateUpdate(stored, config).getInputSpecs().get(pattern).isRegexPattern())
+                .isTrue();
+    }
+
+    @Test
+    public void testUpdateTopicsPatternWithCustomSchemaAndInputSpec() throws IOException {
+        String pattern = "persistent://public/default/in-.*";
+        SinkConfig config = SinkConfig.builder().name("test-sink").className(NopSink.class.getName())
+                .topicsPattern(pattern)
+                .inputSpecs(Map.of(pattern, ConsumerConfig.builder().receiverQueueSize(10).build()))
+                .topicToSchemaType(Map.of(pattern, "STRING")).build();
+        Utils.inferMissingArguments(config);
+        var details = SinkConfigUtils.validateAndExtractDetails(config,
+                new LoadedFunctionPackage(getClass().getClassLoader(), ConnectorDefinition.class), null, true);
+        SinkConfig stored = SinkConfigUtils.convertFromDetails(SinkConfigUtils.convert(config, details));
+        config.setParallelism(2);
+        assertThat(SinkConfigUtils.validateUpdate(stored, config).getInputSpecs().get(pattern).isRegexPattern())
+                .isTrue();
+        assertThat(stored.getInputSpecs().get(pattern).getSchemaType()).isEqualTo("STRING");
+        config.setInputSpecs(null);
+        var withoutSpecs = SinkConfigUtils.convertFromDetails(SinkConfigUtils.convert(config, details));
+        assertThat(withoutSpecs.getInputSpecs().get(pattern).isRegexPattern()).isTrue();
+        assertThat(SinkConfigUtils.validateUpdate(stored, config).getInputSpecs().get(pattern).isRegexPattern())
+                .isTrue();
     }
 
     @Test
@@ -478,6 +544,36 @@ public class SinkConfigUtilsTest {
     }
 
     @Test
+    public void testPartialUpdateSubscriptionPosition() throws IOException {
+        SinkConfig existing = createSinkConfig();
+        existing.setSourceSubscriptionPosition(SubscriptionInitialPosition.Earliest);
+        SinkConfig update = ObjectMapperFactory.getMapper().reader().readValue("""
+                {"tenant":"test-tenant","namespace":"test-namespace","name":"test-sink","parallelism":2}
+                """, SinkConfig.class);
+
+        assertThat(SinkConfigUtils.validateUpdate(existing, update).getSourceSubscriptionPosition())
+                .isEqualTo(SubscriptionInitialPosition.Earliest);
+        update.setSourceSubscriptionPosition(SubscriptionInitialPosition.Latest);
+        assertThat(SinkConfigUtils.validateUpdate(existing, update).getSourceSubscriptionPosition())
+                .isEqualTo(SubscriptionInitialPosition.Latest);
+    }
+
+    @Test
+    public void testRepeatedInputPreservesSettings() {
+        SinkConfig existing = createSinkConfig();
+        var update = SinkConfig.builder().tenant(existing.getTenant()).namespace(existing.getNamespace())
+                .name(existing.getName()).inputs(List.of("test-input"));
+        assertThatThrownBy(() -> SinkConfigUtils.validateUpdate(existing, update.build()))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("isRegexPattern for input topic test-input cannot be altered");
+
+        existing.setInputSpecs(Map.of("test-input", ConsumerConfig.builder()
+                .serdeClassName("test-serde").receiverQueueSize(5).poolMessages(true).build()));
+        assertThat(SinkConfigUtils.validateUpdate(existing, update.build()).getInputSpecs())
+                .isEqualTo(existing.getInputSpecs());
+    }
+
+    @Test
     public void testTopicEncodingCannotTurnRegexIntoLiteralInput() {
         SinkConfig existing = createSinkConfig();
         SinkConfig update = createSinkConfig();
@@ -621,6 +717,17 @@ public class SinkConfigUtilsTest {
                 new Gson().toJson(sinkConfig),
                 new Gson().toJson(mergedConfig)
         );
+    }
+
+    @Test
+    public void testMergePartialResourcesKeepsOmittedValues() throws Exception {
+        SinkConfig sinkConfig = createSinkConfig();
+        sinkConfig.setResources(new Resources(1.0, 2048L, 4096L));
+        SinkConfig newSinkConfig = ObjectMapperFactory.getMapper().reader().readValue(
+                "{\"tenant\":\"test-tenant\",\"namespace\":\"test-namespace\",\"name\":\"test-sink\","
+                        + "\"resources\":{\"ram\":8192}}", SinkConfig.class);
+        SinkConfig mergedConfig = SinkConfigUtils.validateUpdate(sinkConfig, newSinkConfig);
+        assertEquals(mergedConfig.getResources(), new Resources(1.0, 8192L, 4096L));
     }
 
     @Test
