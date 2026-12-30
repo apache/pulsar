@@ -578,6 +578,22 @@ public class SourceConfigUtilsTest {
     }
 
     @Test
+    public void testUpdateProducerConfigWithoutBatchingConfig() {
+        SourceConfig existing = createSourceConfig();
+        BatchingConfig batching = BatchingConfig.builder().enabled(false).batchingMaxPublishDelayMs(50).build();
+        existing.setProducerConfig(ProducerConfig.builder().batchingConfig(batching).build());
+        SourceConfig update = new SourceConfig();
+        update.setTenant(existing.getTenant());
+        update.setNamespace(existing.getNamespace());
+        update.setName(existing.getName());
+        update.setProducerConfig(ProducerConfig.builder().maxPendingMessages(200).build());
+
+        ProducerConfig merged = SourceConfigUtils.validateUpdate(existing, update).getProducerConfig();
+        assertThat(merged.getMaxPendingMessages()).isEqualTo(200);
+        assertThat(merged.getBatchingConfig()).isEqualTo(batching);
+    }
+
+    @Test
     public void testUpdateBatchingConfigMergesSuppliedFields() throws Exception {
         SourceConfig sourceConfig = createSourceConfig();
         sourceConfig.getProducerConfig().setBatchingConfig(BatchingConfig.builder()
