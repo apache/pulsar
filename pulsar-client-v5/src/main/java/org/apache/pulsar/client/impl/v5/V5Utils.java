@@ -19,6 +19,7 @@
 package org.apache.pulsar.client.impl.v5;
 
 import java.time.Duration;
+import java.util.concurrent.TimeUnit;
 import org.apache.pulsar.common.naming.TopicDomain;
 import org.apache.pulsar.common.naming.TopicName;
 
@@ -58,6 +59,13 @@ final class V5Utils {
                     "V5 does not support non-persistent:// topics: " + topic);
         }
         return tn;
+    }
+
+    static long acknowledgmentGroupTimeMicros(Duration delay) {
+        if (delay.isNegative()) {
+            throw new IllegalArgumentException("acknowledgmentGroupTime must not be negative");
+        }
+        return TimeUnit.MICROSECONDS.convert(delay);
     }
 
     /**

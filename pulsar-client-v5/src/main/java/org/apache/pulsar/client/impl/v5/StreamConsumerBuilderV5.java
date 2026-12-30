@@ -22,7 +22,6 @@ import java.time.Duration;
 import java.util.LinkedHashSet;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.TimeUnit;
 import org.apache.pulsar.client.api.v5.PulsarClientException;
 import org.apache.pulsar.client.api.v5.StreamConsumer;
 import org.apache.pulsar.client.api.v5.StreamConsumerBuilder;
@@ -161,7 +160,7 @@ final class StreamConsumerBuilderV5<T> implements StreamConsumerBuilder<T> {
 
     @Override
     public StreamConsumerBuilderV5<T> acknowledgmentGroupTime(Duration delay) {
-        conf.setAcknowledgementsGroupTimeMicros(TimeUnit.MICROSECONDS.convert(delay));
+        conf.setAcknowledgementsGroupTimeMicros(V5Utils.acknowledgmentGroupTimeMicros(delay));
         return this;
     }
 
