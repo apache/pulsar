@@ -80,13 +80,19 @@ public abstract class AbstractCmdConsume extends AbstractCmd {
     public static class ConsumerSocket {
         private static final String X_PULSAR_MESSAGE_ID = "messageId";
         private final CountDownLatch closeLatch;
-        private Session session;
+        private volatile Session session;
+        private final boolean ackOnReceive;
         private CompletableFuture<Void> connected;
         final BlockingQueue<String> incomingMessages;
 
         public ConsumerSocket(CompletableFuture<Void> connected) {
+            this(connected, true);
+        }
+
+        ConsumerSocket(CompletableFuture<Void> connected, boolean ackOnReceive) {
             this.closeLatch = new CountDownLatch(1);
             this.connected = connected;
+            this.ackOnReceive = ackOnReceive;
             this.incomingMessages = new GrowableArrayBlockingQueue<>();
         }
 
@@ -111,13 +117,22 @@ public abstract class AbstractCmdConsume extends AbstractCmd {
 
         @OnWebSocketMessage
         public synchronized void onMessage(String msg) throws Exception {
+            if (ackOnReceive) {
+                acknowledge(msg);
+            }
+            this.incomingMessages.put(msg);
+        }
+
+        void acknowledge(String msg) throws IOException {
+            Session currentSession = getSession();
+            if (currentSession == null || !currentSession.isOpen()) {
+                throw new IOException("WebSocket session closed before acknowledgment");
+            }
             JsonObject message = new Gson().fromJson(msg, JsonObject.class);
             JsonObject ack = new JsonObject();
             String messageId = message.get(X_PULSAR_MESSAGE_ID).getAsString();
             ack.add("messageId", new JsonPrimitive(messageId));
-            // Acking the proxy
-            this.getSession().sendText(ack.toString(), Callback.NOOP);
-            this.incomingMessages.put(msg);
+            currentSession.sendText(ack.toString(), Callback.NOOP);
         }
 
         public String receive(long timeout, TimeUnit unit) throws Exception {
