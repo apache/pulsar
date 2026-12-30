@@ -353,6 +353,24 @@ public class ScalableTopicProducerRetryContractTest {
     }
 
     @Test
+    public void flushPublishesAQueuedSequenceIdAfterTheCallerCancelsItsFuture() throws Exception {
+        try (var harness = new Harness(1000)) {
+            harness.acknowledgeOnFlush = true;
+            CompletableFuture<Producer<String>> creation = new CompletableFuture<>();
+            doReturn(creation).when(harness.v4).createSegmentProducerAsync(any(), any());
+            var send = harness.producer.sendInternalAsync("key", "value", null, null, 7L, null, null, null, null);
+            assertThat(send.cancel(false)).isTrue();
+            var flushing = harness.producer.flushAsync();
+            assertThat(flushing).isNotDone();
+            creation.complete(harness.segmentProducer(0));
+            assertThat(flushing).succeedsWithin(10, TimeUnit.SECONDS);
+            assertThat(harness.flushCounts).containsKey(0L);
+            assertThat(harness.attempts).hasSize(1);
+            assertThat(harness.memory.currentUsage()).isZero();
+        }
+    }
+
+    @Test
     public void flushStillFlushesASendRetriedAfterALayoutChange() throws Exception {
         try (var harness = new Harness(1000)) {
             var send = harness.send(false);
