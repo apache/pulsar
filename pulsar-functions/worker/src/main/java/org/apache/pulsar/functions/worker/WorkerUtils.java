@@ -86,11 +86,21 @@ public final class WorkerUtils {
         }
     }
 
+    private static void checkBookKeeperStorage(Namespace dlogNamespace) throws IOException {
+        if (dlogNamespace == null) {
+            throw new IOException("This functions worker can't store packages in BookKeeper, because that needs"
+                    + " ZooKeeper. Set functionsWorkerEnablePackageManagement=true, and for the brokers"
+                    + " enablePackagesManagement=true and a packagesManagementStorageProvider that doesn't use"
+                    + " BookKeeper. Packages that are stored in BookKeeper have to be uploaded again");
+        }
+    }
+
     public static void uploadToBookKeeper(Namespace dlogNamespace,
                                           InputStream uploadedInputStream,
                                           String destPkgPath)
             throws IOException {
 
+        checkBookKeeperStorage(dlogNamespace);
         // if the dest directory does not exist, create it.
         if (dlogNamespace.logExists(destPkgPath)) {
             // if the destination file exists, write a log message
@@ -127,6 +137,7 @@ public final class WorkerUtils {
     public static void downloadFromBookkeeper(Namespace namespace,
                                               OutputStream outputStream,
                                               String packagePath) throws IOException {
+        checkBookKeeperStorage(namespace);
         log.info().attr("packagePath", packagePath).log("Downloading from BK");
         try (DistributedLogManager dlm = namespace.openLog(packagePath);
              InputStream in = new DLInputStream(dlm)) {
@@ -140,6 +151,7 @@ public final class WorkerUtils {
     }
 
     public static void deleteFromBookkeeper(Namespace namespace, String packagePath) throws IOException {
+        checkBookKeeperStorage(namespace);
         log.info().attr("packagePath", packagePath).log("Deleting from BK");
         namespace.deleteLog(packagePath);
     }

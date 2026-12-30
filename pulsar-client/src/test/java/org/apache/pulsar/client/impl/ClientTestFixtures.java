@@ -40,6 +40,7 @@ import io.netty.util.Timer;
 import io.netty.util.concurrent.EventExecutor;
 import io.netty.util.concurrent.Future;
 import io.netty.util.concurrent.GenericFutureListener;
+import io.netty.util.concurrent.ImmediateEventExecutor;
 import io.netty.util.concurrent.SucceededFuture;
 import java.net.InetSocketAddress;
 import java.net.SocketAddress;
@@ -158,6 +159,8 @@ class ClientTestFixtures {
      */
     public static ChannelHandlerContext mockChannelHandlerContext() {
         ChannelHandlerContext ctx = mock(ChannelHandlerContext.class);
+        // the calling thread is the event loop
+        doReturn(ImmediateEventExecutor.INSTANCE).when(ctx).executor();
 
         // return an empty channel mock from ctx.channel()
         Channel channel = mock(Channel.class);

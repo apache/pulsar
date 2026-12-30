@@ -21,6 +21,8 @@ package org.apache.pulsar.compaction;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
+import java.util.TreeMap;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.atomic.AtomicReference;
@@ -31,8 +33,10 @@ import org.apache.bookkeeper.mledger.ManagedLedgerException;
 import org.apache.bookkeeper.mledger.Position;
 import org.apache.bookkeeper.mledger.PositionFactory;
 import org.apache.bookkeeper.mledger.impl.ManagedCursorImpl;
+import org.apache.bookkeeper.mledger.proto.ManagedLedgerInfo.LedgerInfo;
 import org.mockito.Mockito;
 import org.testng.Assert;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 public class CompactedTopicUtilsTest {
@@ -130,15 +134,125 @@ public class CompactedTopicUtilsTest {
         // Retention deleted ledger 1, so the compacted ledger is the only copy of the data at 1:95.
         TopicCompactionService service = mockService(PositionFactory.create(3, 0));
         ManagedCursorImpl cursor = mockCursor(PositionFactory.create(1, 95), PositionFactory.create(2, -1));
-        Entry compacted = mockEntry(PositionFactory.create(2, 5));
-        Mockito.doReturn(CompletableFuture.completedFuture(new ArrayList<>(List.of(compacted))))
+        Mockito.when(cursor.getManagedLedger().getLastTrimmedPosition()).thenReturn(PositionFactory.create(1, 95));
+        Entry compacted = mockEntry(PositionFactory.create(1, 95));
+        Entry retained = mockEntry(PositionFactory.create(2, 5));
+        Mockito.doReturn(CompletableFuture.completedFuture(new ArrayList<>(List.of(compacted, retained))))
                 .when(service).readCompactedEntries(Mockito.any(), Mockito.anyInt());
 
         List<Entry> entries = CompactedTopicUtils.asyncReadCompactedEntries(service, cursor, 10, 1000,
                 PositionFactory.LATEST, false, false, PositionFactory.create(1, 91), null).get();
 
         Assert.assertEquals(entries, List.of(compacted));
-        Mockito.verify(cursor).seek(PositionFactory.create(2, 6), true);
+        Mockito.verify(retained).release();
+        Mockito.verify(cursor).seek(PositionFactory.create(1, 96), true);
+    }
+
+    @Test
+    public void testRedeliveryStopsAtTrimBoundaryWhenLastTrimmedEntryWasSuperseded() throws Exception {
+        TopicCompactionService service = mockService(PositionFactory.create(3, 0));
+        ManagedCursorImpl cursor = mockCursor(PositionFactory.create(1, 94), PositionFactory.create(2, -1));
+        Mockito.when(cursor.getManagedLedger().getLastTrimmedPosition()).thenReturn(PositionFactory.create(1, 95));
+        Entry retained = mockEntry(PositionFactory.create(2, 5));
+        Mockito.doReturn(CompletableFuture.completedFuture(List.of(retained)))
+                .when(service).readCompactedEntries(Mockito.any(), Mockito.anyInt());
+
+        List<Entry> entries = CompactedTopicUtils.asyncReadCompactedEntries(service, cursor, 10, 1000,
+                PositionFactory.LATEST, false, false, PositionFactory.create(1, 91), null).get();
+
+        Assert.assertTrue(entries.isEmpty());
+        Mockito.verify(retained).release();
+        Mockito.verify(cursor).seek(PositionFactory.create(1, 96), true);
+    }
+
+    @Test
+    public void testTrimmedUnreadPositionFallsBackWhenOnlyEmptyLedgerRemains() throws Exception {
+        // Only an empty current ledger remains, so getFirstPosition() reports the trimmed ledger as 10:-1.
+        // The next unread entry 10:1 was trimmed too and must be read from the compacted ledger.
+        TopicCompactionService service = mockService(PositionFactory.create(12, 0));
+        ManagedCursorImpl cursor = mockCursor(PositionFactory.create(10, 1), PositionFactory.create(10, -1));
+        ManagedLedger managedLedger = cursor.getManagedLedger();
+        Mockito.doReturn(PositionFactory.create(10, 1)).when(managedLedger).getLastTrimmedPosition();
+        Entry compacted = mockEntry(PositionFactory.create(10, 1));
+        Mockito.doReturn(CompletableFuture.completedFuture(new ArrayList<>(List.of(compacted))))
+                .when(service).readCompactedEntries(Mockito.any(), Mockito.anyInt());
+        Entry original = mockEntry(PositionFactory.create(10, 1));
+        Mockito.doAnswer(invocation -> {
+            AsyncCallbacks.ReadEntriesCallback callback = invocation.getArgument(2);
+            callback.readEntriesComplete(new ArrayList<>(List.of(original)), invocation.getArgument(3));
+            return null;
+        }).when(cursor).asyncReadEntries(Mockito.anyInt(), Mockito.anyLong(), Mockito.any(), Mockito.any(),
+                Mockito.any());
+
+        List<Entry> entries = CompactedTopicUtils.asyncReadCompactedEntries(service, cursor, 10, 1000,
+                PositionFactory.LATEST, false, false, PositionFactory.create(5, 2), null).get();
+
+        Assert.assertEquals(entries, List.of(compacted));
+        Mockito.verify(service).readCompactedEntries(PositionFactory.create(10, 1), 10);
+        Mockito.verify(cursor, Mockito.never()).asyncReadEntries(Mockito.anyInt(), Mockito.anyLong(),
+                Mockito.any(), Mockito.any(), Mockito.any());
+    }
+
+    @DataProvider
+    public Object[][] shadowTrimBoundaries() {
+        // Ledger 2 was either never trimmed or restored by the source while ledger 1 stayed trimmed.
+        return new Object[][] {{1L}, {2L}};
+    }
+
+    @Test(dataProvider = "shadowTrimBoundaries")
+    public void testTrimmedShadowLedgerDoesNotUseStaleEntryCount(long lastTrimmedId) throws Exception {
+        TopicCompactionService service = mockService(PositionFactory.create(3, 0));
+        ManagedCursorImpl cursor = mockCursor(PositionFactory.create(1, 2), PositionFactory.create(2, -1));
+        Mockito.when(cursor.getManagedLedger().getLastTrimmedPosition())
+                .thenReturn(PositionFactory.create(lastTrimmedId, Long.MAX_VALUE));
+        Mockito.when(cursor.getManagedLedger().getLedgersInfo())
+                .thenReturn(new TreeMap<>(Map.of(2L, new LedgerInfo().setLedgerId(2))));
+        Entry missing = mockEntry(PositionFactory.create(1, 2));
+        Entry retained = mockEntry(PositionFactory.create(2, 0));
+        Mockito.doReturn(CompletableFuture.completedFuture(List.of(missing, retained)))
+                .when(service).readCompactedEntries(Mockito.any(), Mockito.anyInt());
+
+        List<Entry> entries = CompactedTopicUtils.asyncReadCompactedEntries(service, cursor, 10, 1000,
+                PositionFactory.LATEST, false, false, PositionFactory.create(1, 1), null).get();
+
+        Assert.assertEquals(entries, List.of(missing));
+        Mockito.verify(retained).release();
+    }
+
+    @DataProvider
+    public Object[][] finishedLedgerCases() {
+        return new Object[][] {{false}, {true}};
+    }
+
+    @Test(dataProvider = "finishedLedgerCases")
+    public void testOriginalLedgerReaderContinuesAfterFinishingTrimmedLedger(boolean restoredShadow) throws Exception {
+        // The reader switched to the original ledger at 1:91 and read through 1:95 before trim.
+        TopicCompactionService service = mockService(PositionFactory.create(3, 0));
+        ManagedCursorImpl cursor = mockCursor(PositionFactory.create(1, 96),
+                PositionFactory.create(restoredShadow ? 1 : 2, -1));
+        Mockito.when(cursor.getManagedLedger().getLastTrimmedPosition())
+                .thenReturn(PositionFactory.create(1, restoredShadow ? Long.MAX_VALUE : 95));
+        if (restoredShadow) {
+            Mockito.when(cursor.getManagedLedger().getLedgersInfo())
+                    .thenReturn(new TreeMap<>(Map.of(1L, new LedgerInfo().setLedgerId(1).setEntries(96),
+                            2L, new LedgerInfo().setLedgerId(2))));
+            Entry afterTombstone = mockEntry(PositionFactory.create(2, 1));
+            Mockito.doReturn(CompletableFuture.completedFuture(List.of(afterTombstone)))
+                    .when(service).readCompactedEntries(Mockito.any(), Mockito.anyInt());
+        }
+        Entry tombstone = mockEntry(PositionFactory.create(2, 0));
+        Mockito.doAnswer(invocation -> {
+            AsyncCallbacks.ReadEntriesCallback callback = invocation.getArgument(2);
+            callback.readEntriesComplete(new ArrayList<>(List.of(tombstone)), invocation.getArgument(3));
+            return null;
+        }).when(cursor).asyncReadEntries(Mockito.anyInt(), Mockito.anyLong(), Mockito.any(), Mockito.any(),
+                Mockito.any());
+
+        List<Entry> entries = CompactedTopicUtils.asyncReadCompactedEntries(service, cursor, 10, 1000,
+                PositionFactory.LATEST, false, false, PositionFactory.create(1, 91), null).get();
+
+        Assert.assertEquals(entries, List.of(tombstone));
+        Mockito.verify(service, Mockito.never()).readCompactedEntries(Mockito.any(), Mockito.anyInt());
     }
 
     @Test
