@@ -3926,7 +3926,8 @@ public class BucketDelayedDeliveryTrackerTest extends AbstractDeliveryTrackerTes
         // then stops, updateTimer() cancels the due timeout without re-arming it, and no load is
         // in flight to re-trigger the read loop. The round must schedule an immediate timer so the
         // bucket that now owns the boundary gets loaded instead of stalling until an external event.
-        MockBucketSnapshotStorage storage = new MockBucketSnapshotStorage();
+        @Cleanup
+        GatedSegmentReadStorage storage = new GatedSegmentReadStorage();
         storage.start();
         ManagedLedger mockLedger = mock(ManagedLedger.class);
         NavigableMap<Long, LedgerInfo> ledgerInfo = new TreeMap<>();
@@ -3975,10 +3976,15 @@ public class BucketDelayedDeliveryTrackerTest extends AbstractDeliveryTrackerTes
             });
 
             clockTime.set(1000L);
+            // Hold A's first read until this round returns. An inline completion would let
+            // the same round consume the orphan before the test can observe it.
             assertEquals(tracker.getScheduledMessages(10).size(), 0);
-            Awaitility.await().until(() -> tracker.getSharedBucketPriorityQueue().size() == 1);
+            storage.gate.complete(null);
+            Awaitility.await().until(() -> !tracker.hasInFlightSegmentLoad());
+            assertEquals(tracker.getSharedBucketPriorityQueue().size(), 1);
 
             // This round pops A's orphan and returns nothing; B now owns the boundary.
+            clearInvocations(timer);
             assertEquals(tracker.getScheduledMessages(10).size(), 0);
             verify(timer, atLeastOnce()).newTimeout(any(), eq(0L), eq(TimeUnit.MILLISECONDS));
 
@@ -3986,7 +3992,8 @@ public class BucketDelayedDeliveryTrackerTest extends AbstractDeliveryTrackerTes
             NavigableSet<Position> delivered = new TreeSet<>();
             Awaitility.await().atMost(10, TimeUnit.SECONDS).untilAsserted(() -> {
                 delivered.addAll(tracker.getScheduledMessages(10));
-                assertEquals(delivered.size(), 5);
+                assertThat(delivered).containsExactly(PositionFactory.create(60, 1), PositionFactory.create(60, 2),
+                        PositionFactory.create(60, 3), PositionFactory.create(60, 4), PositionFactory.create(60, 5));
             });
         } finally {
             tracker.close();
