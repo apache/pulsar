@@ -1,0 +1,57 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# The control of iot-scalable-telemetry-broker-restarts.yaml: a rolling upgrade of the brokers under telemetry on
+# partitioned topics with Shared subscriptions. Two brokers have 192 partitions between them, and each is stopped once
+# and started again, so all of its partitions move to the other one. iot-scalable-telemetry-broker-restarts.yaml extends
+# it and changes only the topics' type and the client.
+# Recommended memory available to Docker: about 14 GB, as the brokers have less than the medium configuration's one.
+extends: [iot-scalable-telemetry-control.yaml, configs/iot-telemetry-medium-mem.yaml]
+cluster:
+  brokers:
+    replicas: 2
+    # The clients can look topics up at either broker
+    bootstrap: all
+    env:
+      PULSAR_MEM: -Xms2g -Xmx2g -XX:MaxDirectMemorySize=1g -XX:+UseTransparentHugePages -XX:+AlwaysPreTouch
+      # So that only the restarts move bundles
+      loadBalancerSheddingEnabled: "false"
+      # The default, set so that both sides keep it: another one hands bundles over differently when a broker stops
+      loadManagerClassName: org.apache.pulsar.broker.loadbalance.impl.ModularLoadManagerImpl
+workloads:
+  iotTelemetry:
+    rate: 10000
+    measurement:
+      seconds: 240
+    timeoutSeconds: 600
+    topics:
+      # A broker unloads bundle by bundle when it stops, so their number matters, and public/default has only a few
+      prefix: persistent://public/broker-restarts/iot-fleet-telemetry-
+      namespaceBundles: 128
+      partitions: 64
+    applications:
+      count: 4
+      podsPerApplication: 4
+      # The pods stay open until every subscription is without a backlog, so that a message that is delivered again
+      # late counts, and one that is never acknowledged fails the run
+      drainCheckSeconds: 60
+      # A restart has messages delivered again, but nothing here may have one stored twice
+      failOnRepublishedDuplicates: true
+    behaviors:
+      brokerRestarts:
+        startSeconds: 60
+        intervalSeconds: 60

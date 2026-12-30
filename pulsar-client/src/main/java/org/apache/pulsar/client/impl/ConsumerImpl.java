@@ -1153,6 +1153,14 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         unAckedMessageTracker.remove(MessageIdAdvUtils.discardBatch(message.getMessageId()));
     }
 
+    private boolean startsFromRollbackPosition() {
+        MessageIdAdv startMessageId = this.startMessageId;
+        // A rejected seek leaves seekMessageId set. Successful seeks increment seekCount before clearing the status.
+        return startMessageRollbackDurationInSec > 0 && startMessageId != null
+                && startMessageId.equals(initialStartMessageId)
+                && (!readCompacted || (!isSeekSent() && seekCount.get() == 0));
+    }
+
     @Override
     public CompletableFuture<Void> connectionOpened(final ClientCnx cnx) {
         previousExceptionCount.set(0);
@@ -1220,7 +1228,6 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                 si = AutoConsumeSchema.SCHEMA_INFO;
             }
         }
-        // startMessageRollbackDurationInSec should be consider only once when consumer connects to first time
         long startMessageRollbackDuration = startsFromRollbackPosition() ? startMessageRollbackDurationInSec : 0;
 
         // synchronized this, because redeliverUnAckMessage eliminate the epoch inconsistency between them
@@ -1907,6 +1914,12 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                     // Read before executeNotifyCallback because a pooled message can be released and recycled once
                     // handed off to the pinned executor.
                     MessageId deliveredMessageId = msgImpl.getMessageId();
+                    if (deliveredMessageId instanceof BatchMessageIdImpl
+                            && acknowledgmentsGroupingTracker.isDuplicate(deliveredMessageId)) {
+                        msgImpl.release();
+                        skippedMessages.incrementAndGet();
+                        return;
+                    }
                     executeNotifyCallback(msgImpl);
                     if (deliveredMessageId instanceof MessageIdAdv msgIdAdv
                             && MessageIdAdvUtils.isBatch(msgIdAdv)
@@ -3970,10 +3983,8 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
 
         // we haven't read yet. use startMessageId for comparison
         if (lastDequeuedMessageId == MessageId.earliest) {
-            // With a start message rollback, only the broker knows the position to start and startMessageId is a
-            // placeholder, so we have to compare with the mark-delete position. This doesn't apply to a compacted read:
-            // when startMessageId is earliest, the broker starts it from the beginning of the compacted data.
-            if (startMessageId == null || (startsFromRollbackPosition() && !readCompacted)) {
+            // For a rollback, earliest is a placeholder for the broker's time-based cursor.
+            if (startMessageId == null || startsFromRollbackPosition()) {
                 internalGetLastMessageIdAsync().thenAccept(response -> {
                     lastMessageIdInBroker = response.lastMessageId;
                     completehasMessageAvailableWithValue(booleanFuture,
@@ -4051,17 +4062,6 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         }
 
         return booleanFuture;
-    }
-
-    /**
-     * Whether the consumer starts from the position that the broker finds for the start message rollback. This is the
-     * case until {@link #startMessageId} changes from its initial value.
-     */
-    private boolean startsFromRollbackPosition() {
-        MessageIdAdv startMessageId = this.startMessageId;
-        return startMessageRollbackDurationInSec > 0
-                && startMessageId != null
-                && startMessageId.equals(initialStartMessageId);
     }
 
     private void completehasMessageAvailableWithValue(CompletableFuture<Boolean> future, boolean value) {

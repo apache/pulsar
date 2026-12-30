@@ -341,9 +341,12 @@ public class LoadManagerClientTest extends SharedPulsarBaseTest {
             assertThat(loadManager.getClient().isClosed()).isFalse();
             LoadDataStore<BrokerLoadData> store = loadManager.getBrokerLoadDataStore();
             String key = getNamespace();
-            Awaitility.await().atMost(10, TimeUnit.SECONDS).untilAsserted(() ->
-                    store.pushAsync(key, new BrokerLoadData()).get(5, TimeUnit.SECONDS));
-            Awaitility.await().atMost(10, TimeUnit.SECONDS).until(() -> store.get(key).isPresent());
+            // The restarted load manager recreates the store's producer and table view in the background when it takes
+            // its role. Until that is done, a push can fail or, as the topic is non-persistent, get lost.
+            Awaitility.await().atMost(20, TimeUnit.SECONDS).ignoreExceptions().untilAsserted(() -> {
+                store.pushAsync(key, new BrokerLoadData()).get(5, TimeUnit.SECONDS);
+                assertThat(store.get(key)).as("load data pushed after the restart").isPresent();
+            });
             PulsarClient secondClient = loadManager.getClient();
             broker.closeAsync().get(15, TimeUnit.SECONDS);
             assertThat(secondClient.isClosed()).isTrue();
