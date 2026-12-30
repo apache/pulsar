@@ -634,10 +634,19 @@ public abstract class PersistentReplicator extends AbstractReplicator
     }
 
     private void handleReadFailure(ManagedLedgerException exception, Object ctx) {
+        if (exception instanceof CursorAlreadyClosedException) {
+            log.warn("[{}] Error reading entries because replicator is"
+                            + " already deleted and cursor is already closed {}, ({})",
+                    replicatorId, ctx, exception.getMessage(), exception);
+            // replicator is already deleted and cursor is already closed so, producer should also be disconnected.
+            terminate();
+            return;
+        }
         if (state != Started) {
-            log.info("[{}] Replicator was disconnected while reading entries."
-                            + " Stop reading. Replicator state: {}",
-                    replicatorId, STATE_UPDATER.get(this));
+            if (state == Disconnected || state == Disconnecting) {
+                // An idle disconnect stopped the producer. Restarting it triggers the next read.
+                startProducer();
+            }
             return;
         }
 
@@ -646,14 +655,7 @@ public abstract class PersistentReplicator extends AbstractReplicator
 
         long waitTimeMillis = readFailureBackoff.next();
 
-        if (exception instanceof CursorAlreadyClosedException) {
-            log.warn("[{}] Error reading entries because replicator is"
-                            + " already deleted and cursor is already closed {}, ({})",
-                    replicatorId, ctx, exception.getMessage(), exception);
-            // replicator is already deleted and cursor is already closed so, producer should also be disconnected.
-            terminate();
-            return;
-        } else if (!(exception instanceof TooManyRequestsException)) {
+        if (!(exception instanceof TooManyRequestsException)) {
             log.error("[{}] Error reading entries at {}. Retrying to read in {}s. ({})",
                     replicatorId, ctx, waitTimeMillis / 1000.0, exception.getMessage(), exception);
         } else {
