@@ -245,8 +245,8 @@ public class ManagedLedgerOfflineBacklogTest extends MockedBookKeeperTestCase {
         stats.storageSize = 19;
         stats.messageBacklog = 23;
         long generatedAt = stats.statGeneratedAt.getTime();
-        CompletableFuture<Void> result = estimatorFactory.estimateUnloadedTopicBacklogAsync(stats, topicName, false,
-                List.of(BookKeeper.DigestType.CRC32, new byte[0]), cachedExecutor, 100, TimeUnit.MILLISECONDS);
+        CompletableFuture<Void> result = estimatorFactory.estimateUnloadedTopicBacklogAsync(stats, topicName, topicName,
+                false, List.of(BookKeeper.DigestType.CRC32, new byte[0]), cachedExecutor, 100, TimeUnit.MILLISECONDS);
         Runnable completeMetadata = delayedCompletion.get(5, TimeUnit.SECONDS);
         assertThatThrownBy(() -> result.get(5, TimeUnit.SECONDS))
                 .isInstanceOf(ExecutionException.class).hasCauseInstanceOf(TimeoutException.class);
@@ -300,8 +300,8 @@ public class ManagedLedgerOfflineBacklogTest extends MockedBookKeeperTestCase {
         stats.storageSize = 19;
         stats.messageBacklog = 23;
         long generatedAt = stats.statGeneratedAt.getTime();
-        CompletableFuture<Void> result = estimatorFactory.estimateUnloadedTopicBacklogAsync(stats, topicName, false,
-                List.of(BookKeeper.DigestType.CRC32, new byte[0]), cachedExecutor, 1, TimeUnit.SECONDS);
+        CompletableFuture<Void> result = estimatorFactory.estimateUnloadedTopicBacklogAsync(stats, topicName, topicName,
+                false, List.of(BookKeeper.DigestType.CRC32, new byte[0]), cachedExecutor, 1, TimeUnit.SECONDS);
         Runnable completeCursor = delayedCompletion.get(5, TimeUnit.SECONDS);
         // As the blocking implementation did, a timeout publishes what was collected instead of failing.
         result.get(5, TimeUnit.SECONDS);
@@ -346,8 +346,8 @@ public class ManagedLedgerOfflineBacklogTest extends MockedBookKeeperTestCase {
             return releaseRead.thenApply(__ -> observed);
         });
         PersistentOfflineTopicStats stats = new PersistentOfflineTopicStats(topicName.toString(), "broker");
-        CompletableFuture<Void> result = estimatorFactory.estimateUnloadedTopicBacklogAsync(stats, topicName, false,
-                List.of(BookKeeper.DigestType.CRC32, new byte[0]), cachedExecutor, 1, TimeUnit.SECONDS);
+        CompletableFuture<Void> result = estimatorFactory.estimateUnloadedTopicBacklogAsync(stats, topicName, topicName,
+                false, List.of(BookKeeper.DigestType.CRC32, new byte[0]), cachedExecutor, 1, TimeUnit.SECONDS);
         LedgerEntries entries = observedEntries.get(5, TimeUnit.SECONDS);
         ReadHandle handle = observedHandle.get(5, TimeUnit.SECONDS);
         try {

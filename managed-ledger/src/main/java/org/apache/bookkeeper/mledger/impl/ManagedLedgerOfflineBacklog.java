@@ -115,18 +115,31 @@ public class ManagedLedgerOfflineBacklog {
 
     public CompletableFuture<PersistentOfflineTopicStats> estimateUnloadedTopicBacklogAsync(
             ManagedLedgerFactory factory, TopicName topicName, Executor blockingExecutor) {
+        return estimateUnloadedTopicBacklogAsync(factory, topicName, topicName, blockingExecutor);
+    }
+
+    /**
+     * @param ledgersTopicName the topic to read the ledger list of: the source, if the caller knows that the topic is a
+     *                         shadow topic, otherwise the topic itself
+     */
+    public CompletableFuture<PersistentOfflineTopicStats> estimateUnloadedTopicBacklogAsync(
+            ManagedLedgerFactory factory, TopicName topicName, TopicName ledgersTopicName,
+            Executor blockingExecutor) {
         try {
             PersistentOfflineTopicStats offlineTopicStats = new PersistentOfflineTopicStats(
                     topicName.getPersistenceNamingEncoding(), brokerName);
-            Object ctx = null;
-            if (factory instanceof ManagedLedgerFactoryImpl) {
+            CompletableFuture<Void> estimate;
+            if (factory instanceof ManagedLedgerFactoryImpl factoryImpl) {
                 List<Object> credentials = new ArrayList<>();
                 credentials.add(digestType);
                 credentials.add(password);
-                ctx = credentials;
+                estimate = factoryImpl.estimateUnloadedTopicBacklogAsync(offlineTopicStats, topicName,
+                        ledgersTopicName, accurate, credentials, blockingExecutor);
+            } else {
+                estimate = factory.estimateUnloadedTopicBacklogAsync(offlineTopicStats, topicName, accurate, null,
+                        blockingExecutor);
             }
-            return factory.estimateUnloadedTopicBacklogAsync(offlineTopicStats, topicName, accurate, ctx,
-                    blockingExecutor).thenApply(__ -> offlineTopicStats);
+            return estimate.thenApply(__ -> offlineTopicStats);
         } catch (Exception e) {
             return CompletableFuture.failedFuture(e);
         }
