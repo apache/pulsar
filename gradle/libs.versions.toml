@@ -158,7 +158,7 @@ ant = "1.10.18"
 # javax.inject to jakarta.inject. jclouds is the only consumer that needs Guice 7 and
 # jclouds-shaded forces it locally.
 guice = "5.1.0"
-snappy = "1.1.10.12"
+snappy = "1.1.10.13"
 ipaddress = "5.6.2"
 zt-zip = "1.18.3"
 # Jakarta
