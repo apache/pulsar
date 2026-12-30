@@ -76,6 +76,7 @@ import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.concurrent.locks.ReadWriteLock;
@@ -260,6 +261,8 @@ public class BrokerService implements Closeable {
     // Keep track of topics and partitions served by this broker for fast lookup.
     @Getter
     private final Map<String, Set<Integer>> owningTopics = new ConcurrentHashMap<>();
+    // Incremented whenever a bundle split/transfer refreshes the index so in-flight insertions retry.
+    private final AtomicLong topicStatsMapsRefreshVersion = new AtomicLong();
     private long numberOfNamespaceBundles = 0;
 
     private final EventLoopGroup acceptorGroup;
@@ -1286,7 +1289,7 @@ public class BrokerService implements Closeable {
      * 2. If the topic metadata exists, the topic is created regardless of {@code createIfMissing}.
      * 3. If the topic metadata not exists, and {@code createIfMissing} is false,
      *    returns an empty Optional in a CompletableFuture. And this empty future not be added to the map.
-     * 4. Otherwise, use computeIfAbsent. It returns the existing topic or creates and adds a new topicFuture.
+     * 4. Otherwise, return the existing topic future or atomically install a new one before loading.
      *    Any exceptions will remove the topicFuture from the map.
      *
      * @param topicName The name of the topic, potentially including partition information.
@@ -1421,18 +1424,7 @@ public class BrokerService implements Closeable {
                     topicEventsDispatcher.notify(topicName.toString(), TopicEvent.LOAD, EventStage.BEFORE);
                 }
                 if (topicName.isPartitioned() || createIfMissing) {
-                    return topics.computeIfAbsent(topicName.toString(), (name) -> {
-                        topicEventsDispatcher
-                                .notify(topicName.toString(), TopicEvent.CREATE, EventStage.BEFORE);
-
-                        CompletableFuture<Optional<Topic>> res = createNonPersistentTopic(name);
-
-                        CompletableFuture<Optional<Topic>> eventFuture = topicEventsDispatcher
-                                .notifyOnCompletion(res, topicName.toString(), TopicEvent.CREATE);
-                        topicEventsDispatcher
-                                .notifyOnCompletion(eventFuture, topicName.toString(), TopicEvent.LOAD);
-                        return res;
-                    });
+                    return getOrCreateNonPersistentTopic(topicName.toString());
                 }
                 CompletableFuture<Optional<Topic>> topicFuture = topics.get(topicName.toString());
                 if (topicFuture == null) {
@@ -1715,13 +1707,23 @@ public class BrokerService implements Closeable {
                     });
     }
 
-    private CompletableFuture<Optional<Topic>> createNonPersistentTopic(String topic) {
+    private CompletableFuture<Optional<Topic>> getOrCreateNonPersistentTopic(String topic) {
+        // Publish the future before starting the load. Even an inline stats update must see its own cache entry.
         CompletableFuture<Optional<Topic>> topicFuture = new CompletableFuture<>();
+        var existing = topics.putIfAbsent(topic, topicFuture);
+        if (existing != null) {
+            return existing;
+        }
+        topicEventsDispatcher.notify(topic, TopicEvent.CREATE, EventStage.BEFORE);
         topicFuture.exceptionally(t -> {
             pulsarStats.recordTopicLoadFailed(TopicLoadFailureReason.OTHERS);
             pulsar.getExecutor().execute(() -> topics.remove(topic, topicFuture));
             return null;
         });
+        CompletableFuture<Optional<Topic>> eventFuture = topicEventsDispatcher
+                .notifyOnCompletion(topicFuture, topic, TopicEvent.CREATE);
+        topicEventsDispatcher.notifyOnCompletion(eventFuture, topic, TopicEvent.LOAD);
+
         final long topicCreateTimeMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime());
         NonPersistentTopic nonPersistentTopic;
         try {
@@ -1736,7 +1738,7 @@ public class BrokerService implements Closeable {
             topicFuture.completeExceptionally(e);
             return topicFuture;
         }
-        checkTopicNsOwnership(topic)
+        FutureUtil.supplySafely(() -> checkTopicNsOwnership(topic))
                 .thenCompose((__) -> validateTopicConsistency(TopicName.get(topic)))
                 .thenRun(() -> {
             nonPersistentTopic.initialize()
@@ -2626,41 +2628,83 @@ public class BrokerService implements Closeable {
     }
 
     private void addTopicToStatsMaps(TopicName topicName, Topic topic) {
+        long refreshVersion = topicStatsMapsRefreshVersion.get();
         pulsar.getNamespaceService().getBundleAsync(topicName)
-                .thenAccept(namespaceBundle -> {
-                    if (namespaceBundle != null) {
-                        synchronized (multiLayerTopicsMap) {
-                            String serviceUnit = namespaceBundle.toString();
-                            multiLayerTopicsMap.computeIfAbsent(topicName.getNamespace(),
-                                    __ -> new ConcurrentHashMap<>()
-                            ).computeIfAbsent(serviceUnit, __ -> new ConcurrentHashMap<>()
-                            ).put(topicName.toString(), topic);
-                        }
-                    }
-                    invalidateOfflineTopicStatCache(topicName);
-                })
+                .thenCompose(namespaceBundle -> addTopicToStatsMaps(topicName, topic, namespaceBundle, refreshVersion))
                 .exceptionally(ex -> {
                     log.warn("Got exception when retrieving bundle name during create persistent topic", ex);
                     return null;
                 });
     }
 
+    private CompletableFuture<Void> addTopicToStatsMaps(TopicName topicName, Topic topic,
+                                                        NamespaceBundle namespaceBundle, long refreshVersion) {
+        if (namespaceBundle == null) {
+            invalidateOfflineTopicStatCache(topicName);
+            return CompletableFuture.completedFuture(null);
+        }
+        boolean retry;
+        boolean skipped = false;
+        synchronized (multiLayerTopicsMap) {
+            if (refreshVersion != topicStatsMapsRefreshVersion.get()) {
+                retry = true;
+            } else if (isTopicRemovedOrRemoving(topicName, topic)) {
+                retry = false;
+                skipped = true;
+            } else {
+                String serviceUnit = namespaceBundle.toString();
+                multiLayerTopicsMap.computeIfAbsent(topicName.getNamespace(),
+                        __ -> new ConcurrentHashMap<>()
+                ).computeIfAbsent(serviceUnit, __ -> new ConcurrentHashMap<>()
+                ).put(topicName.toString(), topic);
+                retry = false;
+            }
+        }
+        if (skipped) {
+            return CompletableFuture.completedFuture(null);
+        }
+        if (retry) {
+            // A split or transfer refreshed the index while this lookup was in flight. Re-resolve the current
+            // bundle instead of recreating an entry for the retired bundle.
+            long currentRefreshVersion = topicStatsMapsRefreshVersion.get();
+            return pulsar.getNamespaceService().getBundleAsync(topicName)
+                    .thenCompose(currentBundle ->
+                            addTopicToStatsMaps(topicName, topic, currentBundle, currentRefreshVersion));
+        }
+        invalidateOfflineTopicStatCache(topicName);
+        return CompletableFuture.completedFuture(null);
+    }
+
+    private boolean isTopicRemovedOrRemoving(TopicName topicName, Topic topic) {
+        if (!(topic instanceof AbstractTopic abstractTopic)) {
+            return false;
+        }
+        CompletableFuture<Optional<Topic>> createFuture = abstractTopic.getCreateFuture();
+        // Cleanup evicts the future before clearing the removal marker. Check the marker first so that
+        // cleanup finishing between the two reads cannot make a removed topic look live.
+        return createFuture != null && (topicCacheRemovalsInProgress.contains(createFuture)
+                || topics.get(topicName.toString()) != createFuture);
+    }
+
     public void refreshTopicToStatsMaps(NamespaceBundle oldBundle) {
         requireNonNull(oldBundle);
         try {
-            // retrieve all topics under existing old bundle
-            List<Topic> topics = getAllTopicsFromNamespaceBundle(oldBundle.getNamespaceObject().toString(),
-                    oldBundle.toString());
+            List<Topic> topics;
+            synchronized (multiLayerTopicsMap) {
+                topicStatsMapsRefreshVersion.incrementAndGet();
+                // retrieve all topics under existing old bundle
+                topics = getAllTopicsFromNamespaceBundle(oldBundle.getNamespaceObject().toString(),
+                        oldBundle.toString());
+                // remove old bundle from the map
+                final var namespaceTopicsMap = multiLayerTopicsMap.get(oldBundle.getNamespaceObject().toString());
+                if (namespaceTopicsMap != null) {
+                    namespaceTopicsMap.remove(oldBundle.toString());
+                }
+                pulsarStats.invalidBundleStats(oldBundle.toString());
+            }
             if (!isEmpty(topics)) {
                 // add topic under new split bundles which already updated into NamespaceBundleFactory.bundleCache
-                topics.stream().forEach(t -> {
-                    addTopicToStatsMaps(TopicName.get(t.getName()), t);
-                });
-                // remove old bundle from the map
-                synchronized (multiLayerTopicsMap) {
-                    multiLayerTopicsMap.get(oldBundle.getNamespaceObject().toString()).remove(oldBundle.toString());
-                    pulsarStats.invalidBundleStats(oldBundle.toString());
-                }
+                topics.forEach(t -> addTopicToStatsMaps(TopicName.get(t.getName()), t));
             }
         } catch (Exception e) {
             log.warn("Got exception while refreshing topicStats map", e);
