@@ -23,6 +23,7 @@ import static org.apache.pulsar.functions.utils.FunctionCommon.convertProcessing
 import static org.apache.pulsar.functions.utils.FunctionCommon.getSourceType;
 import static org.apache.pulsar.functions.utils.FunctionConfigUtils.convertProducerConfigToProducerSpec;
 import static org.apache.pulsar.functions.utils.FunctionConfigUtils.convertProducerSpecToProducerConfig;
+import static org.apache.pulsar.functions.utils.FunctionConfigUtils.getBatchBuilder;
 import static org.apache.pulsar.functions.utils.FunctionConfigUtils.mergeProducerConfig;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.google.gson.Gson;
@@ -452,6 +453,10 @@ public class SourceConfigUtils {
         if (newConfig.getProducerConfig() != null) {
             mergedConfig.setProducerConfig(
                     mergeProducerConfig(existingConfig.getProducerConfig(), newConfig.getProducerConfig()));
+        }
+        if (!StringUtils.isEmpty(newConfig.getBatchBuilder()) && !newConfig.getBatchBuilder()
+                .equals(getBatchBuilder(mergedConfig.getBatchBuilder(), mergedConfig.getProducerConfig()))) {
+            mergedConfig.setBatchBuilder(newConfig.getBatchBuilder());
         }
         return mergedConfig;
     }

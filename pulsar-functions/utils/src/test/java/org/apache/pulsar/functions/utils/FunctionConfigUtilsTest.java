@@ -47,6 +47,7 @@ import org.apache.pulsar.common.functions.BatchingConfig;
 import org.apache.pulsar.common.functions.ConsumerConfig;
 import org.apache.pulsar.common.functions.CryptoConfig;
 import org.apache.pulsar.common.functions.FunctionConfig;
+import org.apache.pulsar.common.functions.FunctionDefinition;
 import org.apache.pulsar.common.functions.MemoryLimit;
 import org.apache.pulsar.common.functions.ProducerConfig;
 import org.apache.pulsar.common.functions.Resources;
@@ -142,6 +143,68 @@ public class FunctionConfigUtilsTest {
                 new Gson().toJson(functionConfig),
                 new Gson().toJson(convertedConfig)
         );
+    }
+
+    @Test
+    public void testConvertTopicsPatternWithInputSpec() {
+        String pattern = "persistent://public/default/in-.*";
+        FunctionConfig config = FunctionConfig.builder().name("test-function").runtime(FunctionConfig.Runtime.JAVA)
+                .className(IdentityFunction.class.getName()).topicsPattern(pattern)
+                .inputSpecs(Map.of(pattern, ConsumerConfig.builder().receiverQueueSize(10).build())).build();
+        FunctionConfigUtils.inferMissingArguments(config, false);
+        var details = FunctionConfigUtils.validateJavaFunction(config,
+                new LoadedFunctionPackage(getClass().getClassLoader(), FunctionDefinition.class));
+        FunctionConfig stored = FunctionConfigUtils.convertFromDetails(FunctionConfigUtils.convert(config, details));
+
+        config.setParallelism(2);
+        assertThat(FunctionConfigUtils.validateUpdate(stored, config).getParallelism()).isEqualTo(2);
+        assertThat(stored.getInputSpecs().get(pattern).isRegexPattern()).isTrue();
+        assertThat(stored.getInputSpecs().get(pattern).getReceiverQueueSize()).isEqualTo(10);
+    }
+
+    @Test
+    public void testUpdateTopicsPatternWithCustomSerdeAndInputSpec() {
+        String pattern = "persistent://public/default/in-.*";
+        String serde = "org.apache.pulsar.functions.api.utils.DefaultSerDe";
+        FunctionConfig config = FunctionConfig.builder().name("test-function").runtime(FunctionConfig.Runtime.JAVA)
+                .className(IdentityFunction.class.getName()).topicsPattern(pattern)
+                .inputSpecs(Map.of(pattern, ConsumerConfig.builder().receiverQueueSize(10).build()))
+                .customSerdeInputs(Map.of(pattern, serde)).build();
+        FunctionConfigUtils.inferMissingArguments(config, false);
+        var details = FunctionConfigUtils.validateJavaFunction(config,
+                new LoadedFunctionPackage(getClass().getClassLoader(), FunctionDefinition.class));
+        FunctionConfig stored = FunctionConfigUtils.convertFromDetails(FunctionConfigUtils.convert(config, details));
+        config.setParallelism(2);
+        assertThat(FunctionConfigUtils.validateUpdate(stored, config).getInputSpecs().get(pattern).isRegexPattern())
+                .isTrue();
+        assertThat(stored.getInputSpecs().get(pattern).getSerdeClassName()).isEqualTo(serde);
+        config.setInputSpecs(null);
+        var withoutSpecs = FunctionConfigUtils.convertFromDetails(FunctionConfigUtils.convert(config, details));
+        assertThat(withoutSpecs.getInputSpecs().get(pattern).isRegexPattern()).isTrue();
+        assertThat(FunctionConfigUtils.validateUpdate(stored, config).getInputSpecs().get(pattern).isRegexPattern())
+                .isTrue();
+    }
+
+    @Test
+    public void testUpdateTopicsPatternWithCustomSchemaAndInputSpec() {
+        String pattern = "persistent://public/default/in-.*";
+        FunctionConfig config = FunctionConfig.builder().name("test-function").runtime(FunctionConfig.Runtime.JAVA)
+                .className(IdentityFunction.class.getName()).topicsPattern(pattern)
+                .inputSpecs(Map.of(pattern, ConsumerConfig.builder().receiverQueueSize(10).build()))
+                .customSchemaInputs(Map.of(pattern, "{\"schemaType\":\"STRING\"}")).build();
+        FunctionConfigUtils.inferMissingArguments(config, false);
+        var details = FunctionConfigUtils.validateJavaFunction(config,
+                new LoadedFunctionPackage(getClass().getClassLoader(), FunctionDefinition.class));
+        FunctionConfig stored = FunctionConfigUtils.convertFromDetails(FunctionConfigUtils.convert(config, details));
+        config.setParallelism(2);
+        assertThat(FunctionConfigUtils.validateUpdate(stored, config).getInputSpecs().get(pattern).isRegexPattern())
+                .isTrue();
+        assertThat(stored.getInputSpecs().get(pattern).getSchemaType()).isEqualTo("STRING");
+        config.setInputSpecs(null);
+        var withoutSpecs = FunctionConfigUtils.convertFromDetails(FunctionConfigUtils.convert(config, details));
+        assertThat(withoutSpecs.getInputSpecs().get(pattern).isRegexPattern()).isTrue();
+        assertThat(FunctionConfigUtils.validateUpdate(stored, config).getInputSpecs().get(pattern).isRegexPattern())
+                .isTrue();
     }
 
     @DataProvider(name = "pulsarClientMemoryLimit")
@@ -261,6 +324,16 @@ public class FunctionConfigUtilsTest {
 
         FunctionConfig convertedConfig = FunctionConfigUtils.convertFromDetails(functionDetails);
         assertEquals(convertedConfig.getProducerConfig().getBatchBuilder(), "KEY_BASED");
+    }
+
+    @Test
+    public void testConvertSkipToLatest() {
+        FunctionConfig functionConfig = createFunctionConfig();
+        functionConfig.setSkipToLatest(true);
+
+        FunctionDetails functionDetails = FunctionConfigUtils.convert(functionConfig);
+        assertThat(functionDetails.getSource().isSkipToLatest()).isTrue();
+        assertThat(FunctionConfigUtils.convertFromDetails(functionDetails).getSkipToLatest()).isTrue();
     }
 
     @Test
@@ -1258,5 +1331,37 @@ public class FunctionConfigUtilsTest {
         functionConfig.setClientApi(FunctionConfig.ClientApi.V5);
         mergedConfig = FunctionConfigUtils.validateUpdate(functionConfig, createFunctionConfig());
         assertThat(mergedConfig.getClientApi()).isEqualTo(FunctionConfig.ClientApi.V5);
+    }
+
+    @Test
+    public void testMergeBatchBuilder() {
+        FunctionConfig functionConfig = createFunctionConfig();
+        functionConfig.setProducerConfig(ProducerConfig.builder().maxPendingMessages(100).build());
+        // An update starts from the config read back from the metadata.
+        FunctionConfig existingConfig =
+                FunctionConfigUtils.convertFromDetails(FunctionConfigUtils.convert(functionConfig));
+
+        FunctionConfig mergedConfig = FunctionConfigUtils.validateUpdate(existingConfig,
+                createUpdatedFunctionConfig("batchBuilder", "KEY_BASED"));
+        assertThat(mergedConfig).isNotEqualTo(existingConfig);
+        ProducerSpec producerSpec = FunctionConfigUtils.convert(mergedConfig).getSink().getProducerSpec();
+        assertThat(producerSpec.getBatchBuilder()).isEqualTo("KEY_BASED");
+        assertThat(producerSpec.getMaxPendingMessages()).isEqualTo(100);
+
+        mergedConfig = FunctionConfigUtils.validateUpdate(existingConfig,
+                createUpdatedFunctionConfig("batchBuilder", "DEFAULT"));
+        assertThat(mergedConfig).isEqualTo(existingConfig);
+    }
+
+    @Test
+    public void testMergeBatchBuilderTakesPrecedenceOverProducerConfig() {
+        FunctionConfig existingConfig =
+                FunctionConfigUtils.convertFromDetails(FunctionConfigUtils.convert(createFunctionConfig()));
+        FunctionConfig newConfig = createUpdatedFunctionConfig("batchBuilder", "KEY_BASED");
+        newConfig.setProducerConfig(ProducerConfig.builder().batchBuilder("DEFAULT").build());
+
+        FunctionConfig mergedConfig = FunctionConfigUtils.validateUpdate(existingConfig, newConfig);
+        assertThat(FunctionConfigUtils.convert(mergedConfig).getSink().getProducerSpec().getBatchBuilder())
+                .isEqualTo("KEY_BASED");
     }
 }
