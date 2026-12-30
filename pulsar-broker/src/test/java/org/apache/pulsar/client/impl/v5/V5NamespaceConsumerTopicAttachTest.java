@@ -21,6 +21,7 @@ package org.apache.pulsar.client.impl.v5;
 import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import io.netty.buffer.ByteBuf;
 import io.netty.channel.EventLoopGroup;
 import io.netty.util.concurrent.DefaultThreadFactory;
 import java.time.Duration;
@@ -62,6 +63,7 @@ import org.apache.pulsar.client.impl.conf.ClientConfigurationData;
 import org.apache.pulsar.client.impl.conf.ConsumerConfigurationData;
 import org.apache.pulsar.client.impl.metrics.InstrumentProvider;
 import org.apache.pulsar.client.impl.transaction.TransactionImpl;
+import org.apache.pulsar.common.api.proto.ScalableConsumerAssignment;
 import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.scalable.SegmentTopicName;
 import org.apache.pulsar.common.util.netty.EventLoopUtil;
@@ -80,7 +82,7 @@ import org.testng.annotations.Test;
  *   <li>messages of a topic that is still being attached can be acknowledged.</li>
  * </ul>
  *
- * <p>The tests inject the faults into the segment subscriptions of the v4 client the consumer runs on.
+ * <p>The tests inject faults into the controller and segment subscriptions of the underlying v4 client.
  */
 public class V5NamespaceConsumerTopicAttachTest extends V5ClientBaseTest {
 
@@ -102,7 +104,8 @@ public class V5NamespaceConsumerTopicAttachTest extends V5ClientBaseTest {
         private final Map<String, List<Consumer<?>>> segmentConsumers = new ConcurrentHashMap<>();
         private final Map<String, AtomicInteger> lookups = new ConcurrentHashMap<>();
 
-        static FaultyClient create(String serviceUrl, boolean transactions) throws Exception {
+        static FaultyClient create(String serviceUrl, boolean transactions, CompletableFuture<Void> deliverAssignment)
+                throws Exception {
             ClientConfigurationData conf = new ClientConfigurationData();
             conf.setEnableTransaction(transactions);
             conf.setServiceUrl(serviceUrl);
@@ -112,6 +115,14 @@ public class V5NamespaceConsumerTopicAttachTest extends V5ClientBaseTest {
             List<ScalableTopicsWatcher> watchers = new CopyOnWriteArrayList<>();
             ConnectionPool connectionPool = new ConnectionPool(InstrumentProvider.NOOP, conf, eventLoopGroup,
                     () -> new ClientCnx(InstrumentProvider.NOOP, conf, eventLoopGroup) {
+                        @Override
+                        public <T> CompletableFuture<T> sendScalableSessionRequest(ByteBuf request, long requestId) {
+                            return super.<T>sendScalableSessionRequest(request, requestId)
+                                    .thenCompose(response -> response instanceof ScalableConsumerAssignment
+                                            ? deliverAssignment.thenApply(__ -> response)
+                                            : CompletableFuture.completedFuture(response));
+                        }
+
                         @Override
                         public void registerScalableTopicsWatcher(long watchId,
                                                                   ScalableTopicsWatcherSession watcher) {
@@ -298,6 +309,36 @@ public class V5NamespaceConsumerTopicAttachTest extends V5ClientBaseTest {
         Message<String> msg = consumer.receive(Duration.ofSeconds(10));
         assertThat(msg).as("message sent to the topic whose first attach failed").isNotNull();
         assertThat(msg.value()).isEqualTo("after-failed-attach");
+    }
+
+    @Test
+    public void testStreamConsumerLeavesNoMemberWhenSubscribeTimesOutAfterClose() throws Exception {
+        CompletableFuture<Void> deliverAssignment = new CompletableFuture<>();
+        PulsarClientV5 client = newFaultyClient(false, deliverAssignment);
+        String topic;
+        try (StreamConsumer<String> consumer = client.newStreamConsumer(Schema.string())
+                .namespace(getNamespace())
+                .subscriptionName("sub")
+                .consumerName("c1")
+                .subscribe()) {
+            // The broker has assigned the segments, but the subscribe response hasn't reached the session.
+            topic = newScalableTopic(2);
+            Awaitility.await().untilAsserted(() -> {
+                var sub = admin.scalableTopics().getStats(topic).getSubscriptions().get("sub");
+                assertThat(sub).isNotNull();
+                assertThat(sub.getConsumers()).singleElement()
+                        .satisfies(member -> assertThat(member.getSegmentIds()).hasSize(2));
+            });
+        } finally {
+            // The namespace consumer is closed, so no retry will take over the registration.
+            deliverAssignment.completeExceptionally(new PulsarClientException.TimeoutException("Subscribe timed out"));
+        }
+
+        Awaitility.await().untilAsserted(() -> {
+            var sub = admin.scalableTopics().getStats(topic).getSubscriptions().get("sub");
+            assertThat(sub == null ? List.of() : sub.getConsumers())
+                    .as("members left by the closed namespace consumer").isEmpty();
+        });
     }
 
     @Test
@@ -812,8 +853,13 @@ public class V5NamespaceConsumerTopicAttachTest extends V5ClientBaseTest {
     }
 
     private PulsarClientV5 newFaultyClient(boolean transactions) throws Exception {
-        return track(new PulsarClientV5(FaultyClient.create(getBrokerServiceUrl(), transactions), "faulty-client",
-                transactions ? Duration.ofMinutes(2) : null));
+        return newFaultyClient(transactions, CompletableFuture.completedFuture(null));
+    }
+
+    private PulsarClientV5 newFaultyClient(boolean transactions, CompletableFuture<Void> deliverAssignment)
+            throws Exception {
+        return track(new PulsarClientV5(FaultyClient.create(getBrokerServiceUrl(), transactions, deliverAssignment),
+                "faulty-client", transactions ? Duration.ofMinutes(2) : null));
     }
 
     /** Wait for the broker's answer to the acks in the transaction. */

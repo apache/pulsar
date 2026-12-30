@@ -222,6 +222,13 @@ final class MultiTopicStreamConsumer<T> implements StreamConsumer<T> {
                 .thenCompose(initialAssignment -> ScalableStreamConsumer.createAsyncImpl(
                         client, v5Schema, perTopicConf(topicName), session,
                         topicName, initialAssignment, sink))
+                .whenComplete((consumer, ex) -> {
+                    if (ex != null) {
+                        // The broker may still register a timed-out subscribe. Unsubscribe even if
+                        // the namespace consumer has closed or the topic has left the matching set.
+                        session.close();
+                    }
+                })
                 .thenAccept(sc -> {
                     // closeTopic cancels the state when the topic leaves the matching set
                     // while this attempt is in flight: close what it opened.
