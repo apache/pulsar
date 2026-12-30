@@ -388,6 +388,7 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
             completePendingReceive(receivedFuture, interceptMessage);
         } else if (enqueueMessageAndCheckBatchReceive(topicMessage) && hasPendingBatchReceive()) {
             notifyPendingBatchReceivedCallBack();
+            resumeReceivingFromPausedConsumersIfNeeded();
         }
 
         tryTriggerListener();
