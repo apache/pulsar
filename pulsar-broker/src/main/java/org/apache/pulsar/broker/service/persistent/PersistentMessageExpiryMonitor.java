@@ -306,8 +306,8 @@ public class PersistentMessageExpiryMonitor implements FindEntryCallback, Messag
                     .attr("position", position)
                     .log("Expiring all messages until position");
             Position prevMarkDeletePos = cursor.getMarkDeletedPosition();
-            // Only the cursor knows which entries this mark-delete removed. Keep the backlog estimate for
-            // custom cursors that do not report the count.
+            // Built-in cursors report the exact count. Other implementations, such as test doubles and
+            // decorators, use a backlog estimate that concurrent publishes or acknowledgments can skew.
             Object context = cursor instanceof ManagedCursorImpl
                     ? new MarkDeleteStats() : cursor.getNumberOfEntriesInBacklog(false);
             cursor.asyncMarkDelete(position, null, markDeleteCallback, context);
