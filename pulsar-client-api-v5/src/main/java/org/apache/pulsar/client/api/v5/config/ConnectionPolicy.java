@@ -63,6 +63,10 @@ public final class ConnectionPolicy {
         if (connectionsPerBroker < 1) {
             throw new IllegalArgumentException("connectionsPerBroker must be >= 1");
         }
+        if (keepAliveInterval.isNegative() || keepAliveInterval.toSeconds() > Integer.MAX_VALUE) {
+            throw new IllegalArgumentException("keepAliveInterval must be between 0 and "
+                    + Integer.MAX_VALUE + " whole seconds");
+        }
         if (ioThreads < 1) {
             throw new IllegalArgumentException("ioThreads must be >= 1");
         }
@@ -212,8 +216,9 @@ public final class ConnectionPolicy {
 
         /**
          * Interval for sending keep-alive probes on idle connections.
+         * Zero disables probes. Positive intervals below one second round up to one second.
          *
-         * @param keepAliveInterval the duration between keep-alive probes
+         * @param keepAliveInterval a non-negative duration whose whole seconds fit in an {@code int}
          * @return this builder
          */
         public Builder keepAliveInterval(Duration keepAliveInterval) {

@@ -60,6 +60,7 @@ import org.apache.pulsar.tls.TlsFactoryInitContext;
 import org.apache.pulsar.tls.TlsHandle;
 import org.apache.pulsar.tls.TlsPolicy;
 import org.apache.pulsar.tls.TlsPurpose;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 /**
@@ -129,6 +130,32 @@ public class PulsarClientBuilderV5Test {
         IllegalArgumentException e = assertThrowsIAE(() -> builder.connectionPolicy(badProxy));
         assertTrue(e.getMessage().contains("proxyServiceUrl"),
                 "error must name the offending field: " + e.getMessage());
+    }
+
+    @DataProvider
+    public Object[][] invalidKeepAliveIntervals() {
+        return new Object[][] {
+                {Duration.ofNanos(-1)},
+                {Duration.ofSeconds(Integer.MAX_VALUE + 1L)},
+                {Duration.ofSeconds(1L << 32)}
+        };
+    }
+
+    @Test(dataProvider = "invalidKeepAliveIntervals")
+    public void testKeepAliveIntervalRejectsInvalidDuration(Duration interval) {
+        assertThatThrownBy(() -> ConnectionPolicy.builder().keepAliveInterval(interval).build())
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("keepAliveInterval");
+    }
+
+    @Test
+    public void testKeepAliveIntervalAcceptsMaxSeconds() {
+        PulsarClientBuilderV5 builder = new PulsarClientBuilderV5();
+        builder.connectionPolicy(ConnectionPolicy.builder()
+                .keepAliveInterval(Duration.ofSeconds(Integer.MAX_VALUE))
+                .build());
+
+        assertThat(builder.getConfForTesting().getKeepAliveIntervalSeconds()).isEqualTo(Integer.MAX_VALUE);
     }
 
     @Test
