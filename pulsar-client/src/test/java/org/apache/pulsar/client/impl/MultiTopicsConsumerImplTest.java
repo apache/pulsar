@@ -923,6 +923,35 @@ public class MultiTopicsConsumerImplTest {
     }
 
     @Test(timeOut = 10000)
+    public void testSeekReturnsPermitsForListenerBatchInTransit() throws Exception {
+        String topic = "persistent://public/default/topic-partition-0";
+        ConsumerConfigurationData<byte[]> conf = new ConsumerConfigurationData<>();
+        conf.setSubscriptionName("subscriptionName");
+        AtomicInteger delivered = new AtomicInteger();
+        conf.setMessageListenerExecutor((message, runnable) -> runnable.run());
+        conf.setMessageListener((consumer, message) -> delivered.incrementAndGet());
+        MultiTopicsConsumerImpl<byte[]> parent = createMultiTopicsConsumer(conf);
+        ConsumerImpl<byte[]> child = addPartitionConsumer(parent, topic, null, 2);
+        List<CompletableFuture<?>> receives = recordReceives(child);
+        CompletableFuture<Void> childSeek = new CompletableFuture<>();
+        when(child.seekAsyncAtPosition(MessageId.earliest)).thenReturn(childSeek);
+
+        // Hand over the batch before the seek, but let the parent process it only after the seek starts.
+        CompletableFuture<Void> seek = parent.internalPinnedExecutor.submit(() -> {
+            parent.receiveMessageFromConsumer(child, true);
+            completeBatchReceive(receives.get(0), topic, 0, 2);
+            return parent.seekAsync(MessageId.earliest);
+        }).get();
+        parent.internalPinnedExecutor.submit(() -> { }).get();
+        assertThat(seek).isNotDone();
+        assertEquals(parent.getTotalIncomingMessages(), 0);
+        assertEquals(delivered.get(), 0);
+        verify(child, times(2)).increaseAvailablePermits(any(MessageImpl.class));
+        childSeek.complete(null);
+        seek.get();
+    }
+
+    @Test(timeOut = 10000)
     @SuppressWarnings("unchecked")
     public void testSeekRemovesChunkMappingsOfDiscardedMessages() throws Exception {
         String topic = "persistent://public/default/topic-partition-0";
