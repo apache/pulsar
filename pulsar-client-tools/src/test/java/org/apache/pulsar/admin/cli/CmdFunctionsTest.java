@@ -162,4 +162,24 @@ public class CmdFunctionsTest {
         Map<?, ?> secret = (Map<?, ?>) submitted.getSecrets().get("s");
         assertEquals(secret.get("key"), 7L);
     }
+
+    @Test
+    public void testInputSpecsAndProducerConfigPreserveIntegers() throws Exception {
+        String numbers = "{\"big\":1234567890123456789,\"n\":5}";
+        boolean result = cmdFunctions.run(new String[] {"update", "--name", "test-function",
+                "--input-specs", """
+                        {"input":{"messagePayloadProcessorConfig":{"className":"example.Processor","config":%s}}}
+                        """.formatted(numbers),
+                "--producer-config", """
+                        {"cryptoConfig":{"cryptoKeyReaderClassName":"example.Reader","cryptoKeyReaderConfig":%s}}
+                        """.formatted(numbers)});
+        assertTrue(result, "pulsar-admin functions update should succeed");
+
+        ArgumentCaptor<FunctionConfig> configCaptor = ArgumentCaptor.forClass(FunctionConfig.class);
+        verify(functions).updateFunction(configCaptor.capture(), isNull(), any());
+        FunctionConfig submitted = configCaptor.getValue();
+        Map<String, Long> expected = Map.of("big", 1234567890123456789L, "n", 5L);
+        assertEquals(submitted.getInputSpecs().get("input").getMessagePayloadProcessorConfig().getConfig(), expected);
+        assertEquals(submitted.getProducerConfig().getCryptoConfig().getCryptoKeyReaderConfig(), expected);
+    }
 }

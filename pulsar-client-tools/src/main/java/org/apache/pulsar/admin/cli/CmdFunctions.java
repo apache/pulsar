@@ -518,7 +518,7 @@ public class CmdFunctions extends CmdBase {
             }
             if (null != inputSpecs) {
                 Type type = new TypeToken<Map<String, ConsumerConfig>>() {}.getType();
-                functionConfig.setInputSpecs(new Gson().fromJson(inputSpecs, type));
+                functionConfig.setInputSpecs(GSON.fromJson(inputSpecs, type));
             }
             if (null != inputTypeClassName) {
                 functionConfig.setInputTypeClassName(inputTypeClassName);
@@ -534,7 +534,7 @@ public class CmdFunctions extends CmdBase {
             }
             if (null != producerConfig) {
                 Type type = new TypeToken<ProducerConfig>() {}.getType();
-                functionConfig.setProducerConfig(new Gson().fromJson(producerConfig, type));
+                functionConfig.setProducerConfig(GSON.fromJson(producerConfig, type));
             }
             if (null != logTopic) {
                 functionConfig.setLogTopic(logTopic);
