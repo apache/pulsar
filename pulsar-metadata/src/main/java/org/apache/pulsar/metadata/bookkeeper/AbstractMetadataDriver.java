@@ -61,13 +61,17 @@ public abstract class AbstractMetadataDriver implements Closeable {
         this.registrationClient = new PulsarRegistrationClient(store, ledgersRootPath);
         createRegistrationManager();
         this.layoutManager = new PulsarLayoutManager(store, ledgersRootPath);
-        this.ledgerManagerFactory = new PulsarLedgerManagerFactory();
+        this.ledgerManagerFactory = createLedgerManagerFactory();
 
         try {
             ledgerManagerFactory.initialize(conf, layoutManager, LegacyHierarchicalLedgerManagerFactory.CUR_VERSION);
         } catch (IOException e) {
             throw new MetadataException(Code.METADATA_SERVICE_ERROR, e);
         }
+    }
+
+    LedgerManagerFactory createLedgerManagerFactory() {
+        return new PulsarLedgerManagerFactory();
     }
 
     public RegistrationManager createRegistrationManager() {
