@@ -327,6 +327,46 @@ public class PatternMultiTopicsConsumerImplTest {
     }
 
     @Test
+    public void testRejectedUnsubscribeResumesTopicDiscovery() throws Exception {
+        String first = "persistent://tenant/namespace/first";
+        String second = "persistent://tenant/namespace/second";
+        TopicsPattern pattern = TopicsPatternFactory.create("persistent://tenant/namespace/.*",
+                TopicsPattern.RegexImplementation.JDK);
+        ConsumerConfigurationData<byte[]> conf = createConsumerConfigurationData();
+        conf.getTopicNames().add(first);
+        conf.setAutoUpdatePartitions(false);
+        conf.setPatternAutoDiscoveryPeriod(60);
+        doReturn(false).when(cnx).isSupportsTopicWatchers();
+        LookupService lookup = clientMock.getLookup();
+        doReturn(CompletableFuture.completedFuture(new GetTopicsResult(List.of(first, second), null, true, true)))
+                .when(lookup).getTopicsUnderNamespace(any(), any(), any(), any(), any());
+        try (PatternMultiTopicsConsumerImpl<byte[]> consumer = createPatternMultiTopicsConsumer(conf, pattern)) {
+            consumer.subscribeFuture.get(5, TimeUnit.SECONDS);
+            Awaitility.await().until(() -> consumer.getRecheckPatternTimeout() != null);
+            CompletableFuture<ProducerResponse> reply = new CompletableFuture<>();
+            doAnswer(invocation -> {
+                invocation.<ByteBuf>getArgument(0).release();
+                return reply;
+            }).doAnswer(invocation -> {
+                invocation.<ByteBuf>getArgument(0).release();
+                return CompletableFuture.completedFuture(null);
+            }).when(cnx).sendRequestWithId(any(), anyLong());
+
+            Timeout timeout = consumer.getRecheckPatternTimeout();
+            CompletableFuture<Void> unsubscribe = consumer.unsubscribeAsync();
+            timeout.task().run(timeout);
+            verify(lookup, never()).getTopicsUnderNamespace(any(), any(), any(), any(), any());
+            reply.completeExceptionally(new PulsarClientException.ConsumerBusyException("busy"));
+            assertThatThrownBy(() -> unsubscribe.get(5, TimeUnit.SECONDS))
+                    .hasCauseInstanceOf(PulsarClientException.ConsumerBusyException.class);
+            assertThat(consumer.getState()).isEqualTo(HandlerState.State.Ready);
+            assertThat(consumer.getPartitionsAutoUpdateTimeout()).isNull();
+            Awaitility.await().untilAsserted(() ->
+                    assertThat(consumer.getPartitions()).containsExactlyInAnyOrder(first, second));
+        }
+    }
+
+    @Test
     public void testUnsubscribeStopsRecheckTimerTopicListWatcherAndUpdateQueue() throws Exception {
         timer.stop();
         timer = mock(Timer.class);

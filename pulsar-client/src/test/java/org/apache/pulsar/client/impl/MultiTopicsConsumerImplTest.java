@@ -31,6 +31,7 @@ import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.nullable;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -46,6 +47,7 @@ import static org.testng.Assert.assertThrows;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.expectThrows;
 import com.google.common.collect.Sets;
+import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
 import io.netty.channel.EventLoopGroup;
 import io.netty.util.HashedWheelTimer;
@@ -201,6 +203,83 @@ public class MultiTopicsConsumerImplTest {
                 clientMock, consumerConfData, executorProvider,
                 new CompletableFuture<>(), schema, null, true);
         return impl;
+    }
+
+    @DataProvider
+    public static Object[][] unsubscribeOneTopic() {
+        return new Object[][] {{false}, {true}};
+    }
+
+    @Test(timeOut = 30000, dataProvider = "unsubscribeOneTopic")
+    public void testRejectedUnsubscribeKeepsRemainingPartitionUsable(boolean oneTopic) throws Exception {
+        String topic = "persistent://public/default/rejected-unsubscribe";
+        String first = topic + "-partition-0";
+        String second = topic + "-partition-1";
+        ClientCnx cnx = ClientTestFixtures.mockClientCnx();
+        PulsarClientImpl client = createPulsarClientMockWithMockedClientCnx(executorProvider, internalExecutor, cnx);
+        ClientCnx busy = ClientTestFixtures.mockClientCnx();
+        doReturn(CompletableFuture.completedFuture(Pair.of(busy, false)))
+                .when(client).getConnection(eq(second), anyInt());
+        @Cleanup("stop")
+        Timer timer = new HashedWheelTimer();
+        when(client.timer()).thenReturn(timer);
+        ConsumerConfigurationData<byte[]> conf = new ConsumerConfigurationData<>();
+        conf.setSubscriptionName("subscription");
+        conf.setSubscriptionType(SubscriptionType.Shared);
+        conf.setAutoUpdatePartitions(true);
+        conf.setAutoUpdatePartitionsIntervalSeconds(60);
+        conf.setAckTimeoutMillis(60_000);
+        try (MultiTopicsConsumerImpl<byte[]> parent = new MultiTopicsConsumerImpl<>(client, conf, executorProvider,
+                new CompletableFuture<>(), Schema.BYTES, null, true)) {
+            parent.subscribeAsync(topic, 2).get(5, TimeUnit.SECONDS);
+            ConsumerImpl<byte[]> accepted = parent.consumers.get(first);
+            ConsumerImpl<byte[]> rejected = parent.consumers.get(second);
+            Timeout original = parent.getPartitionsAutoUpdateTimeout();
+            TopicMessageIdImpl pending = new TopicMessageIdImpl(second, new MessageIdImpl(2, 0, 1));
+            parent.getUnAckedMessageTracker().add(new TopicMessageIdImpl(first, new MessageIdImpl(1, 0, 0)));
+            parent.getUnAckedMessageTracker().add(pending);
+            parent.enqueueMessageAndCheckBatchReceive(
+                    new TopicMessageImpl<>(first, newMessage(first, 1, 1, 0), accepted));
+            parent.enqueueMessageAndCheckBatchReceive(
+                    new TopicMessageImpl<>(second, newMessage(second, 2, 1, 1), rejected));
+
+            // Only the second partition still has another consumer on the subscription.
+            doAnswer(invocation -> {
+                invocation.<ByteBuf>getArgument(0).release();
+                return CompletableFuture.failedFuture(new PulsarClientException.ConsumerBusyException("busy"));
+            }).doAnswer(invocation -> {
+                invocation.<ByteBuf>getArgument(0).release();
+                return CompletableFuture.completedFuture(null);
+            }).when(busy).sendRequestWithId(any(), anyLong());
+            if (oneTopic) {
+                ExecutionException error = expectThrows(ExecutionException.class,
+                        () -> parent.unsubscribeAsync(topic).get(5, TimeUnit.SECONDS));
+                assertThat(error.getCause()).isInstanceOf(PulsarClientException.ConsumerBusyException.class);
+            } else {
+                expectThrows(PulsarClientException.ConsumerBusyException.class, parent::unsubscribe);
+            }
+
+            assertThat(accepted.getState()).isEqualTo(HandlerState.State.Closed);
+            assertThat(rejected.getState()).isEqualTo(HandlerState.State.Ready);
+            assertThat(parent.getState()).isEqualTo(HandlerState.State.Ready);
+            assertThat(parent.getConsumers()).containsExactly(rejected);
+            assertThat(parent.allTopicPartitionsNumber.get()).isEqualTo(1);
+            assertThat(parent.getUnAckedMessageTracker().size()).isEqualTo(1);
+            assertThat(parent.getUnAckedMessageTracker().remove(pending)).isTrue();
+            assertThat(parent.topicsForPartitionUpdate).containsExactly(topic);
+            assertThat(parent.getPartitionsAutoUpdateTimeout()).isNotNull();
+            assertThat(parent.getPartitionsAutoUpdateTimeout().isCancelled()).isFalse();
+            assertThat(original.isCancelled()).isEqualTo(!oneTopic);
+            assertThat(parent.receive(5, TimeUnit.SECONDS).getTopicName()).isEqualTo(second);
+
+            CompletableFuture<Message<byte[]>> receive = parent.receiveAsync();
+            Awaitility.await().atMost(5, TimeUnit.SECONDS).until(rejected::hasNextPendingReceive);
+            rejected.notifyPendingReceivedCallback(newMessage(second, 2, 2, 1), null);
+            assertThat(receive.get(5, TimeUnit.SECONDS).getTopicName()).isEqualTo(second);
+            parent.unsubscribeAsync().get(5, TimeUnit.SECONDS);
+            assertThat(parent.getState()).isEqualTo(HandlerState.State.Closed);
+            assertThat(parent.getPartitionsAutoUpdateTimeout()).isNull();
+        }
     }
 
     @Test(timeOut = 10000)

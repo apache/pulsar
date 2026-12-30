@@ -184,9 +184,7 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
         // start track and auto subscribe partition increment
         if (conf.isAutoUpdatePartitions()) {
             topicsPartitionChangedListener = new TopicsPartitionChangedListener();
-            partitionsAutoUpdateTimeout = client.timer()
-                .newTimeout(partitionsAutoUpdateTimerTask, conf.getAutoUpdatePartitionsIntervalSeconds(),
-                        TimeUnit.SECONDS);
+            schedulePartitionAutoUpdate();
         }
 
         if (conf.getTopicNames().isEmpty()) {
@@ -300,7 +298,7 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
                 log.debug().attr("topic", consumer.getTopic())
                         .log("Receive message from sub consumer");
             // Stop to process the remaining message after the consumer is closed.
-            if (getState() == State.Closed) {
+            if (getState() == State.Closed || consumer.getState() == State.Closed) {
                 // The application never gets these messages, so release them here if they are pooled
                 messages.forEach(Message::release);
                 return;
@@ -700,8 +698,7 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
                     new PulsarClientException.AlreadyClosedException("Topics Consumer was already closed"));
         }
 
-        publications.thenCompose(__ -> FutureUtil.waitForAll(consumers.values().stream()
-                .map(c -> c.unsubscribeAsync(force)).toList()))
+        publications.thenCompose(__ -> unsubscribeConsumers(null, force))
             .thenComposeAsync((r) -> {
                 setState(State.Closed);
                 cleanupMultiConsumer();
@@ -714,14 +711,84 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
                     closeInterceptors();
                     unsubscribeFuture.complete(null);
                 } else {
-                    setState(State.Failed);
                     unsubscribeFuture.completeExceptionally(ex);
-                    log.error().exception(ex.getCause())
+                    log.error().exception(ex)
                             .log("Could not unsubscribe Topics Consumer");
                 }
             });
 
         return unsubscribeFuture.copy();
+    }
+
+    private CompletableFuture<Void> unsubscribeConsumers(@Nullable String topicName, boolean force) {
+        String topicToRemove = topicName == null ? null : TopicName.get(topicName).getPartitionedTopicName();
+        boolean wasUpdating = topicToRemove != null && topicsForPartitionUpdate.remove(topicToRemove);
+        Map<ConsumerImpl<T>, CompletableFuture<Void>> requests = new IdentityHashMap<>();
+        for (ConsumerImpl<T> consumer : consumers.values()) {
+            if (topicToRemove == null) {
+                requests.put(consumer, FutureUtil.supplySafely(() -> consumer.unsubscribeAsync(force)));
+            } else if (TopicName.get(consumer.getTopic()).getPartitionedTopicName().equals(topicToRemove)) {
+                requests.put(consumer, FutureUtil.supplySafely(consumer::unsubscribeAsync));
+            }
+        }
+        return FutureUtil.waitForAll(requests.values()).whenCompleteAsync((__, error) -> {
+            if (error == null && topicToRemove == null) {
+                return;
+            }
+            requests.values().removeIf(CompletableFuture::isCompletedExceptionally);
+            removeUnsubscribedConsumers(requests.keySet(), error != null);
+            if (error == null) {
+                removeTopic(topicToRemove);
+                removeTopicMessagesFromUnackedTracker(topicToRemove);
+                return;
+            }
+
+            if (topicToRemove == null) {
+                synchronized (partitionPublications) {
+                    if (compareAndSetState(State.Closing, State.Ready) && conf.isAutoUpdatePartitions()) {
+                        schedulePartitionAutoUpdate();
+                    }
+                }
+            } else if (wasUpdating) {
+                topicsForPartitionUpdate.add(topicToRemove);
+            }
+            // A receive issued while a child was Closing may have stopped its loop. Already running
+            // loops are protected by markParentReceiveLoopStarted().
+            startReceivingMessages(new ArrayList<>(consumers.values()));
+        }, internalPinnedExecutor);
+    }
+
+    private void removeUnsubscribedConsumers(Set<ConsumerImpl<T>> unsubscribed, boolean partial) {
+        // An unsubscribe cannot be rolled back on partitions where the broker accepted it.
+        Set<String> removed = new HashSet<>();
+        for (ConsumerImpl<T> child : unsubscribed) {
+            if (consumers.remove(child.getTopic(), child)) {
+                allTopicPartitionsNumber.decrementAndGet();
+                removed.add(child.getTopic());
+            }
+        }
+        pausedConsumers.removeIf(unsubscribed::contains);
+        if (!partial || removed.isEmpty()) {
+            return;
+        }
+
+        // Keep the known partition count for partially subscribed topics so the next update
+        // subscribes only to newly added partitions.
+        Set<String> topics = removed.stream().map(name -> TopicName.get(name).getPartitionedTopicName())
+                .collect(Collectors.toSet());
+        consumers.keySet().forEach(name -> topics.remove(TopicName.get(name).getPartitionedTopicName()));
+        topics.forEach(this::removeTopic);
+
+        removeTopicMessagesFromUnackedTracker(id -> removed.contains(id.getOwnerTopic()));
+        List<Message<T>> discarded = new ArrayList<>();
+        incomingMessages.removeIf(message -> {
+            if (unsubscribed.contains(((TopicMessageImpl<?>) message).receivedByconsumer)) {
+                discarded.add(message);
+                return true;
+            }
+            return false;
+        });
+        discarded.forEach(this::discardIncomingMessage);
     }
 
     @Override
@@ -778,6 +845,11 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
             cancelPartitionAutoUpdate();
             return FutureUtil.waitForAll(partitionPublications);
         }
+    }
+
+    private void schedulePartitionAutoUpdate() {
+        partitionsAutoUpdateTimeout = client.timer().newTimeout(partitionsAutoUpdateTimerTask,
+                conf.getAutoUpdatePartitionsIntervalSeconds(), TimeUnit.SECONDS);
     }
 
     private void cancelPartitionAutoUpdate() {
@@ -1566,46 +1638,18 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
                 new PulsarClientException.AlreadyClosedException("Topics Consumer was already closed"));
         }
 
-        cancelPartitionAutoUpdate();
-
-        CompletableFuture<Void> unsubscribeFuture = new CompletableFuture<>();
-        String topicPartName = TopicName.get(topicName).getPartitionedTopicName();
-
-        List<ConsumerImpl<T>> consumersToUnsub = consumers.values().stream()
-            .filter(consumer -> {
-                String consumerTopicName = consumer.getTopic();
-                return TopicName.get(consumerTopicName).getPartitionedTopicName().equals(topicPartName);
-            }).collect(Collectors.toList());
-
-        List<CompletableFuture<Void>> futureList = consumersToUnsub.stream()
-            .map(ConsumerImpl::unsubscribeAsync).collect(Collectors.toList());
-
-        FutureUtil.waitForAll(futureList)
+        return unsubscribeConsumers(topicName, false)
             .whenComplete((r, ex) -> {
                 if (ex == null) {
-                    consumersToUnsub.forEach(consumer1 -> {
-                        consumers.remove(consumer1.getTopic());
-                        pausedConsumers.remove(consumer1);
-                        allTopicPartitionsNumber.decrementAndGet();
-                    });
-
-                    removeTopic(topicName);
-                    removeTopicMessagesFromUnackedTracker(topicName);
-
-                    unsubscribeFuture.complete(null);
                     log.info().attr("topic", topicName)
                             .attr("allTopicPartitionsNumber", allTopicPartitionsNumber)
                             .log("Unsubscribed Topics Consumer");
                 } else {
-                    unsubscribeFuture.completeExceptionally(ex);
-                    setState(State.Failed);
                     log.error().attr("topic", topicName)
-                            .exception(ex.getCause())
+                            .exception(ex)
                             .log("Could not unsubscribe Topics Consumer");
                 }
             });
-
-        return unsubscribeFuture;
     }
 
 
@@ -1710,16 +1754,15 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
                 // The topic was initially partitioned but then it was deleted. We keep it in the topics
                 partitionedTopics.put(topicName, 0);
 
-                allTopicPartitionsNumber.addAndGet(-oldPartitionNumber);
                 List<CompletableFuture<Void>> futures = new ArrayList<>();
                 for (Iterator<Map.Entry<String, ConsumerImpl<T>>> it = consumers.entrySet().iterator(); it.hasNext();) {
                     Map.Entry<String, ConsumerImpl<T>> e = it.next();
                     String partitionedTopicName = TopicName.get(e.getKey()).getPartitionedTopicName();
 
-                    // Remove the consumers that belong to the deleted partitioned topic
-                    if (partitionedTopicName.equals(topicName)) {
+                    // A partial unsubscribe may already have removed some of the known partitions.
+                    if (partitionedTopicName.equals(topicName) && consumers.remove(e.getKey(), e.getValue())) {
+                        allTopicPartitionsNumber.decrementAndGet();
                         futures.add(e.getValue().closeAsync());
-                        consumers.remove(e.getKey());
                     }
                 }
 
@@ -1891,8 +1934,7 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
             } finally {
                 synchronized (partitionPublications) {
                     if (timeout == partitionsAutoUpdateTimeout && !timeout.isCancelled()) {
-                        partitionsAutoUpdateTimeout = client.timer().newTimeout(partitionsAutoUpdateTimerTask,
-                                conf.getAutoUpdatePartitionsIntervalSeconds(), TimeUnit.SECONDS);
+                        schedulePartitionAutoUpdate();
                     }
                 }
             }
