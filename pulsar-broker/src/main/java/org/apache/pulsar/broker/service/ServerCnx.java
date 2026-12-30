@@ -114,6 +114,7 @@ import org.apache.pulsar.broker.service.persistent.PersistentTopic;
 import org.apache.pulsar.broker.service.scalable.ConsumerAssignment;
 import org.apache.pulsar.broker.service.scalable.ConsumerSession;
 import org.apache.pulsar.broker.service.scalable.DagWatchSession;
+import org.apache.pulsar.broker.service.scalable.NotControllerLeaderException;
 import org.apache.pulsar.broker.service.scalable.ScalableTopicMetrics;
 import org.apache.pulsar.broker.service.scalable.ScalableTopicMetrics.RequestType;
 import org.apache.pulsar.broker.service.scalable.ScalableTopicService;
@@ -1495,6 +1496,13 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
                                 ServerError.AuthorizationError, msg);
                         return;
                     }
+                    // Lookup accepts aliases, but controller registration requires the resolved parent.
+                    if (topicName.getDomain() != TopicDomain.topic) {
+                        getCommandSender().sendScalableTopicSubscribeError(requestId,
+                                ServerError.InvalidTopicName,
+                                "ScalableTopicSubscribe requires the resolved topic:// name from ScalableTopicLookup");
+                        return;
+                    }
                     // Record the registration BEFORE starting it, carrying its future: an
                     // unsubscribe (or the channelInactive sweep) arriving mid-registration
                     // chains behind it instead of silently missing it. The client's subscribe
@@ -1514,7 +1522,7 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
                         // the coordinator makes while registering it.
                         boolean unanswered = ref.answered().compareAndSet(false, true);
                         if (ex != null) {
-                            Throwable cause = ex.getCause() != null ? ex.getCause() : ex;
+                            Throwable cause = FutureUtil.unwrapCompletionException(ex);
                             log.warn().attr("topic", topicName).attr("subscription", subscription)
                                     .attr("consumerName", consumerName).attr("answered", !unanswered)
                                     .exception(cause).log("ScalableTopicSubscribe failed");
@@ -1522,8 +1530,12 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
                                 // Nothing was registered: drop the ref so unsubscribes and the
                                 // disconnect sweep have nothing to report for it.
                                 scalableConsumerRegistrations.remove(consumerId, ref);
+                                // ServiceNotReady says that another attempt can succeed: the leader moved, or
+                                // isn't serving yet.
                                 getCommandSender().sendScalableTopicSubscribeError(requestId,
-                                        ServerError.UnknownError, cause.getMessage());
+                                        cause instanceof NotControllerLeaderException
+                                                ? ServerError.ServiceNotReady : ServerError.UnknownError,
+                                        cause.getMessage());
                             }
                             // Otherwise the coordinator registered the consumer and answered the
                             // subscribe before the failure: keep the ref, so the consumer's
@@ -1625,7 +1637,7 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
         // has nothing to unregister and the idempotent unregister below tolerates that.
         ref.registration().handle((__, ___) -> (Void) null)
                 .thenCompose(__ -> scalableTopicService.unregisterConsumer(
-                        ref.topicName(), ref.subscription(), ref.consumerName(), consumerId))
+                        ref.topicName(), ref.subscription(), ref.consumerName(), consumerId, this))
                 .whenCompleteAsync((__, ex) -> {
                     if (ex != null) {
                         // Keep the ref: the channelInactive sweep can still report the
@@ -3680,7 +3692,8 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
             Consumer consumer = consumerFuture.getNow(null);
 
             Topic topic = consumer.getSubscription().getTopic();
-            topic.checkIfTransactionBufferRecoverCompletely()
+            CompletableFuture<Void> transactionBufferRecoverFuture = topic.checkIfTransactionBufferRecoverCompletely();
+            transactionBufferRecoverFuture
                  .thenCompose(__ -> topic.getLastDispatchablePosition())
                  .thenApply(lastPosition -> {
                      int partitionIndex = TopicName.getPartitionIndex(topic.getName());
@@ -3701,8 +3714,16 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
                              consumer.readCompacted());
                     return null;
                  }).exceptionally(e -> {
-                     writeAndFlush(Commands.newError(requestId,
-                             ServerError.UnknownError, "Failed to recover Transaction Buffer."));
+                     log.warn()
+                             .attr("topic", topic.getName())
+                             .attr("subscription", consumer.getSubscription().getName())
+                             .exception(e)
+                             .log("Failed to get last message id");
+                     String errorMessage = transactionBufferRecoverFuture.isCompletedExceptionally()
+                             ? "Failed to recover Transaction Buffer."
+                             : "Failed to get last message id: "
+                                     + FutureUtil.unwrapCompletionException(e).getMessage();
+                     writeAndFlush(Commands.newError(requestId, ServerError.UnknownError, errorMessage));
                      return null;
                  });
         } else {

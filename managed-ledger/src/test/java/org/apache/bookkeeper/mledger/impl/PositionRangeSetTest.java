@@ -90,6 +90,23 @@ public class PositionRangeSetTest {
     }
 
     @Test(dataProvider = "multiEntry")
+    public void testEmptyRangesDoNotAffectBounds(boolean enableMultiEntry) {
+        PositionRangeSet rangeSet = new PositionRangeSet(CONSUMER, enableMultiEntry);
+        rangeSet.addOpenClosed(1, -1, 1, -1);
+        rangeSet.addOpenClosed(1, 10, 1, 5);
+        assertNull(rangeSet.firstRange());
+        assertNull(rangeSet.lastRange());
+        assertNull(rangeSet.span());
+
+        rangeSet.addOpenClosed(2, -1, 2, 0);
+        rangeSet.addOpenClosed(3, 7, 3, 7);
+        Range<Position> expected = Range.openClosed(pos(2, -1), pos(2, 0));
+        assertEquals(rangeSet.firstRange(), expected);
+        assertEquals(rangeSet.lastRange(), expected);
+        assertEquals(rangeSet.span(), expected);
+    }
+
+    @Test(dataProvider = "multiEntry")
     public void addIfAbsentMatchesContainsThenAddOpenClosed(boolean enableMultiEntry) {
         Random random = new Random(1);
         PositionRangeSet expected = new PositionRangeSet(CONSUMER, enableMultiEntry);
@@ -176,6 +193,23 @@ public class PositionRangeSetTest {
         assertEquals(ranges.get(count++), Range.openClosed(pos(1, -1), pos(1, 5)));
         assertEquals(ranges.get(count++), Range.openClosed(pos(1, 10), pos(1, 15)));
         assertEquals(ranges.get(count), Range.openClosed(pos(2, -1), pos(2, 10)));
+    }
+
+    @DataProvider
+    public Object[][] rangesStartingAtZero() {
+        return new Object[][] {
+                {Range.closed(pos(1, -1), pos(1, 5))},
+                {Range.atMost(pos(1, 5))}
+        };
+    }
+
+    @Test(dataProvider = "rangesStartingAtZero")
+    public void testAddRangeStartingAtZero(Range<Position> range) {
+        PositionRangeSet set = newSet();
+        set.add(range);
+        Range<Position> expected = Range.openClosed(pos(1, -1), pos(1, 5));
+        assertEquals(set.asRanges(), List.of(expected));
+        assertEquals(set.firstRange(), expected);
     }
 
     @Test

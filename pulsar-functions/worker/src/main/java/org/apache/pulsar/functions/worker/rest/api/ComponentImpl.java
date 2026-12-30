@@ -69,6 +69,7 @@ import org.apache.pulsar.client.api.Schema;
 import org.apache.pulsar.client.api.SchemaSerializationException;
 import org.apache.pulsar.common.functions.FunctionConfig;
 import org.apache.pulsar.common.functions.FunctionState;
+import org.apache.pulsar.common.functions.ProducerConfig;
 import org.apache.pulsar.common.functions.Utils;
 import org.apache.pulsar.common.functions.WorkerInfo;
 import org.apache.pulsar.common.io.ConnectorDefinition;
@@ -79,6 +80,7 @@ import org.apache.pulsar.common.policies.data.FunctionStatsImpl;
 import org.apache.pulsar.common.policies.data.NamespaceOperation;
 import org.apache.pulsar.common.policies.data.TopicOperation;
 import org.apache.pulsar.common.util.Codec;
+import org.apache.pulsar.common.util.FutureUtil;
 import org.apache.pulsar.common.util.RestException;
 import org.apache.pulsar.functions.api.state.StateValue;
 import org.apache.pulsar.functions.instance.InstanceUtils;
@@ -120,6 +122,54 @@ public abstract class ComponentImpl implements Component<PulsarWorkerService> {
                          FunctionDetails.ComponentType componentType) {
         this.workerServiceSupplier = workerServiceSupplier;
         this.componentType = componentType;
+    }
+
+    // LightProto merges non-default fields. Clear only the settings supplied by the update, since
+    // converting stored details back to a config does not recover every field.
+    static void prepareProducerUpdate(FunctionDetails details, FunctionDetails incoming, ProducerConfig update) {
+        var producer = details.getSink().getProducerSpec();
+        // Repeated encryption keys would otherwise be appended on each copy.
+        if (incoming.getSink().getProducerSpec().hasCryptoSpec()) {
+            producer.clearCryptoSpec();
+        }
+        if (update == null) {
+            return;
+        }
+        if (update.getCompressionType() != null) {
+            producer.clearCompressionType();
+        }
+        if (update.getUseThreadLocalProducers() != null) {
+            producer.clearUseThreadLocalProducers();
+        }
+        if (update.getMaxPendingMessages() != null) {
+            producer.clearMaxPendingMessages();
+        }
+        if (update.getMaxPendingMessagesAcrossPartitions() != null) {
+            producer.clearMaxPendingMessagesAcrossPartitions();
+        }
+        if (update.getBatchBuilder() != null) {
+            producer.clearBatchBuilder();
+        }
+        var batching = update.getBatchingConfig();
+        if (batching != null) {
+            var spec = producer.getBatchingSpec();
+            spec.clearEnabled();
+            if (batching.getBatchingMaxMessages() != null) {
+                spec.clearBatchingMaxMessages();
+            }
+            if (batching.getBatchingMaxBytes() != null) {
+                spec.clearBatchingMaxBytes();
+            }
+            if (batching.getBatchingMaxPublishDelayMs() != null) {
+                spec.clearBatchingMaxPublishDelayMs();
+            }
+            if (batching.getRoundRobinRouterBatchingPartitionSwitchFrequency() != null) {
+                spec.clearRoundRobinRouterBatchingPartitionSwitchFrequency();
+            }
+            if (batching.getBatchBuilder() != null) {
+                spec.clearBatchBuilder();
+            }
+        }
     }
 
     protected abstract class GetStatus<X, T> {
@@ -1984,6 +2034,9 @@ public abstract class ComponentImpl implements Component<PulsarWorkerService> {
                     .attr("namespace", namespaceName).log("Time-out sec while checking function authorization on");
             throw new RestException(Status.INTERNAL_SERVER_ERROR, e.getMessage());
         } catch (Exception e) {
+            if (FutureUtil.unwrapCompletionException(e) instanceof RestException restException) {
+                throw restException;
+            }
             log.warn().attr("clientRole", authParams.getClientRole())
                     .attr("originalPrincipal", authParams.getOriginalPrincipal())
                     .attr("namespace", namespaceName)

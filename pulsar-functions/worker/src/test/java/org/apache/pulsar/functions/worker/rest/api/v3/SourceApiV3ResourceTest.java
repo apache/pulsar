@@ -18,12 +18,14 @@
  */
 package org.apache.pulsar.functions.worker.rest.api.v3;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertNotEquals;
@@ -43,15 +45,18 @@ import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.core.config.Configurator;
 import org.apache.pulsar.broker.authentication.AuthenticationParameters;
 import org.apache.pulsar.client.admin.PulsarAdminException;
+import org.apache.pulsar.common.functions.ProducerConfig;
 import org.apache.pulsar.common.functions.UpdateOptionsImpl;
 import org.apache.pulsar.common.functions.Utils;
 import org.apache.pulsar.common.io.SourceConfig;
 import org.apache.pulsar.common.util.ClassLoaderUtils;
 import org.apache.pulsar.common.util.RestException;
 import org.apache.pulsar.functions.api.utils.IdentityFunction;
+import org.apache.pulsar.functions.proto.CompressionType;
 import org.apache.pulsar.functions.proto.FunctionDetails;
 import org.apache.pulsar.functions.proto.FunctionMetaData;
 import org.apache.pulsar.functions.proto.ProcessingGuarantees;
+import org.apache.pulsar.functions.proto.ProducerSpec;
 import org.apache.pulsar.functions.source.TopicSchema;
 import org.apache.pulsar.functions.utils.SourceConfigUtils;
 import org.apache.pulsar.functions.utils.io.ConnectorUtils;
@@ -59,6 +64,7 @@ import org.apache.pulsar.functions.worker.WorkerConfig;
 import org.apache.pulsar.functions.worker.WorkerUtils;
 import org.apache.pulsar.functions.worker.rest.api.SourcesImpl;
 import org.glassfish.jersey.media.multipart.FormDataContentDisposition;
+import org.mockito.ArgumentCaptor;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 import org.testng.annotations.Test;
@@ -685,6 +691,25 @@ public class SourceApiV3ResourceTest extends AbstractFunctionsResourceTest {
     }
 
     @Test
+    public void testUpdateSourceResetsDefaults() throws Exception {
+        mockWorkerUtils();
+        mockFunctionCommon(TENANT, NAMESPACE, source);
+        mockedFunctionMetaData.getFunctionDetails().getSink().setProducerSpec()
+                .setCompressionType(CompressionType.ZSTD).setMaxPendingMessages(100);
+        SourceConfig update = new SourceConfig();
+        update.setProducerConfig(ProducerConfig.builder().compressionType(
+                org.apache.pulsar.client.api.CompressionType.LZ4).build());
+        resource.updateSource(TENANT, NAMESPACE, source, null, null, getPulsarIODataGenNar().toURI().toString(),
+                update, null, null);
+
+        var metadata = ArgumentCaptor.forClass(FunctionMetaData.class);
+        Mockito.verify(mockedManager).updateFunctionOnLeader(metadata.capture(), eq(false));
+        var producer = metadata.getValue().getFunctionDetails().getSink().getProducerSpec();
+        assertEquals(producer.getCompressionType(), CompressionType.LZ4);
+        assertEquals(producer.getMaxPendingMessages(), 100);
+    }
+
+    @Test
     public void testUpdateSourceChangedTopic() throws Exception {
         mockWorkerUtils();
 
@@ -931,6 +956,27 @@ public class SourceApiV3ResourceTest extends AbstractFunctionsResourceTest {
         when(mockedManager.containsFunction(eq(TENANT), eq(NAMESPACE), eq(source))).thenReturn(true);
 
         updateDefaultSource();
+    }
+
+    @Test
+    public void testUpdateSourceWithOnlyBatchBuilderChange() {
+        mockedFunctionMetaData = new FunctionMetaData();
+        mockedFunctionMetaData.setFunctionDetails().copyFrom(createDefaultFunctionDetails());
+        mockedFunctionMetaData.getFunctionDetails().getSink().setProducerSpec()
+                .setBatchBuilder("DEFAULT").setMaxPendingMessages(100);
+        mockedFunctionMetaData.setPackageLocation().setPackagePath(getPulsarIODataGenNar().toURI().toString());
+        when(mockedManager.getFunctionMetaData(any(), any(), any())).thenReturn(mockedFunctionMetaData);
+        when(mockedManager.containsFunction(eq(TENANT), eq(NAMESPACE), eq(source))).thenReturn(true);
+        SourceConfig update = new SourceConfig();
+        update.setBatchBuilder("KEY_BASED");
+
+        resource.updateSource(TENANT, NAMESPACE, source, null, null, null, update, null, null);
+
+        ArgumentCaptor<FunctionMetaData> metadata = ArgumentCaptor.forClass(FunctionMetaData.class);
+        verify(mockedManager).updateFunctionOnLeader(metadata.capture(), eq(false));
+        ProducerSpec producerSpec = metadata.getValue().getFunctionDetails().getSink().getProducerSpec();
+        assertThat(producerSpec.getBatchBuilder()).isEqualTo("KEY_BASED");
+        assertThat(producerSpec.getMaxPendingMessages()).isEqualTo(100);
     }
 
     @Test
