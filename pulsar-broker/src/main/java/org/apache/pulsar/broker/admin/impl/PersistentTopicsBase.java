@@ -83,6 +83,7 @@ import org.apache.pulsar.broker.authentication.AuthenticationDataSource;
 import org.apache.pulsar.broker.authorization.AuthorizationService;
 import org.apache.pulsar.broker.service.AbstractReplicator;
 import org.apache.pulsar.broker.service.AnalyzeBacklogResult;
+import org.apache.pulsar.broker.service.BrokerService.ShadowTopicsConfiguredException;
 import org.apache.pulsar.broker.service.BrokerServiceException.AlreadyRunningException;
 import org.apache.pulsar.broker.service.BrokerServiceException.SubscriptionAlreadyExistsException;
 import org.apache.pulsar.broker.service.BrokerServiceException.SubscriptionBusyException;
@@ -1071,7 +1072,9 @@ public class PersistentTopicsBase extends AdminResource {
                                     }
                                 });
                             }
-                            return internalRemovePartitionsAuthenticationPoliciesAsync()
+                            // Reject the whole request before removing permissions or deleting any partition.
+                            return pulsar().getBrokerService().checkShadowTopicsBeforeDelete(topicName, force)
+                                    .thenCompose(ignored -> internalRemovePartitionsAuthenticationPoliciesAsync())
                                     .thenCompose(unused -> internalRemovePartitionsTopicAsync(numPartitions, force));
                         })
                 // Only tries to delete the znode for partitioned topic when all its partitions are successfully deleted
@@ -1089,7 +1092,9 @@ public class PersistentTopicsBase extends AdminResource {
                     asyncResponse.resume(Response.noContent().build());
                 }).exceptionally(ex -> {
                     Throwable realCause = FutureUtil.unwrapCompletionException(ex);
-                    if (realCause instanceof PreconditionFailedException) {
+                    if (realCause instanceof ShadowTopicsConfiguredException) {
+                        asyncResponse.resume(new RestException(422, realCause.getMessage()));
+                    } else if (realCause instanceof PreconditionFailedException) {
                         asyncResponse.resume(
                                 new RestException(Status.PRECONDITION_FAILED, realCause.getMessage()));
                     } else if (realCause instanceof WebApplicationException){

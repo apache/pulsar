@@ -1849,6 +1849,25 @@ public class BrokerService implements Closeable {
         return result;
     }
 
+    public static final class ShadowTopicsConfiguredException extends IllegalStateException {
+        private ShadowTopicsConfiguredException(String topic) {
+            super("Delete forbidden. Topic " + topic + " is replicated to shadow topics.");
+        }
+    }
+
+    // An unloaded source has no live replicators to check. Its partitions share the parent's local policy.
+    public CompletableFuture<Void> checkShadowTopicsBeforeDelete(TopicName topicName, boolean forceDelete) {
+        if (forceDelete || !topicName.isPersistent()) {
+            return CompletableFuture.completedFuture(null);
+        }
+        return getTopicPoliciesBypassSystemTopic(topicName, TopicPoliciesService.GetType.LOCAL_ONLY)
+                .thenAccept(policies -> {
+                    if (!isEmpty(policies.map(TopicPolicies::getShadowTopics).orElse(null))) {
+                        throw new ShadowTopicsConfiguredException(topicName.toString());
+                    }
+                });
+    }
+
     private static final class TopicDeletionFuture extends CompletableFuture<Optional<Topic>> {
         private final CompletableFuture<Void> deletion = new CompletableFuture<>();
     }
@@ -1916,8 +1935,7 @@ public class BrokerService implements Closeable {
                         .attr("topic", topic)
                         .attr("shadowTopics", shadowTopics)
                         .log("Delete forbidden. Topic is replicated to shadow topics");
-                return FutureUtil.failedFuture(new IllegalStateException(
-                        "Delete forbidden. Topic " + topic + " is replicated to shadow topics."));
+                return FutureUtil.failedFuture(new ShadowTopicsConfiguredException(topic));
             }
 
             return deleteAfterClose(topic, forceDelete, cachedFuture, t, t.delete());
@@ -1930,7 +1948,7 @@ public class BrokerService implements Closeable {
         if (topics.putIfAbsent(topic, deletionFuture) != null) {
             return deleteTopicInternal(topic, forceDelete, errorUnlessOwner);
         }
-        FutureUtil.supplySafely(() -> deleteUnloadedTopicMetadataIfOwner(topic, errorUnlessOwner))
+        FutureUtil.supplySafely(() -> deleteUnloadedTopicMetadataIfOwner(topic, forceDelete, errorUnlessOwner))
                 .whenComplete((ignored, error) -> {
             topics.remove(topic, deletionFuture);
             // A concurrent create must retry rather than treat an empty Optional as successful creation.
@@ -1984,7 +2002,8 @@ public class BrokerService implements Closeable {
      * @param errorUnlessOwner the error of a delete that retries after the topic's close, see
      *                         {@link #deleteAfterClose}, and null for any other delete
      */
-    private CompletableFuture<Void> deleteUnloadedTopicMetadataIfOwner(String topic, Throwable errorUnlessOwner) {
+    private CompletableFuture<Void> deleteUnloadedTopicMetadataIfOwner(String topic, boolean forceDelete,
+                                                                       Throwable errorUnlessOwner) {
         TopicName topicName = TopicName.get(topic);
         // The same test as the lookups use, not the namespace's name: only a namespace that they assign to this
         // broker alone is safe to delete from without owning the bundle.
@@ -2022,7 +2041,8 @@ public class BrokerService implements Closeable {
         }
         return ownsBundle.thenCompose(owned -> {
             if (owned) {
-                return deleteUnloadedTopicMetadata(topic);
+                return checkShadowTopicsBeforeDelete(topicName, forceDelete)
+                        .thenCompose(__ -> deleteUnloadedTopicMetadata(topic));
             }
             return CompletableFuture.failedFuture(errorUnlessOwner != null ? errorUnlessOwner
                     : new ServiceUnitNotReadyException(
