@@ -125,9 +125,12 @@ public class RunReportTest {
         ObjectNode behind = (ObjectNode) late(1, 60_000, 0, 1_000, 120_000);
         behind.put("catchUpTopics", 16);
         behind.put("caughtUpTopics", 15);
+        ObjectNode split = (ObjectNode) late(2, 60_000, 0, 1_000, 120_000);
+        split.put("tracksCatchUp", false);
         StringBuilder report = new StringBuilder();
-        RunReport.appendCatchUp(report, workload, List.of(behind), null, 0, 120_000);
-        assertThat(report.toString()).contains("| `app-1` | 60.0 s | – | not caught up (15 of 16) |");
+        RunReport.appendCatchUp(report, workload, List.of(behind, split), null, 0, 120_000);
+        assertThat(report.toString()).contains("| `app-1` | 60.0 s | – | not caught up (15 of 16) |")
+                .contains("| `app-2` | 60.0 s | – | not tracked |");
     }
 
     @Test

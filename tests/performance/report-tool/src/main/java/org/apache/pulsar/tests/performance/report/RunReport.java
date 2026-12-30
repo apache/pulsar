@@ -1336,7 +1336,8 @@ public final class RunReport {
                 rate = caughtUp > joined ? String.format(Locale.ROOT, "%,.0f msg/s",
                         consumer.path("messagesWhenCaughtUp").asLong() * 1000.0 / (caughtUp - joined)) : "–";
             } else {
-                caughtUpAfter = "not caught up";
+                // With splits, the segments to catch up on aren't known. Older summaries don't have the field
+                caughtUpAfter = consumer.path("tracksCatchUp").asBoolean(true) ? "not caught up" : "not tracked";
                 int topics = consumer.path("catchUpTopics").asInt();
                 if (topics > 1) {
                     caughtUpAfter += String.format(Locale.ROOT, " (%d of %d)", consumer.path("caughtUpTopics").asInt(),
