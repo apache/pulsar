@@ -18,6 +18,7 @@
  */
 package org.apache.pulsar.metadata.impl;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNotNull;
@@ -179,6 +180,22 @@ public class LocalMemoryMetadataStoreTest {
                 stats.getModificationTimestamp() + 1, sync.clusterName, NotificationType.Modified);
         sync.listener.apply(event).get();
         assertEquals(store1.get(path).get().get().getValue(), value2);
+    }
+
+    @Test
+    public void testSyncListenerAcceptsAlreadyDeletedPath() throws Exception {
+        TestMetadataEventSynchronizer sync = new TestMetadataEventSynchronizer();
+        @Cleanup
+        MetadataStore store = MetadataStoreFactory.create("memory:local",
+                MetadataStoreConfig.builder().synchronizer(sync).build());
+
+        String path = "/test";
+        store.put(path, new byte[0], Optional.empty()).get(5, TimeUnit.SECONDS);
+        store.delete(path, Optional.empty()).get(5, TimeUnit.SECONDS);
+
+        MetadataEvent event = sync.notifiedEvents.get(path);
+        assertThat(event.getType()).isEqualTo(NotificationType.Deleted);
+        assertThat(sync.listener.apply(event)).succeedsWithin(5, TimeUnit.SECONDS);
     }
 
     static class TestMetadataEventSynchronizer implements MetadataEventSynchronizer {
