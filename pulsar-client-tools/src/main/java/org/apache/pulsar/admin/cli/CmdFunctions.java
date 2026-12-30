@@ -35,7 +35,9 @@ import java.util.HashMap;
 import java.util.LinkedList;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.function.Supplier;
+import java.util.stream.Stream;
 import lombok.CustomLog;
 import lombok.Getter;
 import org.apache.commons.lang3.StringUtils;
@@ -676,8 +678,8 @@ public class CmdFunctions extends CmdBase {
                 functionConfig.setDeadLetterTopic(deadLetterTopic);
             }
 
-            if (jarFile != null && functionType != null) {
-                throw new ParameterException("Cannot specify both jar and function-type");
+            if (Stream.of(jarFile, pyFile, goFile, functionType).filter(Objects::nonNull).count() > 1) {
+                throw new ParameterException("Specify at most one of --jar, --py, --go and --function-type");
             }
 
             if (null != jarFile) {

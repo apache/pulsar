@@ -23,8 +23,10 @@ import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertTrue;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -39,6 +41,7 @@ import org.apache.pulsar.common.functions.Resources;
 import org.mockito.ArgumentCaptor;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 /**
@@ -134,6 +137,26 @@ public class CmdFunctionsTest {
         FunctionConfig submitted = configCaptor.getValue();
         assertEquals(submitted.getForwardSourceMessageProperty(), Boolean.TRUE);
         assertEquals(submitted.getOutputSchemaType(), "json");
+    }
+
+    @DataProvider
+    public Object[][] conflictingPackageOptions() {
+        return new Object[][] {
+                {"create", "--function-type", "exclamation", "--go", "file:///fn"},
+                {"update", "--function-type", "exclamation", "--py", "file:///fn.py"},
+                {"create", "--function-type", "exclamation", "--jar", "file:///fn.jar"},
+                {"create", "--jar", "file:///fn.jar", "--py", "file:///fn.py"},
+                {"update", "--jar", "file:///fn.jar", "--go", "file:///fn"},
+                {"create", "--py", "file:///fn.py", "--go", "file:///fn"}
+        };
+    }
+
+    @Test(dataProvider = "conflictingPackageOptions")
+    public void testRejectConflictingPackageOptions(String command, String firstOption, String firstValue,
+                                                    String secondOption, String secondValue) {
+        assertFalse(cmdFunctions.run(new String[] {command, "--name", "test-function", "--inputs", "in",
+                "--classname", "org.example.TestFunction", firstOption, firstValue, secondOption, secondValue}));
+        verifyNoInteractions(functions);
     }
 
     @Test
