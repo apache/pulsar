@@ -22,6 +22,9 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockConstruction;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
@@ -40,6 +43,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -49,19 +53,26 @@ import org.apache.pulsar.client.api.Message;
 import org.apache.pulsar.client.api.MessageId;
 import org.apache.pulsar.client.api.PulsarClientException.AlreadyClosedException;
 import org.apache.pulsar.client.api.PulsarClientException.ConsumerBusyException;
+import org.apache.pulsar.client.api.transaction.Transaction;
+import org.apache.pulsar.client.api.transaction.TxnID;
+import org.apache.pulsar.client.api.v5.StreamConsumer;
 import org.apache.pulsar.client.api.v5.schema.Schema;
+import org.apache.pulsar.client.impl.MessageIdImpl;
 import org.apache.pulsar.client.impl.PulsarClientImpl;
 import org.apache.pulsar.client.impl.conf.ClientConfigurationData;
 import org.apache.pulsar.client.impl.conf.ConsumerConfigurationData;
 import org.apache.pulsar.client.impl.v5.SegmentRouter.ActiveSegment;
 import org.apache.pulsar.client.util.ExecutorProvider;
 import org.apache.pulsar.client.util.ScheduledExecutorProvider;
+import org.apache.pulsar.common.naming.NamespaceName;
 import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.scalable.HashRange;
 import org.apache.pulsar.common.scalable.SegmentTopicName;
+import org.mockito.ArgumentCaptor;
 import org.mockito.ArgumentMatchers;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 public class ScalableStreamConsumerReconcileTest {
@@ -331,6 +342,98 @@ public class ScalableStreamConsumerReconcileTest {
             releaseSegment1Subscribe.countDown();
             closer.shutdownNow();
             consumer.close();
+        }
+    }
+
+    @DataProvider
+    public Object[][] transactionalAcks() {
+        return new Object[][]{{false}, {true}};
+    }
+
+    @Test(dataProvider = "transactionalAcks")
+    @SuppressWarnings("unchecked")
+    public void acknowledgesFirstMessageWhileAttachingNamespaceTopic(boolean transactional) throws Exception {
+        var subscription = new CompletableFuture<Consumer<byte[]>>();
+        subscribeSegments((segmentId, attempt) -> subscription);
+        Consumer<byte[]> segmentConsumer = mock(Consumer.class);
+        Message<byte[]> first = mock(Message.class);
+        MessageId position = new MessageIdImpl(1, 0, -1);
+        when(first.getMessageId()).thenReturn(position);
+        when(segmentConsumer.receiveAsync()).thenReturn(CompletableFuture.completedFuture(first))
+                .thenReturn(new CompletableFuture<>());
+        when(segmentConsumer.closeAsync()).thenReturn(CompletableFuture.completedFuture(null));
+        Transaction txn = mock(Transaction.class);
+        when(txn.getTxnID()).thenReturn(new TxnID(1, 2));
+        when(segmentConsumer.acknowledgeCumulativeAsync(position))
+                .thenReturn(CompletableFuture.completedFuture(null));
+        when(segmentConsumer.acknowledgeCumulativeAsync(position, txn))
+                .thenReturn(CompletableFuture.completedFuture(null));
+
+        try (var consumer = startTopicAttach(false)) {
+            // The first message is ready when delivery starts. The direct executor runs the application's
+            // ack inline, before the call that starts delivery can return.
+            var ack = consumer.async().receive().thenAccept(msg -> {
+                if (transactional) {
+                    consumer.acknowledgeCumulative(msg.id(), new TransactionV5(txn));
+                } else {
+                    consumer.acknowledgeCumulative(msg.id());
+                }
+            });
+            subscription.complete(segmentConsumer);
+            ack.get(10, TimeUnit.SECONDS);
+            if (transactional) {
+                verify(segmentConsumer).acknowledgeCumulativeAsync(position, txn);
+            } else {
+                verify(segmentConsumer).acknowledgeCumulativeAsync(position);
+            }
+        }
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void skipsDeliveryIfNamespaceTopicLeavesWhileAttaching() throws Exception {
+        var subscription = new CompletableFuture<Consumer<byte[]>>();
+        subscribeSegments((segmentId, attempt) -> subscription);
+        Consumer<byte[]> segmentConsumer = mock(Consumer.class);
+        when(segmentConsumer.receiveAsync()).thenReturn(new CompletableFuture<>());
+        when(segmentConsumer.closeAsync()).thenReturn(CompletableFuture.completedFuture(null));
+        try (var consumer = startTopicAttach(true)) {
+            subscription.complete(segmentConsumer);
+            verify(segmentConsumer).closeAsync();
+            verify(segmentConsumer, never()).receiveAsync();
+        }
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void retriesNamespaceTopicIfStartingDeliveryFails() throws Exception {
+        Consumer<byte[]> segmentConsumer = mock(Consumer.class);
+        when(segmentConsumer.receiveAsync()).thenThrow(new RejectedExecutionException());
+        when(segmentConsumer.closeAsync()).thenReturn(CompletableFuture.completedFuture(null));
+        subscribeSegments((segmentId, attempt) -> CompletableFuture.completedFuture(segmentConsumer));
+        try (var consumer = startTopicAttach(false)) {
+            verify(segmentConsumer).closeAsync();
+            verify(v4.timer()).newTimeout(any(), anyLong(), any());
+        }
+    }
+
+    /** Add a topic after the namespace subscription returns, optionally removing it before its segment subscribes. */
+    private StreamConsumer<byte[]> startTopicAttach(boolean removeWhileAttaching) {
+        ConsumerConfigurationData<byte[]> conf = new ConsumerConfigurationData<>();
+        conf.setSubscriptionName("test");
+        try (var watchers = mockConstruction(ScalableTopicsWatcher.class, (watcher, context) ->
+                     when(watcher.start()).thenReturn(CompletableFuture.completedFuture(List.of())));
+             var sessions = mockConstruction(ScalableConsumerClient.class, (session, context) ->
+                     when(session.start()).thenReturn(CompletableFuture.completedFuture(List.of(segment(0)))))) {
+            var consumer = MultiTopicStreamConsumer.createAsync(client, Schema.bytes(), conf,
+                    NamespaceName.get("public/default"), Map.of()).join();
+            var captor = ArgumentCaptor.forClass(ScalableTopicsWatcher.Listener.class);
+            verify(watchers.constructed().get(0)).setListener(captor.capture());
+            captor.getValue().onDiff(List.of(TOPIC.toString()), List.of());
+            if (removeWhileAttaching) {
+                captor.getValue().onDiff(List.of(), List.of(TOPIC.toString()));
+            }
+            return consumer;
         }
     }
 
