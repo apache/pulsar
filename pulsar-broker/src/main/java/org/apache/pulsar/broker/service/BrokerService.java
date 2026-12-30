@@ -3570,6 +3570,7 @@ public class BrokerService implements Closeable {
             }
         })));
         if (!quotaChecks.isEmpty()) {
+            // Record only completed scans. A pending topic check keeps the entire scan unreported.
             FutureUtil.waitForAll(quotaChecks).whenComplete((unused, throwable) -> {
                 long elapsedMillis = getClock().millis() - startTimeMillis;
                 durationHistogram.observe(MetricsUtil.convertToSeconds(elapsedMillis, MILLISECONDS));
