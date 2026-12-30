@@ -104,6 +104,8 @@ public final class RunReport {
      * subscription by timestamp, or unloading a topic.
      */
     public static final String JOIN_PREPARATION_FILE = "join-preparation.csv";
+    /** With {@code behaviors.brokerRestarts}, each restart and the sources' longest times without a message. */
+    public static final String BROKER_RESTARTS_FILE = "broker-restarts.json";
     public static final String JOIN_PREPARATION_HEADER =
             "startEpochMillis,endEpochMillis,action,subscription,topic,argument,durationMillis";
     /**
@@ -447,6 +449,13 @@ public final class RunReport {
         appendProfiles(report, runDirectory, mapper);
         NetworkReport.append(report, runDirectory, mapper, measurementStart);
         appendCorrectness(report, "Correctness", run.workload(), consumers);
+        appendPodRestarts(report, run.workload(), consumers);
+        appendPodCrashes(report, run.workload(), consumers, measurementStart);
+        Path brokerRestarts = runDirectory.resolve(BROKER_RESTARTS_FILE);
+        if (Files.isRegularFile(brokerRestarts)) {
+            appendBrokerRestarts(report, mapper.readTree(brokerRestarts.toFile()), measurementStart);
+        }
+        appendDeliveryGaps(report, run.workload(), consumers);
         appendCommits(report, run.workload(), consumers, measurementStart);
         if (lastMeasuredCommit(consumers) > 0) {
             appendMetadataOperations(report, runDirectory, measurementStart, lastMeasuredCommit(consumers));
@@ -874,6 +883,150 @@ public final class RunReport {
     }
 
     /**
+     * With pod restarts: how many pods each application closed and opened again, and the longest that either took.
+     * Nothing when none was restarted and none was scheduled.
+     */
+    static void appendPodRestarts(StringBuilder report, JsonNode workload, List<JsonNode> consumers) {
+        List<JsonNode> restarted = consumers.stream().filter(consumer ->
+                consumer.path("podRestarts").path("restarted").asLong() > 0
+                        || consumer.path("podRestarts").path("scheduled").asLong() > 0).toList();
+        if (restarted.isEmpty()) {
+            return;
+        }
+        report.append("\n## Pod restarts\n\nThe applications closed some of their pods' consumers and opened them"
+                + " again. A message that a pod had received but whose acknowledgment the broker didn't have yet is"
+                + " delivered again, so duplicates are expected here. The times are those of the client's calls, not"
+                + " of the other pods taking over. The pods of a scheduled round restart one after the other;"
+                + " `pod-restarts.csv` of each application has every restart.\n\n"
+                + "| Application | Restarted pods | Scheduled | Latest after its time | Longest close"
+                + " | Longest open |\n"
+                + "|---|---:|---:|---:|---:|---:|\n");
+        for (JsonNode consumer : restarted) {
+            JsonNode restarts = consumer.path("podRestarts");
+            long scheduled = restarts.path("scheduled").asLong();
+            report.append(String.format(Locale.ROOT, "| %s | %,d | %s | %s | %,d ms | %,d ms |%n",
+                    applicationName(workload, consumer.path("applicationIndex").asInt()),
+                    restarts.path("restarted").asLong(),
+                    scheduled > 0 ? String.format(Locale.ROOT, "%,d", scheduled) : "–",
+                    scheduled > 0 && restarts.path("restarted").asLong() > 0 && restarts.has("maxLateMillis")
+                            ? String.format(Locale.ROOT, "%,d ms", restarts.path("maxLateMillis").asLong()) : "–",
+                    restarts.path("maxCloseMillis").asLong(), restarts.path("maxOpenMillis").asLong()));
+        }
+    }
+
+    /**
+     * With a pod crash: which pod of each application lost its connections and when, and how long the topics,
+     * partitions or segments that it had took to deliver again. Nothing without one.
+     */
+    static void appendPodCrashes(StringBuilder report, JsonNode workload, List<JsonNode> consumers,
+                                 long measurementStart) {
+        List<JsonNode> crashed = consumers.stream().filter(consumer -> consumer.path("podCrash").isObject()).toList();
+        if (crashed.isEmpty()) {
+            return;
+        }
+        boolean reconnect = crashed.get(0).path("podCrash").path("reconnect").asBoolean();
+        report.append("\n## Pod crash\n\nOne pod of each application lost its connections without having closed its"
+                + " consumers").append(reconnect ? ", and its client stayed, to connect again by itself"
+                : ", and was gone until the end of the run")
+                .append(". The sources are the topics, partitions or segments whose last message it had received. The"
+                        + " times are from the crash until the first and the last of them delivered a message to"
+                        + " another pod")
+                .append(reconnect ? ". That its client got them back shows in the brokers' log, not here" : "")
+                .append("; `pod-crash.csv` of each application has every source.\n\n"
+                        + "| Application | Pod | Crashed at | Its sources | Delivered to another pod | First after"
+                        + " | Last after |\n"
+                        + "|---|---:|---:|---:|---:|---:|---:|\n");
+        for (JsonNode consumer : crashed) {
+            JsonNode crash = consumer.path("podCrash");
+            boolean resumed = crash.path("resumed").asLong() > 0;
+            report.append(String.format(Locale.ROOT, "| %s | %d | %.1f s | %,d | %,d | %s | %s |%n",
+                    applicationName(workload, consumer.path("applicationIndex").asInt()), crash.path("pod").asInt(),
+                    (crash.path("epochMs").asLong() - measurementStart) / 1000.0, crash.path("sources").asLong(),
+                    crash.path("resumed").asLong(),
+                    resumed ? String.format(Locale.ROOT, "%,d ms", crash.path("firstResumedMillis").asLong()) : "–",
+                    resumed ? String.format(Locale.ROOT, "%,d ms", crash.path("lastResumedMillis").asLong()) : "–"));
+        }
+    }
+
+    /**
+     * With {@code behaviors.brokerRestarts}: how long each broker took to stop and to be back, and the longest time
+     * that the applications received nothing from a partition or segment.
+     */
+    static void appendBrokerRestarts(StringBuilder report, JsonNode restarts, long measurementStart) {
+        report.append("\n## Broker restarts\n\nEach broker was stopped once and started again. The times are from just"
+                + " before the stop was requested. A broker is ready when it says so and the other brokers list it, and"
+                + " every source, a partition or segment, delivers again when each application has received a message"
+                + " from it that was published after the process had ended. `broker-stop-<n>.log.txt` has what the"
+                + " supervisor and the broker logged for the n-th stop.\n\n"
+                + "| Broker | Stopped at | Sources | Bundles with sources | Process ended | How | Unloading | Ready"
+                + " | Every source delivers |\n|---|---:|---:|---:|---:|---|---:|---:|---:|\n");
+        for (JsonNode restart : restarts) {
+            long signal = restart.path("signalEpochMs").asLong();
+            boolean owned = restart.path("bundles").asInt() >= 0;
+            report.append(String.format(Locale.ROOT, "| %s | %.1f s | %s | %s | %.1f s | %s | %s | %.1f s | %.1f s |%n",
+                    restart.path("broker").asText(), (signal - measurementStart) / 1000.0,
+                    owned ? restart.path("sources").asText() : "–",
+                    owned ? restart.path("loadedBundles").asText() + " of " + restart.path("bundles").asText() : "–",
+                    (restart.path("stoppedEpochMs").asLong() - signal) / 1000.0, restart.path("exit").asText(),
+                    restart.path("unloadSeconds").isNumber()
+                            ? String.format(Locale.ROOT, "%.1f s", restart.path("unloadSeconds").asDouble()) : "–",
+                    (restart.path("readyEpochMs").asLong() - signal) / 1000.0,
+                    (restart.path("recoveredEpochMs").asLong() - signal) / 1000.0));
+        }
+        report.append("\nThe longest time that an application received no new message from a source, from the stop's"
+                + " request until 10 s after the broker was ready and every source delivered again. The"
+                + " sources of the brokers that stayed count too. \"Undisturbed\" is as long a time right before the"
+                + " first restart, since a source has such times without a cause.\n\n"
+                + "| Broker | Window | Median source | p99 source | Longest |\n|---|---|---:|---:|---:|\n");
+        for (JsonNode restart : restarts) {
+            appendGaps(report, restart.path("broker").asText(), "Restart", restart.path("gaps"));
+            appendGaps(report, restart.path("broker").asText(), "Undisturbed", restart.path("undisturbed"));
+        }
+    }
+
+    private static void appendGaps(StringBuilder report, String broker, String window, JsonNode gaps) {
+        report.append(gaps.isObject()
+                ? String.format(Locale.ROOT, "| %s | %s | %,d ms | %,d ms | %,d ms |%n", broker, window,
+                        gaps.path("medianMillis").asLong(), gaps.path("p99Millis").asLong(),
+                        gaps.path("longestMillis").asLong())
+                : String.format(Locale.ROOT, "| %s | %s | – | – | – |%n", broker, window));
+    }
+
+    /**
+     * With {@code applications.deliveryGapMillis}: each application's times without a message from a topic, a partition
+     * or a segment. Nothing without it.
+     */
+    static void appendDeliveryGaps(StringBuilder report, JsonNode workload, List<JsonNode> consumers) {
+        List<JsonNode> recorded = consumers.stream().filter(consumer -> consumer.path("deliveryGaps").isObject())
+                .toList();
+        if (recorded.isEmpty()) {
+            return;
+        }
+        report.append(String.format(Locale.ROOT, "%n## Delivery gaps%n%nThe times of at least %,d ms in which an"
+                        + " application received no measured message from a source, a topic, partition or segment. A"
+                        + " source with little traffic has gaps without a cause. `delivery-gaps.csv` of each"
+                        + " application has every gap with its time and the pods before and after it.%n%n"
+                        + "| Application | Sources | Gaps | Longest | On |%n|---|---:|---:|---:|---|%n",
+                recorded.get(0).path("deliveryGaps").path("thresholdMillis").asInt()));
+        for (JsonNode consumer : recorded) {
+            JsonNode gaps = consumer.path("deliveryGaps");
+            boolean any = gaps.path("gaps").asLong() > 0;
+            report.append(String.format(Locale.ROOT, "| %s | %,d | %,d | %s | %s |%n",
+                    applicationName(workload, consumer.path("applicationIndex").asInt()),
+                    gaps.path("sources").asLong(), gaps.path("gaps").asLong(),
+                    any ? String.format(Locale.ROOT, "%,d ms", gaps.path("longestMillis").asLong()) : "–",
+                    any ? code(gaps.path("longestSource").asText()) : "–"));
+        }
+        long late = recorded.stream().mapToLong(consumer -> consumer.path("deliveryGaps").path("lateReceipts").asLong())
+                .sum();
+        if (late > 0) {
+            report.append(String.format(Locale.ROOT, "%n**These gaps aren't reliable**, nor are the times after a pod's"
+                    + " crash: %,d message(s) were recorded too late to be put in the order of their times"
+                    + " (`lateReceipts`), and are left out of them.%n", late));
+        }
+    }
+
+    /**
      * With processing failures: each application's failed attempts, and the messages that reached its dead letter
      * topic, against those that fail at every attempt. Nothing without them.
      */
@@ -1143,7 +1296,8 @@ public final class RunReport {
                 .asInt(workload.path("applications").path("caughtUpLatencyMillis").asInt(1000));
         report.append("\n## Catch-up\n\nThe applications that joined after the measurement started. Each had its"
                         + " subscription from the start, so its backlog built up until it joined. An application has"
-                        + " caught up when each of its topics delivered a measured message within ")
+                        + " caught up when each of its topics, partitions or segments delivered a measured message"
+                        + " within ")
                 .append(String.format(Locale.ROOT, "%,d", caughtUpLatency))
                 .append(" ms of its publishing; the time includes opening its pods. Its catch-up rate is the messages"
                         + " that it received until then, warmup included, per second since it joined; for an"
@@ -1183,6 +1337,11 @@ public final class RunReport {
                         consumer.path("messagesWhenCaughtUp").asLong() * 1000.0 / (caughtUp - joined)) : "–";
             } else {
                 caughtUpAfter = "not caught up";
+                int topics = consumer.path("catchUpTopics").asInt();
+                if (topics > 1) {
+                    caughtUpAfter += String.format(Locale.ROOT, " (%d of %d)", consumer.path("caughtUpTopics").asInt(),
+                            topics);
+                }
                 rate = lastReceived > joined ? String.format(Locale.ROOT, "%,.0f msg/s until its last message",
                         consumer.path("uniqueMessages").asLong() * 1000.0 / (lastReceived - joined)) : "–";
             }
