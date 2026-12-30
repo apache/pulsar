@@ -21,6 +21,7 @@ package org.apache.pulsar.proxy.socket.client;
 import static org.apache.commons.lang3.StringUtils.isBlank;
 import static org.apache.commons.lang3.StringUtils.isNotBlank;
 import static org.apache.pulsar.testclient.PerfClientUtils.LATENCY_HISTOGRAM_SIGNIFICANT_DIGITS;
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.util.concurrent.RateLimiter;
 import io.netty.util.concurrent.DefaultThreadFactory;
 import java.io.FileInputStream;
@@ -346,7 +347,7 @@ public class PerformanceClient extends CmdBase {
 
             } catch (Throwable t) {
                 log.error(t.getMessage());
-                PerfClientUtils.exit(0);
+                PerfClientUtils.exit(1);
             }
         });
 
@@ -449,6 +450,11 @@ public class PerformanceClient extends CmdBase {
             return produceSocket;
         }
 
+    }
+
+    @VisibleForTesting
+    long getTotalMessagesSent() {
+        return totalMessagesSent.sum();
     }
 
     private void printAggregatedThroughput(long start) {
