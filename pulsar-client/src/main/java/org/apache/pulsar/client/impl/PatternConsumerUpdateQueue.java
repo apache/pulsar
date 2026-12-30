@@ -25,6 +25,7 @@ import java.util.Collection;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
+import org.apache.commons.lang3.tuple.Pair;
 import org.apache.pulsar.common.api.proto.CommandWatchTopicListSuccess;
 import org.apache.pulsar.common.util.FutureUtil;
 
@@ -72,6 +73,18 @@ public class PatternConsumerUpdateQueue {
         }
     }
 
+    static class InitTask extends UpdateTask {
+        public static final InitTask INSTANCE = new InitTask();
+        private InitTask() {
+            super(UpdateSubscriptionType.CONSUMER_INIT);
+        }
+
+        @Override
+        public String toString() {
+            return "InitTask";
+        }
+    }
+
     static class TopicsAddedOrRemovedTask extends UpdateTask {
         private final Collection<String> addedTopics;
         private final Collection<String> removedTopics;
@@ -105,7 +118,11 @@ public class PatternConsumerUpdateQueue {
         }
     }
 
-    private CompletableFuture<?> taskInProgress;
+    /**
+     * Whether there is a task is in progress, this variable is used to confirm whether a next-task triggering is
+     * needed.
+     */
+    private Pair<UpdateSubscriptionType, CompletableFuture<Void>> taskInProgress = null;
 
     /**
      * Whether there is a recheck task in queue.
@@ -134,22 +151,9 @@ public class PatternConsumerUpdateQueue {
         this.log = LOG.with()
                 .attr("subscription", () -> patternConsumer.getSubscription())
                 .build();
-        // Child cleanup and discovery must both wait for the initial subscriptions.
-        taskInProgress = patternConsumer.getSubscribeFuture();
-        taskInProgress.whenComplete((__, error) -> {
-            if (error == null) {
-                triggerNextTask();
-            } else {
-                synchronized (this) {
-                    closed = true;
-                }
-                patternConsumer.closeAsync().exceptionally(ex -> {
-                    log.error().exception(ex)
-                            .log("Pattern consumer failed to close, this error may leave orphan consumers");
-                    return null;
-                });
-            }
-        });
+        // To avoid subscribing and topics changed events execute concurrently, let the change events starts after the
+        // subscribing task.
+        doAppend(InitTask.INSTANCE);
     }
 
     synchronized void appendTopicsChangedOp(Collection<String> addedTopics, Collection<String> deletedTopics,
@@ -189,28 +193,33 @@ public class PatternConsumerUpdateQueue {
     }
 
     synchronized void triggerIfIdle() {
+        // If no task is in-progress, trigger a task execution.
         if (taskInProgress == null) {
             triggerNextTask();
         }
     }
 
-    private synchronized void triggerNextTask() {
+    synchronized void triggerNextTask() {
         if (closed) {
             return;
         }
 
-        // Drain before polling, even when there is no discovery task or updates were coalesced.
-        var children = patternConsumer.drainClosedChildren();
-        if (!children.isEmpty()) {
-            // Closing a schema can call back into the queue synchronously.
-            CompletableFuture<Void> cleanup = new CompletableFuture<>();
-            trackTask("Remove closed children", cleanup);
-            FutureUtil.completeAfter(cleanup,
-                    FutureUtil.supplySafely(() -> patternConsumer.removeClosedChildren(children)));
-            return;
+        // Initial subscriptions must finish before we detach any children, even if the queue is idle.
+        if (pendingTasks.peek() != InitTask.INSTANCE) {
+            var children = patternConsumer.drainClosedChildren();
+            if (!children.isEmpty()) {
+                // Register the removal before closing schemas, which can reenter the queue.
+                CompletableFuture<Void> cleanup = new CompletableFuture<>();
+                taskInProgress = Pair.of(UpdateSubscriptionType.TOPICS_CHANGED, cleanup);
+                trackTask("Remove closed children", cleanup);
+                FutureUtil.completeAfter(cleanup,
+                        FutureUtil.supplySafely(() -> patternConsumer.removeClosedChildren(children)));
+                return;
+            }
         }
 
         final UpdateTask task = pendingTasks.poll();
+
         // No pending task.
         if (task == null) {
             taskInProgress = null;
@@ -226,6 +235,21 @@ public class PatternConsumerUpdateQueue {
         // Execute pending task.
         CompletableFuture<Void> newTaskFuture = null;
         switch (task.type) {
+            case CONSUMER_INIT: {
+                newTaskFuture = patternConsumer.getSubscribeFuture().thenAccept(__ -> {}).exceptionally(ex -> {
+                    // If the subscribe future was failed, the consumer will be closed.
+                    synchronized (PatternConsumerUpdateQueue.this) {
+                        this.closed = true;
+                        patternConsumer.closeAsync().exceptionally(ex2 -> {
+                            log.error()
+                                    .log("Pattern consumer failed to close, this error may leave orphan consumers");
+                            return null;
+                        });
+                    }
+                    return null;
+                });
+                break;
+            }
             case TOPICS_CHANGED: {
                 TopicsAddedOrRemovedTask topicsAddedOrRemovedTask = (TopicsAddedOrRemovedTask) task;
                 newTaskFuture = topicsChangeListener.onTopicsRemoved(topicsAddedOrRemovedTask.removedTopics)
@@ -271,14 +295,17 @@ public class PatternConsumerUpdateQueue {
                 throw new RuntimeException("Un-support UpdateSubscriptionType");
             }
         }
+            log.debug().attr("task", task)
+                    .log("Pattern consumer starting task");
+        // Trigger next pending task.
+        taskInProgress = Pair.of(task.type, newTaskFuture);
         trackTask(task, newTaskFuture);
     }
 
     private void trackTask(Object task, CompletableFuture<Void> newTaskFuture) {
-        log.debug().attr("task", task).log("Pattern consumer starting task");
-        taskInProgress = newTaskFuture;
         newTaskFuture.thenAccept(ignore -> {
-            log.debug().attr("finished", task).log("Pattern consumer task finished");
+                log.debug().attr("finished", task)
+                        .log("Pattern consumer task finished");
             triggerNextTask();
         }).exceptionally(ex -> {
             /**
@@ -310,14 +337,19 @@ public class PatternConsumerUpdateQueue {
 
     public synchronized CompletableFuture<Void> cancelAllAndWaitForTheRunningTask() {
         this.closed = true;
-        // Closing the parent can itself complete the initial subscription.
-        if (taskInProgress == null || taskInProgress == patternConsumer.getSubscribeFuture()) {
+        if (taskInProgress == null) {
             return CompletableFuture.completedFuture(null);
         }
-        return taskInProgress.handle((__, ex) -> null);
+        // If the in-progress task is consumer init task, it means nothing is in-progress.
+        if (taskInProgress.getLeft().equals(UpdateSubscriptionType.CONSUMER_INIT)) {
+            return CompletableFuture.completedFuture(null);
+        }
+        return taskInProgress.getRight().thenAccept(__ -> {}).exceptionally(ex -> null);
     }
 
     private enum UpdateSubscriptionType {
+        /** A marker that indicates the consumer's subscribe task. **/
+        CONSUMER_INIT,
         /** Triggered by topic list watcher when topics changed. **/
         TOPICS_CHANGED,
         /** A fully check for pattern consumer. **/
