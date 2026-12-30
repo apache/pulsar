@@ -36,14 +36,28 @@ public class DeliveryDetailsTest {
         return new BatchMessageIdImpl(3, 10, -1, (int) sequence);
     }
 
+    // System.nanoTime() often returns the same value twice in a row, and then the order of two steps isn't known.
+    // So the helpers wait for its next value before and after each step, also for the steps between their calls
+    private static long nextNanos() {
+        long before = System.nanoTime();
+        long nanos = before;
+        while (nanos == before) {
+            Thread.onSpinWait();
+            nanos = System.nanoTime();
+        }
+        return nanos;
+    }
+
     private static void receive(DeliveryDetails.Recent thread, long sequence) {
-        thread.received(7, sequence, id(sequence), System.nanoTime());
+        thread.received(7, sequence, id(sequence), nextNanos());
+        nextNanos();
     }
 
     private static void receiveDuplicate(DeliveryDetails details, DeliveryDetails.Recent thread, long sequence) {
-        long nanos = System.nanoTime();
+        long nanos = nextNanos();
         thread.received(7, sequence, id(sequence), nanos);
         details.add(DeliveryDetails.Kind.DUPLICATE, TOPIC, 7, sequence, id(sequence), 1, nanos, 0, thread);
+        nextNanos();
     }
 
     // The rows without the header
@@ -66,8 +80,11 @@ public class DeliveryDetailsTest {
     }
 
     private static void acknowledge(DeliveryDetails.Recent thread) {
+        nextNanos();
         thread.acknowledging();
+        nextNanos();
         thread.acknowledged();
+        nextNanos();
     }
 
     @Test
@@ -232,7 +249,7 @@ public class DeliveryDetailsTest {
         DeliveryDetails details = new DeliveryDetails(1);
         DeliveryDetails.Recent recent = details.thread(0, new DeliveryDetails.PodClose());
         for (int i = 0; i < 20_000; i++) {
-            receive(recent, i);
+            recent.received(7, i, id(i), System.nanoTime());
         }
         // Too long ago, and without the deliveries of its own thread, as with the v4 client
         for (int i = 0; i < 200; i++) {
@@ -257,9 +274,11 @@ public class DeliveryDetailsTest {
             Thread receiving = new Thread(() -> {
                 try {
                     start.await();
+                    // As fast as it can, without the helpers' waits
                     for (int i = 0; i < 20_000; i++) {
-                        receive(first, i);
-                        acknowledge(first);
+                        first.received(7, i, id(i), System.nanoTime());
+                        first.acknowledging();
+                        first.acknowledged();
                     }
                 } catch (Exception e) {
                     failures.add(e);
@@ -269,8 +288,11 @@ public class DeliveryDetailsTest {
             start.await();
             for (int i = 0; i < DeliveryDetails.MAX_DETAILS; i++) {
                 long sequence = Math.max(0, first.lastSequence());
-                receiveDuplicate(details, second, sequence);
-                acknowledge(second);
+                long nanos = System.nanoTime();
+                second.received(7, sequence, id(sequence), nanos);
+                details.add(DeliveryDetails.Kind.DUPLICATE, TOPIC, 7, sequence, id(sequence), 1, nanos, 0, second);
+                second.acknowledging();
+                second.acknowledged();
             }
             receiving.join();
             first.ended();
