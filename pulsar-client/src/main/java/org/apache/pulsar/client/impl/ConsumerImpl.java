@@ -215,6 +215,9 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
     @VisibleForTesting
     final AtomicReference<SeekStatus> seekStatus;
     private volatile CompletableFuture<Void> seekFuture;
+    // A reconnect needs the outcome of the first seek to decide whether to send the initial rollback.
+    // It cannot wait for seekFuture, since a successful seek can itself wait for the reconnect.
+    private volatile CompletableFuture<Void> pendingRollbackSeek;
     // The number of seeks that the broker confirmed. Updated on the connection's thread, which receives the messages in
     // order with the seek response: each message records the count when it arrives, so a message that arrived before
     // a seek can be told apart from one that arrived after it, wherever it is when the seek completes.
@@ -1155,6 +1158,10 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
 
     @Override
     public CompletableFuture<Void> connectionOpened(final ClientCnx cnx) {
+        CompletableFuture<Void> rollbackSeek = pendingRollbackSeek;
+        if (rollbackSeek != null && !rollbackSeek.isDone()) {
+            return rollbackSeek.thenCompose(__ -> connectionOpened(cnx));
+        }
         previousExceptionCount.set(0);
         getConnectionHandler().setMaxMessageSize(cnx.getMaxMessageSize());
 
@@ -1220,8 +1227,9 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                 si = AutoConsumeSchema.SCHEMA_INFO;
             }
         }
-        // startMessageRollbackDurationInSec should be consider only once when consumer connects to first time
+        // A timestamp seek or a seek to earliest can restore the initial message id, but replaces the rollback.
         long startMessageRollbackDuration = (startMessageRollbackDurationInSec > 0
+                && seekCount.get() == 0
                 && startMessageId != null
                 && startMessageId.equals(initialStartMessageId)) ? startMessageRollbackDurationInSec : 0;
 
@@ -3818,6 +3826,10 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                 failSeek(t);
                 return;
             }
+            // A disconnect after the last connection check must already see the pending seek.
+            if (startMessageRollbackDurationInSec > 0 && seekCount.get() == 0) {
+                pendingRollbackSeek = new CompletableFuture<>();
+            }
             // Encoding can overlap a disconnect. Retry only while the command is still ours to release.
             state = getState();
             if (state == State.Ready && cnx == cnx()) {
@@ -3825,6 +3837,10 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                 return;
             }
             seek.release();
+            // The unsent seek needs a connection for its retry.
+            if (pendingRollbackSeek != null) {
+                pendingRollbackSeek.complete(null);
+            }
         }
         if (state == State.Closing || state == State.Closed) {
             failSeek(new PulsarClientException.AlreadyClosedException("Consumer was already closed"));
@@ -3862,7 +3878,8 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
 
         final boolean originalHasSoughtByTimestamp = hasSoughtByTimestamp;
         hasSoughtByTimestamp = byTimestamp;
-        cnx.sendRequestWithId(seek, requestId).thenRun(() -> {
+        final CompletableFuture<Void> rollbackSeek = pendingRollbackSeek;
+        FutureUtil.supplySafely(() -> cnx.sendRequestWithId(seek, requestId)).thenRun(() -> {
             log.info().attr("seekBy", seekBy)
                     .log("Successfully reset subscription to");
             acknowledgmentsGroupingTracker.flushAndClean();
@@ -3881,6 +3898,10 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                     startMessageId = seekMessageId;
                     seekStatus.set(SeekStatus.NOT_STARTED);
                 }
+            }
+            if (rollbackSeek != null) {
+                pendingRollbackSeek = null;
+                rollbackSeek.complete(null);
             }
             if (future != null) {
                 future.complete(null);
@@ -3910,8 +3931,12 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
 
     private void failSeek(Throwable throwable) {
         CompletableFuture<Void> seekFuture = this.seekFuture;
+        CompletableFuture<Void> rollbackSeek = pendingRollbackSeek;
         if (seekStatus.compareAndSet(SeekStatus.PENDING, SeekStatus.NOT_STARTED)
                 || seekStatus.compareAndSet(SeekStatus.IN_PROGRESS, SeekStatus.NOT_STARTED)) {
+            if (rollbackSeek != null) {
+                rollbackSeek.complete(null);
+            }
             seekFuture.completeExceptionally(throwable);
         }
     }
