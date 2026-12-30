@@ -89,6 +89,35 @@ public interface MessageMetadata<T, BuilderT extends MessageMetadata<T, BuilderT
     /**
      * Set the sequence ID for producer deduplication.
      *
+     * <p>Each new message needs a higher ID than all messages sent before it by the same producer, whatever
+     * their keys. With deduplication enabled, a message is taken for a duplicate if its segment has already
+     * stored a higher ID from this producer: it is dropped although its send succeeds. Calls that overlap in
+     * time have no defined order, so threads that share a producer have to assign the IDs and call send one
+     * at a time.
+     *
+     * <p>When a send fails, pending sends of other messages can fail with it, with the same exception, which
+     * then says nothing about those messages. But a message with a higher ID can also have been stored, or
+     * still be stored. A failed message that is then sent again with its ID can be dropped, although its send
+     * succeeds, even if all failed messages are sent again in the order of their IDs. An application that
+     * must not lose a message has to wait for the result of each send before the next one, or send the failed
+     * messages again with a producer that has a new name, and accept that messages can be stored twice.
+     * Cancelling the future of a send doesn't stop the message from being sent. Its result is then unknown, so
+     * sending the message again has the same risk as after a failure.
+     *
+     * <p>On a scalable topic, a message without a key goes to the segment that the hash of its ID selects. So
+     * messages with the same ID all go to one segment while the segments stay the same.
+     *
+     * <p>While segments are split or merged, a message can wait until earlier ones to other segments are done.
+     * So code that runs when a send has succeeded or failed must not wait for another send: that can last until
+     * a send times out, or forever without a send timeout.
+     *
+     * <p>Either set the ID of every message of a producer or of none. The IDs that are assigned
+     * automatically do not take the ones set here into account.
+     *
+     * <p>Deduplication applies within a segment of a scalable topic. A message that is sent again with the
+     * same ID after the topic's segments were split or merged, or after the producer was restarted, can be
+     * stored a second time.
+     *
      * @param sequenceId the sequence ID to assign to the message for deduplication purposes
      * @return this builder instance for chaining
      */
