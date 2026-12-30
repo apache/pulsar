@@ -1710,6 +1710,8 @@ public class PerformanceLauncher implements Callable<Integer> {
         applications.remove("skipMessages");
         applications.remove("unloadBeforeJoin");
         applications.remove("resetToMillis");
+        applications.remove("lateReceiveRate");
+        applications.remove("lateReceiverQueueSize");
         if (remote.applications().env() != null) {
             applications.set("env", new ObjectMapper().valueToTree(remote.applications().env()));
         }

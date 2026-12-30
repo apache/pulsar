@@ -219,8 +219,9 @@ final class ScalablePod implements Pod {
                 .subscriptionName(scenario.subscriptionName(applicationIndex))
                 .consumerName(consumerName)
                 .subscriptionInitialPosition(SubscriptionInitialPosition.EARLIEST);
-        if (settings.receiverQueueSize() != null) {
-            builder.receiverQueueSize(settings.receiverQueueSize());
+        Integer receiverQueueSize = scenario.receiverQueueSize(applicationIndex);
+        if (receiverQueueSize != null) {
+            builder.receiverQueueSize(receiverQueueSize);
         }
         if (settings.acknowledgmentGroupMillis() != null) {
             builder.acknowledgmentGroupTime(Duration.ofMillis(settings.acknowledgmentGroupMillis()));

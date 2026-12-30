@@ -18,6 +18,7 @@
  */
 package org.apache.pulsar.tests.performance.launcher;
 
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.SerializationFeature;
 import java.io.BufferedReader;
@@ -44,6 +45,7 @@ import java.util.concurrent.TimeoutException;
 import java.util.function.Consumer;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import java.util.stream.IntStream;
 import java.util.zip.CRC32;
 import org.apache.pulsar.client.admin.PulsarAdmin;
 import org.apache.pulsar.client.admin.PulsarAdminException;
@@ -58,8 +60,9 @@ import org.apache.pulsar.tests.performance.tools.MeasurementStartMarker;
 /**
  * Stops each broker once and starts it again, one after the other, as {@code behaviors.brokerRestarts} sets. The next
  * one stops only when the last is ready and every application has received a message published after its stop from
- * every partition or segment. A stop that ends with a kill, or a restart that takes too long, fails the run. With
- * {@code kill}, each broker's process is killed instead, and started again only when every application receives from
+ * every partition or segment, except those that join later, which read a backlog. A stop that ends with a kill, or a
+ * restart that takes too long, fails the run. With
+ * {@code kill}, each broker's process is killed instead, and started again only when these applications receive from
  * every partition or segment without it.
  */
 final class BrokerRestarts implements AutoCloseable {
@@ -89,7 +92,8 @@ final class BrokerRestarts implements AutoCloseable {
      * @param signalEpochMs just before the supervisor was asked to stop the broker
      * @param stoppedEpochMs when the process had ended
      * @param readyEpochMs when the new process was ready and the other brokers listed it
-     * @param recoveredEpochMs when the last source of the last application had delivered again
+     * @param recoveredEpochMs when the last source of the last application that was there from the start had
+     *                         delivered again
      * @param exit how the stop ended, by the supervisor's and the broker's logs
      * @param unloadSeconds how long unloading the bundles took by the broker's log, null if it doesn't tell
      * @param bundles the bundles of the topics' namespace that the broker had before, -1 if unknown
@@ -97,13 +101,17 @@ final class BrokerRestarts implements AutoCloseable {
      * @param sources the partitions or segments that the broker had
      * @param gaps the sources' longest times without a message, over all the applications, around the restart
      * @param undisturbed the same in as long a time before the first restart, null if that is too short
+     * @param lateGaps the {@code gaps} of the applications that joined later, which the others don't include; null
+     *                 without any
+     * @param lateUndisturbed the same before the first restart, null if they hadn't received a measured message
+     *                        from every source at that time's start
      */
     record Restart(String broker, long signalEpochMs, long stoppedEpochMs, long readyEpochMs, long recoveredEpochMs,
                    String exit, Double unloadSeconds, int bundles, int loadedBundles, int sources, Gaps gaps,
-                   Gaps undisturbed) {
-        private Restart withGaps(Gaps gaps, Gaps undisturbed) {
+                   Gaps undisturbed, Gaps lateGaps, Gaps lateUndisturbed) {
+        private Restart withGaps(Gaps gaps, Gaps undisturbed, Gaps lateGaps, Gaps lateUndisturbed) {
             return new Restart(broker, signalEpochMs, stoppedEpochMs, readyEpochMs, recoveredEpochMs, exit,
-                    unloadSeconds, bundles, loadedBundles, sources, gaps, undisturbed);
+                    unloadSeconds, bundles, loadedBundles, sources, gaps, undisturbed, lateGaps, lateUndisturbed);
         }
     }
 
@@ -294,7 +302,7 @@ final class BrokerRestarts implements AutoCloseable {
             recovered = awaitRecovered(index, deadline, STEP_TIMEOUT_SECONDS + " s of the start");
         }
         return new Restart(name, signal, stopped, ready, recovered, exit, unloadSeconds(brokerLog), owned.bundles(),
-                owned.loadedBundles(), owned.sources(), null, null);
+                owned.loadedBundles(), owned.sources(), null, null, null, null);
     }
 
     private static String execute(BrokerContainer broker, long timeoutSeconds, String... command) throws Exception {
@@ -377,10 +385,13 @@ final class BrokerRestarts implements AutoCloseable {
                 + STEP_TIMEOUT_SECONDS + " s of its start: " + last);
     }
 
-    /** Waits until the last application receives from every source again, and returns when it did. */
+    /**
+     * Waits until the last application that was there from the start receives from every source again, and returns when
+     * it did. One that joined later gets what was published after the stop only at the end of its backlog.
+     */
     private long awaitRecovered(int restart, long deadline, String limit) throws Exception {
         long recovered = 0;
-        for (int application = 0; application < scenario.applicationCount(); application++) {
+        for (int application : applications(scenario, false)) {
             recovered = Math.max(recovered, awaitRecovered(restart, application, deadline, limit));
         }
         return recovered;
@@ -471,24 +482,89 @@ final class BrokerRestarts implements AutoCloseable {
             throw new IllegalStateException("The measurement ended less than " + AFTER_RECOVERY_MILLIS / 1000
                     + " s after the last broker's restart: make it longer");
         }
-        List<Path> files = new ArrayList<>();
-        for (int application = 0; application < scenario.applicationCount(); application++) {
-            files.add(applicationsDirectory.resolve(scenario.subscriptionName(application)).resolve(GAPS_FILE));
+        write(withGaps(restarts, scenario, sources.size(), measurementStartEpochMs, applicationsDirectory));
+        requireBacklogRead(restarts, scenario, sources.size(), applicationsDirectory);
+    }
+
+    /**
+     * Fails unless each application that joined later read its backlog during all the stops: at the first one it had
+     * received a measured message from every source, and at the last one it hadn't caught up with any.
+     */
+    static void requireBacklogRead(List<Restart> restarts, IotScenario scenario, int sources,
+                                   Path applicationsDirectory) throws IOException {
+        long first = restarts.get(0).signalEpochMs();
+        for (int application : applications(scenario, true)) {
+            String name = scenario.subscriptionName(application);
+            Path directory = applicationsDirectory.resolve(name);
+            JsonNode summary = MAPPER.readTree(directory.resolve("application-summary.json").toFile());
+            long opened = summary.path("openedEpochMs").asLong();
+            if (opened == 0 || opened > first || !received(List.of(directory.resolve(GAPS_FILE)), sources, first)) {
+                throw new IllegalStateException(name + " hadn't opened its pods and received a measured message from"
+                        + " every partition or segment before the first broker's stop: have it join earlier, since it"
+                        + " reads the warmup's messages first");
+            }
+            requireBehind(name, summary, restarts.get(restarts.size() - 1).signalEpochMs());
         }
+    }
+
+    // Whether each file has every source, with a measured message until then
+    private static boolean received(List<Path> files, int sources, long epochMs) throws IOException {
+        return gaps(files, epochMs, epochMs).count() == files.size() * sources;
+    }
+
+    // The applications that join later, or those that are there from the start
+    private static List<Integer> applications(IotScenario scenario, boolean late) {
+        return IntStream.range(0, scenario.applicationCount())
+                .filter(application -> scenario.joinSeconds(application) > 0 == late).boxed().toList();
+    }
+
+    /**
+     * Fails when an application that joined later had caught up with a source before the last broker's stop, which then
+     * didn't interrupt the reading of its backlog.
+     */
+    static void requireBehind(String application, JsonNode summary, long lastSignalEpochMs) {
+        JsonNode firstCaughtUp = summary.path("firstCaughtUpEpochMs");
+        long caughtUp = firstCaughtUp.asLong();
+        if (!summary.path("tracksCatchUp").asBoolean() || !firstCaughtUp.isIntegralNumber()
+                || caughtUp > 0 && caughtUp <= lastSignalEpochMs) {
+            throw new IllegalStateException(application + " had caught up with a partition or segment "
+                    + (lastSignalEpochMs - caughtUp) + " ms before the last broker's stop, or it isn't known when:"
+                    + " lower applications.lateReceiveRate, or have it join later");
+        }
+    }
+
+    /** Adds the sources' gaps, separately for the applications that joined later. */
+    static List<Restart> withGaps(List<Restart> restarts, IotScenario scenario, int sources,
+                                  long measurementStartEpochMs, Path applicationsDirectory) throws IOException {
+        List<Path> files = files(scenario, false, applicationsDirectory);
+        List<Path> lateFiles = files(scenario, true, applicationsDirectory);
         long first = restarts.get(0).signalEpochMs();
         List<Restart> complete = new ArrayList<>();
         for (Restart restart : restarts) {
             long end = windowEnd(restart);
             long before = first - (end - restart.signalEpochMs());
-            Gaps gaps = gaps(files, restart.signalEpochMs(), end);
-            if (gaps.count() != files.size() * sources.size()) {
-                throw new IllegalStateException("The applications recorded " + gaps.count() + " sources, not "
-                        + files.size() * sources.size());
-            }
-            complete.add(restart.withGaps(gaps,
-                    before >= measurementStartEpochMs ? gaps(files, before, first) : null));
+            complete.add(restart.withGaps(allGaps(files, sources, restart.signalEpochMs(), end),
+                    before >= measurementStartEpochMs ? gaps(files, before, first) : null,
+                    // Without every source, the run fails once this is written
+                    lateFiles.isEmpty() ? null : gaps(lateFiles, restart.signalEpochMs(), end),
+                    !lateFiles.isEmpty() && received(lateFiles, sources, before)
+                            ? gaps(lateFiles, before, first) : null));
         }
-        write(complete);
+        return complete;
+    }
+
+    private static List<Path> files(IotScenario scenario, boolean late, Path applicationsDirectory) {
+        return applications(scenario, late).stream().map(application -> applicationsDirectory
+                .resolve(scenario.subscriptionName(application)).resolve(GAPS_FILE)).toList();
+    }
+
+    private static Gaps allGaps(List<Path> files, int sources, long startEpochMs, long endEpochMs) throws IOException {
+        Gaps gaps = gaps(files, startEpochMs, endEpochMs);
+        if (gaps.count() != files.size() * sources) {
+            throw new IllegalStateException("The applications recorded " + gaps.count() + " sources, not "
+                    + files.size() * sources);
+        }
+        return gaps;
     }
 
     /**

@@ -277,6 +277,7 @@ public class ScenarioFilesTest {
                 {"iot-scalable-telemetry-restarts", "queue"}, {"iot-scalable-telemetry-stream-restarts", "stream"},
                 {"iot-scalable-telemetry-stream-crash", "stream"}, {"iot-scalable-telemetry-catch-up", "queue"},
                 {"iot-scalable-telemetry-broker-restarts", "queue"},
+                {"iot-scalable-telemetry-broker-restarts-backlog", "queue"},
                 {"iot-scalable-telemetry-stream-broker-restarts", "stream"},
                 {"iot-scalable-telemetry-broker-crashes", "queue"},
                 {"iot-scalable-telemetry-stream-broker-crashes", "stream"},
@@ -409,6 +410,32 @@ public class ScenarioFilesTest {
             assertThat(workload.applications().deliveryGapMillis()).as(scenario).isEqualTo(100);
             assertThat(workload.backlogCheckSeconds()).as(scenario).isEqualTo(60);
             assertThat(workload.applications().failOnRepublishedDuplicates()).as(scenario).isTrue();
+        }
+    }
+
+    @Test
+    public void theBacklogRestartScenariosStopBothBrokersBeforeTheLateApplicationHasCaughtUp() throws IOException {
+        for (String scenario : List.of("iot-scalable-telemetry-broker-restarts-backlog",
+                "iot-scalable-telemetry-broker-restarts-backlog-control")) {
+            ObjectNode resolved = resolve(SCENARIOS.resolve(scenario + ".yaml"), List.of());
+            IotScenario workload = workload(resolved);
+            IotScenario.BrokerRestarts restarts = workload.behaviors().brokerRestarts();
+            // With a third broker, the times below would be wrong
+            assertThat(resolved.at("/cluster/brokers/replicas").asInt()).as(scenario).isEqualTo(2);
+            assertThat(workload.applications().joinSeconds()).as(scenario).containsExactly(0, 0, 80);
+            assertThat(workload.receiverQueueSize(0)).as(scenario).isNull();
+            assertThat(workload.receiverQueueSize(2)).as(scenario).isEqualTo(8);
+            // Behind by the time before the join and the warmup, of which it reads a part in each second
+            double gained = (double) workload.applications().lateReceiveRate() / workload.rate() - 1;
+            int secondStop = restarts.startSeconds() + restarts.intervalSeconds();
+            double behind = 80 + 20 - gained * (secondStop - 80);
+            // It has read the warmup's messages by the start of the undisturbed time before the first stop
+            double warmupRead = 80 + 20.0 * workload.rate() / workload.applications().lateReceiveRate();
+            assertThat(warmupRead).as(scenario).isLessThan(restarts.startSeconds() - 50);
+            assertThat(restarts).as(scenario).isEqualTo(new IotScenario.BrokerRestarts(150, 60, 90));
+            assertThat(workload.warmupMessageCount()).as(scenario).isEqualTo(20L * workload.rate());
+            assertThat(behind).as(scenario).isGreaterThan(60);
+            assertThat(workload.measurement().seconds()).as(scenario).isGreaterThanOrEqualTo(secondStop + 90);
         }
     }
 

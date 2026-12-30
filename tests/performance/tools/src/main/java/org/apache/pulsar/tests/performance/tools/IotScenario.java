@@ -402,11 +402,14 @@ public record IotScenario(String serviceUrl, Warmup warmup, Measurement measurem
      * @param deliveryGapMillis records, for each application and each topic, partition or segment, every time without a
      *                          measured message of at least this many milliseconds, and when its first and last one
      *                          arrived; null to record none
-     * @param lateReceiveRate with scalable topics, the messages per second that each application that joins later
-     *                        receives at most, divided evenly over its receiving threads, as one whose processing
-     *                        limits it. It has to be above the rate for the application to catch up. Null for no limit
+     * @param lateReceiveRate the messages per second that each application that joins later receives at most, divided
+     *                        evenly over its receiving threads, as one whose processing limits it. With partitioned
+     *                        topics, each of its pods then receives on a thread of its own. It has to be above the
+     *                        rate for the application to catch up. Null for no limit
      * @param slowMessageMillis lists, for each application, the measured messages whose end-to-end latency was at least
      *                          this many milliseconds, with their topic, partition or segment; null to list none
+     * @param lateReceiverQueueSize the {@code client.receiverQueueSize} of the applications that join later; null for
+     *                              the same as the others'
      */
     public record Applications(int count, int podsPerApplication, String subscriptionPrefix, Client client,
                                Map<String, String> env, List<Integer> joinSeconds, Integer caughtUpLatencyMillis,
@@ -415,7 +418,8 @@ public record IotScenario(String serviceUrl, Warmup warmup, Measurement measurem
                                String scalableConsumer, Integer receiveThreads,
                                AcknowledgmentBatch acknowledgmentBatch, Integer drainCheckSeconds,
                                boolean failOnRepublishedDuplicates,
-                               Integer deliveryGapMillis, Integer lateReceiveRate, Integer slowMessageMillis) {
+                               Integer deliveryGapMillis, Integer lateReceiveRate, Integer slowMessageMillis,
+                               Integer lateReceiverQueueSize) {
         /** The default of {@code caughtUpLatencyMillis}. */
         public static final int DEFAULT_CAUGHT_UP_LATENCY_MILLIS = 1000;
         /** The subscription types that the applications support. */
@@ -468,7 +472,8 @@ public record IotScenario(String serviceUrl, Warmup warmup, Measurement measurem
                             String scalableConsumer, Integer receiveThreads) {
             this(count, podsPerApplication, subscriptionPrefix, client, env, joinSeconds, caughtUpLatencyMillis,
                     skipMessages, unloadBeforeJoin, resetToMillis, subscriptionType, mode, clientCount,
-                    acknowledgment, scalableConsumer, receiveThreads, null, null, false, null, null, null);
+                    acknowledgment, scalableConsumer, receiveThreads, null, null, false, null, null, null,
+                    null);
         }
 
         public Applications(int count, int podsPerApplication, String subscriptionPrefix, Client client,
@@ -644,11 +649,12 @@ public record IotScenario(String serviceUrl, Warmup warmup, Measurement measurem
      *
      * @param startSeconds when the first broker stops, in seconds after the measurement starts
      * @param intervalSeconds the shortest time from a broker's stop to the next one's, which also waits until every
-     *                        application receives from every partition or segment again
+     *                        application receives from every partition or segment again, except those that join later
      * @param stopTimeoutSeconds how long a broker may take to stop before it is killed, which fails the run; 90 by
      *                           default, more than the broker's own {@code brokerShutdownTimeoutMs}
      * @param kill whether each broker's process is killed instead of stopped, as in a crash, and started again only
-     *             when every application receives from every partition or segment without it
+     *             when every application, except those that join later, receives from every partition or segment
+     *             without it
      */
     public record BrokerRestarts(int startSeconds, int intervalSeconds, Integer stopTimeoutSeconds, boolean kill) {
         public BrokerRestarts {
@@ -996,10 +1002,21 @@ public record IotScenario(String serviceUrl, Warmup warmup, Measurement measurem
                 "applications.failOnRepublishedDuplicates needs applications.mode subscription, and doesn't support"
                         + " behaviors.processingFailures.retry retryTopic, which publishes a message again");
         require(applications.lateReceiveRate() == null || applications.lateReceiveRate() >= 1
-                        && topics.scalable() != null && batch == null
+                        && (topics.scalable() != null || topics.partitioned()
+                        && Applications.SUBSCRIPTION_MODE.equals(applications.mode())
+                        && List.of("Shared", "Failover").contains(applications.subscriptionType())
+                        && !podRestarts.enabled() && behaviors.podCrash() == null) && batch == null
                         && applications.joinSeconds().stream().anyMatch(seconds -> seconds > 0),
-                "applications.lateReceiveRate must be at least 1, needs topics.scalable and an application with"
-                        + " applications.joinSeconds above 0, and doesn't support applications.acknowledgmentBatch");
+                "applications.lateReceiveRate must be at least 1, needs topics.scalable, or topics.partitions with"
+                        + " Shared or Failover subscriptions and without behaviors.podRestarts and podCrash, and an"
+                        + " application with applications.joinSeconds above 0, and doesn't support"
+                        + " applications.acknowledgmentBatch");
+        require(applications.lateReceiverQueueSize() == null || applications.lateReceiverQueueSize() >= 1
+                        && !Applications.STREAM_CONSUMER.equals(applications.scalableConsumer())
+                        && applications.joinSeconds().stream().anyMatch(seconds -> seconds > 0),
+                "applications.lateReceiverQueueSize must be at least 1, needs an application with"
+                        + " applications.joinSeconds above 0, and isn't a setting of applications.scalableConsumer"
+                        + " stream");
         if (topics.scalable() != null) {
             require(gateways.clientCount() != null && applications.clientCount() != null,
                     "topics.scalable needs gateways.clientCount and applications.clientCount, since the V5 clients"
@@ -1249,7 +1266,7 @@ public record IotScenario(String serviceUrl, Warmup warmup, Measurement measurem
                         + " s");
         require(brokerRestarts == null || (topics.partitioned() || topics.scalable() != null
                         && !topics.scalable().autoScale() && splits == null)
-                        && applications.drainCheckSeconds() != null && latestJoinSeconds == 0
+                        && applications.drainCheckSeconds() != null
                         && Applications.SUBSCRIPTION_MODE.equals(applications.mode())
                         && (topics.scalable() != null
                         || List.of("Shared", "Failover").contains(applications.subscriptionType()))
@@ -1259,9 +1276,13 @@ public record IotScenario(String serviceUrl, Warmup warmup, Measurement measurem
                         && batch == null,
                 "behaviors.brokerRestarts needs topics.partitions with Shared or Failover subscriptions, or"
                         + " topics.scalable without autoScale and splits, and applications.drainCheckSeconds. It"
-                        + " doesn't support applications.joinSeconds,"
+                        + " doesn't support"
                         + " acknowledgmentBatch, other modes than subscription, gateways.producer.transactions or"
                         + " other behaviors");
+        require(brokerRestarts == null || latestJoinSeconds == 0 || latestJoinSeconds < brokerRestarts.startSeconds()
+                        && applications.joinSeconds().stream().anyMatch(seconds -> seconds == 0),
+                "behaviors.brokerRestarts with applications.joinSeconds needs an application that is there from the"
+                        + " start, which tells when a restart is over, and a startSeconds after the last one joins");
         require(topics.namespaceBundles() == null || topics.namespaceBundles() >= 1,
                 "topics.namespaceBundles must be at least 1");
         require(podPauses.intervalSeconds() >= 0 && podPauses.fraction() >= 0 && podPauses.fraction() <= 1
@@ -1467,6 +1488,12 @@ public record IotScenario(String serviceUrl, Warmup warmup, Measurement measurem
      */
     public boolean keepsDeviceOrder() {
         return scalable() ? streamConsumers() : subscriptionType() != SubscriptionType.Shared;
+    }
+
+    /** The receiver queue of the application's consumers, in messages; null for the client's default. */
+    public Integer receiverQueueSize(int applicationIndex) {
+        return joinSeconds(applicationIndex) > 0 && applications.lateReceiverQueueSize() != null
+                ? applications.lateReceiverQueueSize() : applications.client().receiverQueueSize();
     }
 
     /** When the application opens its pods, in seconds after the measurement starts; 0 for at the start. */

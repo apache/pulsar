@@ -19,17 +19,25 @@
 package org.apache.pulsar.tests.performance.tools;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Stream;
 import org.HdrHistogram.EncodableHistogram;
 import org.HdrHistogram.Histogram;
 import org.HdrHistogram.HistogramLogReader;
+import org.apache.pulsar.client.api.Consumer;
 import org.apache.pulsar.client.api.Message;
 import org.apache.pulsar.client.api.MessageId;
+import org.apache.pulsar.client.api.PulsarClientException;
 import org.testng.annotations.Test;
 
 public class TelemetryConsumerTest {
@@ -92,6 +100,57 @@ public class TelemetryConsumerTest {
         }
     }
 
+    @Test(timeOut = 30_000)
+    public void receivesAtTheLateApplicationsPaceUntilTheConsumerCloses() throws Exception {
+        AtomicBoolean stopping = new AtomicBoolean();
+        List<Message<byte[]>> received = new ArrayList<>();
+        long[] times = new long[41];
+        // 41 messages at 200 per second, the first one at once
+        Throwable failure = receiveAtPace(41, new ReceivePace(200, System.nanoTime()), stopping, message -> {
+            times[received.size()] = System.nanoTime();
+            received.add(message);
+            stopping.set(received.size() == 41);
+        });
+        // 40 times 5 ms, less the 5 ms that a thread may be ahead. The 50 timeouts before each message don't count for
+        // the pace: with them, it would take more than 10 s
+        assertThat(times[40] - times[0]).isBetween(TimeUnit.MILLISECONDS.toNanos(190), TimeUnit.SECONDS.toNanos(5));
+        assertThat(received).hasSize(41).doesNotHaveDuplicates().doesNotContainNull();
+        assertThat(failure).isNull();
+    }
+
+    @Test(timeOut = 30_000)
+    public void reportsWhyReceivingAtAPaceEndedEarly() throws Exception {
+        // The consumer closed although the application isn't closing its pods
+        assertThat(receiveAtPace(3, new ReceivePace(1_000, System.nanoTime()), new AtomicBoolean(), message -> { }))
+                .isInstanceOf(PulsarClientException.AlreadyClosedException.class);
+        IllegalStateException invalid = new IllegalStateException("invalid message");
+        assertThat(receiveAtPace(3, new ReceivePace(1_000, System.nanoTime()), new AtomicBoolean(true), message -> {
+            throw invalid;
+        })).isSameAs(invalid);
+    }
+
+    // The failure after receiving from a consumer that has the messages, each after 50 timeouts without one, and closes
+    private static Throwable receiveAtPace(int messages, ReceivePace pace, AtomicBoolean stopping,
+                                           java.util.function.Consumer<Message<byte[]>> process) throws Exception {
+        List<Message<byte[]>> available = new ArrayList<>();
+        for (int i = 0; i < messages; i++) {
+            available.add(mock());
+        }
+        Consumer<byte[]> consumer = mock();
+        int[] calls = new int[1];
+        when(consumer.receive(anyInt(), any())).thenAnswer(call -> {
+            int next = calls[0] / 51;
+            if (next == messages) {
+                throw new PulsarClientException.AlreadyClosedException("closed");
+            }
+            return calls[0]++ % 51 < 50 ? null : available.get(next);
+        });
+        AtomicReference<Throwable> failure = new AtomicReference<>();
+        TelemetryConsumer.Application.receiveAtPace(consumer, (source, message) -> process.accept(message), pace,
+                stopping, failure);
+        return failure.get();
+    }
+
     // Each from a segment of the pod's number
     private static boolean receive(TelemetryConsumer.Application application, long device, long sequence,
                                    boolean measured, long publishEpochMs, int podIndex) {
@@ -133,6 +192,6 @@ public class TelemetryConsumerTest {
                 new IotScenario.Topics(1, "topic://public/default/iot-", null, null, new IotScenario.Scalable(2)),
                 new IotScenario.Applications(1, 6, "app-", new IotScenario.Client(1, 1), null, null, null, null,
                         false, null, null, null, 1, null, IotScenario.Applications.STREAM_CONSUMER, null, null, null,
-                        false, null, null, slowMessageMillis), null, 300);
+                        false, null, null, slowMessageMillis, null), null, 300);
     }
 }

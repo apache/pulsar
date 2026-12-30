@@ -171,6 +171,13 @@ public class RunReportTest {
                 "| pulsar-broker-0 | Restart | 120 ms | 2,400 ms | 3,100 ms |",
                 "| pulsar-broker-0 | Undisturbed | – | – | – |", "| pulsar-broker-1 | -1.0 s | – | – |")
                 .doesNotContain("killed");
+        assertThat(report.toString()).doesNotContain("applications that read a backlog |");
+        StringBuilder late = new StringBuilder();
+        RunReport.appendBrokerRestarts(late, mapper.readTree("[{\"broker\": \"b\", \"gaps\": {\"medianMillis\": 1},"
+                + " \"lateGaps\": {\"medianMillis\": 20, \"p99Millis\": 30, \"longestMillis\": 40}}]"), 0);
+        assertThat(late.toString()).contains("| b | Restart | 1 ms |",
+                "| b | Restart, applications that read a backlog | 20 ms | 30 ms | 40 ms |",
+                "| b | Undisturbed, applications that read a backlog | – | – | – |");
         StringBuilder killed = new StringBuilder();
         RunReport.appendBrokerRestarts(killed, mapper.readTree("[{\"exit\": \"killed\"}]"), 0);
         assertThat(killed.toString()).contains("**The brokers' processes were killed**", "| killed |");

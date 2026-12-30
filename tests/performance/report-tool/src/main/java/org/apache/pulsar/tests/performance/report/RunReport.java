@@ -1011,7 +1011,8 @@ public final class RunReport {
         report.append("\n## Broker restarts\n\nEach broker was stopped once and started again. The times are from just"
                 + " before the stop was requested. A broker is ready when it says so and the other brokers list it, and"
                 + " every source, a partition or segment, delivers again when each application has received a message"
-                + " from it that was published after the process had ended. `broker-stop-<n>.log.txt` has what the"
+                + " from it that was published after the process had ended. Applications that joined later read a"
+                + " backlog and don't count for that. `broker-stop-<n>.log.txt` has what the"
                 + " supervisor and the broker logged for the n-th stop.\n\n"
                 + (restarts.path(0).path("exit").asText().equals("killed") ? "**The brokers' processes were killed**"
                 + " rather than stopped, as in a crash, and each was started again only when every source delivered"
@@ -1039,6 +1040,12 @@ public final class RunReport {
         for (JsonNode restart : restarts) {
             appendGaps(report, restart.path("broker").asText(), "Restart", restart.path("gaps"));
             appendGaps(report, restart.path("broker").asText(), "Undisturbed", restart.path("undisturbed"));
+            if (restart.path("lateGaps").isObject()) {
+                appendGaps(report, restart.path("broker").asText(), "Restart, applications that read a backlog",
+                        restart.path("lateGaps"));
+                appendGaps(report, restart.path("broker").asText(), "Undisturbed, applications that read a backlog",
+                        restart.path("lateUndisturbed"));
+            }
         }
     }
 
