@@ -101,6 +101,7 @@ import org.apache.pulsar.functions.utils.FunctionMetaDataUtils;
 import org.apache.pulsar.functions.utils.ValidatableFunctionPackage;
 import org.apache.pulsar.functions.utils.functions.FunctionArchive;
 import org.apache.pulsar.functions.utils.io.Connector;
+import org.apache.pulsar.functions.windowing.WindowFunctionExecutor;
 import org.apache.pulsar.functions.worker.FunctionMetaDataManager;
 import org.apache.pulsar.functions.worker.FunctionRuntimeInfo;
 import org.apache.pulsar.functions.worker.FunctionRuntimeManager;
@@ -1219,15 +1220,21 @@ public abstract class ComponentImpl implements Component<PulsarWorkerService> {
             throw new RestException(Status.BAD_REQUEST, "Function in trigger function has unidentified topic");
         }
         // triggering writes the input and reads the output with the worker's v4 client
+        String outputTopic = functionMetaData.getFunctionDetails().getSink().getTopic();
         String scalableTopic = ClientApiResolver.isScalableTopic(inputTopicToWrite) ? inputTopicToWrite
-                : ClientApiResolver.isScalableTopic(functionMetaData.getFunctionDetails().getSink().getTopic())
-                ? functionMetaData.getFunctionDetails().getSink().getTopic() : null;
+                : ClientApiResolver.isScalableTopic(outputTopic) ? outputTopic : null;
         if (scalableTopic != null) {
             throw new RestException(Status.BAD_REQUEST,
                     "Triggering a function is not supported for topic:// (scalable) topics: " + scalableTopic);
         }
         // The worker's client publishes the message, so check the caller's produce permission first
         throwRestExceptionIfNotAllowedToProduce(tenant, namespace, functionName, inputTopicToWrite, authParams);
+        // A window result cannot be correlated with a single trigger message.
+        String className = functionMetaData.getFunctionDetails().getClassName();
+        if (!isEmpty(outputTopic) && WindowFunctionExecutor.class.getName().equals(className)) {
+            throw new RestException(Status.BAD_REQUEST,
+                    "Triggering a window function with an output topic is not supported");
+        }
         try {
             worker().getBrokerAdmin().topics().getSubscriptions(inputTopicToWrite);
         } catch (PulsarAdminException e) {
@@ -1236,7 +1243,6 @@ public abstract class ComponentImpl implements Component<PulsarWorkerService> {
                     .exception(e).log("Function in trigger function is not ready @ / / /");
             throw new RestException(Status.BAD_REQUEST, "Function in trigger function is not ready");
         }
-        String outputTopic = functionMetaData.getFunctionDetails().getSink().getTopic();
         Reader<byte[]> reader = null;
         Producer<byte[]> producer = null;
         try {

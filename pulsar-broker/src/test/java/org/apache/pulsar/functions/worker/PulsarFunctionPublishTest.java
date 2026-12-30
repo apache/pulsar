@@ -22,6 +22,7 @@ import static org.apache.commons.lang3.StringUtils.isNotBlank;
 import static org.apache.pulsar.broker.auth.MockedPulsarServiceBaseTest.retryStrategically;
 import static org.apache.pulsar.functions.utils.functioncache.FunctionCacheEntry.JAVA_INSTANCE_JAR_PROPERTY;
 import static org.apache.pulsar.functions.worker.PulsarFunctionLocalRunTest.getPulsarApiExamplesJar;
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.spy;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertNotEquals;
@@ -63,6 +64,7 @@ import org.apache.pulsar.client.api.PulsarClient;
 import org.apache.pulsar.client.api.Schema;
 import org.apache.pulsar.client.impl.auth.AuthenticationTls;
 import org.apache.pulsar.common.functions.FunctionConfig;
+import org.apache.pulsar.common.functions.WindowConfig;
 import org.apache.pulsar.common.policies.data.ClusterData;
 import org.apache.pulsar.common.policies.data.FunctionStatsImpl;
 import org.apache.pulsar.common.policies.data.SubscriptionStats;
@@ -70,6 +72,7 @@ import org.apache.pulsar.common.policies.data.TenantInfo;
 import org.apache.pulsar.common.policies.data.TopicType;
 import org.apache.pulsar.common.util.FutureUtil;
 import org.apache.pulsar.common.util.ObjectMapperFactory;
+import org.apache.pulsar.functions.api.examples.CommaWindowFunction;
 import org.apache.pulsar.functions.runtime.thread.ThreadRuntimeFactory;
 import org.apache.pulsar.functions.runtime.thread.ThreadRuntimeFactoryConfig;
 import org.apache.pulsar.utils.ResourceUtils;
@@ -316,6 +319,33 @@ public class PulsarFunctionPublishTest {
         functionConfig.setUserConfig(userConfig);
         functionConfig.setCleanupSubscription(true);
         return functionConfig;
+    }
+
+    @Test
+    public void testTriggerWindowFunctionWithOutput() throws Exception {
+        String namespace = "window";
+        String input = "persistent://" + tenant + "/" + namespace + "/in";
+        String output = "persistent://" + tenant + "/" + namespace + "/out";
+        admin.namespaces().createNamespace(tenant + "/" + namespace, Set.of(config.getClusterName()));
+        admin.topics().createNonPartitionedTopic(input);
+        admin.topics().createNonPartitionedTopic(output);
+        FunctionConfig function = FunctionConfig.builder()
+                .tenant(tenant).namespace(namespace).name("comma")
+                .runtime(FunctionConfig.Runtime.JAVA).className(CommaWindowFunction.class.getName())
+                .inputs(Set.of(input)).output(output)
+                .windowConfig(new WindowConfig().setWindowLengthCount(1))
+                .build();
+        admin.functions().createFunctionWithUrl(function, getPulsarApiExamplesJar().toURI().toString());
+        Awaitility.await().until(() -> !admin.topics().getSubscriptions(input).isEmpty());
+
+        PulsarAdminException error = Assert.expectThrows(PulsarAdminException.class,
+                () -> admin.functions().triggerFunction(tenant, namespace, function.getName(), null, "value", null));
+        assertThat(error.getStatusCode())
+                .as("%s (window results published: %d)", error.getHttpError(),
+                        admin.topics().getStats(output).getMsgInCounter())
+                .isEqualTo(400);
+        assertThat(error.getHttpError()).contains("window function", "output topic");
+        assertThat(admin.topics().getStats(input).getMsgInCounter()).isZero();
     }
 
     @Test(timeOut = 20000)
