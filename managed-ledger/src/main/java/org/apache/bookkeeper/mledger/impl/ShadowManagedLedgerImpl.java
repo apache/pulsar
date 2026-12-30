@@ -132,7 +132,7 @@ public class ShadowManagedLedgerImpl extends ManagedLedgerImpl {
 
                         //Always consider the last ledger is opened in source.
                         STATE_UPDATER.set(ShadowManagedLedgerImpl.this, State.LedgerOpened);
-                        currentLedger = lh;
+                        replaceCurrentLedger(lh);
 
                         if (managedLedgerInterceptor != null) {
                             managedLedgerInterceptor
@@ -405,7 +405,7 @@ public class ShadowManagedLedgerImpl extends ManagedLedgerImpl {
                                             (id, old) -> old.getEntries() == 0 ? null : old);
                                 }
                             }
-                            currentLedger = lh;
+                            replaceCurrentLedger(lh);
                             currentLedgerEntries = 0;
                             currentLedgerSize = 0;
                             initLastConfirmedEntry();
@@ -445,6 +445,18 @@ public class ShadowManagedLedgerImpl extends ManagedLedgerImpl {
         }
     }
 
+    /**
+     * Makes the handle the current ledger and closes the handle it replaces, which nothing else would close. These
+     * handles are opened without recovery, so closing one only removes its listener for the metadata of the source's
+     * ledger. It doesn't affect that ledger or the reads that still use the handle.
+     */
+    private void replaceCurrentLedger(LedgerHandle lh) {
+        LedgerHandle previousLedger = currentLedger;
+        currentLedger = lh;
+        if (previousLedger != null) {
+            closeReadHandleAsync(previousLedger, log);
+        }
+    }
 
     @Override
     public synchronized void asyncClose(AsyncCallbacks.CloseCallback callback, Object ctx) {
