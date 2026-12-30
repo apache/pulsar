@@ -490,6 +490,19 @@ public class PulsarClientToolTest extends BrokerTestBase {
         }
     }
 
+    @Test(timeOut = 20000, dataProvider = "clientApis")
+    public void testProduceFailsOnMissingMessageFile(String clientApi) throws Exception {
+        String topic = getTopicWithRandomSuffix("missing-message-file");
+        admin.topics().createNonPartitionedTopic(topic);
+        @Cleanup("delete")
+        File dir = Files.createTempDirectory("produce").toFile();
+        String missingFile = new File(dir, "missing").getAbsolutePath();
+
+        String[] args = withClientApi(clientApi, "produce", "-m", "hello", "-f", missingFile, topic);
+        assertThat(new PulsarClientTool(initializeToolProperties()).run(args)).isEqualTo(-1);
+        assertThat(admin.topics().getStats(topic).getMsgInCounter()).isZero();
+    }
+
     @Test(timeOut = 60000)
     public void testProduceWithChunking() throws Exception {
         String topic = "topic://" + newTopicName();
