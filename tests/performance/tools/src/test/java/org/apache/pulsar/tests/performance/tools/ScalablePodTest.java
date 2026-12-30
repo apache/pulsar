@@ -26,6 +26,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.timeout;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.List;
@@ -137,5 +138,35 @@ public class ScalablePodTest {
         pending.complete(late);
         assertThatThrownBy(() -> opening.get(10, TimeUnit.SECONDS)).hasStackTraceContaining("no topic");
         verify(lateAsync).close();
+    }
+
+    @Test
+    public void endsTheThreadsOfACrashedPodThatReceivesNothing() throws Exception {
+        PulsarClient client = mock();
+        when(client.newStreamConsumer(any())).thenAnswer(call -> {
+            StreamConsumer<byte[]> consumer = mock();
+            when(consumer.receive(any())).thenAnswer(receive -> {
+                Thread.sleep(((Duration) receive.getArgument(0)).toMillis());
+                return null;
+            });
+            StreamConsumerBuilder<byte[]> builder = mock(RETURNS_SELF);
+            when(builder.subscribeAsync()).thenReturn(CompletableFuture.completedFuture(consumer));
+            return builder;
+        });
+        // A pod index that no other test has, for the threads' names
+        ScalablePod pod = ScalablePod.open(client, scenario(), 0, 77, message -> true, new ReceiptGate(), null,
+                error -> { });
+        assertThat(receivingThreads()).hasSize(3);
+        // Nothing closes its consumers
+        pod.abandon();
+        for (Thread thread : receivingThreads()) {
+            thread.join(10_000);
+        }
+        assertThat(receivingThreads()).isEmpty();
+    }
+
+    private static List<Thread> receivingThreads() {
+        return Thread.getAllStackTraces().keySet().stream()
+                .filter(thread -> thread.getName().startsWith("iot-application-0-pod-77-")).toList();
     }
 }

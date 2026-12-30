@@ -44,7 +44,7 @@ import org.apache.pulsar.client.impl.v5.V5Interop;
  *
  * <p>The V5 consumers have no message listener, so the pod has threads of its own that receive and process the
  * messages: {@code applications.receiveThreads} for each queue consumer, and one for each stream consumer, since only a
- * single thread keeps the messages in order. They call the blocking {@code receive()}, which takes a message straight
+ * single thread keeps the messages in order. They call a blocking {@code receive}, which takes a message straight
  * from the consumer's queue. {@code receiveAsync()} would hand every message over through one executor thread per
  * consumer first, which the workload would then measure.
  *
@@ -54,11 +54,14 @@ import org.apache.pulsar.client.impl.v5.V5Interop;
  */
 final class ScalablePod implements Pod {
     private static final long STOP_TIMEOUT_SECONDS = 30;
+    // How long a thread without messages takes at most to see that its pod is closing or has crashed
+    private static final Duration RECEIVE_TIMEOUT = Duration.ofMillis(100);
 
     private final List<Receiver> receivers = new ArrayList<>();
     // Each completes when a receiving thread ends
     private final List<CompletableFuture<Void>> receiving = new ArrayList<>();
     private volatile boolean closing;
+    private volatile boolean abandoned;
 
     /** One topic's consumer, of either type. */
     private interface Receiver {
@@ -67,10 +70,8 @@ final class ScalablePod implements Pod {
 
         void acknowledge(Message<byte[]> message);
 
-        /** Waits for a message up to the timeout, and returns null without one. Only stream consumers have it. */
-        default Message<byte[]> receive(Duration timeout) throws PulsarClientException {
-            throw new UnsupportedOperationException();
-        }
+        /** Waits for a message up to the timeout, and returns null without one. */
+        Message<byte[]> receive(Duration timeout) throws PulsarClientException;
 
         /** Acknowledges in the transaction. Only stream consumers have it. */
         default void acknowledge(Message<byte[]> message, Transaction transaction) {
@@ -169,6 +170,11 @@ final class ScalablePod implements Pod {
             }
 
             @Override
+            public Message<byte[]> receive(Duration timeout) throws PulsarClientException {
+                return consumer.receive(timeout);
+            }
+
+            @Override
             public void acknowledge(Message<byte[]> message) {
                 consumer.acknowledge(message.id());
             }
@@ -240,19 +246,33 @@ final class ScalablePod implements Pod {
                 new IllegalStateException("The V5 client received a message without a v4 one: " + message));
     }
 
+    // Null when the pod closes, or when nothing closes it since it has crashed
+    private Message<byte[]> receiveUntilClose(Receiver receiver) throws PulsarClientException {
+        while (!closing && !abandoned) {
+            Message<byte[]> message = receiver.receive(RECEIVE_TIMEOUT);
+            if (message != null) {
+                return message;
+            }
+        }
+        return null;
+    }
+
     private void receive(Receiver receiver, Predicate<org.apache.pulsar.client.api.Message<byte[]>> process,
                          ReceiptGate receipts, Consumer<Throwable> failed) {
         try {
             while (!closing) {
                 Message<byte[]> message;
                 try {
-                    message = receiver.receive();
+                    message = receiveUntilClose(receiver);
                 } catch (PulsarClientException.AlreadyClosedException e) {
                     if (closing) {
                         // Closing the consumer ended the wait. Any other failure, also while closing, counts
                         return;
                     }
                     throw e;
+                }
+                if (message == null) {
+                    return;
                 }
                 if (!receipts.enter()) {
                     return;
@@ -268,7 +288,10 @@ final class ScalablePod implements Pod {
                 }
             }
         } catch (Throwable error) {
-            failed.accept(error);
+            // What the consumer of a crashed pod does with its client gone isn't of interest
+            if (!abandoned) {
+                failed.accept(error);
+            }
         }
     }
 
@@ -371,6 +394,11 @@ final class ScalablePod implements Pod {
     @Override
     public LatestValueTracker state() {
         return null;
+    }
+
+    @Override
+    public void abandon() {
+        abandoned = true;
     }
 
     @Override

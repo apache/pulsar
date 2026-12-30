@@ -341,6 +341,9 @@ public record IotScenario(String serviceUrl, Warmup warmup, Measurement measurem
      *                          unacknowledged go unnoticed
      * @param failOnRepublishedDuplicates whether a message that the broker persisted twice fails the run, rather than
      *                                    only being reported
+     * @param deliveryGapMillis records, for each application and each topic, partition or segment, every time without a
+     *                          measured message of at least this many milliseconds, and when its first and last one
+     *                          arrived; null to record none
      */
     public record Applications(int count, int podsPerApplication, String subscriptionPrefix, Client client,
                                Map<String, String> env, List<Integer> joinSeconds, Integer caughtUpLatencyMillis,
@@ -348,7 +351,8 @@ public record IotScenario(String serviceUrl, Warmup warmup, Measurement measurem
                                String subscriptionType, String mode, Integer clientCount, String acknowledgment,
                                String scalableConsumer, Integer receiveThreads,
                                AcknowledgmentBatch acknowledgmentBatch, Integer drainCheckSeconds,
-                               boolean failOnRepublishedDuplicates) {
+                               boolean failOnRepublishedDuplicates,
+                               Integer deliveryGapMillis) {
         /** The default of {@code caughtUpLatencyMillis}. */
         public static final int DEFAULT_CAUGHT_UP_LATENCY_MILLIS = 1000;
         /** The subscription types that the applications support. */
@@ -401,7 +405,7 @@ public record IotScenario(String serviceUrl, Warmup warmup, Measurement measurem
                             String scalableConsumer, Integer receiveThreads) {
             this(count, podsPerApplication, subscriptionPrefix, client, env, joinSeconds, caughtUpLatencyMillis,
                     skipMessages, unloadBeforeJoin, resetToMillis, subscriptionType, mode, clientCount,
-                    acknowledgment, scalableConsumer, receiveThreads, null, null, false);
+                    acknowledgment, scalableConsumer, receiveThreads, null, null, false, null);
         }
 
         public Applications(int count, int podsPerApplication, String subscriptionPrefix, Client client,
@@ -537,9 +541,9 @@ public record IotScenario(String serviceUrl, Warmup warmup, Measurement measurem
 
     /** What happens to the simulated system during the run, beyond the traffic. */
     public record Behaviors(PodRestarts podRestarts, PodPauses podPauses, ProcessingFailures processingFailures,
-                            ScheduledDelivery scheduledDelivery) {
+                            ScheduledDelivery scheduledDelivery, PodCrash podCrash) {
         static final Behaviors NONE = new Behaviors(PodRestarts.NONE, PodPauses.NONE, ProcessingFailures.NONE,
-                ScheduledDelivery.NONE);
+                ScheduledDelivery.NONE, null);
 
         public Behaviors {
             podRestarts = podRestarts != null ? podRestarts : PodRestarts.NONE;
@@ -549,7 +553,7 @@ public record IotScenario(String serviceUrl, Warmup warmup, Measurement measurem
         }
 
         public Behaviors(PodRestarts podRestarts, PodPauses podPauses, ProcessingFailures processingFailures) {
-            this(podRestarts, podPauses, processingFailures, null);
+            this(podRestarts, podPauses, processingFailures, null, null);
         }
 
         public Behaviors(PodRestarts podRestarts, PodPauses podPauses) {
@@ -688,6 +692,17 @@ public record IotScenario(String serviceUrl, Warmup warmup, Measurement measurem
         int podsPerRestart(int podsPerApplication) {
             return Math.max(1, (int) Math.ceil(podsPerApplication * fraction));
         }
+    }
+
+    /**
+     * One pod of each application, the same in every run, loses its connections without having closed its consumers, as
+     * when its process is killed or its host is lost. The broker hears of the closed connections only.
+     *
+     * @param startSeconds when, in seconds after the measurement starts
+     * @param reconnect whether the pod's client stays, and connects again by itself, as after a network fault. By
+     *                  default the pod is gone until the end of the run
+     */
+    public record PodCrash(int startSeconds, boolean reconnect) {
     }
 
     /**
@@ -1014,6 +1029,9 @@ public record IotScenario(String serviceUrl, Warmup warmup, Measurement measurem
         }
         require(podRestarts.intervalSeconds() >= 0 && podRestarts.fraction() >= 0 && podRestarts.fraction() <= 1,
                 "behaviors.podRestarts.intervalSeconds must not be negative, and fraction must be from 0 to 1");
+        require(applications.deliveryGapMillis() == null || applications.deliveryGapMillis() >= 1
+                        && Applications.SUBSCRIPTION_MODE.equals(applications.mode()),
+                "applications.deliveryGapMillis must be at least 1, and needs applications.mode subscription");
         int latestJoinSeconds = applications.joinSeconds().stream().mapToInt(Integer::intValue).max().orElse(0);
         require(podRestarts.startSeconds() == null || podRestarts.enabled()
                         && podRestarts.startSeconds() >= latestJoinSeconds
@@ -1022,10 +1040,27 @@ public record IotScenario(String serviceUrl, Warmup warmup, Measurement measurem
                 "behaviors.podRestarts.startSeconds needs intervalSeconds and fraction, a rate, applications.mode"
                         + " subscription, and a time from the latest of applications.joinSeconds to before the"
                         + " measurement's end, " + plannedSeconds(measurement, rate) + " s");
-        require(!podRestarts.scheduled()
+        require(!podRestarts.scheduled() && behaviors.podCrash() == null
                         || applications.resetToMillis().stream().noneMatch(resetTo -> resetTo != null && resetTo >= 0),
-                "behaviors.podRestarts.startSeconds doesn't support applications.resetToMillis, with which the"
-                        + " applications join after the gateways have finished");
+                "behaviors.podRestarts.startSeconds and podCrash don't support applications.resetToMillis, with which"
+                        + " the applications join after the gateways have finished");
+        PodCrash crash = behaviors.podCrash();
+        // The pod's client goes down with it, which the other pods mustn't use
+        require(crash == null || applications.clientCount() != null
+                        && applications.clientCount() == applications.count() * applications.podsPerApplication()
+                        && applications.podsPerApplication() >= 2,
+                "behaviors.podCrash needs at least 2 pods for each application, and an applications.clientCount of a"
+                        + " client for each pod, " + applications.count() * applications.podsPerApplication());
+        require(crash == null || applications.deliveryGapMillis() != null && !podRestarts.enabled()
+                        && !podPauses.enabled() && !behaviors.processingFailures().enabled() && batch == null
+                        && producer.transactions() == null,
+                "behaviors.podCrash needs applications.deliveryGapMillis, and doesn't support behaviors.podRestarts,"
+                        + " podPauses and processingFailures, applications.acknowledgmentBatch or"
+                        + " gateways.producer.transactions");
+        require(crash == null || crash.startSeconds() >= latestJoinSeconds
+                        && crash.startSeconds() < plannedSeconds(measurement, rate),
+                "behaviors.podCrash.startSeconds needs a rate, and a time from the latest of applications.joinSeconds"
+                        + " to before the measurement's end, " + plannedSeconds(measurement, rate) + " s");
         require(podPauses.intervalSeconds() >= 0 && podPauses.fraction() >= 0 && podPauses.fraction() <= 1
                         && podPauses.pauseMillis() >= 0,
                 "behaviors.podPauses.intervalSeconds and pauseMillis must not be negative, and fraction must be from 0"
@@ -1231,7 +1266,7 @@ public record IotScenario(String serviceUrl, Warmup warmup, Measurement measurem
 
     /** Whether the applications count from the measurement's start, which the gateways then tell them. */
     boolean awaitsMeasurementStart() {
-        return hasLateApplications() || behaviors.podRestarts().scheduled();
+        return hasLateApplications() || behaviors.podRestarts().scheduled() || behaviors.podCrash() != null;
     }
 
     /** With scheduled restarts, how many times each application restarts pods. */
@@ -1252,9 +1287,13 @@ public record IotScenario(String serviceUrl, Warmup warmup, Measurement measurem
      * round's time, or after the load, isn't the one that the scenario describes.
      */
     long restartRoundEndMillis(int round) {
-        return Math.min(restartRoundMillis(round + 1), measurement.messages() > 0
-                ? Math.ceilDiv(TimeUnit.SECONDS.toMillis(measurement.messages()), rate)
-                : TimeUnit.SECONDS.toMillis(measurement.seconds()));
+        return Math.min(restartRoundMillis(round + 1), plannedMeasurementMillis());
+    }
+
+    /** How long the measurement takes at the rate, in milliseconds; needs a rate. */
+    long plannedMeasurementMillis() {
+        return measurement.messages() > 0 ? Math.ceilDiv(TimeUnit.SECONDS.toMillis(measurement.messages()), rate)
+                : TimeUnit.SECONDS.toMillis(measurement.seconds());
     }
 
     // How long the measurement takes at the rate, in seconds, rounded up; 0 when it isn't known without one

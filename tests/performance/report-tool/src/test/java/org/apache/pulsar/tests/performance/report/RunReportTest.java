@@ -144,6 +144,35 @@ public class RunReportTest {
     }
 
     @Test
+    public void showsTheCrashesAndTheDeliveryGaps() throws Exception {
+        JsonNode workload = mapper.readTree("{\"applications\": {\"subscriptionPrefix\": \"app-\"}}");
+        List<JsonNode> consumers = List.of(
+                mapper.readTree("{\"applicationIndex\": 0, \"podCrash\": {\"pod\": 1, \"epochMs\": 61500,"
+                        + " \"reconnect\": false, \"sources\": 12, \"resumed\": 12, \"firstResumedMillis\": 60100,"
+                        + " \"lastResumedMillis\": 60350}, \"deliveryGaps\": {\"thresholdMillis\": 100,"
+                        + " \"sources\": 48, \"gaps\": 1300, \"longestMillis\": 60360, \"longestSource\": \"seg-3\"}}"),
+                mapper.readTree("{\"applicationIndex\": 1, \"podCrash\": {\"pod\": 2, \"epochMs\": 61500,"
+                        + " \"reconnect\": false, \"sources\": 12, \"resumed\": 0}, \"deliveryGaps\":"
+                        + " {\"thresholdMillis\": 100, \"sources\": 48, \"gaps\": 0}}"));
+        StringBuilder report = new StringBuilder();
+        RunReport.appendPodCrashes(report, workload, consumers, 1_000);
+        RunReport.appendDeliveryGaps(report, workload, consumers);
+        assertThat(report.toString()).contains("## Pod crash", "gone until the end of the run",
+                "| app-0 | 1 | 60.5 s | 12 | 12 | 60,100 ms | 60,350 ms |", "| app-1 | 2 | 60.5 s | 12 | 0 | – | – |",
+                "## Delivery gaps", "at least 100 ms", "| app-0 | 48 | 1,300 | 60,360 ms | `seg-3` |",
+                "| app-1 | 48 | 0 | – | – |").doesNotContain("reliable");
+        StringBuilder unreliable = new StringBuilder();
+        RunReport.appendDeliveryGaps(unreliable, workload, List.of(consumers.get(0), mapper.readTree(
+                "{\"applicationIndex\": 1, \"deliveryGaps\": {\"thresholdMillis\": 100, \"lateReceipts\": 3}}")));
+        assertThat(unreliable.toString()).contains("**These gaps aren't reliable**", "3 message(s) were recorded");
+        StringBuilder without = new StringBuilder();
+        List<JsonNode> older = List.of(mapper.readTree("{\"applicationIndex\": 0}"));
+        RunReport.appendPodCrashes(without, workload, older, 1_000);
+        RunReport.appendDeliveryGaps(without, workload, older);
+        assertThat(without.toString()).isEmpty();
+    }
+
+    @Test
     public void showsTheMessagesThatLateApplicationsSkipped() throws Exception {
         JsonNode workload = mapper.readTree("{\"applications\": {\"subscriptionPrefix\": \"app-\"}}");
         long start = 1_000_000;

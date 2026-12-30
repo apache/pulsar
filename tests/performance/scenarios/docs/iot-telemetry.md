@@ -156,7 +156,7 @@ The Gradle task builds the server test image and the workload distribution befor
 resolves YAML inheritance and `PULSAR_PERFORMANCE_` environment overrides, writes `resolved-config.yaml`
 to the run directory, and mounts that resolved file and the application distribution into each container.
 The `iot-produce` and `iot-consume` commands accept `--config-path` when a different subtree is desired.
-Without warmup, late applications, `behaviors.podRestarts.startSeconds`, `applications.drainCheckSeconds` and
+Without warmup, late applications, `behaviors.podRestarts.startSeconds`, `behaviors.podCrash`, `applications.drainCheckSeconds` and
 `applications.acknowledgmentBatch`, direct tool invocations need only `--config`
 and `--output`. `iot-consume` runs every application, each writing into a directory named after its subscription in
 `--output`. With any of them, pass the same fresh `--run-id` to the `iot-produce` and the `iot-consume`
@@ -293,12 +293,16 @@ workloads:
       unloadBeforeJoin: false  # not set in the base file: unload the topics before the late applications join
       resetToMillis: []        # not set in the base file: the publish time each late application resets to, in ms
       # failOnRepublishedDuplicates: true  # fail the run when a message was persisted twice
+      # deliveryGapMillis: 100  # record the times of at least this long without a message from a topic or partition
       # drainCheckSeconds: 60  # keep the pods open until no subscription has a backlog, at most this long
     behaviors:
       podRestarts:             # each application restarts this fraction of its pods every intervalSeconds
         intervalSeconds: 0
         fraction: 0.0
         # startSeconds: 15     # restart on a schedule, from this long after the measurement starts
+      # podCrash:              # one pod of each application loses its connections without closing its consumers
+      #   startSeconds: 60     # this long after the measurement starts
+      #   reconnect: false     # true: its client stays and connects again; false: the pod is gone until the end
       podPauses:               # not set in the base file: each application pauses this fraction of its pods
         intervalSeconds: 0     # every intervalSeconds, for pauseMillis
         fraction: 0.0
@@ -413,6 +417,28 @@ last measured message. A late duplicate counts among the duplicates. The brokers
 stats, and a partition's precisely. It doesn't support a remote cluster or topics subscribed by pattern, and
 `applications.acknowledgmentBatch` has the same check of its own.
 
+`behaviors.podCrash` takes one pod of each application down as a crash of its process does: its client's connections
+close, and the broker isn't told that its consumers do. It is the same pod in every run, at `startSeconds` after the
+measurement starts, and it is gone until the end of the run, so the other pods have to take over what it had received
+but not acknowledged. The messages that its client still had count as not received. With `reconnect: true`, the client
+stays and connects again by itself, as after a network fault. The pod needs a client of its own, so
+`applications.clientCount` has to be the number of all applications' pods. Unlike a host that loses its network, the
+connections are closed properly, so the broker notices at once. The run fails when the crash didn't happen, when the
+client had no connection to lose, or when it would have happened only after the measurement.
+
+`applications.deliveryGapMillis` records, for each application and each of its sources, a topic, a partition or a
+segment, every time of at least that long without a measured message, in `delivery-gaps.csv`, with the pods before and
+after it. `source-receipts.csv` has when each source's first and last measured message arrived, also of segments that
+exist only for a part of the run. `podCrash` needs it, and writes when each source that the crashed pod had delivered
+to another pod, and to the same one, into `pod-crash.csv`. The same pod can still process messages after the crash that
+its client had received before, when the client stays. The report has a Delivery gaps and a Pod crash section. Recording takes a lock for
+each measured message, and 8 KB of the applications' heap for each application and source, however long the run is: it
+keeps a source's latest 1,024 receipts at most, to put them in order, and only the gaps of the older ones. Set it on both
+sides of a comparison: runs with and without it shouldn't be compared with each other. `lateReceipts` in the summary
+counts the receipts that came too late to be put in order. It should be 0; otherwise the report says that the gaps aren't
+reliable. A source's last receiver counts as the pod that had it,
+which says something with Failover subscriptions and stream consumers only.
+
 `behaviors.podPauses` stalls pods as a garbage collection, a slow downstream or a debugger would: every
 `intervalSeconds`, each application pauses a random `fraction` of its pods' consumers for `pauseMillis`, shorter than
 the interval, and resumes them. A paused consumer stops asking for messages once it has received the ones it already
@@ -499,6 +525,7 @@ setting, so `receiverQueueSize` is for queue consumers only.
 | `iot-scalable-telemetry-stream-max-rate.yaml` | `iot-scalable-telemetry-stream-max-rate-control.yaml` | Stream consumers and Failover subscriptions with cumulative acknowledgment, without a rate limit |
 | `iot-scalable-telemetry-restarts.yaml` | `iot-scalable-telemetry-restarts-control.yaml` | The first pair, while each application restarts 2 of its 20 pods every 30 s |
 | `iot-scalable-telemetry-stream-restarts.yaml` | `iot-scalable-telemetry-stream-restarts-control.yaml` | Stream consumers and Failover subscriptions at 5,000 msg/s, while each application restarts one of its 4 pods every 30 s |
+| `iot-scalable-telemetry-stream-crash.yaml` | `iot-scalable-telemetry-stream-crash-control.yaml` | The same consumers, 4 applications of 4 pods, of which one pod each crashes and doesn't come back |
 
 `iot-scalable-telemetry-transactions.yaml` has its control in its settings, see
 [Acknowledging in transactions](#acknowledging-in-transactions).
@@ -563,6 +590,23 @@ closes: the broker hears of them at once, and the connection stays. They don't s
   the v4 consumer of several topics does. The Pod restarts section's times to open a pod include all of its topics.
 - **More than the restarted pod's segments move.** The topic's controller divides the segments anew over the consumers that
   are left, and again when the pod is back, as the broker does with the partitions of a Failover subscription.
+
+### Crashing a pod
+
+`iot-scalable-telemetry-stream-crash.yaml` and its control crash one of an application's 4 pods 60 s into 180 s:
+
+- The controller of a scalable topic keeps a stream consumer's segments for it for
+  `scalableTopicConsumerSessionGracePeriodSeconds`, 60 s by default, so that a consumer that connects again gets them back
+  without a rebalance. Until then, they deliver nothing when the consumer is gone. `conf/broker.conf` doesn't have the
+  setting: `--set cluster.brokers.env.PULSAR_PREFIX_scalableTopicConsumerSessionGracePeriodSeconds=5` changes it.
+- The broker gives a Failover subscription's partitions to the next consumer when the connection closes, and waits
+  `activeConsumerFailoverDelayTimeMillis`, 1 s by default.
+- With `--set workloads.iotTelemetry.behaviors.podCrash.reconnect=true`, the client stays and connects again by itself.
+  Whether it was back within the grace period, and got its segments back, shows in the brokers' log.
+- Four applications crash a pod each at the same time. For a single crash, set `applications.count` to 1 and
+  `applications.clientCount` to 4.
+- Each V5 pod has three threads that wait for messages, one for each topic, and each pod of the control has one listener
+  thread. On both sides, more partitions or segments can move than those of the crashed pod.
 
 ### Acknowledging in transactions
 
