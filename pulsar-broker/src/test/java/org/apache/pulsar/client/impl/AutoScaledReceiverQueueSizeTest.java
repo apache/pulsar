@@ -288,8 +288,14 @@ public class AutoScaledReceiverQueueSizeTest extends SharedPulsarBaseTest {
                 .autoScaledReceiverQueueSizeEnabled(true)
                 .batchReceivePolicy(BatchReceivePolicy.builder().maxNumMessages(-1).maxNumBytes(60000).build())
                 .subscribe();
-        // Let the child consumers hand over their first batches and pause before the batch receive starts.
         MultiTopicsConsumerImpl<?> multiTopicsConsumer = (MultiTopicsConsumerImpl<?>) consumer;
+        // The first handoff can pause the child with just two messages in the shared queue. Drain that
+        // handoff once the child has enough buffered to fill the queue even after a single doubling.
+        Awaitility.await().until(() -> multiTopicsConsumer.pausedConsumers.stream()
+                .anyMatch(c -> c.numMessagesInQueue() >= 4));
+        for (int i = multiTopicsConsumer.incomingMessages.size(); i > 0; i--) {
+            consumer.receive();
+        }
         Awaitility.await().atMost(10, TimeUnit.SECONDS)
                 .until(() -> !multiTopicsConsumer.pausedConsumers.isEmpty()
                         && multiTopicsConsumer.incomingMessages.size() >= 4);
