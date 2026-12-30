@@ -25,6 +25,7 @@ import static org.apache.pulsar.compaction.Compactor.COMPACTION_SUBSCRIPTION;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -71,6 +72,46 @@ public class BrokerServiceBacklogQuotaTest {
             ageRead.completeExceptionally(failure);
             assertThat(check).failsWithin(5, SECONDS)
                     .withThrowableOfType(ExecutionException.class).havingCause().isSameAs(failure);
+        }
+    }
+
+    @DataProvider
+    public Object[][] producerSizePolicies() {
+        return new Object[][] {
+                {BacklogQuota.RetentionPolicy.producer_exception},
+                {BacklogQuota.RetentionPolicy.producer_request_hold}
+        };
+    }
+
+    @Test(dataProvider = "producerSizePolicies")
+    public void testAgeEvictionRunsAfterProducerSizePolicy(BacklogQuota.RetentionPolicy sizePolicy)
+            throws Exception {
+        try (PulsarTestContext context = PulsarTestContext.builderForNonStartableContext().build()) {
+            context.getConfig().setPreciseTimeBasedBacklogQuotaCheck(true);
+            PersistentTopic topic = mock(PersistentTopic.class);
+            Producer producer = mock(Producer.class);
+            var subscription = mock(PersistentSubscription.class);
+            var expiryMonitor = mock(PersistentMessageExpiryMonitor.class);
+
+            when(topic.isSizeBacklogExceeded()).thenReturn(true);
+            when(topic.getBacklogQuota(destination_storage)).thenReturn(BacklogQuota.builder()
+                    .limitSize(1500).retentionPolicy(sizePolicy).build());
+            when(topic.getManagedLedger()).thenReturn(mock(ManagedLedger.class));
+            when(topic.getPersistentTopicMetrics()).thenReturn(new PersistentTopicMetrics());
+            when(topic.getProducers()).thenReturn(Map.of("producer", producer));
+            when(producer.disconnect()).thenReturn(CompletableFuture.completedFuture(null));
+            when(topic.updateOldPositionInfo()).thenReturn(CompletableFuture.completedFuture(null));
+            when(topic.checkTimeBacklogExceeded(false)).thenReturn(CompletableFuture.completedFuture(true));
+            when(topic.getBacklogQuota(message_age)).thenReturn(BacklogQuota.builder()
+                    .limitTime(60).retentionPolicy(BacklogQuota.RetentionPolicy.consumer_backlog_eviction).build());
+            when(topic.getSubscriptions()).thenReturn(Map.of("sub", subscription));
+            when(subscription.getExpiryMonitor()).thenReturn(expiryMonitor);
+
+            context.getBrokerService().checkBacklogQuota(topic).get(5, SECONDS);
+
+            var order = inOrder(producer, expiryMonitor);
+            order.verify(producer).disconnect();
+            order.verify(expiryMonitor).expireMessages(54);
         }
     }
 
