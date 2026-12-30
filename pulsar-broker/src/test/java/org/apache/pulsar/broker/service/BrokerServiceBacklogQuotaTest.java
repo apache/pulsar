@@ -21,19 +21,31 @@ package org.apache.pulsar.broker.service;
 import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.apache.pulsar.common.policies.data.BacklogQuota.BacklogQuotaType.destination_storage;
 import static org.apache.pulsar.common.policies.data.BacklogQuota.BacklogQuotaType.message_age;
+import static org.apache.pulsar.compaction.Compactor.COMPACTION_SUBSCRIPTION;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
+import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.RejectedExecutionException;
+import org.apache.bookkeeper.mledger.ManagedCursor;
+import org.apache.bookkeeper.mledger.ManagedLedger;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
+import org.apache.bookkeeper.mledger.PositionFactory;
+import org.apache.pulsar.broker.service.persistent.PersistentMessageExpiryMonitor;
+import org.apache.pulsar.broker.service.persistent.PersistentSubscription;
 import org.apache.pulsar.broker.service.persistent.PersistentTopic;
+import org.apache.pulsar.broker.service.persistent.PersistentTopicMetrics;
 import org.apache.pulsar.broker.testcontext.PulsarTestContext;
 import org.apache.pulsar.broker.testcontext.SpyConfig.SpyType;
+import org.apache.pulsar.common.policies.data.BacklogQuota;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 @Test(groups = "broker")
@@ -64,6 +76,115 @@ public class BrokerServiceBacklogQuotaTest {
             ageRead.completeExceptionally(failure);
             assertThat(check).failsWithin(5, SECONDS)
                     .withThrowableOfType(ExecutionException.class).havingCause().isSameAs(failure);
+        }
+    }
+
+    @DataProvider
+    public Object[][] agePolicies() {
+        return new Object[][] {
+                {BacklogQuota.RetentionPolicy.consumer_backlog_eviction},
+                {BacklogQuota.RetentionPolicy.producer_exception},
+                {BacklogQuota.RetentionPolicy.producer_request_hold}
+        };
+    }
+
+    @Test(dataProvider = "agePolicies")
+    public void testAgeQuotaRunsWhenCompactionAloneExceedsSizeLimit(BacklogQuota.RetentionPolicy agePolicy)
+            throws Exception {
+        try (PulsarTestContext context = PulsarTestContext.builderForNonStartableContext().build()) {
+            context.getConfig().setPreciseTimeBasedBacklogQuotaCheck(true);
+            PersistentTopic topic = mock(PersistentTopic.class);
+            ManagedLedger ledger = mock(ManagedLedger.class);
+            ManagedCursor compaction = mock(ManagedCursor.class);
+            ManagedCursor regular = mock(ManagedCursor.class);
+            var regularPosition = PositionFactory.create(1, 10);
+            var compactionSubscription = mock(PersistentSubscription.class);
+            var regularSubscription = mock(PersistentSubscription.class);
+            var expiryMonitor = mock(PersistentMessageExpiryMonitor.class);
+            var metrics = new PersistentTopicMetrics();
+            var quota = BacklogQuota.builder().limitSize(3000).limitTime(60)
+                    .retentionPolicy(BacklogQuota.RetentionPolicy.consumer_backlog_eviction).build();
+
+            when(topic.updateOldPositionInfo()).thenReturn(CompletableFuture.completedFuture(null));
+            when(topic.checkTimeBacklogExceeded(false)).thenReturn(CompletableFuture.completedFuture(true));
+            when(topic.isSizeBacklogExceeded()).thenReturn(true);
+            when(topic.getBacklogQuota(destination_storage)).thenReturn(quota);
+            when(topic.getBacklogQuota(message_age)).thenReturn(BacklogQuota.builder().limitTime(60)
+                    .retentionPolicy(agePolicy).build());
+            Producer producer = mock(Producer.class);
+            when(topic.getProducers()).thenReturn(Map.of("producer", producer));
+            when(producer.disconnect()).thenReturn(CompletableFuture.completedFuture(null));
+            when(topic.getManagedLedger()).thenReturn(ledger);
+            when(topic.getPersistentTopicMetrics()).thenReturn(metrics);
+            when(topic.getSubscription(COMPACTION_SUBSCRIPTION)).thenReturn(compactionSubscription);
+            when(topic.getSubscriptions()).thenReturn(Map.of(COMPACTION_SUBSCRIPTION, compactionSubscription,
+                    "regular", regularSubscription));
+            when(ledger.getSlowestConsumer()).thenReturn(compaction);
+            when(ledger.getCursors()).thenReturn(List.of(compaction, regular));
+            when(ledger.getEstimatedBacklogSize(regularPosition)).thenReturn(1000L);
+            when(compaction.getName()).thenReturn(COMPACTION_SUBSCRIPTION);
+            when(compaction.getMarkDeletedPosition()).thenReturn(PositionFactory.create(1, 0));
+            when(compactionSubscription.getCursor()).thenReturn(compaction);
+            when(regular.getName()).thenReturn("regular");
+            when(regular.isDurable()).thenReturn(true);
+            when(regular.getMarkDeletedPosition()).thenReturn(regularPosition);
+            when(regularSubscription.getExpiryMonitor()).thenReturn(expiryMonitor);
+            when(expiryMonitor.expireMessages(54)).thenReturn(true);
+
+            context.getBrokerService().checkBacklogQuota(topic).get(5, SECONDS);
+
+            if (agePolicy == BacklogQuota.RetentionPolicy.consumer_backlog_eviction) {
+                verify(expiryMonitor).expireMessages(54);
+            } else {
+                verify(producer).disconnect();
+            }
+            assertThat(metrics.getBacklogQuotaMetrics().getSizeBasedBacklogQuotaExceededEvictionCount()).isZero();
+        }
+    }
+
+    @Test
+    public void testAgeQuotaRunsWhenBacklogIsBetweenEvictionTargetAndSizeLimit() throws Exception {
+        try (PulsarTestContext context = PulsarTestContext.builderForNonStartableContext().build()) {
+            context.getConfig().setPreciseTimeBasedBacklogQuotaCheck(true);
+            PersistentTopic topic = mock(PersistentTopic.class);
+            ManagedLedger ledger = mock(ManagedLedger.class);
+            ManagedCursor compaction = mock(ManagedCursor.class);
+            ManagedCursor regular = mock(ManagedCursor.class);
+            var regularPosition = PositionFactory.create(1, 10);
+            var compactionSubscription = mock(PersistentSubscription.class);
+            var regularSubscription = mock(PersistentSubscription.class);
+            var expiryMonitor = mock(PersistentMessageExpiryMonitor.class);
+            var metrics = new PersistentTopicMetrics();
+            var quota = BacklogQuota.builder().limitSize(3000).limitTime(60)
+                    .retentionPolicy(BacklogQuota.RetentionPolicy.consumer_backlog_eviction).build();
+
+            when(topic.updateOldPositionInfo()).thenReturn(CompletableFuture.completedFuture(null));
+            when(topic.checkTimeBacklogExceeded(false)).thenReturn(CompletableFuture.completedFuture(true));
+            when(topic.isSizeBacklogExceeded()).thenReturn(true);
+            when(topic.getBacklogQuota(destination_storage)).thenReturn(quota);
+            when(topic.getBacklogQuota(message_age)).thenReturn(quota);
+            when(topic.getManagedLedger()).thenReturn(ledger);
+            when(topic.getPersistentTopicMetrics()).thenReturn(metrics);
+            when(topic.getSubscription(COMPACTION_SUBSCRIPTION)).thenReturn(compactionSubscription);
+            when(topic.getSubscriptions()).thenReturn(Map.of(COMPACTION_SUBSCRIPTION, compactionSubscription,
+                    "regular", regularSubscription));
+            when(ledger.getSlowestConsumer()).thenReturn(compaction);
+            when(ledger.getCursors()).thenReturn(List.of(compaction, regular));
+            // Above the 90% eviction target (2700) but not above the configured size limit (3000).
+            when(ledger.getEstimatedBacklogSize(regularPosition)).thenReturn(2800L);
+            when(compaction.getName()).thenReturn(COMPACTION_SUBSCRIPTION);
+            when(compaction.getMarkDeletedPosition()).thenReturn(PositionFactory.create(1, 0));
+            when(compactionSubscription.getCursor()).thenReturn(compaction);
+            when(regular.getName()).thenReturn("regular");
+            when(regular.isDurable()).thenReturn(true);
+            when(regular.getMarkDeletedPosition()).thenReturn(regularPosition);
+            when(regularSubscription.getExpiryMonitor()).thenReturn(expiryMonitor);
+            when(expiryMonitor.expireMessages(54)).thenReturn(true);
+
+            context.getBrokerService().checkBacklogQuota(topic).get(5, SECONDS);
+
+            verify(expiryMonitor).expireMessages(54);
+            assertThat(metrics.getBacklogQuotaMetrics().getSizeBasedBacklogQuotaExceededEvictionCount()).isZero();
         }
     }
 

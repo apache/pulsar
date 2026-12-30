@@ -22,6 +22,7 @@ import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Set;
 import org.apache.pulsar.client.api.v5.PulsarClient;
 import org.apache.pulsar.client.api.v5.PulsarClientBuilder;
 import org.apache.pulsar.client.api.v5.PulsarClientException;
@@ -38,6 +39,7 @@ import org.apache.pulsar.tls.TlsPolicy;
  */
 final class ScalableClients implements AutoCloseable {
     private final List<PulsarClient> clients = new ArrayList<>();
+    private Set<Integer> excluded = Set.of();
 
     /**
      * Opens the clients.
@@ -87,10 +89,19 @@ final class ScalableClients implements AutoCloseable {
         return clients.get(index % clients.size());
     }
 
+    /** Leaves out the clients with these indexes when the others close, since they have shut down already. */
+    void exclude(Set<Integer> indexes) {
+        excluded = Set.copyOf(indexes);
+    }
+
     @Override
     public void close() throws Exception {
         Cleanup cleanup = new Cleanup();
-        clients.forEach(cleanup::close);
+        for (int index = 0; index < clients.size(); index++) {
+            if (!excluded.contains(index)) {
+                cleanup.close(clients.get(index));
+            }
+        }
         cleanup.finish();
     }
 }

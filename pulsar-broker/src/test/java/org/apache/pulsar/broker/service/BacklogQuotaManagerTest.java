@@ -1409,6 +1409,8 @@ public class BacklogQuotaManagerTest {
         }
         assertThat(subscription.getNumberOfEntriesInBacklog(true)).isEqualTo(expired ? 0 : 1);
         assertThat(topic.getPersistentTopicMetrics().getBacklogQuotaMetrics()
+                .getSizeBasedBacklogQuotaExceededEvictionCount()).isZero();
+        assertThat(topic.getPersistentTopicMetrics().getBacklogQuotaMetrics()
                 .getTimeBasedBacklogQuotaExceededEvictionCount()).isEqualTo(expired ? 1 : 0);
     }
 

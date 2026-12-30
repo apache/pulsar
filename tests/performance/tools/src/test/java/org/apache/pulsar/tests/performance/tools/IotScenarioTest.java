@@ -371,17 +371,17 @@ public class IotScenarioTest {
                 null, null, null, null, false, null, "Shared");
         IotScenario.ScheduledDelivery scheduled = new IotScenario.ScheduledDelivery(1_000, 60_000, null);
         assertThat(scheduled.earlyToleranceMillis()).isEqualTo(1_000);
-        assertThat(withBehaviors(new IotScenario.Behaviors(null, null, null, scheduled), shared).behaviors()
+        assertThat(withBehaviors(new IotScenario.Behaviors(null, null, null, scheduled, null), shared).behaviors()
                 .scheduledDelivery().enabled()).isTrue();
-        assertThatThrownBy(() -> withBehaviors(new IotScenario.Behaviors(null, null, null, scheduled),
+        assertThatThrownBy(() -> withBehaviors(new IotScenario.Behaviors(null, null, null, scheduled, null),
                 new IotScenario.Applications(2, 2, "app-", new IotScenario.Client(2, 2), null)))
                 .hasMessageContaining("behaviors.scheduledDelivery needs applications.subscriptionType Shared");
         assertThatThrownBy(() -> withBehaviors(new IotScenario.Behaviors(null, null, null,
-                new IotScenario.ScheduledDelivery(2_000, 1_000, null)), shared))
+                new IotScenario.ScheduledDelivery(2_000, 1_000, null), null), shared))
                 .hasMessageContaining("0 <= minDelayMillis <= maxDelayMillis");
         // the last message is delivered 200 s after the measurement's 120 s
         assertThatThrownBy(() -> withBehaviors(new IotScenario.Behaviors(null, null, null,
-                new IotScenario.ScheduledDelivery(0, 200_000, null)), shared))
+                new IotScenario.ScheduledDelivery(0, 200_000, null), null), shared))
                 .hasMessageContaining("timeoutSeconds is 300, but the last scheduled message is delivered 200 s"
                         + " after the warmup and the measurement, which take 120 s, so set timeoutSeconds to at"
                         + " least 320");
@@ -717,6 +717,102 @@ public class IotScenarioTest {
                 .hasMessageContaining("receiverQueueSize isn't a setting of applications.scalableConsumer stream");
         assertThat(scalable("applications.client.receiverQueueSize", 100).applications().client().receiverQueueSize())
                 .isEqualTo(100);
+    }
+
+    @Test
+    public void schedulesTheRestartsFromTheMeasurementsStart() {
+        // Without startSeconds, nothing is scheduled and the gateways don't tell when the measurement starts
+        IotScenario unscheduled = scalable("behaviors.podRestarts", Map.of("intervalSeconds", 30, "fraction", 0.1));
+        assertThat(unscheduled.scheduledRestartRounds()).isZero();
+        assertThat(unscheduled.awaitsMeasurementStart()).isFalse();
+        IotScenario scheduled = scalable("measurement", Map.of("seconds", 120, "messages", 0), "timeoutSeconds", 600,
+                "behaviors.podRestarts", Map.of("intervalSeconds", 30, "fraction", 0.5, "startSeconds", 15));
+        assertThat(scheduled.awaitsMeasurementStart()).isTrue();
+        // at 15, 45, 75 and 105 s
+        assertThat(scheduled.scheduledRestartRounds()).isEqualTo(4);
+        assertThat(scheduled.behaviors().podRestarts().podsPerRestart(3)).isEqualTo(2);
+        // not at the measurement's end
+        assertThat(scalable("measurement", Map.of("seconds", 120, "messages", 0), "timeoutSeconds", 600,
+                "behaviors.podRestarts", Map.of("intervalSeconds", 30, "fraction", 0.5, "startSeconds", 30))
+                .scheduledRestartRounds()).isEqualTo(3);
+        // measurement.messages decide the measurement's length, and without a rate it isn't known
+        Map<String, Object> restarts = Map.of("intervalSeconds", 30, "fraction", 0.5, "startSeconds", 15);
+        assertThat(scalable("measurement", Map.of("seconds", 120, "messages", 6000), "rate", 100, "timeoutSeconds",
+                600, "behaviors.podRestarts", restarts).scheduledRestartRounds()).isEqualTo(2);
+        assertThatThrownBy(() -> scalable("measurement", Map.of("seconds", 120, "messages", 6000), "rate", 0,
+                "warmup", Map.of("seconds", 0, "messages", 100, "rounds", 1, "roundDelaySeconds", 0),
+                "timeoutSeconds", 600, "behaviors.podRestarts", restarts))
+                .hasMessageContaining("behaviors.podRestarts.startSeconds needs");
+        for (Map<String, Object> invalid : List.<Map<String, Object>>of(
+                Map.of("intervalSeconds", 30, "fraction", 0.5, "startSeconds", 120),
+                Map.of("intervalSeconds", 0, "fraction", 0.5, "startSeconds", 15),
+                Map.of("intervalSeconds", 30, "fraction", 0.5, "startSeconds", -1))) {
+            assertThatThrownBy(() -> scalable("measurement", Map.of("seconds", 120, "messages", 0), "timeoutSeconds",
+                    600, "behaviors.podRestarts", invalid)).as(invalid.toString())
+                    .hasMessageContaining("behaviors.podRestarts.startSeconds needs");
+        }
+    }
+
+    @Test
+    public void schedulesTheRestartsInAFractionalMeasurement() {
+        // 45.5 s
+        Object[] settings = {"rate", 100, "measurement", Map.of("messages", 4_550, "seconds", 1),
+                "timeoutSeconds", 600};
+        IotScenario scenario = scalable(with(settings, "behaviors.podRestarts",
+                Map.of("startSeconds", 15, "intervalSeconds", 30, "fraction", 0.5)));
+        assertThat(scenario.scheduledRestartRounds()).isEqualTo(2);
+        // the first has to begin before the second, and the second before the end
+        assertThat(scenario.restartRoundMillis(0)).isEqualTo(15_000);
+        assertThat(scenario.restartRoundEndMillis(0)).isEqualTo(45_000);
+        assertThat(scenario.restartRoundMillis(1)).isEqualTo(45_000);
+        assertThat(scenario.restartRoundEndMillis(1)).isEqualTo(45_500);
+        assertThat(scalable(with(settings, "behaviors.podRestarts",
+                Map.of("startSeconds", 45, "intervalSeconds", 30, "fraction", 0.5))).scheduledRestartRounds())
+                .isEqualTo(1);
+    }
+
+    @Test
+    public void failsOnRepublishedDuplicatesOnlyWhenAskedTo() {
+        assertThat(scalable().applications().failOnRepublishedDuplicates()).isFalse();
+        assertThat(scalable("applications.failOnRepublishedDuplicates", true).applications()
+                .failOnRepublishedDuplicates()).isTrue();
+    }
+
+    @Test
+    public void crashesAPodThatHasItsOwnClient() {
+        // 2 applications of 3 pods with 6 clients
+        Object[] valid = {"applications.deliveryGapMillis", 100, "measurement", Map.of("seconds", 120, "messages", 0),
+                "timeoutSeconds", 600, "behaviors.podCrash", Map.of("startSeconds", 60)};
+        IotScenario crash = scalable(valid);
+        assertThat(crash.behaviors().podCrash()).isEqualTo(new IotScenario.PodCrash(60, false));
+        assertThat(crash.awaitsMeasurementStart()).isTrue();
+        assertThat(partitioned(valid).behaviors().podCrash().startSeconds()).isEqualTo(60);
+        assertThat(scalable().behaviors().podCrash()).isNull();
+        assertThatThrownBy(() -> scalable(with(valid, "applications.clientCount", 5)))
+                .hasMessageContaining("behaviors.podCrash needs at least 2 pods for each application, and an"
+                        + " applications.clientCount of a client for each pod, 6");
+        assertThatThrownBy(() -> scalable(with(valid, "applications.deliveryGapMillis", null)))
+                .hasMessageContaining("behaviors.podCrash needs applications.deliveryGapMillis");
+        assertThatThrownBy(() -> scalable(with(valid, "behaviors.podRestarts",
+                Map.of("intervalSeconds", 30, "fraction", 0.5))))
+                .hasMessageContaining("doesn't support behaviors.podRestarts");
+        assertThatThrownBy(() -> scalable(with(valid, "behaviors.podCrash", Map.of("startSeconds", 120))))
+                .hasMessageContaining("behaviors.podCrash.startSeconds needs a rate");
+    }
+
+    @Test
+    public void checksTheBacklogWithBatchesOrADrainCheck() {
+        assertThat(scalable().backlogCheckSeconds()).isNull();
+        assertThat(scalable("applications.drainCheckSeconds", 30).backlogCheckSeconds()).isEqualTo(30);
+        assertThat(partitioned("applications.drainCheckSeconds", 30).backlogCheckSeconds()).isEqualTo(30);
+        Map<String, Object> batch = Map.of("mode", "plain", "messages", 10, "timeoutSeconds", 20);
+        assertThat(scalable("applications.scalableConsumer", "stream", "applications.acknowledgmentBatch", batch)
+                .backlogCheckSeconds()).isEqualTo(20);
+        assertThatThrownBy(() -> scalable("applications.scalableConsumer", "stream",
+                "applications.acknowledgmentBatch", batch, "applications.drainCheckSeconds", 30))
+                .hasMessageContaining("applications.drainCheckSeconds must be at least 1");
+        assertThatThrownBy(() -> scalable("applications.drainCheckSeconds", 0))
+                .hasMessageContaining("applications.drainCheckSeconds must be at least 1");
     }
 
     // The scenario on persistent topics, through the v4 client
