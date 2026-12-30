@@ -38,7 +38,6 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Map.Entry;
 import java.util.Optional;
 import java.util.Set;
 import java.util.TreeMap;
@@ -1547,13 +1546,9 @@ public class TopicsImpl extends BaseResource implements Topics {
                 properties.put(BATCH_SIZE_HEADER, (String) tmp);
             }
 
-            for (Entry<String, List<Object>> entry : headers.entrySet()) {
-                String header = entry.getKey();
-                if ("X-Pulsar-PROPERTY".equals(header)) {
-                    Map<String, String> msgPropsTmp = new Gson().fromJson((String) entry.getValue().get(0), Map.class);
-                    properties.putAll(msgPropsTmp);
-                    break;
-                }
+            tmp = headers.getFirst("X-Pulsar-PROPERTY");
+            if (tmp != null) {
+                properties.putAll(new Gson().fromJson((String) tmp, Map.class));
             }
 
             tmp = headers.getFirst(BATCH_HEADER);
