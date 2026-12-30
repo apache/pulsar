@@ -56,6 +56,7 @@ import org.apache.bookkeeper.mledger.ManagedCursor;
 import org.apache.bookkeeper.mledger.ManagedCursor.IndividualDeletedEntries;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
 import org.apache.bookkeeper.mledger.ManagedLedgerException.CursorAlreadyClosedException;
+import org.apache.bookkeeper.mledger.ManagedLedgerException.NoMoreEntriesToReadException;
 import org.apache.bookkeeper.mledger.ManagedLedgerException.TooManyRequestsException;
 import org.apache.bookkeeper.mledger.Position;
 import org.apache.commons.collections4.CollectionUtils;
@@ -147,6 +148,7 @@ public abstract class PersistentReplicator extends AbstractReplicator
     private boolean cancelReadRequested;
     private boolean rewindRequested;
     private boolean readRetryScheduled;
+    private boolean reachedEndOfTopic;
 
     public PersistentReplicator(String localCluster, PersistentTopic localTopic, ManagedCursor cursor,
                                 String remoteCluster, String remoteTopic,
@@ -342,6 +344,24 @@ public abstract class PersistentReplicator extends AbstractReplicator
         requestReadProcessing(true);
     }
 
+    void resumeReadsAfterTermination() {
+        if (!cursor.hasMoreEntries() || cursor.getReadPosition().compareTo(topic.getMaxReadPosition()) > 0) {
+            return;
+        }
+        synchronized (inFlightTasks) {
+            if (state == Terminating || state == Terminated) {
+                return;
+            }
+            if (hasPendingRead()) {
+                // A read waiting before termination receives no notification on a cursor reset.
+                cancelReadRequested = true;
+            } else if (!reachedEndOfTopic) {
+                return;
+            }
+        }
+        requestReadProcessing(true, true);
+    }
+
     private void requestReadProcessing(boolean requestRead) {
         requestReadProcessing(requestRead, false);
     }
@@ -490,6 +510,11 @@ public abstract class PersistentReplicator extends AbstractReplicator
                     || waitForCursorRewindingRefCnf > 0) {
                 processingReads = false;
                 return false;
+            } else if (reachedEndOfTopic && !cursor.hasMoreEntries()) {
+                // A late ACK or an older retry can still request a read after the cursor drained.
+                readRequested = false;
+                processingReads = false;
+                return false;
             } else if (state != Started) {
                 retryDelayMillis = MESSAGE_RATE_BACKOFF_MS;
             } else {
@@ -501,6 +526,7 @@ public abstract class PersistentReplicator extends AbstractReplicator
                     retryDelayMillis = MESSAGE_RATE_BACKOFF_MS;
                 } else {
                     readRequested = false;
+                    reachedEndOfTopic = false;
                     task = createOrRecycleInFlightTaskIntoQueue(cursor.getReadPosition(), limits.messages);
                 }
             }
@@ -801,9 +827,18 @@ public abstract class PersistentReplicator extends AbstractReplicator
 
     // Called under the task queue lock, before a retry can recycle this batch.
     private void recordReadFailure(InFlightTask task, Throwable cause, ManagedLedgerException exception) {
+        task.entries = Collections.emptyList();
+        if (exception instanceof NoMoreEntriesToReadException) {
+            diagnostics.readCompleted();
+            task.submissionComplete = true;
+            reachedEndOfTopic = true;
+            // An add can finish between the cursor's empty check and this callback. Let the read
+            // owner recheck the cursor before going idle, after any requested rewind.
+            readRequested |= !task.skipReadResultDueToCursorRewind;
+            return;
+        }
         task.readException = exception;
         task.readFailureMessage = diagnostics.readFailed(task.readPos, cause);
-        task.entries = Collections.emptyList();
     }
 
     private void handleReadFailure(ManagedLedgerException exception, InFlightTask task) {

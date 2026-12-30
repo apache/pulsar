@@ -3275,6 +3275,12 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
         return ledger;
     }
 
+    private void resumeReplicatorsAfterTermination() {
+        replicators.values().forEach(replicator -> ((PersistentReplicator) replicator).resumeReadsAfterTermination());
+        shadowReplicators.values().forEach(replicator ->
+                ((PersistentReplicator) replicator).resumeReadsAfterTermination());
+    }
+
     @Override
     public void updateRates(NamespaceStats nsStats, NamespaceBundleStats bundleStats,
                             StatsOutputStream topicStatsStream,
@@ -3284,6 +3290,10 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
         topicStatsHelper.reset();
 
         replicators.forEach((region, replicator) -> replicator.updateRates());
+        // A cursor reset on a terminated topic has no subsequent publish to wake the replicator.
+        if (ledger.isTerminated()) {
+            resumeReplicatorsAfterTermination();
+        }
 
         final MutableInt producerCount = new MutableInt();
         topicStatsStream.startObject(topic);
@@ -5169,6 +5179,8 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
             public void terminateComplete(Position lastCommittedPosition, Object ctx) {
                 producers.values().forEach(Producer::disconnect);
                 subscriptions.forEach((name, sub) -> sub.topicTerminated());
+                // An add already in flight can succeed after a read reports the end of the topic.
+                resumeReplicatorsAfterTermination();
 
                 Position lastPosition = lastCommittedPosition;
                 MessageId messageId = new MessageIdImpl(lastPosition.getLedgerId(), lastPosition.getEntryId(), -1);

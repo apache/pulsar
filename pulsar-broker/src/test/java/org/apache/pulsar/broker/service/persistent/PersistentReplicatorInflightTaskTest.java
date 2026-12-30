@@ -18,6 +18,7 @@
  */
 package org.apache.pulsar.broker.service.persistent;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyInt;
@@ -147,6 +148,51 @@ public class PersistentReplicatorInflightTaskTest extends OneWayReplicatorTestBa
         Thread.sleep(PersistentTopic.MESSAGE_RATE_BACKOFF_MS * 10);
         assertEquals(replicator.getState(), AbstractReplicator.State.Terminated);
         assertTrue(counter.get() <= 1);
+    }
+
+    @DataProvider
+    public Object[][] reloadAfterTermination() {
+        return new Object[][] {{true}, {false}};
+    }
+
+    @Test(dataProvider = "reloadAfterTermination")
+    public void testResetCursorAfterTopicTermination(boolean reload) throws Exception {
+        String topic = BrokerTestUtil.newUniqueName("persistent://" + replicatedNamespace + "/terminated-");
+        admin1.topics().createNonPartitionedTopic(topic);
+        // Retain the entry on the source so a reset can replay it after the replicator acknowledges it.
+        admin1.topics().createSubscription(topic, subscriptionName, MessageId.earliest);
+        PersistentReplicator original = getReplicator(topic);
+        try (Producer<String> producer = client1.newProducer(Schema.STRING).topic(topic).create()) {
+            producer.send("last entry");
+        }
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) original.getCursor().getManagedLedger();
+        Position last = ledger.getLastConfirmedEntry();
+        Awaitility.await().untilAsserted(() -> {
+            assertThat(original.getCursor().getMarkDeletedPosition()).isEqualTo(last);
+            assertThat(ledger.getWaitingCursorsCount()).isPositive();
+        });
+
+        admin1.topics().terminateTopic(topic);
+        // A reload issues a fresh read on the terminated ledger. Otherwise the original read is still waiting.
+        if (reload) {
+            admin1.topics().unload(topic);
+            admin1.topics().getStats(topic);
+        }
+        PersistentReplicator replicator = getReplicator(topic);
+        if (reload) {
+            Awaitility.await().untilAsserted(() -> {
+                synchronized (replicator.inFlightTasks) {
+                    assertThat(replicator.inFlightTasks).isNotEmpty().allMatch(InFlightTask::isDone);
+                }
+            });
+        }
+        assertThat(replicator.internalStats().lastReadFailure()).isNull();
+
+        ManagedCursor cursor = replicator.getCursor();
+        cursor.resetCursor(last);
+        pulsar1.getBrokerService().updateRates();
+        Awaitility.await().untilAsserted(() -> assertThat(cursor.getMarkDeletedPosition()).isEqualTo(last));
+        assertThat(replicator.internalStats().lastReadFailure()).isNull();
     }
 
     @Test
