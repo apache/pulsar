@@ -158,14 +158,15 @@ public class ReaderTest extends MockedPulsarServiceBaseTest {
 
     @Test
     public void testReaderGetLastMessageIds() throws Exception {
-        String topic1 = "persistent://my-property/my-ns/testReaderGetLastMessageIds-1";
+        String shortTopic = "my-property/my-ns/testReaderGetLastMessageIds-1";
+        String topic1 = "persistent://" + shortTopic;
         String topic2 = "persistent://my-property/my-ns/testReaderGetLastMessageIds-2";
         List<String> topicList = new ArrayList<>();
         topicList.add(topic1);
         topicList.add(topic2);
         @Cleanup
         Reader<byte[]> reader1 = pulsarClient.newReader()
-                .topic(topic1)
+                .topic(shortTopic)
                 .startMessageId(MessageId.earliest)
                 .readerName(subscription)
                 .create();
