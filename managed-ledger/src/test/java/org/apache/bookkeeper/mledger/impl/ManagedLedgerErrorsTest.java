@@ -1889,6 +1889,7 @@ public class ManagedLedgerErrorsTest extends MockedBookKeeperTestCase {
             assertFalse(failNextPut.get(), "The injected metadata failure must be triggered");
 
             assertEquals(ledger.getLedgersInfo().keySet(), Set.of(first.getLedgerId(), second.getLedgerId()));
+            assertNull(ledger.getLastTrimmedPosition());
             assertEquals(ledger.getNumberOfEntries(), entriesBefore);
             assertEquals(ledger.getTotalSize(), sizeBefore);
             assertEquals(bkc.getLedgers(), Set.of(first.getLedgerId(), second.getLedgerId()));

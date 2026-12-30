@@ -373,6 +373,9 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
 
     volatile Position lastConfirmedEntry;
 
+    @Getter
+    private volatile Position lastTrimmedPosition;
+
     protected ManagedLedgerInterceptor managedLedgerInterceptor;
 
     protected volatile long lastAddEntryTimeMs = 0;
@@ -5550,6 +5553,7 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                 return true;
             }
 
+            final Position previousLastTrimmedPosition = lastTrimmedPosition;
             CompletableFuture<Void> trimFinished = null;
             try {
                 // A metadata update may have replaced a candidate while we were selecting ledgers.
@@ -5619,7 +5623,8 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                         // An unverified trim may have committed. Only deletion can restore it without exposing
                         // trimmed entries to readers.
                         if (error != null && (!readBackFailed.get() || currentState == State.FencedForDeletion)) {
-                            restoreLedgersAfterFailedTrim(ledgersToDelete, offloadedLedgersToDelete);
+                            restoreLedgersAfterFailedTrim(ledgersToDelete, offloadedLedgersToDelete,
+                                    previousLastTrimmedPosition);
                         }
                     } finally {
                         if (currentInFlightTrim != null && inFlightTrim == currentInFlightTrim) {
@@ -5685,7 +5690,8 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
      * ledger monitor.
      */
     private void restoreLedgersAfterFailedTrim(List<LedgerInfo> ledgersToDelete,
-                                               List<LedgerInfo> offloadedLedgersToDelete) {
+                                               List<LedgerInfo> offloadedLedgersToDelete,
+                                               Position previousLastTrimmedPosition) {
         if (!ownsLedgerData()) {
             return;
         }
@@ -5698,6 +5704,7 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
         for (LedgerInfo ls : offloadedLedgersToDelete) {
             ledgers.put(ls.getLedgerId(), ls);
         }
+        lastTrimmedPosition = previousLastTrimmedPosition;
     }
 
     private void resolveTrimUpdateFailure(MetaStoreException failure, ManagedLedgerInfo attemptedInfo,
@@ -5811,6 +5818,13 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
 
             invalidateReadHandle(ls.getLedgerId());
 
+            // Publish the boundary before readers can observe the next ledger as the first retained one.
+            if (!ownsLedgerData()) {
+                // The source may have trimmed the ledger before the shadow observed its final entry count.
+                lastTrimmedPosition = PositionFactory.create(ls.getLedgerId(), Long.MAX_VALUE);
+            } else if (ls.getEntries() > 0) {
+                lastTrimmedPosition = PositionFactory.create(ls.getLedgerId(), ls.getEntries() - 1);
+            }
             ledgers.remove(ls.getLedgerId());
             NUMBER_OF_ENTRIES_UPDATER.addAndGet(this, -ls.getEntries());
             TOTAL_SIZE_UPDATER.addAndGet(this, -ls.getSize());
