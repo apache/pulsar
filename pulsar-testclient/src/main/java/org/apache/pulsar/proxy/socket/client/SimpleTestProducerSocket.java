@@ -104,7 +104,7 @@ public class SimpleTestProducerSocket {
             this.session.sendText(sampleMsg, callback);
             sendFuture.get();
         } else {
-            log.error("Session is already closed");
+            throw new IOException("WebSocket producer session is closed");
         }
     }
 

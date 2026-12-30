@@ -245,6 +245,7 @@ public class PerformanceClient extends CmdBase {
         String produceBaseEndPoint = this.proxyURL + "ws/v2/producer/" + restPath;
         HttpClient httpClient = new HttpClient();
         httpClient.setSslContextFactory(new SslContextFactory.Client(true));
+        List<CompletableFuture<?>> connections = new ArrayList<>();
         for (int i = 0; i < this.numTopics; i++) {
             String topic = this.numTopics > 1 ? produceBaseEndPoint + i : produceBaseEndPoint;
             URI produceUri = URI.create(topic);
@@ -274,10 +275,9 @@ public class PerformanceClient extends CmdBase {
 
             SimpleTestProducerSocket produceSocket = new SimpleTestProducerSocket(recorder);
 
-            CompletableFuture<?> connectFuture;
             try {
                 produceClient.start();
-                connectFuture = produceClient.connect(produceSocket, produceRequest);
+                connections.add(produceClient.connect(produceSocket, produceRequest));
             } catch (IOException e1) {
                 log.error().exceptionMessage(e1).log("Fail in connecting");
                 throw e1;
@@ -289,14 +289,19 @@ public class PerformanceClient extends CmdBase {
                 throw new IOException("Fail in starting client", e1);
             }
 
-            try {
-                connectFuture.get(CONNECT_TIMEOUT_SECONDS, TimeUnit.SECONDS);
-            } catch (InterruptedException e1) {
-                Thread.currentThread().interrupt();
-                throw e1;
-            } catch (Exception e1) {
-                log.error().exceptionMessage(e1).log("Fail in connecting");
-                throw new IOException("Fail in connecting", e1);
+            // Overlap handshakes without queuing every topic at Jetty's destination.
+            if (connections.size() >= httpClient.getMaxConnectionsPerDestination() || i == numTopics - 1) {
+                try {
+                    CompletableFuture.allOf(connections.toArray(CompletableFuture<?>[]::new))
+                            .get(CONNECT_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+                } catch (InterruptedException e1) {
+                    Thread.currentThread().interrupt();
+                    throw e1;
+                } catch (Exception e1) {
+                    log.error().exceptionMessage(e1).log("Fail in connecting");
+                    throw new IOException("Fail in connecting", e1);
+                }
+                connections.clear();
             }
 
             producersMap.put(produceUri.toString(), new Tuple(produceClient, produceRequest, produceSocket));
@@ -332,11 +337,6 @@ public class PerformanceClient extends CmdBase {
 
                         rateLimiter.acquire();
 
-                        if (producersMap.get(topic).getSocket().getSession() == null) {
-                            Thread.sleep(10000);
-                            PerfClientUtils.exit(1);
-                        }
-
                         byte[] payloadData;
                         if (this.payloadFilename != null) {
                             if (messageFormatter != null) {
@@ -348,7 +348,8 @@ public class PerformanceClient extends CmdBase {
                         } else {
                             payloadData = payloadBytes;
                         }
-                        producersMap.get(topic).getSocket().sendMsg(String.valueOf(totalSent++), payloadData);
+                        producersMap.get(topic).getSocket().sendMsg(String.valueOf(totalSent), payloadData);
+                        totalSent++;
                         messagesSent.increment();
                         bytesSent.add(payloadData.length);
                         totalMessagesSent.increment();

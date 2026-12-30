@@ -19,6 +19,7 @@
 package org.apache.pulsar.proxy.socket.client;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStreamReader;
@@ -26,6 +27,7 @@ import java.io.OutputStream;
 import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
+import java.net.SocketTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -38,7 +40,6 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import org.apache.pulsar.testclient.PerfClientUtils;
 import org.apache.pulsar.testclient.PulsarPerfTestTool;
@@ -85,39 +86,24 @@ public class PerformanceClientExitCodeTest {
 
     @Test(timeOut = 30000)
     public void exitsNonZeroWhenAuthenticationFails() throws Exception {
-        int unusedPort = unusedPort();
-        assertExitCode(1, "websocket-producer", "-u", "ws://127.0.0.1:" + unusedPort + "/",
-                "--auth-plugin", "no.such.Plugin", "--auth-params", "a:b", "persistent://public/default/t");
+        try (ServerSocket listener = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))) {
+            assertExitCode(1, "websocket-producer", "-u", "ws://127.0.0.1:" + listener.getLocalPort() + "/",
+                    "--auth-plugin", "no.such.Plugin", "--auth-params", "a:b", "persistent://public/default/t");
+            listener.setSoTimeout(500);
+            assertThatThrownBy(() -> {
+                try (Socket ignored = listener.accept()) {
+                    // A connection here would mask the authentication failure.
+                }
+            }).isInstanceOf(SocketTimeoutException.class);
+        }
     }
 
     @Test(timeOut = 30000)
-    public void exitsNonZeroWhenSendThreadFails() throws Exception {
+    public void exitsNonZeroWhenProducerDisconnectsDuringSend() throws Exception {
         try (HandshakeServer server = new HandshakeServer()) {
-            Thread command = new Thread(() -> {
-                try {
-                    PulsarPerfTestTool.main(new String[] {
-                            confFile.toString(), "websocket-producer", "-u", "ws://127.0.0.1:" + server.port() + "/",
-                            "-r", "0", "persistent://public/default/t"
-                    });
-                } catch (Throwable t) {
-                    commandError.set(t);
-                }
-            }, "websocket-producer-exit-test");
-            PerfClientUtils.setExitProcedure(code -> {
-                exitCodes.add(code);
-                Thread running = commandThread.get();
-                if (running != null) {
-                    running.interrupt();
-                }
-            });
-            commandThread.set(command);
-            command.start();
-            command.join(25000);
-
-            assertThat(command.isAlive()).as("websocket-producer command finished").isFalse();
-            assertThat(commandError.get()).isNull();
-            assertThat(exitCodes).isNotEmpty();
-            assertThat(exitCodes).as("exit codes requested by websocket-producer").containsOnly(1);
+            assertExitCode(1, "websocket-producer", "-u", "ws://127.0.0.1:" + server.port() + "/",
+                    "-r", "2", "-m", "4", "persistent://public/default/t");
+            assertThat(server.received.getCount()).as("a send reached the server before it closed").isZero();
         }
     }
 
@@ -155,11 +141,11 @@ public class PerformanceClientExitCodeTest {
         }
     }
 
-    /** Accepts one WebSocket handshake and keeps the connection open so the send loop can start. */
+    /** Close the socket as soon as the first WebSocket frame arrives. */
     private static final class HandshakeServer implements AutoCloseable {
         private final ServerSocket serverSocket;
         private final ExecutorService executor = Executors.newSingleThreadExecutor();
-        private final CountDownLatch connected = new CountDownLatch(1);
+        private final CountDownLatch received = new CountDownLatch(1);
         private final List<Socket> sockets = new CopyOnWriteArrayList<>();
 
         HandshakeServer() throws IOException {
@@ -188,9 +174,8 @@ public class PerformanceClientExitCodeTest {
                         + "Sec-WebSocket-Accept: " + accept + "\r\n\r\n")
                         .getBytes(StandardCharsets.ISO_8859_1));
                 out.flush();
-                connected.countDown();
-                while (!socket.isClosed() && socket.getInputStream().read() != -1) {
-                    // Keep the connection open until the test finishes.
+                if (socket.getInputStream().read() != -1) {
+                    received.countDown();
                 }
             } catch (Exception e) {
                 // The socket is closed by the test when it finishes.
@@ -211,7 +196,6 @@ public class PerformanceClientExitCodeTest {
 
         @Override
         public void close() throws Exception {
-            connected.await(5, TimeUnit.SECONDS);
             serverSocket.close();
             for (Socket socket : sockets) {
                 socket.close();
