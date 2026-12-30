@@ -555,6 +555,7 @@ setting, so `receiverQueueSize` is for queue consumers only.
 | `iot-scalable-telemetry-broker-crashes.yaml` | `iot-scalable-telemetry-broker-crashes-control.yaml` | Queue consumers and Shared subscriptions at 5,000 msg/s, 192 segments or partitions on two brokers, while each broker's process is killed once |
 | `iot-scalable-telemetry-stream-broker-crashes.yaml` | `iot-scalable-telemetry-stream-broker-crashes-control.yaml` | Stream consumers and Failover subscriptions, one application of 16 pods, during the same crashes |
 | `iot-scalable-telemetry-reconnects.yaml` | `iot-scalable-telemetry-reconnects-control.yaml` | Queue consumers and Shared subscriptions, 4 applications of 10 pods, while every connection of the clients is reset at once |
+| `iot-scalable-telemetry-many-topics.yaml` | `iot-scalable-telemetry-many-topics-control.yaml` | Queue consumers and Shared subscriptions at 5,000 msg/s, 4 applications of 2 pods, on 1,000 topics of one segment or partition |
 | `iot-scalable-telemetry-stuck-pod.yaml` | `iot-scalable-telemetry-stuck-pod-control.yaml` | Queue consumers and Shared subscriptions, 4 applications of 10 pods, of which one pod processes nothing for 30 s |
 | `iot-scalable-telemetry-failures.yaml` | `iot-scalable-telemetry-failures-control.yaml` | Queue consumers and Shared subscriptions, 4 applications of 10 pods, of whose messages 5 % fail twice and 0.1 % every time |
 
@@ -668,6 +669,19 @@ interruptions with their times, and `network-events.jsonl` the time of the reset
   broker. That's why the pair has only 4 applications of 10 pods: on a 16-core host, a run then used at most 11.3 cores
   in any of these seconds, and with 10 applications of 20 pods, 15.5. Look at the host's CPU in `host-io.csv` before
   comparing the two sides.
+
+### Many small topics
+
+`iot-scalable-telemetry-many-topics.yaml` and its control send to 1,000 topics of one segment or partition. Compare the
+brokers' and ZooKeeper's CPU use, not the applications': each message of the V5 applications passes through one more
+thread, since these pods receive with `receiveAsync()`, see [How the applications receive](#how-the-applications-receive).
+That's how the workload receives, not a cost of the V5 client in an application with few topics.
+
+- `--set workloads.iotTelemetry.rate=500` shows what the topics cost with hardly any messages.
+- The brokers' metrics and the topics' stats are read once a minute, which costs both sides the same. For the smallest
+  loads, turn both off with `--no-metrics --set topicStats.source=none`.
+- The first two minutes of the measurement still have work from opening the topics. Take the CPU use of the other three
+  from `container-stats.csv`.
 
 ### A pod that hangs
 
