@@ -178,12 +178,10 @@ public class NonPersistentSubscription extends AbstractSubscription {
         if (dispatcher != null) {
             dispatcher.removeConsumer(consumer);
         }
-        // preserve accumulative stats form removed consumer
-        ConsumerStatsImpl stats = consumer.getStats();
-        bytesOutFromRemovedConsumers.add(stats.bytesOutCounter);
-        msgOutFromRemovedConsumer.add(stats.msgOutCounter);
         // A consumer can be closed twice, for example by the broker and by its client. Only the first close counts.
         if (consumer.releaseUsageCount()) {
+            bytesOutFromRemovedConsumers.add(consumer.getBytesOutCounter());
+            msgOutFromRemovedConsumer.add(consumer.getMsgOutCounter());
             topic.decrementUsageCount();
         }
         // Unsubscribe when all the consumers disconnected. At a late close, the topic can already have another

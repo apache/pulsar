@@ -159,6 +159,7 @@ import org.apache.pulsar.common.partition.PartitionedTopicMetadata;
 import org.apache.pulsar.common.policies.data.ClusterData;
 import org.apache.pulsar.common.policies.data.Policies;
 import org.apache.pulsar.common.policies.data.TopicPolicies;
+import org.apache.pulsar.common.policies.data.stats.ConsumerStatsImpl;
 import org.apache.pulsar.common.policies.data.stats.SubscriptionStatsImpl;
 import org.apache.pulsar.common.protocol.ByteBufPair;
 import org.apache.pulsar.common.protocol.schema.SchemaVersion;
@@ -867,6 +868,31 @@ public class PersistentTopicTest extends MockedBookKeeperTestCase {
                 .hasRootCauseInstanceOf(BrokerServiceException.ConnectionClosedException.class);
         // The consumer was counted, and is uncounted once.
         Awaitility.await().untilAsserted(() -> assertThat(topic.currentUsageCount()).isZero());
+    }
+
+    @Test(dataProvider = "topicDomains")
+    public void testSharedConsumerClosedTwiceCountsMessagesAndBytesOnce(boolean persistent) throws Exception {
+        AbstractTopic topic = newTopic(persistent);
+        // Keep the non-persistent subscription alive when the first consumer leaves.
+        @Cleanup
+        Consumer remaining = subscribe(topic, SubType.Shared, 2);
+        Consumer consumer = subscribe(topic, SubType.Shared, 1);
+        AbstractSubscription subscription = (AbstractSubscription) consumer.getSubscription();
+        ConsumerStatsImpl stats = new ConsumerStatsImpl();
+        stats.msgOutCounter = 5;
+        stats.bytesOutCounter = 128;
+        consumer.updateStats(stats);
+
+        // The broker disconnects the consumer during a cursor reset and the client also closes it.
+        consumer.close(true);
+        assertThat(subscription.getMsgOutCounter()).isEqualTo(5);
+        assertThat(subscription.getBytesOutCounter()).isEqualTo(128);
+        consumer.close();
+
+        assertThat(subscription).extracting(AbstractSubscription::getMsgOutCounter,
+                AbstractSubscription::getBytesOutCounter).containsExactly(5L, 128L);
+        assertThat(topic.getMsgOutCounter()).isEqualTo(5);
+        assertThat(topic.getBytesOutCounter()).isEqualTo(128);
     }
 
     @DataProvider
