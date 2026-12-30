@@ -337,9 +337,9 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
     // gets its callback when BookKeeper has closed the ledger, so the close of the managed ledger waits for this future
     private volatile CompletableFuture<Void> addsClosingTheirLedger = CompletableFuture.completedFuture(null);
 
-    // Guarded by this. State.Terminated rejects writes immediately, but termination is only durable when this
-    // future succeeds. A null future with State.Terminated means the terminated position was recovered from metadata.
-    private CompletableFuture<Position> terminationFuture;
+    // Replaced under the ledger lock and read by cursors without that lock. State.Terminated rejects writes
+    // immediately, but the final position is only safe to report to readers after this future succeeds.
+    private volatile CompletableFuture<Position> terminationFuture;
     // Guarded by this. Set when closing the current ledger to terminate failed: a BookKeeper write handle replays the
     // failure of its first close, so a retry recovers the ledger instead of closing that handle again.
     private boolean terminationLedgerCloseFailed;
@@ -2467,6 +2467,16 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
     @Override
     public boolean isTerminated() {
         return state == State.Terminated;
+    }
+
+    @Override
+    public boolean isTerminationComplete() {
+        if (!isTerminated()) {
+            return false;
+        }
+        // A ledger reopened with a terminated position has no in-memory termination attempt.
+        CompletableFuture<Position> termination = terminationFuture;
+        return termination == null || (termination.isDone() && !termination.isCompletedExceptionally());
     }
 
     @Override

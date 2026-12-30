@@ -1726,6 +1726,7 @@ public class ManagedCursorImpl implements ManagedCursor {
 
             // Without a registration, the read has to start even if these entries are acknowledged meanwhile, for
             // example because the backlog is cleared: nothing else would wake it up. It then ends without entries.
+            boolean terminationComplete = false;
             boolean moreEntries = hasMoreEntries();
             if (moreEntries) {
                 log.debug("Skipping notification registering, entries available");
@@ -1733,6 +1734,8 @@ public class ManagedCursorImpl implements ManagedCursor {
                 log.debug("Still no entries available, registering for notification");
                 // Let the managed ledger know we want to be notified whenever a new entry is published
                 ledger.addWaitingCursor(this);
+                // Observe termination before the final check so it cannot use a stale view of the last entry.
+                terminationComplete = ledger.isTerminationComplete();
                 // Check again the entries count, since an entry could have been written between the time we
                 // checked and the time we've asked to be notified by managed ledger
                 moreEntries = hasMoreEntries();
@@ -1752,7 +1755,7 @@ public class ManagedCursorImpl implements ManagedCursor {
                 } else {
                     log.debug().attr("opReadId", opReadId).log("Notification was already cancelled for op id");
                 }
-            } else if (ledger.isTerminated()) {
+            } else if (terminationComplete) {
                 synchronized (registerToWaitingCursorsLock) {
                     if (!WAITING_READ_OP_UPDATER.compareAndSet(this, waitingRead, null)) {
                         return;
