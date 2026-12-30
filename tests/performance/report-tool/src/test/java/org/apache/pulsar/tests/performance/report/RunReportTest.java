@@ -120,6 +120,30 @@ public class RunReportTest {
     }
 
     @Test
+    public void showsTheRestartedPodsOfEachApplication() throws Exception {
+        JsonNode workload = mapper.readTree("{\"applications\": {\"subscriptionPrefix\": \"app-\"}}");
+        String none = "\"podRestarts\": {\"restarted\": 0, \"scheduled\": 0}";
+        StringBuilder report = new StringBuilder();
+        RunReport.appendPodRestarts(report, workload, List.of(
+                mapper.readTree("{\"applicationIndex\": 0, \"podRestarts\": {\"restarted\": 8, \"scheduled\": 8,"
+                        + " \"maxLateMillis\": 130, \"maxCloseMillis\": 120, \"maxOpenMillis\": 1450}}"),
+                // without a schedule
+                mapper.readTree("{\"applicationIndex\": 1, \"podRestarts\": {\"restarted\": 3, \"scheduled\": 0,"
+                        + " \"maxCloseMillis\": 5, \"maxOpenMillis\": 6}}"),
+                // a scheduled restart that never happened shows too
+                mapper.readTree("{\"applicationIndex\": 2, \"podRestarts\": {\"restarted\": 0, \"scheduled\": 8}}"),
+                mapper.readTree("{\"applicationIndex\": 3, " + none + "}")));
+        assertThat(report.toString()).contains("## Pod restarts", "| app-0 | 8 | 8 | 130 ms | 120 ms | 1,450 ms |",
+                "| app-1 | 3 | – | – | 5 ms | 6 ms |",
+                "| app-2 | 0 | 8 | – | 0 ms | 0 ms |").doesNotContain("app-3");
+        // a run without restarts, or from before they were recorded, has no section
+        StringBuilder without = new StringBuilder();
+        RunReport.appendPodRestarts(without, workload, List.of(mapper.readTree("{\"applicationIndex\": 0}"),
+                mapper.readTree("{\"applicationIndex\": 1, " + none + "}")));
+        assertThat(without.toString()).isEmpty();
+    }
+
+    @Test
     public void showsTheMessagesThatLateApplicationsSkipped() throws Exception {
         JsonNode workload = mapper.readTree("{\"applications\": {\"subscriptionPrefix\": \"app-\"}}");
         long start = 1_000_000;
