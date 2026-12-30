@@ -517,7 +517,10 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
             brokerInterceptor.onConnectionClosed(this);
         }
 
-        cnxsPerThread.get().remove(this);
+        // channelActive only registers connections for which it recorded a creation.
+        if (cnxsPerThread.get().remove(this)) {
+            this.service.getPulsarStats().recordConnectionClose();
+        }
         if (authRefreshTask != null) {
             authRefreshTask.cancel(false);
         }
@@ -615,8 +618,6 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
             }
             scalableConsumerRegistrations.clear();
         }
-
-        this.service.getPulsarStats().recordConnectionClose();
 
         // complete possible pending connection check future
         if (connectionCheckInProgress != null && !connectionCheckInProgress.isDone()) {
