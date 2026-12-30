@@ -4228,6 +4228,10 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
 
     @Override
     public void checkGC() {
+        checkGC(false);
+    }
+
+    private void checkGC(boolean shadowSourceChecked) {
         if (TopicName.get(topic).isSegment()) {
             // Segment-backing topics are owned by ScalableTopicController; its GC tick
             // decides when a sealed segment is drained + retention-expired and deletes
@@ -4266,6 +4270,8 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
         } else if (deleteEnabled && shouldTopicBeRetained()) {
             // Topic activity is still within the retention period
             return;
+        } else if (deleteEnabled && shadowSourceTopic != null && !shadowSourceChecked) {
+            checkShadowSourceBeforeDeletion();
         } else {
             if (closeEnabled) {
                 close(true, false)
@@ -4304,6 +4310,28 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                         return null;
                     });
         }
+    }
+
+    private void checkShadowSourceBeforeDeletion() {
+        // Unloading the source disconnects its producer, but the source can still list this shadow.
+        TopicPoliciesService service = brokerService.pulsar().getTopicPoliciesService();
+        if (service == TopicPoliciesService.DISABLED) {
+            return;
+        }
+        service.getTopicPoliciesAsync(shadowSourceTopic, TopicPoliciesService.GetType.LOCAL_ONLY)
+                .thenAcceptAsync(policies -> {
+                    var targets = policies.map(TopicPolicies::getShadowTopics).orElse(List.of());
+                    TopicName shadow = TopicName.getPartitionedTopicName(topic);
+                    if (targets.stream().map(TopicName::get).noneMatch(shadow::equals)) {
+                        // Activity and retention may have changed during the lookup.
+                        checkGC(true);
+                    }
+                }, brokerService.executor())
+                .exceptionally(error -> {
+                    log.warn().attr("source", shadowSourceTopic).exception(error)
+                            .log("Skipping inactive shadow topic deletion after a failed source policy check");
+                    return null;
+                });
     }
 
     private CompletableFuture<Void> deleteSchemaAndPoliciesIfAllPartitionsDeleted() {
