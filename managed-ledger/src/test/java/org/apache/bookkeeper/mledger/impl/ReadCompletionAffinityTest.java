@@ -730,13 +730,13 @@ public class ReadCompletionAffinityTest extends MockedBookKeeperTestCase {
                     ManagedLedgerConfig config, Supplier<CompletableFuture<Boolean>> ownershipChecker) {
                 return new ManagedLedgerImpl(this, bk, store, config, scheduledExecutor, name, ownershipChecker) {
                     @Override
-                    void updateLastPositionAndCounter(Position addedEntry) {
+                    void updateLastPositionAndCounter(Position addedEntry, int dataLength) {
                         CompletableFuture<Void> cached = nextConfirmation.getAndSet(null);
                         if (cached != null) {
                             // Run the read inline after cache insertion and before publishing the new LAC.
                             cached.complete(null);
                         }
-                        super.updateLastPositionAndCounter(addedEntry);
+                        super.updateLastPositionAndCounter(addedEntry, dataLength);
                     }
                 };
             }

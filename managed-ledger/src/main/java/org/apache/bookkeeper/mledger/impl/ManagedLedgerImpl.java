@@ -254,7 +254,7 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
             .newUpdater(ManagedLedgerImpl.class, "entriesAddedCounter");
     @SuppressWarnings("unused")
     private volatile long entriesAddedCounter = 0;
-    // Held to update entriesAddedCounter and lastConfirmedEntry as one when an entry is added
+    // Serializes add completions with termination recovery and protects the position/counter pair.
     private final StampedLock lastPositionAndCounterLock = new StampedLock();
 
     static final AtomicLongFieldUpdater<ManagedLedgerImpl> NUMBER_OF_ENTRIES_UPDATER = AtomicLongFieldUpdater
@@ -2284,13 +2284,10 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                 if (state == State.Terminated) {
                     adopted = true;
                     currentLedger = recovered;
-                    hasTerminationReadHandle = true;
                     terminationLedgerCloseFailed = false;
                     long lastAddConfirmed = recovered.getLastAddConfirmed();
-                    hasNewEntries = lastAddConfirmed >= 0
-                            && lastConfirmedEntry.compareTo(ledgerId, lastAddConfirmed) < 0;
-                    lastConfirmedEntry = PositionFactory.create(ledgerId, lastAddConfirmed);
                     updateClosedLedgerInfo(recovered, lastAddConfirmed, false);
+                    hasNewEntries = recordRecoveredLedger(PositionFactory.create(ledgerId, lastAddConfirmed));
                     terminationPositionReady = true;
                 }
             }
@@ -2318,6 +2315,29 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                 .withOrderingKey(name)
                 .execute()
                 .whenComplete((rh, ex) -> completeOpenCallback(log, ledgerId, opencb, rh, ex));
+    }
+
+    // Called under the ledger monitor, which also guards trimming. The write handle's length can include
+    // unconfirmed adds, so use the final ledger list to count each retained entry and its bytes exactly once.
+    private boolean recordRecoveredLedger(Position recoveredPosition) {
+        long entries = 0;
+        long size = 0;
+        for (LedgerInfo info : ledgers.values()) {
+            entries += info.getEntries();
+            size += info.getSize();
+        }
+        long stamp = lastPositionAndCounterLock.writeLock();
+        try {
+            boolean hasNewEntries = recoveredPosition.getEntryId() >= 0
+                    && lastConfirmedEntry.compareTo(recoveredPosition) < 0;
+            hasTerminationReadHandle = true;
+            NUMBER_OF_ENTRIES_UPDATER.set(this, entries);
+            TOTAL_SIZE_UPDATER.set(this, size);
+            lastConfirmedEntry = recoveredPosition;
+            return hasNewEntries;
+        } finally {
+            lastPositionAndCounterLock.unlockWrite(stamp);
+        }
     }
 
     /**
@@ -7008,14 +7028,18 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
 
     /**
      * Counts an added entry and makes it the last confirmed entry, as one update for
-     * {@link #getLastPositionAndCounter()}. The other updates of {@code lastConfirmedEntry} leave the counter
-     * unchanged, so they don't take the lock.
+     * {@link #getLastPositionAndCounter()}.
      */
-    void updateLastPositionAndCounter(Position addedEntry) {
+    void updateLastPositionAndCounter(Position addedEntry, int dataLength) {
         long stamp = lastPositionAndCounterLock.writeLock();
         try {
             ENTRIES_ADDED_COUNTER_UPDATER.incrementAndGet(this);
-            lastConfirmedEntry = addedEntry;
+            // Recovery already included late add completions in the totals and set the final position.
+            if (!hasTerminationReadHandle) {
+                NUMBER_OF_ENTRIES_UPDATER.incrementAndGet(this);
+                TOTAL_SIZE_UPDATER.addAndGet(this, dataLength);
+                lastConfirmedEntry = addedEntry;
+            }
         } finally {
             lastPositionAndCounterLock.unlockWrite(stamp);
         }
