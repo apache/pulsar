@@ -35,6 +35,7 @@ import java.time.Duration;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.List;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
@@ -185,6 +186,30 @@ public class PatternConsumerUpdateQueueTest {
 
         // cleanup.
         instance.close();
+    }
+
+    @Test
+    public void testClosedChildCleanupPrecedesQueuedRecheck() {
+        CompletableFuture<Void> running = new CompletableFuture<>();
+        CompletableFuture<Void> cleanup = new CompletableFuture<>();
+        try (QueueInstance instance = createInstance(running, CompletableFuture.completedFuture(null), null)) {
+            ConsumerImpl<?> child = mock(ConsumerImpl.class);
+            when(instance.mockedConsumer.removeClosedChildren(Set.of(child))).thenReturn(cleanup);
+            instance.queue.appendRecheckOp();
+            instance.queue.appendRecheckOp();
+            instance.queue.appendClosedChild(child);
+            instance.queue.appendClosedChild(child);
+            verify(instance.mockedConsumer, never()).removeClosedChildren(any());
+
+            running.complete(null);
+            verify(instance.mockedConsumer).removeClosedChildren(Set.of(child));
+            verify(instance.mockedConsumer).recheckTopicsChange();
+            cleanup.complete(null);
+            verify(instance.mockedConsumer, times(2)).recheckTopicsChange();
+            instance.queue.cancelAllAndWaitForTheRunningTask().join();
+            instance.queue.appendClosedChild(child);
+            verify(instance.mockedConsumer).removeClosedChildren(any());
+        }
     }
 
     @Test

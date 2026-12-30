@@ -33,6 +33,7 @@ import java.util.List;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -70,7 +71,8 @@ public class PatternMultiTopicsConsumerImpl<T> extends MultiTopicsConsumerImpl<T
     private final AtomicInteger recheckPatternEpoch = new AtomicInteger();
     private volatile Timeout recheckPatternTimeout = null;
 
-    private PatternConsumerUpdateQueue updateTaskQueue;
+    private final PatternConsumerUpdateQueue updateTaskQueue;
+    private List<ConsumerImpl<T>> closedDuringInit;
     private volatile boolean closed = false;
     private CompletableFuture<Void> closeFuture;
 
@@ -94,7 +96,13 @@ public class PatternMultiTopicsConsumerImpl<T> extends MultiTopicsConsumerImpl<T
         this.subscriptionMode = subscriptionMode;
         this.namespaceName = topicsPattern.namespace();
         this.topicsChangeListener = new PatternTopicsChangedListener();
-        this.updateTaskQueue = new PatternConsumerUpdateQueue(this);
+        synchronized (this) {
+            this.updateTaskQueue = new PatternConsumerUpdateQueue(this);
+            if (closedDuringInit != null) {
+                closedDuringInit.forEach(updateTaskQueue::appendClosedChild);
+                closedDuringInit = null;
+            }
+        }
         if (subscriptionMode == Mode.PERSISTENT) {
             subscribeFuture.whenComplete((__, exception) -> {
                 if (!closed && exception == null) {
@@ -326,71 +334,87 @@ public class PatternMultiTopicsConsumerImpl<T> extends MultiTopicsConsumerImpl<T
         CompletableFuture<Void> onTopicsAdded(Collection<String> addedTopics);
     }
 
+    void onChildClosed(ConsumerImpl<T> child) {
+        synchronized (this) {
+            // The superclass starts subscribing before the update queue is constructed.
+            if (updateTaskQueue == null) {
+                if (closedDuringInit == null) {
+                    closedDuringInit = new ArrayList<>();
+                }
+                closedDuringInit.add(child);
+                return;
+            }
+        }
+        updateTaskQueue.appendClosedChild(child);
+    }
+
+    CompletableFuture<Void> removeClosedChildren(Collection<? extends ConsumerImpl<?>> children) {
+        Set<String> removed = new HashSet<>();
+        Set<Schema<?>> schemas = Collections.newSetFromMap(new IdentityHashMap<>());
+        for (ConsumerImpl<?> child : children) {
+            String name = child.getTopic();
+            if (consumers.remove(name, child)) {
+                allTopicPartitionsNumber.decrementAndGet();
+                pausedConsumers.remove(child);
+                removed.add(name);
+                if (child.schema != null && child.schema != schema) {
+                    schemas.add(child.schema);
+                }
+            }
+        }
+        if (removed.isEmpty()) {
+            return CompletableFuture.completedFuture(null);
+        }
+        removeTopicMessagesFromUnackedTracker(id -> removed.contains(id.getOwnerTopic()));
+        // A partition can disappear independently of its siblings. Keep the metadata until the last one goes.
+        removed.stream().map(TopicName::get).filter(TopicName::isPartitioned)
+                .map(TopicName::getPartitionedTopicName).distinct().forEach(this::removeEmptyPartitionedTopic);
+        // Partitions subscribed together can share the same schema.
+        if (schemas.isEmpty()) {
+            return CompletableFuture.completedFuture(null);
+        }
+        consumers.values().forEach(child -> schemas.remove(child.schema));
+        return FutureUtil.waitForAll(schemas.stream()
+                .map(candidate -> FutureUtil.supplySafely(candidate::closeAsync)).toList());
+    }
+
+    private void removeEmptyPartitionedTopic(String base) {
+        Integer partitions = partitionedTopics.get(base);
+        if (partitions != null) {
+            TopicName topicName = TopicName.get(base);
+            for (int i = 0; i < partitions; i++) {
+                if (consumers.containsKey(topicName.getPartition(i).toString())) {
+                    return;
+                }
+            }
+            partitionedTopics.remove(base, partitions);
+        }
+    }
+
     private class PatternTopicsChangedListener implements TopicsChangedListener {
 
-        /**
-         * {@inheritDoc}
-         */
         @Override
         public CompletableFuture<Void> onTopicsRemoved(Collection<String> removedTopics) {
             if (removedTopics.isEmpty()) {
                 return CompletableFuture.completedFuture(null);
             }
-
-            // Unsubscribe and remove consumers in memory.
-            List<CompletableFuture<Void>> unsubscribeList = new ArrayList<>(removedTopics.size());
-            Set<String> partialRemoved = new HashSet<>(removedTopics.size());
-            Set<String> partialRemovedForLog = new HashSet<>(removedTopics.size());
-            for (String tp : removedTopics) {
-                TopicName topicName = TopicName.get(tp);
-                ConsumerImpl<T> consumer = consumers.get(topicName.toString());
-                if (consumer != null) {
-                    CompletableFuture<Void> unsubscribeFuture = new CompletableFuture<>();
-                    consumer.closeAsync().whenComplete((__, ex) -> {
-                        if (ex != null) {
-                            log.error().attr("topic", topicName.toString())
-                                    .exception(ex)
-                                    .log("Pattern consumer failed to unsubscribe from topic");
-                            unsubscribeFuture.completeExceptionally(ex);
+            List<CompletableFuture<Void>> closing = new ArrayList<>();
+            Set<ConsumerImpl<T>> closed = ConcurrentHashMap.newKeySet();
+            for (String topic : removedTopics) {
+                ConsumerImpl<T> child = consumers.get(TopicName.get(topic).toString());
+                if (child != null) {
+                    closing.add(child.closeAsync(false).handle((__, ex) -> {
+                        if (ex == null) {
+                            closed.add(child);
                         } else {
-                            consumers.remove(topicName.toString(), consumer);
-                            unsubscribeFuture.complete(null);
+                            log.error().attr("topic", topic).exception(ex)
+                                    .log("Pattern consumer failed to unsubscribe from topic");
                         }
-                    });
-                    unsubscribeList.add(unsubscribeFuture);
-                    partialRemoved.add(topicName.getPartitionedTopicName());
-                    partialRemovedForLog.add(topicName.toString());
+                        return null;
+                    }));
                 }
             }
-            log.debug().attr("topics", partialRemovedForLog)
-                    .log("Pattern consumer remove topics");
-
-            // Remove partitioned topics in memory.
-            return FutureUtil.waitForAll(unsubscribeList).handle((__, ex) -> {
-                List<String> removedPartitionedTopicsForLog = new ArrayList<>();
-                for (String groupedTopicRemoved : partialRemoved) {
-                    Integer partitions = partitionedTopics.get(groupedTopicRemoved);
-                    if (partitions != null) {
-                        boolean allPartitionsHasBeenRemoved = true;
-                        for (int i = 0; i < partitions; i++) {
-                            if (consumers.containsKey(
-                                    TopicName.get(groupedTopicRemoved).getPartition(i).toString())) {
-                                allPartitionsHasBeenRemoved = false;
-                                break;
-                            }
-                        }
-                        if (allPartitionsHasBeenRemoved) {
-                            removedPartitionedTopicsForLog.add(String.format("%s with %s partitions",
-                                    groupedTopicRemoved, partitions));
-                            partitionedTopics.remove(groupedTopicRemoved, partitions);
-                            removeTopicMessagesFromUnackedTracker(groupedTopicRemoved);
-                        }
-                    }
-                }
-                log.debug().attr("removed", removedPartitionedTopicsForLog)
-                        .log("Pattern consumer removed partitioned topics because all partitions have been removed");
-                return null;
-            });
+            return FutureUtil.waitForAll(closing).thenCompose(__ -> removeClosedChildren(closed));
         }
 
         /**

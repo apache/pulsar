@@ -93,6 +93,33 @@ public class PatternConsumerSchemaTest {
     }
 
     @Test(dataProvider = "schemaVersioning")
+    public void testClosedPartitionLeavesSharedSchemaUsable(boolean versioned) throws Exception {
+        ResourceSchema template = new ResourceSchema(versioned);
+        try (PatternMultiTopicsConsumerImpl<byte[]> consumer = createConsumer(template)) {
+            setSubscribeResponses(List.of());
+            consumer.topicsChangeListener.onTopicsAdded(PARTITIONS).get(5, TimeUnit.SECONDS);
+            ConsumerImpl<byte[]> original = consumer.consumers.get(PARTITIONS.get(0));
+            ConsumerImpl<byte[]> sibling = consumer.consumers.get(PARTITIONS.get(1));
+            ResourceSchema shared = (ResourceSchema) original.schema;
+            original.closeWhenReceivedUnrecoverableError(
+                    new PulsarClientException.TopicDoesNotExistException(original.getTopic()), null);
+            Awaitility.await().untilAsserted(() -> assertThat(consumer.getConsumers()).containsExactly(sibling));
+            assertDecodes(sibling);
+
+            consumer.topicsChangeListener.onTopicsAdded(List.of(original.getTopic())).get(5, TimeUnit.SECONDS);
+            ConsumerImpl<byte[]> replacement = consumer.consumers.get(original.getTopic());
+            consumer.onChildClosed(original);
+            assertThat(consumer.consumers.get(original.getTopic())).isSameAs(replacement);
+            assertThat(consumer.allTopicPartitionsNumber.get()).isEqualTo(2);
+            assertDecodes(replacement);
+            consumer.topicsChangeListener.onTopicsRemoved(PARTITIONS).get(5, TimeUnit.SECONDS);
+            assertThat(shared.closeCount.get()).isEqualTo(versioned ? 1 : 0);
+            assertThat(consumer.getPartitionedTopics()).isEmpty();
+        }
+        assertThat(template.closeCount.get()).isEqualTo(1);
+    }
+
+    @Test(dataProvider = "schemaVersioning")
     public void testFailedPartitionKeepsHealthySiblingSchemaOpen(boolean versioned) throws Exception {
         ResourceSchema template = new ResourceSchema(versioned);
         PatternMultiTopicsConsumerImpl<byte[]> consumer = createConsumer(template);

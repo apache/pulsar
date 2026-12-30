@@ -1194,7 +1194,7 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
         removeTopicMessagesFromUnackedTracker(messageId -> messageId.hasSameBasePartitionedTopic(topicName));
     }
 
-    private void removeTopicMessagesFromUnackedTracker(Predicate<TopicMessageId> filter) {
+    void removeTopicMessagesFromUnackedTracker(Predicate<TopicMessageId> filter) {
         if (unAckedMessageTracker instanceof UnAckedTopicMessageTracker tracker) {
             tracker.removeTopicMessages(filter);
         } else if (unAckedMessageTracker instanceof UnAckedTopicMessageRedeliveryTracker tracker) {
@@ -1488,11 +1488,14 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
         // A child can connect or reconnect before it is published in consumers. Keep it paused until
         // publication and reconciliation with the parent so it cannot send FLOW with a stale state.
         configurationData.setStartPaused(true);
+        // A discovered partition must not recreate itself on reconnect, even when added to an existing group.
+        var patternParent = this instanceof PatternMultiTopicsConsumerImpl<T> pattern ? pattern : null;
         return ConsumerImpl.newConsumerImpl(client, partitionName,
                 configurationData, client.externalExecutorProvider(),
                 partitionIndex, true, listener != null, subFuture,
                 startMessageId, schema, this.internalConsumerInterceptors,
-                createIfDoesNotExist, startMessageRollbackDurationInSec, consumerInstanceId);
+                createIfDoesNotExist && patternParent == null, startMessageRollbackDurationInSec, consumerInstanceId,
+                patternParent);
     }
 
     // The child must already be published. Sharing the parent transition lock ensures that either

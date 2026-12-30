@@ -22,6 +22,8 @@ import com.google.common.annotations.VisibleForTesting;
 import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import io.github.merlimat.slog.Logger;
 import java.util.Collection;
+import java.util.HashSet;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
@@ -31,7 +33,7 @@ import org.apache.pulsar.common.api.proto.CommandWatchTopicListSuccess;
 /**
  * Used to make all tasks that will modify subscriptions will be executed one by one, and skip the unnecessary updating.
  *
- * So far, four three scenarios that will modify subscriptions:
+ * Scenarios that modify subscriptions:
  * 1. When start pattern consumer.
  * 2. After topic list watcher reconnected, it will call {@link PatternMultiTopicsConsumerImpl#recheckTopicsChange()}.
  *    this scenario only exists in the version >= 2.11 (both client-version and broker version are >= 2.11).
@@ -40,16 +42,15 @@ import org.apache.pulsar.common.api.proto.CommandWatchTopicListSuccess;
  * 4. The topics change events will trigger a
  *    {@code PatternMultiTopicsConsumerImpl#topicsChangeListener#onTopicsRemoved(Collection)} or
  *    {@code PatternMultiTopicsConsumerImpl#topicsChangeListener#onTopicsAdded(Collection)}.
- *
- * When you are using this client connect to the broker whose version >= 2.11, there are three scenarios: [1, 2, 4].
- * When you are using this client connect to the broker whose version < 2.11, there is only one scenario: [3] and all
- *   the event will run in the same thread.
+ * 5. A subscribed child closes after an unrecoverable reconnect failure.
  */
 @SuppressFBWarnings("EI_EXPOSE_REP2")
 public class PatternConsumerUpdateQueue {
     private static final Logger LOG = Logger.get(PatternConsumerUpdateQueue.class);
+    private static final UpdateTask REMOVE_CLOSED_CHILDREN = new UpdateTask(UpdateSubscriptionType.CHILDREN_CLOSED);
     private final Logger log;
     private final LinkedBlockingQueue<UpdateTask> pendingTasks;
+    private final Set<ConsumerImpl<?>> closedChildren = new HashSet<>();
 
     private final PatternMultiTopicsConsumerImpl<?> patternConsumer;
 
@@ -167,6 +168,15 @@ public class PatternConsumerUpdateQueue {
         doAppend(RecheckTask.INSTANCE);
     }
 
+    synchronized void appendClosedChild(ConsumerImpl<?> child) {
+        if (!closed) {
+            closedChildren.add(child);
+            if (taskInProgress == null) {
+                triggerNextTask();
+            }
+        }
+    }
+
     synchronized void appendWatchTopicListSuccessOp(CommandWatchTopicListSuccess response, String localStateTopicsHash,
                                               int epoch) {
         doAppend(new WatchTopicListSuccessTask(response, localStateTopicsHash, epoch));
@@ -202,7 +212,9 @@ public class PatternConsumerUpdateQueue {
             return;
         }
 
-        final UpdateTask task = pendingTasks.poll();
+        // A recheck compares names only. Always remove closed instances before it takes its snapshot,
+        // even when the queue has coalesced the other updates into a single recheck.
+        final UpdateTask task = closedChildren.isEmpty() ? pendingTasks.poll() : REMOVE_CLOSED_CHILDREN;
 
         // No pending task.
         if (task == null) {
@@ -211,7 +223,7 @@ public class PatternConsumerUpdateQueue {
         }
 
         // If there is a recheck task in queue, skip others and only call the recheck task.
-        if (recheckTaskInQueue && task.type != UpdateSubscriptionType.RECHECK) {
+        if (recheckTaskInQueue && task.type != UpdateSubscriptionType.RECHECK && task != REMOVE_CLOSED_CHILDREN) {
             triggerNextTask();
             return;
         }
@@ -219,6 +231,12 @@ public class PatternConsumerUpdateQueue {
         // Execute pending task.
         CompletableFuture<Void> newTaskFuture = null;
         switch (task.type) {
+            case CHILDREN_CLOSED: {
+                var children = Set.copyOf(closedChildren);
+                closedChildren.clear();
+                newTaskFuture = patternConsumer.removeClosedChildren(children);
+                break;
+            }
             case CONSUMER_INIT: {
                 newTaskFuture = patternConsumer.getSubscribeFuture().thenAccept(__ -> {}).exceptionally(ex -> {
                     // If the subscribe future was failed, the consumer will be closed.
@@ -317,6 +335,7 @@ public class PatternConsumerUpdateQueue {
 
     public synchronized CompletableFuture<Void> cancelAllAndWaitForTheRunningTask() {
         this.closed = true;
+        closedChildren.clear();
         if (taskInProgress == null) {
             return CompletableFuture.completedFuture(null);
         }
@@ -330,6 +349,7 @@ public class PatternConsumerUpdateQueue {
     private enum UpdateSubscriptionType {
         /** A marker that indicates the consumer's subscribe task. **/
         CONSUMER_INIT,
+        CHILDREN_CLOSED,
         /** Triggered by topic list watcher when topics changed. **/
         TOPICS_CHANGED,
         /** A fully check for pattern consumer. **/
