@@ -389,4 +389,43 @@ public class PulsarSourceTest {
         Mockito.verify(consumer, Mockito.times(1)).acknowledgeAsync(message);
     }
 
+    @Test(dataProvider = "sourceImpls")
+    @SuppressWarnings("unchecked")
+    public void testConnectorCanAckOnlyLastRecord(PulsarSourceConfig config) throws Exception {
+        config.setProcessingGuarantees(FunctionConfig.ProcessingGuarantees.EFFECTIVELY_ONCE);
+        PulsarSource source = getPulsarSource(config);
+        Consumer consumer = mock(Consumer.class);
+        Message first = mock(Message.class);
+        Message last = mock(Message.class);
+        when(first.getTopicName()).thenReturn(TOPIC);
+        when(last.getTopicName()).thenReturn(TOPIC);
+        when(consumer.acknowledgeCumulativeAsync(last)).thenReturn(CompletableFuture.completedFuture(null));
+        source.buildRecord(consumer, first);
+        source.buildRecord(consumer, last).ack();
+        Mockito.verify(consumer).acknowledgeCumulativeAsync(last);
+    }
+
+    @Test(dataProvider = "sourceImpls")
+    @SuppressWarnings("unchecked")
+    public void testEffectivelyOnceAckOrder(PulsarSourceConfig config) throws Exception {
+        config.setOrderFunctionResults(true);
+        config.setProcessingGuarantees(FunctionConfig.ProcessingGuarantees.EFFECTIVELY_ONCE);
+        PulsarSource source = getPulsarSource(config);
+        Consumer consumer = Mockito.mock(Consumer.class);
+        Mockito.when(consumer.acknowledgeCumulativeAsync(Mockito.any(Message.class)))
+                .thenReturn(CompletableFuture.completedFuture(null));
+        Message first = Mockito.mock(Message.class);
+        Message second = Mockito.mock(Message.class);
+        Message other = Mockito.mock(Message.class);
+        Mockito.when(first.getTopicName()).thenReturn(TOPIC);
+        Mockito.when(second.getTopicName()).thenReturn(TOPIC);
+        Mockito.when(other.getTopicName()).thenReturn(TOPIC + "-other");
+        var pending = source.buildRecord(consumer, first);
+        source.buildRecord(consumer, second).ack();
+        source.buildRecord(consumer, other).ack();
+        Mockito.verify(consumer).acknowledgeCumulativeAsync(other);
+        Mockito.verify(consumer, Mockito.never()).acknowledgeCumulativeAsync(second);
+        pending.ack();
+        Mockito.verify(consumer, Mockito.timeout(5000)).acknowledgeCumulativeAsync(second);
+    }
 }

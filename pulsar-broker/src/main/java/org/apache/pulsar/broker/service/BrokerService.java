@@ -57,6 +57,7 @@ import java.io.IOException;
 import java.lang.reflect.Field;
 import java.net.InetSocketAddress;
 import java.net.SocketAddress;
+import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.time.Clock;
 import java.time.Duration;
@@ -123,6 +124,7 @@ import org.apache.pulsar.broker.PulsarServerException;
 import org.apache.pulsar.broker.PulsarService;
 import org.apache.pulsar.broker.ServiceConfiguration;
 import org.apache.pulsar.broker.ServiceConfiguration.RequestFrameMemoryMode;
+import org.apache.pulsar.broker.ServiceConfigurationUtils;
 import org.apache.pulsar.broker.TransactionMetadataStoreService;
 import org.apache.pulsar.broker.authentication.AuthenticationService;
 import org.apache.pulsar.broker.authorization.AuthorizationService;
@@ -801,7 +803,8 @@ public class BrokerService implements Closeable {
             boolean isTls = "pulsar+ssl".equals(a.getAddress().getScheme());
             PulsarChannelInitializer.PulsarChannelOptions opts = PulsarChannelInitializer.PulsarChannelOptions.builder()
                             .enableTLS(isTls)
-                            .listenerName(a.getListenerName()).build();
+                            .listenerName(a.getListenerName())
+                            .defaultBinding(isLegacyPortBinding(serviceConfig, a)).build();
 
             ServerBootstrap b = defaultServerBootstrap.clone();
             PulsarChannelInitializer channelInitializer =
@@ -851,6 +854,29 @@ public class BrokerService implements Closeable {
         this.startSegmentLoadReporter();
         this.startClearInvalidateTopicNameCacheTask();
     }
+
+    private static boolean isLegacyPortBinding(ServiceConfiguration config, BindAddress bindAddress) {
+        String internalListenerName = StringUtils.defaultIfBlank(config.getInternalListenerName(),
+                ServiceConfiguration.DEFAULT_INTERNAL_LISTENER_NAME);
+        if (!StringUtils.equals(bindAddress.getListenerName(), internalListenerName)) {
+            return false;
+        }
+        URI address = bindAddress.getAddress();
+        if (config.getBrokerServicePort().isPresent()) {
+            URI legacy = URI.create(ServiceConfigurationUtils.brokerUrl(config.getBindAddress(),
+                    config.getBrokerServicePort().get()));
+            if (legacy.equals(address)) {
+                return true;
+            }
+        }
+        if (config.getBrokerServicePortTls().isPresent()) {
+            URI legacy = URI.create(ServiceConfigurationUtils.brokerUrlTls(config.getBindAddress(),
+                    config.getBrokerServicePortTls().get()));
+            return legacy.equals(address);
+        }
+        return false;
+    }
+
 
     /**
      * Start the periodic per-segment load reporter (PIP-483). On each tick this broker sweeps
@@ -1124,6 +1150,9 @@ public class BrokerService implements Closeable {
     public CompletableFuture<Void> closeAsync() {
         try {
             log.info("Shutting down Pulsar Broker service");
+            if (scalableTopicService != null) {
+                scalableTopicService.stopControllerOwnerChecks();
+            }
             var requestMemoryStopped = requestFrameMemoryController == null
                     ? CompletableFuture.<Void>completedFuture(null)
                     : requestFrameMemoryController.closeAsync();
@@ -1554,7 +1583,8 @@ public class BrokerService implements Closeable {
      *
      * @param topicName The topic name to validate
      * @return CompletableFuture that completes normally if validation passes, or
-     * completes exceptionally with NotAllowedException if validation fails
+     * completes exceptionally with NotAllowedException if validation fails or with
+     * TopicNotFoundException when a non-persistent partition's parent is being deleted
      */
     private CompletableFuture<Void> validateTopicConsistency(TopicName topicName) {
         if (NamespaceService.isHeartbeatNamespace(topicName.getNamespaceObject())) {
@@ -1563,9 +1593,11 @@ public class BrokerService implements Closeable {
         }
         TopicName baseTopicName =
                 topicName.isPartitioned() ? TopicName.get(topicName.getPartitionedTopicName()) : topicName;
-        return fetchPartitionedTopicMetadataAsync(baseTopicName)
+        // A cached partition count can still be valid after the parent was marked for deletion.
+        boolean refresh = topicName.isPartitioned() && !topicName.isPersistent();
+        return fetchPartitionedTopicMetadataAsync(baseTopicName, refresh)
                 .thenCompose(metadata -> {
-                    if (topicName.isPartitioned() && topicName.getPartitionIndex() >= metadata.partitions) {
+                    if (!refresh && topicName.isPartitioned() && topicName.getPartitionIndex() >= metadata.partitions) {
                         // Cached metadata may lag behind a new partition. Refresh once before rejecting it.
                         return fetchPartitionedTopicMetadataAsync(baseTopicName, true);
                     }
@@ -1573,6 +1605,10 @@ public class BrokerService implements Closeable {
                 })
                 .thenCompose(metadata -> {
                     if (topicName.isPartitioned()) {
+                        if (!topicName.isPersistent() && metadata.deleted) {
+                            return FutureUtil.failedFuture(new BrokerServiceException.TopicNotFoundException(
+                                    "Partitioned topic is being deleted: " + baseTopicName));
+                        }
                         if (metadata.partitions == 0) {
                             // Edge case: When a complete partitioned topic name is provided but metadata shows 0
                             // partitions.
@@ -1773,9 +1809,16 @@ public class BrokerService implements Closeable {
                                 .notify(topicName.toString(), TopicEvent.CREATE, EventStage.BEFORE);
 
                         CompletableFuture<Optional<Topic>> res = createNonPersistentTopic(name);
+                        CompletableFuture<Optional<Topic>> eventFuture = res.thenApply(optTopic -> {
+                            if (optTopic.isEmpty()) {
+                                throw new CompletionException(new BrokerServiceException.TopicNotFoundException(
+                                        "Non-persistent topic does not exist: " + name));
+                            }
+                            return optTopic;
+                        });
 
-                        CompletableFuture<Optional<Topic>> eventFuture = topicEventsDispatcher
-                                .notifyOnCompletion(res, topicName.toString(), TopicEvent.CREATE);
+                        eventFuture = topicEventsDispatcher
+                                .notifyOnCompletion(eventFuture, topicName.toString(), TopicEvent.CREATE);
                         topicEventsDispatcher
                                 .notifyOnCompletion(eventFuture, topicName.toString(), TopicEvent.LOAD);
                         return res;
@@ -1985,9 +2028,21 @@ public class BrokerService implements Closeable {
         } else if (ExtensibleLoadManagerImpl.isLoadManagerExtensionEnabled(pulsar)) {
             // For an ordinary bundle, the owner lookup that checkTopicOwnership does on the extensible load manager
             // shares a lookup that is in flight and waits for an ownership change in progress, so it can answer with
-            // the owner from before a transfer. Read the bundle's state as this broker has received it instead.
+            // the owner from before a transfer. Read the bundle's latest state instead.
             ownsBundle = namespaceService.getBundleAsync(topicName).thenCompose(bundle ->
-                    ExtensibleLoadManagerImpl.get(pulsar).checkOwnershipForDeletionAsync(topicName, bundle));
+                    ExtensibleLoadManagerImpl.get(pulsar).checkOwnershipForDeletionAsync(topicName, bundle)
+                            .exceptionally(error -> {
+                                if (!(FutureUtil.unwrapCompletionException(error)
+                                        instanceof ServiceUnitNotReadyException)) {
+                                    throw FutureUtil.wrapToCompletionException(error);
+                                }
+                                log.warn().attr("topic", topic).exception(error)
+                                        .log("Could not confirm the ownership of the topic, so it is not deleted");
+                                throw new CompletionException(errorUnlessOwner != null ? errorUnlessOwner
+                                        : new ServiceUnitNotReadyException("Could not confirm that this broker owns"
+                                                + " the topic " + topic + ". The topic was not deleted. Please repeat"
+                                                + " the delete.", error));
+                            }));
         } else {
             // On the modular load manager, the first check of a topic whose managed ledger was fenced validates the
             // bundle's lock, drops the topic's readmission marker and answers false, so that a pending load starts
@@ -2258,7 +2313,14 @@ public class BrokerService implements Closeable {
                 return null;
             });
         }).exceptionally(e -> {
-            topicFuture.completeExceptionally(FutureUtil.unwrapCompletionException(e));
+            Throwable cause = FutureUtil.unwrapCompletionException(e);
+            if (cause instanceof BrokerServiceException.TopicNotFoundException) {
+                // A concurrent delete waiting for this load must see an absent topic, not a failed load.
+                topicFuture.complete(Optional.empty());
+                pulsar.getExecutor().execute(() -> topics.remove(topic, topicFuture));
+            } else {
+                topicFuture.completeExceptionally(cause);
+            }
             return null;
         });
 
@@ -3192,10 +3254,10 @@ public class BrokerService implements Closeable {
                     serviceConfig.getManagedLedgerMaxUnackedRangesToPersistInMetadataStore());
             managedLedgerConfig.setMaxEntriesPerLedger(serviceConfig.getManagedLedgerMaxEntriesPerLedger());
             managedLedgerConfig
-                    .setMinimumRolloverTime(serviceConfig.getManagedLedgerMinLedgerRolloverTimeMinutes(),
+                    .setMaximumRolloverTime(serviceConfig.getManagedLedgerMaxLedgerRolloverTimeMinutes(),
                             TimeUnit.MINUTES);
             managedLedgerConfig
-                    .setMaximumRolloverTime(serviceConfig.getManagedLedgerMaxLedgerRolloverTimeMinutes(),
+                    .setMinimumRolloverTime(serviceConfig.getManagedLedgerMinLedgerRolloverTimeMinutes(),
                             TimeUnit.MINUTES);
             managedLedgerConfig.setMaxSizePerLedgerMb(serviceConfig.getManagedLedgerMaxSizePerLedgerMbytes());
 
@@ -3628,13 +3690,19 @@ public class BrokerService implements Closeable {
 
     @VisibleForTesting
     CompletableFuture<Void> checkBacklogQuota(PersistentTopic topic) {
-        return FutureUtil.supplySafely(topic::updateOldPositionInfo).thenCompose(__ -> {
+        return FutureUtil.supplySafely(() -> {
+            // Size eviction waits for BookKeeper, so run it on the quota checker before the backlog age read.
             if (topic.isSizeBacklogExceeded()) {
-                getBacklogQuotaManager().handleExceededBacklogQuota(topic,
+                var quotaManager = getBacklogQuotaManager();
+                quotaManager.handleExceededBacklogQuota(topic,
                         BacklogQuota.BacklogQuotaType.destination_storage, false);
-                return CompletableFuture.completedFuture(null);
+                if (!quotaManager.shouldCheckAgeAfterSizeEviction(topic)) {
+                    return topic.updateOldPositionInfo();
+                }
             }
-            return topic.checkTimeBacklogExceeded(false).thenAccept(isExceeded -> {
+            var timeQuotaExceeded = topic.updateOldPositionInfo()
+                    .thenCompose(__ -> topic.checkTimeBacklogExceeded(false));
+            return timeQuotaExceeded.thenAccept(isExceeded -> {
                 if (isExceeded) {
                     getBacklogQuotaManager().handleExceededBacklogQuota(topic,
                             BacklogQuota.BacklogQuotaType.message_age,
@@ -3785,6 +3853,12 @@ public class BrokerService implements Closeable {
                             disconnectClients, closeWithoutWaitingClientDisconnect)
                             : CompletableFuture.completedFuture(null))
                     .exceptionally(e -> {
+                        // Releasing the bundle can fence a cursor open during topic initialization. The loader
+                        // cleans up that topic. A fence from closing a loaded topic must still fail the unload.
+                        if (topicFuture.isCompletedExceptionally()
+                                && ExceptionUtils.indexOfType(e, ManagedLedgerFencedException.class) >= 0) {
+                            return null;
+                        }
                         if (e.getCause() instanceof BrokerServiceException.ServiceUnitNotReadyException
                                 && e.getMessage().contains("Please redo the lookup")) {
                             log.warn().attr("topic", topicName).log("Topic ownership check failed. Skipping it");
@@ -3856,10 +3930,9 @@ public class BrokerService implements Closeable {
     }
 
     /**
-     * Like {@link #cleanUnloadedTopicFromCache(NamespaceBundle, Map)}, but only removes the topics that are still
-     * being closed (fenced), and leaves a topic whose close failed open and cached. Use it when the unload failed
-     * and the bundle ownership stays with this broker, so that the topic keeps serving until a later unload of the
-     * bundle closes it.
+     * Cleans up a failed transfer while the bundle remains on this broker. Finish closing transferring topics
+     * even if a failed close unfenced them, since they still ignore sends and acknowledgments. Leave other
+     * unfenced topics cached so they can keep serving clients.
      */
     public void cleanFencedTopicsFromCache(NamespaceBundle serviceUnit,
             Map<String, CompletableFuture<Optional<Topic>>> topicFutures) {
@@ -3877,11 +3950,11 @@ public class BrokerService implements Closeable {
                 // Not loaded, or already removed or superseded by a newer ownership generation.
                 return;
             }
-            if (!(topicRef.get() instanceof AbstractTopic abstractTopic && abstractTopic.isFenced())) {
-                if (!closeFailedTopics) {
-                    return;
-                }
+            boolean fenced = topicRef.get() instanceof AbstractTopic abstractTopic && abstractTopic.isFenced();
+            if (closeFailedTopics ? !fenced : topicRef.get().isTransferring()) {
                 forceCloseTopicThatFailedToUnload(serviceUnit, topic, topicRef.get());
+            } else if (!fenced) {
+                return;
             }
             log.info()
                     .attr("value", serviceUnit.toString())
@@ -4736,7 +4809,7 @@ public class BrokerService implements Closeable {
      * changed, so a limiter governed by an explicit topic or namespace policy keeps its available quota.
      */
     private void updateRelativeToPublishRateDispatchRates() {
-        this.pulsar().getExecutor().execute(() -> forEachTopic(topic -> {
+        this.pulsar().getExecutor().execute(() -> forEachTopicIncludingLoading(topic -> {
             if (!(topic instanceof AbstractTopic abstractTopic)) {
                 return;
             }
