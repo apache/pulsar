@@ -29,6 +29,8 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.atomic.AtomicReference;
 import org.apache.commons.lang3.mutable.MutableInt;
 import org.apache.pulsar.common.util.collections.LongPairRangeSet.LongPair;
 import org.apache.pulsar.common.util.collections.LongPairRangeSet.LongPairConsumer;
@@ -638,6 +640,54 @@ public class OpenLongPairRangeSetTest {
     public void testAddRangeWithEqualValuesOfDifferentKeys(LongPairRangeSet<LongPair> set) {
         set.addOpenClosed(1, 5, 2, 5);
         assertOnlyRange(set, Range.openClosed(new LongPair(2, -1), new LongPair(2, 5)));
+    }
+
+    @Test
+    public void testConcurrentAddAndRemoveAtMost() throws Exception {
+        final int batchCount = 200;
+        final int batchSize = 1024;
+        for (int batch = 0; batch < batchCount; batch++) {
+            List<ConcurrentOpenLongPairRangeSet<LongPair>> sets = new ArrayList<>(batchSize);
+            for (int i = 0; i < batchSize; i++) {
+                ConcurrentOpenLongPairRangeSet<LongPair> set =
+                        new ConcurrentOpenLongPairRangeSet<>(CONSUMER);
+                set.addOpenClosed(1, -1, 1, 0);
+                sets.add(set);
+            }
+            CyclicBarrier barrier = new CyclicBarrier(2);
+            AtomicReference<Throwable> failure = new AtomicReference<>();
+            Thread addThread = new Thread(() -> {
+                try {
+                    for (ConcurrentOpenLongPairRangeSet<LongPair> set : sets) {
+                        barrier.await();
+                        set.addOpenClosed(1, 4, 1, 5);
+                    }
+                } catch (Throwable t) {
+                    failure.compareAndSet(null, t);
+                    barrier.reset();
+                }
+            });
+            Thread removeThread = new Thread(() -> {
+                try {
+                    for (ConcurrentOpenLongPairRangeSet<LongPair> set : sets) {
+                        barrier.await();
+                        set.removeAtMost(1, 0);
+                    }
+                } catch (Throwable t) {
+                    failure.compareAndSet(null, t);
+                    barrier.reset();
+                }
+            });
+            addThread.start();
+            removeThread.start();
+            addThread.join();
+            removeThread.join();
+            assertNull(failure.get(), "worker thread failed");
+            for (int i = 0; i < batchSize; i++) {
+                assertTrue(sets.get(i).contains(1, 5),
+                        "addition lost at batch " + batch + ", index " + i);
+            }
+        }
     }
 
     private static void assertOnlyRange(LongPairRangeSet<LongPair> set, Range<LongPair> expected) {
