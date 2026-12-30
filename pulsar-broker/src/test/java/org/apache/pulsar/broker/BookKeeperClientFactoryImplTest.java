@@ -334,7 +334,7 @@ public class BookKeeperClientFactoryImplTest {
         BookKeeperClientFactoryImpl factory = new BookKeeperClientFactoryImpl();
         ServiceConfiguration conf = new ServiceConfiguration();
         assertEquals(factory.createBkClientConfiguration(mock(MetadataStoreExtended.class), conf)
-                .getNumIOThreads(), Runtime.getRuntime().availableProcessors() * 2);
+                .getNumIOThreads(), 4);
         conf.setBookkeeperClientNumIoThreads(1);
         assertEquals(factory.createBkClientConfiguration(mock(MetadataStoreExtended.class), conf)
                 .getNumIOThreads(), 1);
