@@ -998,15 +998,19 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
         beforeSeek(targets);
         List<CompletableFuture<Void>> seeks = new ArrayList<>(targets.size());
         targets.forEach((topic, target) -> {
+            CompletableFuture<Void> seek;
             if (consumers.get(topic) == target.consumer()) {
-                seeks.add(FutureUtil.supplySafely(() -> target.consumer().seekAsyncAtPosition(target.position())));
+                seek = FutureUtil.supplySafely(() -> target.consumer().seekAsyncAtPosition(target.position()));
             } else {
-                seeks.add(FutureUtil.failedFuture(new PulsarClientException(
-                        "Consumer for topic " + topic + " was removed or replaced before seek")));
+                seek = FutureUtil.failedFuture(new PulsarClientException(
+                        "Consumer for topic " + topic + " was removed or replaced before seek"));
             }
+            // A pending receive can hand over a message from the new position as soon as this child finishes
+            // seeking, even while other partitions are still seeking.
+            seeks.add(seek.whenComplete((__, e) -> afterSeek(topic, target.consumer())));
         });
-        // Cancellation by the caller must leave the receive-loop cleanup scheduled.
-        return FutureUtil.waitForAll(seeks).whenComplete((__, e) -> afterSeek(targets)).copy();
+        // Cancelling the aggregate future leaves each child's cleanup scheduled.
+        return FutureUtil.waitForAll(seeks);
     }
 
     private void beforeSeek(Map<String, SeekTarget<T>> targets) {
@@ -1049,30 +1053,22 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
         resumeReceivingFromPausedConsumersIfNeeded();
     }
 
-    private void afterSeek(Map<String, SeekTarget<T>> targets) {
-        targets.values().forEach(target -> seekingConsumers.remove(target.consumer()));
-        log.info().attr("topics", targets.keySet())
-                .log("Resume receiving messages for since seek is done");
-        targets.forEach((topic, target) -> {
-            ConsumerImpl<T> consumer = target.consumer();
-            boolean paused = consumersPausedForSeek.remove(consumer);
-            // Leave alone a consumer that was replaced during the seek, by unsubscribing and subscribing its topic
-            // again: the replacement has its own receive loop and permits.
-            if (getState() != State.Ready || consumers.get(topic) != consumer) {
-                return;
-            }
-            // Refill the consumers that sought, whose seek dropped their queued messages without giving back their
-            // permits. A seek disconnects a consumer of a persistent topic, whose reconnection resets its permits,
-            // but not one of a non-persistent topic.
-            consumer.increaseAvailablePermits(consumer.getConnectionHandler().cnx(),
-                    consumer.getCurrentReceiverQueueSize());
-            // Restart only the receive loops that stopped for the seek. A loop that still waits for a receive goes on
-            // when the receive completes, and a second loop on the same consumer could hand its messages over out of
-            // order.
-            if (paused) {
-                internalPinnedExecutor.execute(() -> receiveMessageFromConsumer(consumer, true));
-            }
-        });
+    private void afterSeek(String topic, ConsumerImpl<T> consumer) {
+        seekingConsumers.remove(consumer);
+        boolean paused = consumersPausedForSeek.remove(consumer);
+        // A replacement has its own receive loop and permits.
+        if (getState() != State.Ready || consumers.get(topic) != consumer) {
+            return;
+        }
+        // The seek dropped queued messages without giving back their permits. A persistent consumer reconnects
+        // and resets its permits, but a non-persistent consumer can stay connected.
+        consumer.increaseAvailablePermits(consumer.getConnectionHandler().cnx(),
+                consumer.getCurrentReceiverQueueSize());
+        // A loop with a pending receive continues on its own. A second loop could hand messages over out of order.
+        if (paused) {
+            log.debug().attr("topic", topic).log("Resume receiving messages after seek");
+            internalPinnedExecutor.execute(() -> receiveMessageFromConsumer(consumer, true));
+        }
     }
 
     @Override

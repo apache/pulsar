@@ -1031,6 +1031,39 @@ public class MultiTopicsConsumerImplTest {
     }
 
     @Test(timeOut = 10000)
+    public void testSeekKeepsFirstMessageFromPartitionThatFinishesEarly() throws Exception {
+        String fastTopic = "persistent://public/default/topic-partition-0";
+        String slowTopic = "persistent://public/default/topic-partition-1";
+        MultiTopicsConsumerImpl<byte[]> parent = createMultiTopicsConsumer();
+        ConsumerImpl<byte[]> fast = addPartitionConsumer(parent, fastTopic, null, 10);
+        ConsumerImpl<byte[]> slow = addPartitionConsumer(parent, slowTopic, null, 10);
+        List<CompletableFuture<?>> receives = recordReceives(fast);
+        CompletableFuture<Void> fastSeek = new CompletableFuture<>();
+        CompletableFuture<Void> slowSeek = new CompletableFuture<>();
+        when(fast.seekAsyncAtPosition(MessageId.earliest)).thenReturn(fastSeek);
+        when(slow.seekAsyncAtPosition(MessageId.earliest)).thenReturn(slowSeek);
+
+        parent.internalPinnedExecutor.submit(() -> parent.receiveMessageFromConsumer(fast, false)).get();
+        CompletableFuture<Void> seek = parent.seekAsync(MessageId.earliest);
+        // The broker confirms the first partition's seek. Its pending receive gets the first message
+        // from the new position while the other partition is still seeking.
+        when(fast.getSeekCount()).thenReturn(1L);
+        fastSeek.complete(null);
+        MessageImpl<byte[]> first = newMessage(fastTopic, 1, 0, 0);
+        first.setConsumerSeekCount(1L);
+        completeReceive(receives.get(0), first);
+        parent.internalPinnedExecutor.submit(() -> { }).get();
+        assertThat(seek).isNotDone();
+        slowSeek.complete(null);
+        seek.get();
+
+        @Cleanup("release")
+        Message<byte[]> received = parent.receive(0, TimeUnit.MILLISECONDS);
+        assertThat(received).as("first message after the fast partition's seek").isNotNull();
+        assertThat(received.getMessageId()).isEqualTo(first.getMessageId());
+    }
+
+    @Test(timeOut = 10000)
     public void testSeekKeepsOneReceiveLoopPerConsumer() throws Exception {
         String stoppedTopic = "persistent://public/default/topic-partition-0";
         String waitingTopic = "persistent://public/default/topic-partition-1";
@@ -1221,15 +1254,14 @@ public class MultiTopicsConsumerImplTest {
         ConsumerImpl<byte[]> replacedConsumer = addPartitionConsumer(impl, replacedTopic, cnx, receiverQueueSize);
         ConsumerImpl<byte[]> slowConsumer = addPartitionConsumer(impl, slowTopic, cnx, receiverQueueSize);
         List<CompletableFuture<?>> replacedReceives = recordReceives(replacedConsumer);
-        when(replacedConsumer.seekAsyncAtPosition(MessageId.earliest))
-                .thenReturn(CompletableFuture.completedFuture(null));
+        CompletableFuture<Void> replacedSeek = new CompletableFuture<>();
+        when(replacedConsumer.seekAsyncAtPosition(MessageId.earliest)).thenReturn(replacedSeek);
         CompletableFuture<Void> slowSeek = new CompletableFuture<>();
         when(slowConsumer.seekAsyncAtPosition(MessageId.earliest)).thenReturn(slowSeek);
 
         impl.internalPinnedExecutor.submit(() -> impl.receiveMessageFromConsumer(replacedConsumer, false)).get();
         CompletableFuture<Void> seek = impl.seekAsync(MessageId.earliest);
-        // The seek of one partition completed. Its loop dropped a message from before the seek, and stopped until the
-        // seek of the other partition completes too.
+        // The first partition drops a message from before its seek and pauses its loop until that seek completes.
         completeReceive(replacedReceives.get(0), newMessage(replacedTopic, 1, 0, 0));
         impl.internalPinnedExecutor.submit(() -> { }).get();
 
@@ -1244,6 +1276,7 @@ public class MultiTopicsConsumerImplTest {
         assertEquals(impl.getTotalIncomingMessages(), 1);
         assertEquals(replacementReceives.size(), 2);
 
+        replacedSeek.complete(null);
         slowSeek.complete(null);
         seek.get();
         impl.internalPinnedExecutor.submit(() -> { }).get();
