@@ -31,6 +31,7 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 import lombok.CustomLog;
 import org.apache.pulsar.broker.PulsarService;
 import org.apache.pulsar.broker.ServiceConfiguration;
@@ -46,6 +47,8 @@ import org.apache.pulsar.common.util.Reflections;
 
 @CustomLog
 public class UnloadScheduler implements LoadManagerScheduler {
+
+    private static final String SHEDDING_INTERVAL = "loadBalancerSheddingIntervalMinutes";
 
     private final NamespaceUnloadStrategy namespaceUnloadStrategy;
 
@@ -67,7 +70,10 @@ public class UnloadScheduler implements LoadManagerScheduler {
 
     private long counterLastUpdatedAt = 0;
 
-    private volatile ScheduledFuture<?> task;
+    // Configuration updates must not wait for execute() to finish unloading bundles.
+    private final Object taskLock = new Object();
+    private final Consumer<Integer> intervalListener = ignored -> reschedule();
+    private ScheduledFuture<?> task;
 
     private final Set<String> unloadBrokers;
 
@@ -193,19 +199,48 @@ public class UnloadScheduler implements LoadManagerScheduler {
 
     @Override
     public void start() {
-        if (this.task == null) {
-            long loadSheddingInterval = TimeUnit.MINUTES
-                    .toMillis(conf.getLoadBalancerSheddingIntervalMinutes());
-            this.task = loadManagerExecutor.scheduleAtFixedRate(
-                    this::execute, loadSheddingInterval, loadSheddingInterval, TimeUnit.MILLISECONDS);
+        synchronized (taskLock) {
+            if (task == null) {
+                var brokerService = pulsar.getBrokerService();
+                brokerService.registerConfigurationListener(SHEDDING_INTERVAL, intervalListener);
+                try {
+                    task = schedule();
+                } catch (RuntimeException e) {
+                    brokerService.unregisterConfigurationListener(SHEDDING_INTERVAL, intervalListener);
+                    throw e;
+                }
+            }
+        }
+    }
+
+    private ScheduledFuture<?> schedule() {
+        long interval = TimeUnit.MINUTES.toMillis(conf.getLoadBalancerSheddingIntervalMinutes());
+        return loadManagerExecutor.scheduleAtFixedRate(this::execute, interval, interval, TimeUnit.MILLISECONDS);
+    }
+
+    private void reschedule() {
+        synchronized (taskLock) {
+            if (task != null) {
+                // Keep the current task if scheduling its replacement fails.
+                ScheduledFuture<?> previous = task;
+                task = schedule();
+                previous.cancel(false);
+            }
         }
     }
 
     @Override
     public void close() {
-        if (this.task != null) {
-            this.task.cancel(false);
-            this.task = null;
+        synchronized (taskLock) {
+            if (task != null) {
+                task.cancel(false);
+                task = null;
+                // PulsarService can clear the broker service before stopping the load manager.
+                var brokerService = pulsar.getBrokerService();
+                if (brokerService != null) {
+                    brokerService.unregisterConfigurationListener(SHEDDING_INTERVAL, intervalListener);
+                }
+            }
         }
         this.recentlyUnloadedBundles.clear();
         this.recentlyUnloadedBrokers.clear();

@@ -26,6 +26,7 @@ import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoMoreInteractions;
 import com.google.common.collect.Lists;
 import java.util.List;
 import java.util.Set;
@@ -34,8 +35,10 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 import java.util.function.Supplier;
 import lombok.Cleanup;
 import org.apache.pulsar.broker.PulsarService;
@@ -47,6 +50,7 @@ import org.apache.pulsar.broker.loadbalance.extensions.manager.UnloadManager;
 import org.apache.pulsar.broker.loadbalance.extensions.models.Unload;
 import org.apache.pulsar.broker.loadbalance.extensions.models.UnloadCounter;
 import org.apache.pulsar.broker.loadbalance.extensions.models.UnloadDecision;
+import org.apache.pulsar.broker.service.BrokerService;
 import org.apache.pulsar.client.util.ExecutorProvider;
 import org.apache.pulsar.common.stats.Metrics;
 import org.testng.annotations.AfterMethod;
@@ -77,6 +81,46 @@ public class UnloadSchedulerTest {
     @AfterMethod
     public void tearDown() {
         this.loadManagerExecutor.shutdown();
+    }
+
+    @Test
+    public void testDynamicSheddingInterval() {
+        LoadManagerContext context = setupContext();
+        ServiceConfiguration conf = context.brokerConfiguration();
+        conf.setLoadBalancerSheddingIntervalMinutes(30);
+        BrokerService brokerService = mock(BrokerService.class);
+        doReturn(brokerService).when(pulsar).getBrokerService();
+        AtomicReference<Consumer<Integer>> listener = new AtomicReference<>(ignored -> { });
+        doAnswer(invocation -> {
+            listener.set(invocation.getArgument(1));
+            return null;
+        }).when(brokerService).registerConfigurationListener(eq("loadBalancerSheddingIntervalMinutes"), any());
+
+        ScheduledExecutorService executor = mock(ScheduledExecutorService.class);
+        ScheduledFuture<?> initial = mock(ScheduledFuture.class);
+        ScheduledFuture<?> replacement = mock(ScheduledFuture.class);
+        doReturn(initial, replacement).when(executor).scheduleAtFixedRate(any(), anyLong(), anyLong(), any());
+        try (var scheduler = new UnloadScheduler(pulsar, executor, mock(UnloadManager.class), context,
+                mock(ServiceUnitStateChannel.class), mock(NamespaceUnloadStrategy.class),
+                new UnloadCounter(), new AtomicReference<>())) {
+            scheduler.start();
+            long originalInterval = TimeUnit.MINUTES.toMillis(30);
+            verify(executor).scheduleAtFixedRate(any(), eq(originalInterval), eq(originalInterval),
+                    eq(TimeUnit.MILLISECONDS));
+
+            // BrokerService applies the new value before notifying the listener.
+            conf.setLoadBalancerSheddingIntervalMinutes(1);
+            listener.get().accept(1);
+            long newInterval = TimeUnit.MINUTES.toMillis(1);
+            verify(executor).scheduleAtFixedRate(any(), eq(newInterval), eq(newInterval), eq(TimeUnit.MILLISECONDS));
+            verify(initial).cancel(false);
+        }
+        verify(replacement).cancel(false);
+
+        // A notification racing with demotion must not start a task on the follower.
+        conf.setLoadBalancerSheddingIntervalMinutes(5);
+        listener.get().accept(5);
+        verifyNoMoreInteractions(executor);
     }
 
     @Test(timeOut = 30 * 1000)

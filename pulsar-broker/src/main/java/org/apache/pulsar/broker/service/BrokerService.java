@@ -4163,7 +4163,6 @@ public class BrokerService implements Closeable {
             log.warn().attr("configKey", configKey).log("does not exist in dynamicConfigurationMap, skip this config.");
             return;
         }
-        Consumer listener = configRegisteredListeners.get(configKey);
         try {
             // Convert existingValue and newValue.
             final Object existingValue;
@@ -4201,6 +4200,8 @@ public class BrokerService implements Closeable {
                         .log("Successfully updated configuration");
             }
 
+            // A listener registered while applying the update may have read the old value at startup.
+            Consumer listener = configRegisteredListeners.get(configKey);
             if (listener != null && !Objects.equals(existingValue, newValue)) {
                 // So far, all config items that related to configuration listeners, their default value is not null.
                 // And the customized config can be null before.
@@ -4886,6 +4887,11 @@ public class BrokerService implements Closeable {
     public <T> void registerConfigurationListener(String configKey, Consumer<T> listener) {
         validateConfigKey(configKey);
         configRegisteredListeners.put(configKey, listener);
+    }
+
+    /** Remove the listener only if it has not been replaced in the meantime. */
+    public void unregisterConfigurationListener(String configKey, Consumer<?> listener) {
+        configRegisteredListeners.remove(configKey, listener);
     }
 
     private void addDynamicConfigValidator(String key, Predicate<String> validator) {
