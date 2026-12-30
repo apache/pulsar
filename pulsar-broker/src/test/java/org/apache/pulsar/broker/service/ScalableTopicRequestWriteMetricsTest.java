@@ -232,7 +232,7 @@ public class ScalableTopicRequestWriteMetricsTest {
     @Test(dataProvider = "unregisterAndWriteOutcomes")
     public void registeredUnsubscribeResponseWaitsForWrite(boolean unregisterSucceeds, boolean writeSucceeds) {
         var unregistration = new CompletableFuture<Void>();
-        when(scalableService.unregisterConsumer(any(), anyString(), anyString(), anyLong()))
+        when(scalableService.unregisterConsumer(any(), anyString(), anyString(), anyLong(), any()))
                 .thenReturn(unregistration);
         connect();
         subscribe(1);
@@ -252,7 +252,7 @@ public class ScalableTopicRequestWriteMetricsTest {
         assertUnobserved("unsubscribe");
         completeResponseWrite(writeSucceeds);
         assertOnlyOutcome("unsubscribe", unregisterSucceeds && writeSucceeds);
-        verify(scalableService).unregisterConsumer(any(), anyString(), anyString(), anyLong());
+        verify(scalableService).unregisterConsumer(any(), anyString(), anyString(), anyLong(), any());
         if (writeSucceeds) {
             BaseCommand response = readResponse();
             assertThat(response.getType()).isEqualTo(unregisterSucceeds ? Type.SUCCESS : Type.ERROR);
