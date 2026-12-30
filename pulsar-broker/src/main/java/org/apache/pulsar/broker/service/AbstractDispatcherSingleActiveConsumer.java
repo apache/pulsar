@@ -71,7 +71,7 @@ public abstract class AbstractDispatcherSingleActiveConsumer extends AbstractBas
             AtomicIntegerFieldUpdater.newUpdater(AbstractDispatcherSingleActiveConsumer.class, "isClosed");
     private volatile int isClosed = FALSE;
 
-    protected boolean isFirstRead = true;
+    protected volatile boolean isFirstRead = true;
     private static final int CONSUMER_CONSISTENT_HASH_REPLICAS = 100;
     // Above this many (partition, consumer) pairs the balanced selection falls back to the hash ring
     private static final long MAX_BALANCED_HASHING_PAIRS = 1_000_000;

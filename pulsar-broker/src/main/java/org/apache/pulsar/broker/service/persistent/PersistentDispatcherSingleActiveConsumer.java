@@ -99,6 +99,10 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
         this.initializeDispatchRateLimiterIfNeeded();
     }
 
+    boolean isFirstRead() {
+        return isFirstRead;
+    }
+
     protected void scheduleReadOnActiveConsumer() {
         cancelPendingRead();
 
