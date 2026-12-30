@@ -386,7 +386,10 @@ public record IotScenario(String serviceUrl, Warmup warmup, Measurement measurem
      *                         {@code stream}, which has one consumer per segment, keeps each device's order and
      *                         acknowledges cumulatively, as a Failover subscription of a partitioned topic
      * @param receiveThreads the threads that receive from each {@code queue} consumer and process its messages, 1 by
-     *                       default. A {@code stream} consumer has one, which keeps the messages in order
+     *                       default. A {@code stream} consumer has one, which keeps the messages in order.
+     *                       With more than 64 in a pod, over all its topics, the pod receives asynchronously, on
+     *                       {@code client.listenerThreads} threads, except with an acknowledgmentBatch or a
+     *                       lateReceiveRate, whose threads wait
      * @param acknowledgmentBatch with {@code stream} consumers, one acknowledgment after a number of messages, plain
      *                            or in a transaction; null to acknowledge after every message
      * @param drainCheckSeconds how long the subscriptions' backlog may take to reach 0 after the applications have

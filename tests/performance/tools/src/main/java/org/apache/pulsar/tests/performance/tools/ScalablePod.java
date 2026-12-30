@@ -21,10 +21,14 @@ package org.apache.pulsar.tests.performance.tools;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 import org.apache.pulsar.client.api.v5.Message;
 import org.apache.pulsar.client.api.v5.PulsarClient;
@@ -50,6 +54,12 @@ import org.apache.pulsar.client.impl.v5.V5Interop;
  * from the consumer's queue. {@code receiveAsync()} would hand every message over through one executor thread per
  * consumer first, which the workload would then measure.
  *
+ * <p>With more than {@value #MAX_WAITING_THREADS} such threads, as with many topics, the pod does use
+ * {@code receiveAsync()}, and processes the messages on {@code applications.client.listenerThreads} threads: waking up
+ * the many threads at each timeout would cost more than handing the messages over. Each receiver still takes its next
+ * message only after it has processed the last one. A pod that paces its receiving or commits batches keeps a thread
+ * for each receiver.
+ *
  * <p>With {@code applications.acknowledgmentBatch}, the thread of a stream consumer acknowledges once for a number of
  * messages, plainly or in a transaction, and records the commits in {@link AcknowledgmentBatches}. It creates the
  * transaction when it has the batch, so that no transaction is open while it waits for messages.
@@ -58,11 +68,19 @@ final class ScalablePod implements Pod {
     private static final long STOP_TIMEOUT_SECONDS = 30;
     // How long a thread without messages takes at most to see that the pod closes
     private static final Duration RECEIVE_TIMEOUT = Duration.ofMillis(100);
+    /**
+     * The most threads that wait for messages. With more, their wake-ups at each timeout would cost more CPU than the
+     * messages do, so a pod with more receives asynchronously, on {@code applications.client.listenerThreads} threads.
+     */
+    static final int MAX_WAITING_THREADS = 64;
 
     private final List<Receiver> receivers = new ArrayList<>();
     // Each completes when a receiving thread ends
     private final List<CompletableFuture<Void>> receiving = new ArrayList<>();
     private final DeliveryDetails.PodClose close = new DeliveryDetails.PodClose();
+    // The asynchronous receivers and their threads, null with waiting threads
+    private final List<AsyncReceiving> asyncReceivers = new ArrayList<>();
+    private ExecutorService asyncThreads;
 
     /**
      * Processes a message, which the client returned at the time of System.nanoTime(), and adds it to the thread's last
@@ -77,6 +95,9 @@ final class ScalablePod implements Pod {
     private interface Receiver {
         /** Waits for a message up to the timeout, and returns null without one. */
         Message<byte[]> receive(Duration timeout) throws PulsarClientException;
+
+        /** Completes with the next message. Cancelling it leaves the message to another receive. */
+        CompletableFuture<Message<byte[]>> receiveAsync();
 
         void acknowledge(Message<byte[]> message);
 
@@ -128,6 +149,12 @@ final class ScalablePod implements Pod {
             }
             Throwable cause = e instanceof ExecutionException ? e.getCause() : e;
             throw cause instanceof PulsarClientException failure ? failure : new PulsarClientException(cause);
+        }
+        // A paced or a batching receiver blocks its thread
+        if (batches == null && ReceivePace.of(scenario, applicationIndex) == null
+                && pod.receivers.size() * scenario.applications().receiveThreads() > MAX_WAITING_THREADS) {
+            pod.receiveAsync(scenario, name, podIndex, process, receipts, details, failed);
+            return pod;
         }
         for (int topic = 0; topic < pod.receivers.size(); topic++) {
             Receiver receiver = pod.receivers.get(topic);
@@ -219,6 +246,11 @@ final class ScalablePod implements Pod {
             }
 
             @Override
+            public CompletableFuture<Message<byte[]>> receiveAsync() {
+                return consumer.async().receive();
+            }
+
+            @Override
             public void acknowledge(Message<byte[]> message) {
                 consumer.acknowledge(message.id());
             }
@@ -259,6 +291,11 @@ final class ScalablePod implements Pod {
             @Override
             public Message<byte[]> receive(Duration timeout) throws PulsarClientException {
                 return consumer.receive(timeout);
+            }
+
+            @Override
+            public CompletableFuture<Message<byte[]>> receiveAsync() {
+                return consumer.async().receive();
             }
 
             @Override
@@ -319,26 +356,130 @@ final class ScalablePod implements Pod {
                 if (message == null) {
                     return;
                 }
-                long receivedNanos = System.nanoTime();
-                if (!receipts.enter()) {
+                if (!processMessage(receiver, message, process, receipts, recent)) {
                     return;
-                }
-                try {
-                    if (process.process(v4Message(message), recent, receivedNanos)) {
-                        recent.acknowledging();
-                        receiver.acknowledge(message);
-                        recent.acknowledged();
-                    } else {
-                        receiver.reject(message);
-                    }
-                } finally {
-                    receipts.exit();
                 }
             }
         } catch (Throwable error) {
             // What the consumer of a crashed pod does with its client gone isn't of interest
             if (!close.crashed()) {
                 failed.accept(error);
+            }
+        }
+    }
+
+    // Returns false when the application is done and takes no more messages
+    private static boolean processMessage(Receiver receiver, Message<byte[]> message, Processor process,
+                                          ReceiptGate receipts, DeliveryDetails.Recent recent) {
+        long receivedNanos = System.nanoTime();
+        if (!receipts.enter()) {
+            return false;
+        }
+        try {
+            if (process.process(v4Message(message), recent, receivedNanos)) {
+                recent.acknowledging();
+                receiver.acknowledge(message);
+                recent.acknowledged();
+            } else {
+                receiver.reject(message);
+            }
+        } finally {
+            receipts.exit();
+        }
+        return true;
+    }
+
+    private void receiveAsync(IotScenario scenario, String name, int podIndex, Processor process,
+                              ReceiptGate receipts, DeliveryDetails details, Consumer<Throwable> failed) {
+        AtomicInteger threads = new AtomicInteger();
+        asyncThreads = Executors.newFixedThreadPool(scenario.applications().client().listenerThreads(), runnable -> {
+            Thread thread = new Thread(runnable, name + "-receive-" + threads.getAndIncrement());
+            thread.setDaemon(true);
+            return thread;
+        });
+        for (Receiver receiver : receivers) {
+            for (int i = 0; i < scenario.applications().receiveThreads(); i++) {
+                AsyncReceiving next = new AsyncReceiving(receiver, process, receipts, details.thread(podIndex, close),
+                        failed);
+                asyncReceivers.add(next);
+                receiving.add(next.ended);
+            }
+        }
+        asyncReceivers.forEach(next -> asyncThreads.execute(next::receive));
+    }
+
+    /** Receives one message after the other from a topic, as a receiving thread does, but waits without a thread. */
+    private final class AsyncReceiving {
+        private final Receiver receiver;
+        private final Processor process;
+        private final ReceiptGate receipts;
+        private final DeliveryDetails.Recent recent;
+        private final Consumer<Throwable> failed;
+        private final CompletableFuture<Void> ended = new CompletableFuture<>();
+        private volatile CompletableFuture<Message<byte[]>> pending;
+
+        private AsyncReceiving(Receiver receiver, Processor process, ReceiptGate receipts,
+                               DeliveryDetails.Recent recent, Consumer<Throwable> failed) {
+            this.receiver = receiver;
+            this.process = process;
+            this.receipts = receipts;
+            this.recent = recent;
+            this.failed = failed;
+        }
+
+        private void receive() {
+            if (close.begun() || close.crashed()) {
+                end(null);
+                return;
+            }
+            try {
+                CompletableFuture<Message<byte[]>> next = receiver.receiveAsync();
+                pending = next;
+                // The pod may have begun to close before it could see this one
+                if (close.begun() || close.crashed()) {
+                    next.cancel(false);
+                }
+                next.whenCompleteAsync(this::received, asyncThreads);
+            } catch (Throwable error) {
+                end(error);
+            }
+        }
+
+        private void received(Message<byte[]> message, Throwable error) {
+            if (error != null) {
+                // Closing the pod cancels the receive, and closing its consumer fails it
+                end(close.begun() && (error instanceof CancellationException
+                        || error instanceof PulsarClientException.AlreadyClosedException) ? null : error);
+                return;
+            }
+            try {
+                if (!processMessage(receiver, message, process, receipts, recent)) {
+                    end(null);
+                    return;
+                }
+            } catch (Throwable failure) {
+                end(failure);
+                return;
+            }
+            receive();
+        }
+
+        private void cancel() {
+            CompletableFuture<Message<byte[]>> waiting = pending;
+            if (waiting != null) {
+                waiting.cancel(false);
+            }
+        }
+
+        private void end(Throwable error) {
+            try {
+                // What the consumer of a crashed pod does with its client gone isn't of interest
+                if (error != null && !close.crashed()) {
+                    failed.accept(error);
+                }
+            } finally {
+                recent.ended();
+                ended.complete(null);
             }
         }
     }
@@ -447,11 +588,16 @@ final class ScalablePod implements Pod {
     @Override
     public CompletableFuture<Void> closeAsync() {
         close.begin();
+        asyncReceivers.forEach(AsyncReceiving::cancel);
         return CompletableFuture.allOf(receiving.toArray(CompletableFuture[]::new))
                 .orTimeout(STOP_TIMEOUT_SECONDS, TimeUnit.SECONDS)
                 .handle((ignored, failure) -> failure)
                 .thenCompose(failure -> CompletableFuture.allOf(receivers.stream().map(Receiver::closeAsync)
-                        .toArray(CompletableFuture[]::new)).thenRun(() -> {
+                        .toArray(CompletableFuture[]::new)).whenComplete((closed, error) -> {
+                            if (asyncThreads != null) {
+                                asyncThreads.shutdown();
+                            }
+                        }).thenRun(() -> {
                             if (failure != null) {
                                 throw new CompletionException(failure);
                             }
@@ -471,6 +617,12 @@ final class ScalablePod implements Pod {
     @Override
     public void abandon() {
         close.crash();
+        if (asyncThreads != null) {
+            // Nothing closes a crashed pod, so its waiting receives would keep the threads
+            asyncReceivers.forEach(AsyncReceiving::cancel);
+            CompletableFuture.allOf(receiving.toArray(CompletableFuture[]::new))
+                    .thenRun(asyncThreads::shutdown);
+        }
     }
 
     @Override

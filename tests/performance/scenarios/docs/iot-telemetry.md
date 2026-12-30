@@ -608,6 +608,11 @@ match the two:
 - With `stream`, one thread receives from each consumer, since more would lose the order. At the maximum rate, its control
   has one listener thread per pod.
 
+- A pod with more than 64 receiving threads, as with many topics, uses `receiveAsync()` after all, and processes the
+  messages on `applications.client.listenerThreads` threads. Each of the threads would wake up 10 times a second, which
+  costs more than handing the messages over does. A pod with `acknowledgmentBatch` or `lateReceiveRate` keeps its
+  threads.
+
 ### Restarting pods
 
 The restarts close a pod's consumers and open them again on the same client, since the pods share clients. They are
