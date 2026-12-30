@@ -20,6 +20,7 @@ package org.apache.pulsar.schema;
 
 import static org.apache.pulsar.schema.MockExternalJsonSchema.MOCK_KEY_SCHEMA_DATA;
 import static org.apache.pulsar.schema.MockExternalJsonSchema.MOCK_SCHEMA_DATA;
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertNull;
@@ -28,10 +29,13 @@ import static org.testng.AssertJUnit.fail;
 import com.google.common.collect.Sets;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
+import java.util.List;
+import java.util.concurrent.TimeUnit;
 import lombok.Cleanup;
 import org.apache.pulsar.broker.auth.MockedPulsarServiceBaseTest;
 import org.apache.pulsar.client.api.Consumer;
 import org.apache.pulsar.client.api.Message;
+import org.apache.pulsar.client.api.MessageIdAdv;
 import org.apache.pulsar.client.api.Producer;
 import org.apache.pulsar.client.api.Schema;
 import org.apache.pulsar.client.api.SubscriptionInitialPosition;
@@ -108,6 +112,33 @@ public class ExternalSchemaTest extends MockedPulsarServiceBaseTest {
             assertEquals(message.getData(), MOCK_SCHEMA_DATA);
             assertNull(message.getValue());
             Assert.assertNotNull(message);
+        }
+    }
+
+    @Test(dataProvider = "trueFalse")
+    public void testAdminMessagesPreserveSchemaId(boolean batching) throws Exception {
+        String topic = "external-schema-admin-" + batching;
+        var schema = new MockExternalJsonSchema<>(Schemas.PersonFour.class);
+        try (var consumer = pulsarClient.newConsumer(schema).topic(topic).subscriptionName("sub").subscribe();
+             var producer = pulsarClient.newProducer(schema).topic(topic).enableBatching(batching)
+                     .batchingMaxPublishDelay(1, TimeUnit.MINUTES).create()) {
+            if (batching) {
+                producer.sendAsync(new Schemas.PersonFour());
+            }
+            producer.send(new Schemas.PersonFour());
+            var received = consumer.receive(5, TimeUnit.SECONDS);
+            assertThat(received).isNotNull();
+            var id = (MessageIdAdv) received.getMessageId();
+            assertThat(id.getBatchIndex()).isEqualTo(batching ? 0 : -1);
+            byte[] schemaId = received.getSchemaId().orElseThrow();
+
+            var peeked = admin.topics().peekMessages(topic, "sub", 1).get(0);
+            var fetched = admin.topics().getMessageById(topic, id.getLedgerId(), id.getEntryId());
+            var examined = admin.topics().examineMessage(topic, "earliest", 1);
+            assertThat(List.of(peeked, fetched, examined)).allSatisfy(message -> {
+                assertThat(message.getSchemaId()).get().isEqualTo(schemaId);
+                assertThat(message.getValue()).isEqualTo(MOCK_SCHEMA_DATA);
+            });
         }
     }
 

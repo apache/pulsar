@@ -3738,6 +3738,10 @@ public class PersistentTopicsBase extends AdminResource {
             responseBuilder.header("X-Pulsar-Base64-schema-version",
                     Base64.getEncoder().encodeToString(metadata.getSchemaVersion()));
         }
+        if (metadata.hasSchemaId()) {
+            responseBuilder.header("X-Pulsar-Base64-schema-id",
+                    Base64.getEncoder().encodeToString(metadata.getSchemaId()));
+        }
         if (metadata.hasPartitionKeyB64Encoded()) {
             responseBuilder.header("X-Pulsar-partition-key-b64-encoded", metadata.isPartitionKeyB64Encoded());
         }
