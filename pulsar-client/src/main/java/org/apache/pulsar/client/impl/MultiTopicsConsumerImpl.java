@@ -839,10 +839,7 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
         internalPinnedExecutor.execute(() -> {
             incomingQueueLock.lock();
             try {
-                consumers.values().stream().forEach(consumer -> {
-                    consumer.redeliverUnacknowledgedMessages();
-                    consumer.unAckedChunkedMessageIdSequenceMap.clear();
-                });
+                consumers.values().forEach(ConsumerImpl::redeliverUnacknowledgedMessages);
                 clearIncomingMessages();
                 unAckedMessageTracker.clear();
                 resumeReceivingFromPausedConsumersIfNeeded();

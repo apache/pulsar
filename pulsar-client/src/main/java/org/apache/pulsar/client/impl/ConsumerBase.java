@@ -1451,6 +1451,17 @@ public abstract class ConsumerBase<T> extends HandlerState implements Consumer<T
         int discarded = 0;
         Message<T> message;
         while ((message = incomingMessages.poll()) != null) {
+            // A full redelivery discards messages from both the partition and the parent queue. Keep the
+            // sequences of messages already delivered to the application so it can still acknowledge every chunk.
+            if (message.getMessageId() instanceof MessageIdAdv id && id.getFirstChunkMessageId() != null) {
+                ConsumerBase<?> owner = message instanceof TopicMessageImpl<?> topicMessage
+                        ? topicMessage.receivedByconsumer : this;
+                MessageIdImpl[] chunks = owner.unAckedChunkedMessageIdSequenceMap.get(id);
+                // A redelivered copy has the same ID but its own first chunk and sequence.
+                if (chunks != null && chunks[0] == id.getFirstChunkMessageId()) {
+                    owner.unAckedChunkedMessageIdSequenceMap.remove(id, chunks);
+                }
+            }
             discardIncomingMessage(message);
             discarded++;
         }
