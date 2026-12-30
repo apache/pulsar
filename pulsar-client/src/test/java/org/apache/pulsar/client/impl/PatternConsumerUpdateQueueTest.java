@@ -23,6 +23,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyCollection;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
@@ -190,25 +191,43 @@ public class PatternConsumerUpdateQueueTest {
 
     @Test
     public void testClosedChildCleanupPrecedesQueuedRecheck() {
-        CompletableFuture<Void> running = new CompletableFuture<>();
+        CompletableFuture<Void> init = new CompletableFuture<>();
         CompletableFuture<Void> cleanup = new CompletableFuture<>();
-        try (QueueInstance instance = createInstance(running, CompletableFuture.completedFuture(null), null)) {
+        CompletableFuture<Void> done = CompletableFuture.completedFuture(null);
+        try (QueueInstance instance = createInstance(done, done, init)) {
             ConsumerImpl<?> child = mock(ConsumerImpl.class);
             when(instance.mockedConsumer.removeClosedChildren(Set.of(child))).thenReturn(cleanup);
+            instance.queue.appendTopicsChangedOp(List.of("new"), List.of(), "");
             instance.queue.appendRecheckOp();
-            instance.queue.appendRecheckOp();
-            instance.queue.appendClosedChild(child);
-            instance.queue.appendClosedChild(child);
+            doReturn(Set.of(child), Set.of()).when(instance.mockedConsumer).drainClosedChildren();
+            instance.queue.triggerIfIdle();
             verify(instance.mockedConsumer, never()).removeClosedChildren(any());
 
-            running.complete(null);
+            init.complete(null);
             verify(instance.mockedConsumer).removeClosedChildren(Set.of(child));
-            verify(instance.mockedConsumer).recheckTopicsChange();
+            verify(instance.mockedConsumer, never()).recheckTopicsChange();
             cleanup.complete(null);
-            verify(instance.mockedConsumer, times(2)).recheckTopicsChange();
-            instance.queue.cancelAllAndWaitForTheRunningTask().join();
-            instance.queue.appendClosedChild(child);
-            verify(instance.mockedConsumer).removeClosedChildren(any());
+            verify(instance.mockedConsumer).recheckTopicsChange();
+            verify(instance.mockedListener, never()).onTopicsAdded(any());
+        }
+    }
+
+    @Test
+    public void testTopicUpdateTriggeredDuringIdleCleanupWaitsForCleanup() {
+        CompletableFuture<Void> cleanup = new CompletableFuture<>();
+        try (QueueInstance instance = createInstance()) {
+            ConsumerImpl<?> child = mock(ConsumerImpl.class);
+            doReturn(Set.of(child), Set.of()).when(instance.mockedConsumer).drainClosedChildren();
+            when(instance.mockedConsumer.removeClosedChildren(Set.of(child))).thenAnswer(invocation -> {
+                instance.queue.appendTopicsChangedOp(List.of("new"), List.of(), "");
+                return cleanup;
+            });
+
+            instance.queue.triggerIfIdle();
+            verify(instance.mockedConsumer).removeClosedChildren(Set.of(child));
+            verify(instance.mockedListener, never()).onTopicsRemoved(any());
+            cleanup.complete(null);
+            verify(instance.mockedListener).onTopicsAdded(List.of("new"));
         }
     }
 

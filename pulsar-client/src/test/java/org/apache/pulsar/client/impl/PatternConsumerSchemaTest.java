@@ -31,6 +31,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 import io.netty.buffer.ByteBuf;
 import io.netty.util.HashedWheelTimer;
+import io.netty.util.Timeout;
 import io.netty.util.Timer;
 import java.time.Duration;
 import java.util.List;
@@ -117,6 +118,36 @@ public class PatternConsumerSchemaTest {
             assertThat(consumer.getPartitionedTopics()).isEmpty();
         }
         assertThat(template.closeCount.get()).isEqualTo(1);
+    }
+
+    @Test
+    public void testCloseWaitsForIdleChildCleanupAndCancelsQueuedRecheck() throws Exception {
+        ResourceSchema template = new ResourceSchema(true);
+        PatternMultiTopicsConsumerImpl<byte[]> consumer = createConsumer(template);
+        CompletableFuture<Void> schemaClose = new CompletableFuture<>();
+        try {
+            setSubscribeResponses(List.of());
+            consumer.topicsChangeListener.onTopicsAdded(PARTITIONS).get(5, TimeUnit.SECONDS);
+            ResourceSchema shared = (ResourceSchema) consumer.consumers.get(PARTITIONS.get(0)).schema;
+            shared.closeResult = schemaClose;
+            for (ConsumerImpl<byte[]> child : consumer.getConsumers()) {
+                child.closeWhenReceivedUnrecoverableError(
+                        new PulsarClientException.TopicDoesNotExistException(child.getTopic()), null);
+            }
+            // With no discovery task queued, the last partition should still release the shared schema.
+            Awaitility.await().untilAsserted(() -> assertThat(shared.closeCount.get()).isEqualTo(1));
+            int epoch = consumer.getRecheckPatternEpoch();
+            consumer.run(mock(Timeout.class));
+            CompletableFuture<Void> closing = consumer.closeAsync();
+            assertThat(closing).isNotDone();
+            schemaClose.complete(null);
+            closing.get(5, TimeUnit.SECONDS);
+            assertThat(consumer.getRecheckPatternEpoch()).isEqualTo(epoch);
+            assertThat(consumer.getConsumers()).isEmpty();
+        } finally {
+            schemaClose.complete(null);
+            consumer.closeAsync().get(5, TimeUnit.SECONDS);
+        }
     }
 
     @Test(dataProvider = "schemaVersioning")

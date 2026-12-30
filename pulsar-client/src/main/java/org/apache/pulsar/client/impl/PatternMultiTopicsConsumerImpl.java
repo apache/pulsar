@@ -72,7 +72,8 @@ public class PatternMultiTopicsConsumerImpl<T> extends MultiTopicsConsumerImpl<T
     private volatile Timeout recheckPatternTimeout = null;
 
     private final PatternConsumerUpdateQueue updateTaskQueue;
-    private List<ConsumerImpl<T>> closedDuringInit;
+    // The superclass can start subscriptions before the update queue is constructed.
+    private Set<ConsumerImpl<T>> closedChildren;
     private volatile boolean closed = false;
     private CompletableFuture<Void> closeFuture;
 
@@ -98,10 +99,6 @@ public class PatternMultiTopicsConsumerImpl<T> extends MultiTopicsConsumerImpl<T
         this.topicsChangeListener = new PatternTopicsChangedListener();
         synchronized (this) {
             this.updateTaskQueue = new PatternConsumerUpdateQueue(this);
-            if (closedDuringInit != null) {
-                closedDuringInit.forEach(updateTaskQueue::appendClosedChild);
-                closedDuringInit = null;
-            }
         }
         if (subscriptionMode == Mode.PERSISTENT) {
             subscribeFuture.whenComplete((__, exception) -> {
@@ -335,17 +332,26 @@ public class PatternMultiTopicsConsumerImpl<T> extends MultiTopicsConsumerImpl<T
     }
 
     void onChildClosed(ConsumerImpl<T> child) {
+        PatternConsumerUpdateQueue queue;
         synchronized (this) {
-            // The superclass starts subscribing before the update queue is constructed.
-            if (updateTaskQueue == null) {
-                if (closedDuringInit == null) {
-                    closedDuringInit = new ArrayList<>();
-                }
-                closedDuringInit.add(child);
+            if (closed) {
                 return;
             }
+            if (closedChildren == null) {
+                closedChildren = new HashSet<>();
+            }
+            closedChildren.add(child);
+            queue = updateTaskQueue;
         }
-        updateTaskQueue.appendClosedChild(child);
+        if (queue != null) {
+            queue.triggerIfIdle();
+        }
+    }
+
+    synchronized Set<ConsumerImpl<T>> drainClosedChildren() {
+        Set<ConsumerImpl<T>> children = closedChildren;
+        closedChildren = null;
+        return children == null ? Set.of() : children;
     }
 
     CompletableFuture<Void> removeClosedChildren(Collection<? extends ConsumerImpl<?>> children) {
@@ -521,6 +527,7 @@ public class PatternMultiTopicsConsumerImpl<T> extends MultiTopicsConsumerImpl<T
     private CompletableFuture<Void> stopTopicDiscovery() {
         synchronized (this) {
             closed = true;
+            closedChildren = null;
             Timeout timeout = recheckPatternTimeout;
             if (timeout != null) {
                 timeout.cancel();
