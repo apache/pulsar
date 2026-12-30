@@ -46,6 +46,7 @@ import lombok.CustomLog;
 import org.apache.pulsar.broker.admin.AdminResource;
 import org.apache.pulsar.broker.admin.impl.PersistentTopicsBase;
 import org.apache.pulsar.broker.resources.ScalableTopicResources;
+import org.apache.pulsar.broker.service.BrokerServiceException.SubscriptionInvalidCursorPosition;
 import org.apache.pulsar.broker.service.persistent.PersistentTopic;
 import org.apache.pulsar.broker.transaction.metadata.TxnMetadataStore;
 import org.apache.pulsar.broker.web.RestException;
@@ -403,28 +404,26 @@ public class Segments extends AdminResource {
                         throw new RestException(Response.Status.SERVICE_UNAVAILABLE,
                                 "Segment topic not loaded: " + segmentTopic);
                     }
-                    var sub = optTopic.get().getSubscription(subscription);
+                    var topic = optTopic.get();
+                    var sub = topic.getSubscription(subscription);
                     if (sub == null) {
                         throw new RestException(Response.Status.NOT_FOUND,
                                 "Subscription not found on segment: " + subscription);
                     }
                     return sub.resetCursor(timestampMs)
                             .exceptionally(ex -> {
-                                Throwable cause = ex instanceof java.util.concurrent.CompletionException
-                                        ? ex.getCause() : ex;
-                                if (cause instanceof org.apache.pulsar.broker.service.BrokerServiceException
-                                        .SubscriptionInvalidCursorPosition) {
-                                    // Empty managed ledger — no entries to seek to. The
-                                    // cursor is already at the only valid position, so this
-                                    // is a no-op (e.g. a freshly-split active child segment
-                                    // that hasn't received any messages yet).
+                                Throwable cause = FutureUtil.unwrapCompletionException(ex);
+                                // A failed cursor write also reports an invalid position. A drained
+                                // subscription can still rewind if the segment retains entries.
+                                if (cause instanceof SubscriptionInvalidCursorPosition
+                                        && topic instanceof PersistentTopic persistentTopic
+                                        && persistentTopic.getNumberOfEntries() == 0) {
                                     log.debug().attr("segment", segmentTopic)
                                             .attr("subscription", subscription)
                                             .log("Empty segment, treating seek as no-op");
                                     return null;
                                 }
-                                throw org.apache.pulsar.common.util.FutureUtil
-                                        .wrapToCompletionException(cause);
+                                throw FutureUtil.wrapToCompletionException(ex);
                             });
                 })
                 .thenAccept(__ -> asyncResponse.resume(Response.noContent().build()))

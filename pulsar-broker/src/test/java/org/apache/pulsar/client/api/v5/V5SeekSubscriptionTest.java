@@ -18,6 +18,7 @@
  */
 package org.apache.pulsar.client.api.v5;
 
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.SoftAssertions.assertSoftly;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertNotNull;
@@ -27,6 +28,7 @@ import java.time.Duration;
 import java.util.HashSet;
 import java.util.Set;
 import lombok.Cleanup;
+import org.apache.pulsar.broker.service.persistent.PersistentTopic;
 import org.apache.pulsar.client.admin.PulsarAdminException;
 import org.apache.pulsar.client.api.v5.config.SubscriptionInitialPosition;
 import org.apache.pulsar.client.api.v5.schema.Schema;
@@ -166,6 +168,45 @@ public class V5SeekSubscriptionTest extends V5ClientBaseTest {
         }
         assertEquals(redelivered, Set.of("v-5", "v-6", "v-7", "v-8", "v-9"),
                 "seek must redeliver exactly the post-mark window");
+    }
+
+    @Test
+    public void testSeekFailsWhenSegmentCursorResetCannotBePersisted() throws Exception {
+        String topic = newScalableTopic(1);
+        var topics = admin.scalableTopics();
+        topics.createSubscription(topic, "sub", ScalableSubscriptionType.QUEUE);
+        @Cleanup
+        Producer<String> producer = v5Client.newProducer(Schema.string()).topic(topic).create();
+        producer.newMessage().value("one").send();
+        topics.clearBacklog(topic, "sub");
+
+        PersistentTopic segment = getFirstSegment(topic);
+        var cursor = segment.getSubscription("sub").getCursor();
+        assertEquals(segment.getNumberOfEntries(), 1L);
+        assertEquals(cursor.getNumberOfEntriesInBacklog(true), 0L);
+
+        // A closed cursor cannot persist the rewind, even though the retained entry is still readable.
+        cursor.close();
+        assertThatThrownBy(() -> topics.seekSubscription(topic, "sub", 0L))
+                .isInstanceOf(PulsarAdminException.ServerSideErrorException.class);
+    }
+
+    @Test
+    public void testSeekToleratesInvalidCursorPositionOnEmptySegment() throws Exception {
+        String topic = newScalableTopic(1);
+        var topics = admin.scalableTopics();
+        topics.createSubscription(topic, "sub", ScalableSubscriptionType.QUEUE);
+        PersistentTopic segment = getFirstSegment(topic);
+        assertEquals(segment.getNumberOfEntries(), 0L);
+
+        // Force the same reset failure, but there is nothing to rewind here.
+        segment.getSubscription("sub").getCursor().close();
+        topics.seekSubscription(topic, "sub", 0L);
+    }
+
+    private PersistentTopic getFirstSegment(String topic) throws PulsarAdminException {
+        String name = admin.scalableTopics().getStats(topic).getLayout().getSegments().get(0L).getName();
+        return (PersistentTopic) getTopicReference(name).orElseThrow();
     }
 
     /**
