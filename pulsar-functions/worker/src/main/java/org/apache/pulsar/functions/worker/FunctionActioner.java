@@ -483,19 +483,14 @@ public class FunctionActioner {
      * migrated. The V5 client keeps consuming a migrated input under its {@code persistent://} name, so the
      * subscription to delete is the scalable topic's, which spans the legacy topic and the new segments.
      */
-    private String migratedScalableTopic(String topic) {
+    private String migratedScalableTopic(String topic) throws PulsarAdminException {
         TopicName topicName = TopicName.get(TopicName.get(topic).getPartitionedTopicName());
         String scalableTopic = TopicDomain.topic.value() + "://" + topicName.getNamespace() + "/"
                 + topicName.getLocalName();
         try {
             pulsarAdmin.scalableTopics().getMetadata(scalableTopic);
             return scalableTopic;
-        } catch (PulsarAdminException e) {
-            if (!(e instanceof PulsarAdminException.NotFoundException)) {
-                // fall back to the persistent:// subscription, as for a topic that was not migrated
-                log.warn().attr("topic", topic).exceptionMessage(e)
-                        .log("Failed to check whether the topic was migrated to a scalable topic");
-            }
+        } catch (PulsarAdminException.NotFoundException e) {
             return null;
         }
     }
@@ -512,12 +507,21 @@ public class FunctionActioner {
     private Supplier<Actions.ActionResult> getDeleteSubscriptionSupplier(
       String topic, boolean isRegex, String subscriptionName, boolean usesClientV5) {
         return () -> {
+            String scalableTopic = null;
             try {
-                String scalableTopic = null;
                 if (!isRegex) {
                     scalableTopic = ClientApiResolver.isScalableTopic(topic) ? topic
                             : usesClientV5 ? migratedScalableTopic(topic) : null;
                 }
+            } catch (PulsarAdminException e) {
+                // Retry the lookup before deleting anything. The persistent subscription may be only one segment.
+                String errorMsg = e.getHttpError() != null ? e.getHttpError() : e.getMessage();
+                return Actions.ActionResult.builder()
+                        .success(false)
+                        .errorMsg("Failed to check whether " + topic + " was migrated to a scalable topic: " + errorMsg)
+                        .build();
+            }
+            try {
                 if (isRegex) {
                     pulsarAdmin.namespaces().unsubscribeNamespace(TopicName
                       .get(topic).getNamespace(), subscriptionName);
