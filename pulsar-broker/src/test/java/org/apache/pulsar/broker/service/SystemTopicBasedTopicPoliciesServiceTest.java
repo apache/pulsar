@@ -53,6 +53,7 @@ import org.apache.pulsar.broker.systopic.NamespaceEventsSystemTopicFactory;
 import org.apache.pulsar.broker.systopic.SystemTopicClient;
 import org.apache.pulsar.client.admin.PulsarAdminException;
 import org.apache.pulsar.client.api.Message;
+import org.apache.pulsar.client.api.MessageId;
 import org.apache.pulsar.client.api.PulsarClientException;
 import org.apache.pulsar.client.api.Schema;
 import org.apache.pulsar.common.events.ActionType;
@@ -580,6 +581,59 @@ public class SystemTopicBasedTopicPoliciesServiceTest extends MockedPulsarServic
         Awaitility.await().untilAsserted(() -> Assertions.assertThat(
                 TopicPolicyTestUtils.getTopicPolicies(service, topicName).getMaxConsumersPerSubscription())
                 .isEqualTo(1));
+    }
+
+    @Test
+    public void testQueuedUpdateRunsAfterFailedWrite() throws Exception {
+        SystemTopicBasedTopicPoliciesService service = systemTopicBasedTopicPoliciesService;
+        CompletableFuture<MessageId> write = new CompletableFuture<>();
+        CompletableFuture<Void> first = startUpdateWithPendingWrite(write);
+        CompletableFuture<Void> queued = service.updateTopicPoliciesAsync(TOPIC1, false, false,
+                policies -> policies.setMaxConsumerPerTopic(7));
+        Assertions.assertThat(queued).isNotDone();
+
+        // A failed send evicts the writer, so the queued update can write through a real one.
+        PulsarClientException failure = new PulsarClientException("First policy write failed");
+        write.completeExceptionally(failure);
+        Assertions.assertThat(first).failsWithin(30, TimeUnit.SECONDS)
+                .withThrowableOfType(ExecutionException.class).withCause(failure);
+        Assertions.assertThat(queued).succeedsWithin(30, TimeUnit.SECONDS);
+        assertMaxConsumers(TOPIC1, 7);
+        Assertions.assertThat(service.getTopicPolicyUpdateSequencerSize()).isZero();
+    }
+
+    @Test
+    public void testQueuedUpdatesFinishAfterFailedWriteWhenNamespaceIsDeleted() throws Exception {
+        SystemTopicBasedTopicPoliciesService service = systemTopicBasedTopicPoliciesService;
+        CompletableFuture<MessageId> write = new CompletableFuture<>();
+        CompletableFuture<Void> first = startUpdateWithPendingWrite(write);
+        CompletableFuture<?>[] queued = new CompletableFuture<?>[2000];
+        for (int i = 0; i < queued.length; i++) {
+            queued[i] = service.updateTopicPoliciesAsync(TOPIC1, false, false,
+                    policies -> Assert.fail("An update of a deleted namespace should be skipped"));
+        }
+        // Every queued operation can now finish synchronously, without waiting for a policy read or write.
+        pulsar.getPulsarResources().getNamespaceResources().setPolicies(TOPIC1.getNamespaceObject(), policies -> {
+            policies.deleted = true;
+            return policies;
+        });
+        PulsarClientException failure = new PulsarClientException("First policy write failed");
+        write.completeExceptionally(failure);
+        Assertions.assertThat(first).failsWithin(30, TimeUnit.SECONDS)
+                .withThrowableOfType(ExecutionException.class).withCause(failure);
+        Assertions.assertThat(CompletableFuture.allOf(queued)).succeedsWithin(30, TimeUnit.SECONDS);
+        Assertions.assertThat(service.getTopicPolicyUpdateSequencerSize()).isZero();
+    }
+
+    private CompletableFuture<Void> startUpdateWithPendingWrite(CompletableFuture<MessageId> write) {
+        SystemTopicBasedTopicPoliciesService service = systemTopicBasedTopicPoliciesService;
+        SystemTopicClient.Writer<PulsarEvent> writer = Mockito.mock();
+        Mockito.when(writer.writeAsync(any(), any())).thenReturn(write);
+        service.getWriterCaches().put(TOPIC1.getNamespaceObject(), CompletableFuture.completedFuture(writer));
+        CompletableFuture<Void> first = service.updateTopicPoliciesAsync(TOPIC1, false, false,
+                policies -> policies.setMaxConsumerPerTopic(1));
+        verify(writer, Mockito.timeout(30_000)).writeAsync(any(), any());
+        return first;
     }
 
     @Test

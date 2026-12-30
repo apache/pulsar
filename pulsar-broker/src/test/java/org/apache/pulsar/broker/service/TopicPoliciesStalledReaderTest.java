@@ -257,11 +257,10 @@ public class TopicPoliciesStalledReaderTest extends MockedPulsarServiceBaseTest 
         pulsar.getConfiguration().setTopicPoliciesCacheInitTimeoutSeconds(READ_TIMEOUT_SECONDS);
         assertStallReported(stalledUpdate(timedOutTopic, 7), "the policy update", TimeoutException.class);
 
-        // Replacing the reader ends the other wait, and the update queued behind it starts at once, on the thread
-        // that is replacing the reader. It must get the replacement, not the reader that is being closed.
+        // Replacing the reader ends the other wait. The queued update must use the replacement even if it
+        // starts on the broker executor while the old reader is still being closed.
         assertThat(queuedBehindWaiting)
-                .describedAs("an update that starts while the stalled reader is being replaced (wait it was queued"
-                        + " behind: %s)", waiting)
+                .describedAs("an update queued behind a wait released by reader replacement: %s", waiting)
                 .succeedsWithin(Duration.ofSeconds(30));
         assertThat(TopicPolicyTestUtils.getLocalTopicPolicies(service, otherTopic).getMaxConsumerPerTopic())
                 .describedAs("the policy cache must hold the queued update")
