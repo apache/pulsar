@@ -26,6 +26,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
+import java.net.URI;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.List;
@@ -41,6 +42,7 @@ import org.apache.pulsar.client.impl.ConsumerBuilderImpl;
 import org.apache.pulsar.client.impl.PulsarClientImpl;
 import org.apache.pulsar.client.impl.conf.ClientConfigurationData;
 import org.apache.pulsar.client.impl.conf.ConsumerConfigurationData;
+import org.apache.pulsar.common.util.Codec;
 import org.mockito.ArgumentCaptor;
 import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.DataProvider;
@@ -64,6 +66,26 @@ public class TestCmdConsume {
         assertEquals(cmdConsume.getWebSocketConsumeUri(topicNameV2),
                 "ws://localhost:8080/ws/v2/consumer/persistent/public/default/issue-11067/my-sub"
                         + "?subscriptionType=Exclusive&subscriptionMode=Durable");
+    }
+
+    @DataProvider
+    public Object[][] webSocketSubscriptionNames() {
+        return new Object[][] {
+            {"a+b"}, {"a%41"}, {"a?b"}, {"a#b"}, {"a b"}, {"a/b"}
+        };
+    }
+
+    @Test(dataProvider = "webSocketSubscriptionNames")
+    public void testWebSocketSubscriptionName(String subscriptionName) {
+        String topic = "persistent://public/default/t";
+        new CommandLine(cmdConsume).parseArgs("-s", subscriptionName, "-t", "Shared", topic);
+
+        URI uri = URI.create(cmdConsume.getWebSocketConsumeUri(topic));
+        // The WebSocket proxy splits the raw path before decoding the subscription.
+        String[] segments = uri.getRawPath().split("/");
+        assertThat(segments).hasSize(9);
+        assertThat(Codec.decode(segments[8])).isEqualTo(subscriptionName);
+        assertThat(uri.getRawQuery().split("&")).contains("subscriptionType=Shared", "subscriptionMode=Durable");
     }
 
     @DataProvider(name = "mixedCaseEnumArgs")

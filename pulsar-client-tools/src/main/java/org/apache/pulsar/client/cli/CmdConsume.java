@@ -37,6 +37,7 @@ import org.apache.pulsar.client.api.ConsumerCryptoFailureAction;
 import org.apache.pulsar.client.api.SubscriptionInitialPosition;
 import org.apache.pulsar.client.api.v5.PulsarClientBuilder;
 import org.apache.pulsar.common.naming.TopicName;
+import org.apache.pulsar.common.util.Codec;
 import org.eclipse.jetty.client.HttpClient;
 import org.eclipse.jetty.util.ssl.SslContextFactory;
 import org.eclipse.jetty.websocket.client.ClientUpgradeRequest;
@@ -263,7 +264,7 @@ public class CmdConsume extends AbstractCmdConsume {
                 topicName.getNamespacePortion(), topicName.getLocalName());
 
         return String.format("%s/ws/v2/consumer/%s/%s?subscriptionType=%s&subscriptionMode=%s",
-                serviceURLWithoutTrailingSlash, wsTopic, subscriptionName,
+                serviceURLWithoutTrailingSlash, wsTopic, Codec.encode(subscriptionName),
                 subscriptionType.toString(), subscriptionMode.toString());
     }
 
