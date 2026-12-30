@@ -24,16 +24,22 @@ import static org.mockito.Mockito.RETURNS_DEEP_STUBS;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.timeout;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.when;
 import io.netty.util.concurrent.DefaultThreadFactory;
+import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import org.apache.bookkeeper.mledger.PositionFactory;
+import org.apache.commons.lang3.tuple.MutablePair;
 import org.apache.pulsar.broker.service.BrokerServiceException.ServiceUnitNotReadyException;
 import org.apache.pulsar.broker.service.persistent.PersistentSubscription;
 import org.apache.pulsar.broker.transaction.pendingack.PendingAckStore;
 import org.apache.pulsar.broker.transaction.pendingack.TransactionPendingAckStoreProvider;
+import org.apache.pulsar.client.api.transaction.TxnID;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
@@ -76,6 +82,46 @@ public class PendingAckHandleImplCloseDuringInitTest {
             assertThat(handle.pendingAckHandleFuture()).as("future that the consumers wait for")
                     .failsWithin(5, TimeUnit.SECONDS)
                     .withThrowableThat().withCauseInstanceOf(ServiceUnitNotReadyException.class);
+        } finally {
+            executor.shutdownNow();
+        }
+    }
+
+    @Test
+    public void testQueuedRequestsFailWhenClosedBeforeStoreOpened() throws Exception {
+        ExecutorService executor = Executors.newSingleThreadExecutor(new DefaultThreadFactory("pending-ack-pinned"));
+        try {
+            TransactionPendingAckStoreProvider provider = mock(TransactionPendingAckStoreProvider.class);
+            PersistentSubscription subscription = mockSubscription(provider, executor);
+            when(provider.checkInitializedBefore(subscription)).thenReturn(CompletableFuture.completedFuture(false));
+            CompletableFuture<PendingAckStore> storeFuture = new CompletableFuture<>();
+            when(provider.newPendingAckStore(subscription)).thenReturn(storeFuture);
+            PendingAckStore store = mock(PendingAckStore.class);
+            when(store.closeAsync()).thenReturn(CompletableFuture.completedFuture(null));
+
+            PendingAckHandleImpl handle = new PendingAckHandleImpl(subscription);
+            handle.pendingAckHandleFuture().get(5, TimeUnit.SECONDS);
+            // The first ack opens the store lazily. The other requests arrive while it is opening.
+            var requests = Map.of(
+                    "individual ack", handle.individualAcknowledgeMessage(new TxnID(1, 1),
+                            List.of(MutablePair.of(PositionFactory.create(1, 1), 0))),
+                    "cumulative ack", handle.cumulativeAcknowledgeMessage(new TxnID(1, 2),
+                            List.of(PositionFactory.create(1, 2))),
+                    "commit", handle.commitTxn(new TxnID(1, 3), Map.of(), 0),
+                    "abort", handle.abortTxn(new TxnID(1, 4), null, 0));
+            // Wait for all four requests to reach the queue on the single-threaded executor.
+            executor.submit(() -> { }).get(5, TimeUnit.SECONDS);
+            verify(provider).newPendingAckStore(subscription);
+            assertThat(requests).allSatisfy((name, request) -> assertThat(request).as(name).isNotDone());
+
+            CompletableFuture<Void> closed = handle.closeAsync();
+            storeFuture.complete(store);
+            assertThat(closed).succeedsWithin(5, TimeUnit.SECONDS);
+            verify(store).closeAsync();
+            verifyNoMoreInteractions(store);
+            assertThat(requests).allSatisfy((name, request) -> assertThat(request).as(name)
+                    .isCompletedExceptionally().failsWithin(5, TimeUnit.SECONDS)
+                    .withThrowableThat().withCauseInstanceOf(ServiceUnitNotReadyException.class));
         } finally {
             executor.shutdownNow();
         }

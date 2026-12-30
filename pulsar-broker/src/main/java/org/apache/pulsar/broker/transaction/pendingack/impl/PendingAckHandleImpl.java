@@ -262,10 +262,25 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
         }
     }
 
+    private void enqueueRequest(CompletableFuture<Void> future, Runnable request) {
+        acceptQueue.add(() -> {
+            if (checkIfClose()) {
+                future.completeExceptionally(new ServiceUnitNotReadyException("Pending ack handle closed"));
+            } else {
+                request.run();
+            }
+        });
+        // closeAsync can drain the queue between the caller's state check and the add above.
+        if (checkIfClose()) {
+            handleCacheRequest();
+        }
+    }
+
     private void addIndividualAcknowledgeMessageRequest(TxnID txnID,
                                                         List<MutablePair<Position, Integer>> positions,
                                                         CompletableFuture<Void> completableFuture) {
-        acceptQueue.add(() -> internalIndividualAcknowledgeMessage(txnID, positions, completableFuture));
+        enqueueRequest(completableFuture,
+                () -> internalIndividualAcknowledgeMessage(txnID, positions, completableFuture));
     }
 
     private void internalIndividualAcknowledgeMessage(TxnID txnID, List<MutablePair<Position, Integer>> positions,
@@ -394,7 +409,8 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
     private void addCumulativeAcknowledgeMessageRequest(TxnID txnID,
                                                         List<Position> positions,
                                                         CompletableFuture<Void> completableFuture) {
-        acceptQueue.add(() -> internalCumulativeAcknowledgeMessage(txnID, positions, completableFuture));
+        enqueueRequest(completableFuture,
+                () -> internalCumulativeAcknowledgeMessage(txnID, positions, completableFuture));
     }
 
     public void internalCumulativeAcknowledgeMessage(TxnID txnID,
@@ -519,7 +535,7 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
 
     private void addCommitTxnRequest(TxnID txnId, Map<String, Long> properties, long lowWaterMark,
                                     CompletableFuture<Void> completableFuture) {
-        acceptQueue.add(() -> internalCommitTxn(txnId, properties, lowWaterMark, completableFuture));
+        enqueueRequest(completableFuture, () -> internalCommitTxn(txnId, properties, lowWaterMark, completableFuture));
     }
 
     private boolean holdsCumulativeAck(TxnID txnID) {
@@ -626,7 +642,7 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
 
     private void addAbortTxnRequest(TxnID txnId, Consumer consumer, long lowWaterMark,
                                     CompletableFuture<Void> completableFuture) {
-        acceptQueue.add(() -> internalAbortTxn(txnId, consumer, lowWaterMark, completableFuture));
+        enqueueRequest(completableFuture, () -> internalAbortTxn(txnId, consumer, lowWaterMark, completableFuture));
     }
 
     private CompletableFuture<Void> internalAbortTxn(TxnID txnId, Consumer consumer,
@@ -1225,6 +1241,8 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
     @Override
     public CompletableFuture<Void> closeAsync() {
         changeToCloseState();
+        // A store that opens after close skips replay. Fail queued requests outside the handle lock.
+        handleCacheRequest();
         handleStats.close();
         synchronized (PendingAckHandleImpl.this) {
             if (this.pendingAckStoreFuture != null) {
