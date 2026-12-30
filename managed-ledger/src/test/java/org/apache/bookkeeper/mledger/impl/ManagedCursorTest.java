@@ -49,6 +49,8 @@ import static org.testng.Assert.expectThrows;
 import static org.testng.Assert.fail;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Range;
+import com.google.common.util.concurrent.RateLimiter;
+import com.google.common.util.concurrent.Uninterruptibles;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.ByteBufAllocator;
 import io.netty.util.concurrent.DefaultThreadFactory;
@@ -4050,6 +4052,76 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
         assertEquals(c3.getNumberOfEntriesInBacklog(false), 0);
         assertEquals(c3.getNumberOfEntries(), 0);
         assertFalse(c3.hasMoreEntries());
+    }
+
+    @Test
+    public void testThrottleMarkDeleteInitiallyDisabled() throws Exception {
+        @Cleanup ManagedLedger ledger = factory.open("disabled-rate", defaultConfig().setThrottleMarkDelete(0));
+        @Cleanup ManagedCursor cursor = ledger.openCursor("sub");
+
+        assertThat(cursor.getThrottleMarkDelete()).isZero();
+    }
+
+    @Test
+    public void testThrottleMarkDeleteDisabledDuringCursorCreation() throws Exception {
+        ManagedLedgerConfig config = spy(defaultConfig().setThrottleMarkDelete(10));
+        @Cleanup ManagedLedger ledger = factory.open("changing-rate", config);
+
+        // Disable throttling after the constructor reads the initial rate.
+        doAnswer(invocation -> {
+            double rate = (double) invocation.callRealMethod();
+            ledger.setConfig(defaultConfig().setThrottleMarkDelete(0));
+            return rate;
+        }).when(config).getThrottleMarkDelete();
+
+        @Cleanup ManagedCursor cursor = ledger.openCursor("sub");
+        assertThat(ledger.getConfig().getThrottleMarkDelete()).isZero();
+        assertThat(cursor.getThrottleMarkDelete()).isEqualTo(10.0);
+    }
+
+    @Test
+    public void testThrottleMarkDeleteDisabledAndReenabled() throws Exception {
+        @Cleanup ManagedLedger ledger = factory.open("updated-rate", defaultConfig().setThrottleMarkDelete(10));
+        @Cleanup ManagedCursor cursor = ledger.openCursor("sub");
+        assertThat(cursor.getThrottleMarkDelete()).isEqualTo(10.0);
+
+        ledger.setConfig(defaultConfig().setThrottleMarkDelete(0));
+        assertThat(cursor.getThrottleMarkDelete()).isZero();
+
+        // The cursor can override the ledger's rate independently.
+        cursor.setThrottleMarkDelete(20);
+        assertThat(cursor.getThrottleMarkDelete()).isEqualTo(20.0);
+    }
+
+    @Test(timeOut = 20000)
+    public void testThrottleMarkDeleteDisableDuringEnable() throws Exception {
+        @Cleanup ManagedLedger ledger = factory.open("concurrent-rate", defaultConfig().setThrottleMarkDelete(0));
+        @Cleanup ManagedCursor cursor = ledger.openCursor("sub");
+        RateLimiter limiter = RateLimiter.create(10);
+        FutureTask<Void> disable = new FutureTask<>(() -> cursor.setThrottleMarkDelete(0), null);
+        Thread disablingThread = new DefaultThreadFactory("disable-mark-delete-limit").newThread(disable);
+
+        // Start disabling after the first update has decided to create a limiter, but before it publishes it.
+        try (MockedStatic<RateLimiter> rateLimiters = Mockito.mockStatic(RateLimiter.class)) {
+            rateLimiters.when(() -> RateLimiter.create(10)).thenAnswer(invocation -> {
+                long enablingThreadId = Thread.currentThread().threadId();
+                disablingThread.start();
+                Awaitility.await().atMost(Duration.ofSeconds(5)).until(() -> {
+                    ThreadInfo info = ManagementFactory.getThreadMXBean().getThreadInfo(disablingThread.threadId());
+                    return disable.isDone() || (info != null && info.getThreadState() == Thread.State.BLOCKED
+                            && info.getLockOwnerId() == enablingThreadId);
+                });
+                return limiter;
+            });
+            cursor.setThrottleMarkDelete(10);
+            disable.get(5, TimeUnit.SECONDS);
+        } finally {
+            // The setter must release the cursor monitor before we wait, even if the mock failed.
+            if (disablingThread.isAlive()) {
+                Uninterruptibles.joinUninterruptibly(disablingThread, Duration.ofSeconds(5));
+            }
+        }
+        assertThat(cursor.getThrottleMarkDelete()).as("a concurrent disable must not be overwritten").isZero();
     }
 
     @Test(timeOut = 20000, dataProvider = "useOpenRangeSet")

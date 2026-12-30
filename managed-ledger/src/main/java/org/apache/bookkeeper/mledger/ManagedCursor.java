@@ -949,9 +949,7 @@ public interface ManagedCursor {
     default void skipNonRecoverableLedger(long ledgerId){}
 
     /**
-     * Returns cursor throttle mark-delete rate.
-     *
-     * @return
+     * @return the cursor's mark-delete rate limit in calls per second, or 0 if throttling is disabled
      */
     double getThrottleMarkDelete();
 
