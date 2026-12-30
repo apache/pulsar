@@ -99,6 +99,7 @@ import org.apache.bookkeeper.mledger.PublishTrace;
 import org.apache.bookkeeper.mledger.PublishTrace.Stage;
 import org.apache.bookkeeper.mledger.impl.ManagedCursorContainer;
 import org.apache.bookkeeper.mledger.impl.ManagedCursorContainer.CursorInfo;
+import org.apache.bookkeeper.mledger.impl.ManagedCursorImpl;
 import org.apache.bookkeeper.mledger.impl.ManagedLedgerBacklogSizeEstimator;
 import org.apache.bookkeeper.mledger.impl.ManagedLedgerImpl;
 import org.apache.bookkeeper.mledger.proto.ManagedLedgerInfo;
@@ -1163,17 +1164,26 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                 lock.readLock().unlock();
             }
 
-            CompletableFuture<? extends Subscription> subscriptionFuture = isDurable
-                    ? getDurableSubscription(subscriptionName, initialPosition, startMessageRollbackDurationSec,
-                    replicatedSubscriptionState, subscriptionProperties, false)
-                    : getNonDurableSubscription(subscriptionName, startMessageId, initialPosition,
-                    startMessageRollbackDurationSec, readCompacted, subscriptionProperties);
+            CompletableFuture<? extends Subscription> opening;
+            try {
+                opening = isDurable
+                        ? getDurableSubscription(subscriptionName, initialPosition, startMessageRollbackDurationSec,
+                        replicatedSubscriptionState, subscriptionProperties, false)
+                        : getNonDurableSubscription(subscriptionName, startMessageId, initialPosition,
+                        startMessageRollbackDurationSec, readCompacted, subscriptionProperties);
+            } catch (RuntimeException e) {
+                // The failure handler below is what uncounts the consumer.
+                opening = FutureUtil.failedFuture(e);
+            }
+            CompletableFuture<? extends Subscription> subscriptionFuture = opening;
 
+            AtomicReference<Consumer> created = new AtomicReference<>();
             CompletableFuture<Consumer> future = subscriptionFuture.thenCompose(subscription -> {
                 Consumer consumer = new Consumer(subscription, subType, topic, consumerId, priorityLevel,
                         consumerName, isDurable, cnx, cnx.getAuthRole(), metadata,
                         readCompacted, keySharedMeta, startMessageId, consumerEpoch, schemaType,
                         consumerInstanceId);
+                created.set(consumer);
 
                 return addConsumerToSubscription(subscription, consumer).thenCompose(v -> {
                     if (subscription instanceof PersistentSubscription persistentSubscription) {
@@ -1197,7 +1207,6 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                                         .log("");
                             }
 
-                            decrementUsageCount();
                             return FutureUtil.failedFuture(e);
                         }
                         log.debug()
@@ -1206,7 +1215,6 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                                 .attr("arg3", currentUsageCount())
                                 .log("Subscribe failed -- count");
 
-                        decrementUsageCount();
                         return FutureUtil.failedFuture(
                                 new BrokerServiceException.ConnectionClosedException(
                                         "Connection was closed while the opening the cursor "));
@@ -1222,7 +1230,10 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
             });
 
             future.exceptionally(ex -> {
-                decrementUsageCount();
+                // Its removal from the subscription may have uncounted the consumer already.
+                if (created.get() == null || created.get().releaseUsageCount()) {
+                    decrementUsageCount();
+                }
 
                 if (ex.getCause() instanceof ConsumerBusyException) {
                     log.warn()
@@ -1366,7 +1377,8 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                         .attr("subscription", subscriptionName)
                         .exceptionMessage(exception)
                         .log("Failed to create subscription for");
-                decrementUsageCount();
+                // The usage count isn't decremented here: only a subscribe counts a consumer, and it uncounts it
+                // itself when this fails.
                 if (exception instanceof ManagedLedgerFencedException) {
                     brokerService.requireFreshOwnershipBeforeTopicReadmission(PersistentTopic.this);
                 }
@@ -1922,10 +1934,10 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                     return FutureUtil.failedFuture(new TopicBusyException("Topic has subscriptions: "
                             + subscriptions.keySet().stream().toList()));
                 } else if (failIfHasBacklogs) {
-                    if (hasBacklogs(false)) {
+                    if (subscriptions.values().stream().anyMatch(this::hasBacklogForInactiveTopicDeletion)) {
                         List<String> backlogSubs =
                                 subscriptions.values().stream()
-                                        .filter(sub -> sub.hasBacklog(false))
+                                        .filter(this::hasBacklogForInactiveTopicDeletion)
                                         .map(PersistentSubscription::getName).toList();
                         return FutureUtil.failedFuture(
                                 new TopicBusyException("Topic has subscriptions did not catch up: " + backlogSubs));
@@ -2237,14 +2249,6 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
 
         closeEntryFilters();
 
-        if (topicCompactionService != null) {
-            try {
-                topicCompactionService.close();
-            } catch (Exception e) {
-                log.warn().exception(e).log("Error close topicCompactionService");
-            }
-        }
-
         CompletableFuture<Void> disconnectClientsInCurrentCall = null;
         // Note: "disconnectClientsToCache" is a non-able value, it is null when close type is transferring.
         AtomicReference<CompletableFuture<Void>> disconnectClientsToCache = new AtomicReference<>();
@@ -2289,7 +2293,9 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
             }
         }, null));
 
+        // If disconnecting the clients fails, the topic resumes and still needs its compaction service.
         disconnectClientsInCurrentCall.thenRun(() -> {
+            closeTopicCompactionService();
             managedLedgerClosed = true;
             closeLedgerAfterCloseClients.run();
         }).exceptionally(exception -> {
@@ -2364,6 +2370,16 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
             return true;
         }
         return false;
+    }
+
+    private void closeTopicCompactionService() {
+        if (topicCompactionService != null) {
+            try {
+                topicCompactionService.close();
+            } catch (Exception e) {
+                log.warn().exception(e).log("Error close topicCompactionService");
+            }
+        }
     }
 
     private void disposeTopic(CompletableFuture<?> closeFuture) {
@@ -2922,11 +2938,21 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
         return compactionThreshold != null && compactionThreshold > 0;
     }
 
+    private boolean canStartAutomaticCompaction() {
+        return isCompactionEnabled() && currentCompaction.isDone();
+    }
+
+    public void checkCompactionForBacklogQuota() {
+        if (canStartAutomaticCompaction()) {
+            triggerCompactionWithCheckHasMoreMessages();
+        }
+    }
+
     public void checkCompaction() {
         TopicName name = TopicName.get(topic);
         try {
             long compactionThreshold = topicPolicies.getCompactionThreshold().get();
-            if (isCompactionEnabled() && currentCompaction.isDone()) {
+            if (canStartAutomaticCompaction()) {
 
                 long backlogEstimate = 0;
 
@@ -3980,13 +4006,41 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                 }
                 break;
             case delete_when_subscriptions_caught_up:
-                if (hasBacklogs(false)) {
+                if (subscriptions.values().stream().anyMatch(this::hasBacklogForInactiveTopicDeletion)) {
                     return true;
                 }
                 break;
         }
         // no local producers
         return hasProducersActive() || hasActiveReplicators();
+    }
+
+    private boolean hasBacklogForInactiveTopicDeletion(PersistentSubscription sub) {
+        if (sub.hasBacklog(false)) {
+            return true;
+        }
+        if (!(sub.getDispatcher() instanceof PersistentDispatcherSingleActiveConsumer dispatcher)) {
+            return false;
+        }
+        Consumer consumer = dispatcher.getActiveConsumer();
+        if (consumer == null || !consumer.readCompacted()) {
+            return false;
+        }
+        var horizon = topicCompactionService.getLastCompactedPosition();
+        if (!horizon.isDone() || horizon.isCompletedExceptionally()) {
+            // Defer deletion without waiting for the compacted ledger to open.
+            return true;
+        }
+        Position last = horizon.resultNow();
+        if (last == null) {
+            return false;
+        }
+        ManagedCursor cursor = sub.getCursor();
+        // Trimming can move the cursor past the compacted ledger before the first read. A reader
+        // already waiting for new entries on the original ledger has finished its compacted reads.
+        return cursor.getReadPosition().compareTo(last) <= 0
+                || (dispatcher.isFirstRead() && MessageId.earliest.equals(consumer.getStartMessageId())
+                && !(cursor instanceof ManagedCursorImpl impl && impl.hasPendingReadRequest()));
     }
 
     private boolean hasBacklogs(boolean getPreciseBacklog) {

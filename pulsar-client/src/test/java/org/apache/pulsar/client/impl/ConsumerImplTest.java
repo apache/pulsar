@@ -1736,6 +1736,147 @@ public class ConsumerImplTest {
         assertThat(consumer.unAckedChunkedMessageIdSequenceMap).containsOnlyKeys(deliveredId);
     }
 
+    private ConsumerInterceptor<byte[]> blockingArrivalInterceptor(CountDownLatch arrivalStarted,
+                                                                  CountDownLatch arrivalRelease) {
+        ConsumerInterceptor<byte[]> interceptor = mock();
+        doAnswer(invocation -> {
+            Message<byte[]> message = invocation.getArgument(1);
+            arrivalStarted.countDown();
+            if (!arrivalRelease.await(5, TimeUnit.SECONDS)) {
+                throw new AssertionError("timed out waiting to release onArrival");
+            }
+            return message;
+        }).when(interceptor).onArrival(any(), any());
+        when(interceptor.beforeConsume(any(), any())).thenAnswer(invocation -> invocation.getArgument(1));
+        return interceptor;
+    }
+
+    @Test(timeOut = 30000)
+    public void testSeekDropsMessageBlockedInOnArrival() throws Exception {
+        consumerConf.setReceiverQueueSize(10);
+        CountDownLatch arrivalStarted = new CountDownLatch(1);
+        CountDownLatch arrivalRelease = new CountDownLatch(1);
+        createConsumer(consumerConf, PERSISTENT_TOPIC, blockingArrivalInterceptor(arrivalStarted, arrivalRelease),
+                Schema.BYTES);
+        ClientCnx cnx = ClientTestFixtures.mockClientCnx();
+        doReturn(Commands.getCurrentProtocolVersion()).when(cnx).getRemoteEndpointProtocolVersion();
+        consumer.setClientCnx(cnx);
+        consumer.setState(HandlerState.State.Ready);
+        int initialPermits = consumer.getAvailablePermits();
+
+        // m0 is held in onArrival while the seek completes. It must not be queued afterwards.
+        deliverSingleMessage(cnx, 0L);
+        assertThat(arrivalStarted.await(5, TimeUnit.SECONDS)).isTrue();
+        assertThat(consumer.seekAsync(new MessageIdImpl(1, 1, -1))).isCompleted();
+        arrivalRelease.countDown();
+        consumer.internalPinnedExecutor.submit(() -> { }).get(5, TimeUnit.SECONDS);
+
+        deliverSingleMessage(cnx, 2L);
+        Message<byte[]> received = consumer.receive(5, TimeUnit.SECONDS);
+        assertThat(received).isNotNull();
+        try {
+            assertThat(((MessageIdImpl) received.getMessageId()).getEntryId()).isEqualTo(2L);
+        } finally {
+            received.release();
+        }
+        assertThat(consumer.getAvailablePermits()).isEqualTo(initialPermits + 2);
+    }
+
+    @Test(timeOut = 30000)
+    public void testRedeliverDropsMessageBlockedInOnArrival() throws Exception {
+        consumerConf.setReceiverQueueSize(10);
+        CountDownLatch arrivalStarted = new CountDownLatch(1);
+        CountDownLatch arrivalRelease = new CountDownLatch(1);
+        createConsumer(consumerConf, PERSISTENT_TOPIC, blockingArrivalInterceptor(arrivalStarted, arrivalRelease),
+                Schema.BYTES);
+        ClientCnx cnx = ClientTestFixtures.mockClientCnx();
+        doReturn(Commands.getCurrentProtocolVersion()).when(cnx).getRemoteEndpointProtocolVersion();
+        consumer.setClientCnx(cnx);
+        consumer.setState(HandlerState.State.Ready);
+        consumer.setConsumerEpoch(0L);
+        int initialPermits = consumer.getAvailablePermits();
+
+        // m0 belongs to the old epoch and is held in onArrival while redelivery bumps the consumer epoch.
+        deliverSingleMessage(cnx, 0L, 0L);
+        assertThat(arrivalStarted.await(5, TimeUnit.SECONDS)).isTrue();
+        consumer.redeliverUnacknowledgedMessages();
+        arrivalRelease.countDown();
+        consumer.internalPinnedExecutor.submit(() -> { }).get(5, TimeUnit.SECONDS);
+
+        deliverSingleMessage(cnx, 1L, 1L);
+        Message<byte[]> received = consumer.receive(5, TimeUnit.SECONDS);
+        assertThat(received).isNotNull();
+        try {
+            assertThat(((MessageIdImpl) received.getMessageId()).getEntryId()).isEqualTo(1L);
+        } finally {
+            received.release();
+        }
+        assertThat(consumer.getAvailablePermits()).isEqualTo(initialPermits + 2);
+    }
+
+    @Test(timeOut = 30000)
+    @SuppressWarnings("unchecked")
+    public void testStaleQueuedMessageIsDiscardedOnReceive() throws Exception {
+        consumerConf.setReceiverQueueSize(10);
+        createConsumer(consumerConf, PERSISTENT_TOPIC, null, Schema.BYTES);
+        ClientCnx cnx = ClientTestFixtures.mockClientCnx();
+        doReturn(Commands.getCurrentProtocolVersion()).when(cnx).getRemoteEndpointProtocolVersion();
+        consumer.setClientCnx(cnx);
+        consumer.setState(HandlerState.State.Ready);
+        int initialPermits = consumer.getAvailablePermits();
+
+        // Advance the seek count, then queue a message stamped with the previous count, as a racy enqueue would.
+        assertThat(consumer.seekAsync(new MessageIdImpl(1, 1, -1))).isCompleted();
+        MessageImpl<byte[]> stale = mock(MessageImpl.class);
+        when(stale.getMessageId()).thenReturn(new MessageIdImpl(1, 0, -1));
+        when(stale.size()).thenReturn(100);
+        when(stale.getCnx()).thenReturn(cnx);
+        when(stale.getConsumerSeekCount()).thenReturn(0L);
+        when(stale.getConsumerEpoch()).thenReturn(DEFAULT_CONSUMER_EPOCH);
+        consumer.enqueueMessageAndCheckBatchReceive(stale);
+
+        assertThat(consumer.receive(100, TimeUnit.MILLISECONDS)).isNull();
+        verify(stale).release();
+        assertThat(consumer.getTotalIncomingMessages()).isZero();
+        assertThat(consumer.getIncomingMessageSize()).isZero();
+        assertThat(consumer.getAvailablePermits()).isEqualTo(initialPermits + 1);
+    }
+
+    @Test(timeOut = 30000)
+    @SuppressWarnings("unchecked")
+    public void testStaleQueuedMessageIsDiscardedOnReceiveAsync() throws Exception {
+        consumerConf.setReceiverQueueSize(10);
+        createConsumer(consumerConf, PERSISTENT_TOPIC, null, Schema.BYTES);
+        ClientCnx cnx = ClientTestFixtures.mockClientCnx();
+        doReturn(Commands.getCurrentProtocolVersion()).when(cnx).getRemoteEndpointProtocolVersion();
+        consumer.setClientCnx(cnx);
+        consumer.setState(HandlerState.State.Ready);
+        int initialPermits = consumer.getAvailablePermits();
+
+        assertThat(consumer.seekAsync(new MessageIdImpl(1, 1, -1))).isCompleted();
+        MessageImpl<byte[]> stale = mock(MessageImpl.class);
+        when(stale.getMessageId()).thenReturn(new MessageIdImpl(1, 0, -1));
+        when(stale.size()).thenReturn(100);
+        when(stale.getCnx()).thenReturn(cnx);
+        when(stale.getConsumerSeekCount()).thenReturn(0L);
+        when(stale.getConsumerEpoch()).thenReturn(DEFAULT_CONSUMER_EPOCH);
+        consumer.enqueueMessageAndCheckBatchReceive(stale);
+
+        CompletableFuture<Message<byte[]>> future = consumer.receiveAsync();
+        Awaitility.await().untilAsserted(() -> assertThat(consumer.hasNextPendingReceive()).isTrue());
+
+        deliverSingleMessage(cnx, 2L);
+        Message<byte[]> received = future.get(5, TimeUnit.SECONDS);
+        assertThat(received).isNotNull();
+        try {
+            assertThat(((MessageIdImpl) received.getMessageId()).getEntryId()).isEqualTo(2L);
+        } finally {
+            received.release();
+        }
+        verify(stale).release();
+        assertThat(consumer.getAvailablePermits()).isEqualTo(initialPermits + 2);
+    }
+
     @Test(invocationTimeOut = 1000)
     public void testAutoGenerateConsumerName() {
         Pattern consumerNamePattern = Pattern.compile("[a-zA-Z0-9]{5}");
@@ -2836,12 +2977,20 @@ public class ConsumerImplTest {
     }
 
     private void deliverSingleMessage(ClientCnx cnx, long entryId) {
+        deliverSingleMessage(cnx, entryId, null);
+    }
+
+    private void deliverSingleMessage(ClientCnx cnx, long entryId, Long consumerEpoch) {
         MessageMetadata md = new MessageMetadata()
                 .setProducerName("p").setSequenceId(entryId).setPublishTime(System.currentTimeMillis());
         ByteBuf headersAndPayload = Commands.serializeMetadataAndPayload(Commands.ChecksumType.Crc32c, md,
                 Unpooled.EMPTY_BUFFER);
+        CommandMessage cmd = chunkCommand(entryId);
+        if (consumerEpoch != null) {
+            cmd.setConsumerEpoch(consumerEpoch);
+        }
         try {
-            consumer.messageReceived(chunkCommand(entryId), headersAndPayload, cnx);
+            consumer.messageReceived(cmd, headersAndPayload, cnx);
         } finally {
             headersAndPayload.release();
         }
@@ -3205,6 +3354,29 @@ public class ConsumerImplTest {
                 {"standard batch path", null},
                 {"default payload processor", MessagePayloadProcessor.DEFAULT}
         };
+    }
+
+    @Test(dataProvider = "payloadProcessorModes", timeOut = 10000)
+    public void testSkipRedeliveredBatchWithPendingAcknowledgments(
+            String description, MessagePayloadProcessor payloadProcessor) throws Exception {
+        ConsumerConfigurationData<byte[]> conf = new ConsumerConfigurationData<>();
+        conf.setPayloadProcessor(payloadProcessor);
+        conf.setAcknowledgementsGroupTimeMicros(TimeUnit.MINUTES.toMicros(1));
+        setupDirectSharedConsumer(PERSISTENT_TOPIC, conf);
+        ClientCnx cnx = consumer.getClientCnx();
+        byte[] batch = concatByteArrays(serializeSingleBatchEntry("first"), serializeSingleBatchEntry("second"));
+        deliverBatchFrameAndAssertReleased(cnx, 12L, 30L, 2, batch, description);
+        @Cleanup("release")
+        Message<byte[]> first = receiveAndAssertPayload("first", description);
+        consumer.acknowledge(first);
+        receiveAndAssertPayload("second", description).release();
+
+        int permits = consumer.getAvailablePermits();
+        deliverBatchFrameAndAssertReleased(cnx, 12L, 30L, 2, batch, 1, description);
+        assertThat(consumer.getAvailablePermits() - permits)
+                .as("permit returned for acknowledged duplicate").isEqualTo(1);
+        receiveAndAssertPayload("second", description).release();
+        assertThat(consumer.numMessagesInQueue()).as("unacknowledged message redelivered").isZero();
     }
 
     @DataProvider
