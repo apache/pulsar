@@ -3139,7 +3139,9 @@ public class ManagedCursorImpl implements ManagedCursor {
                 // If the position that is mark-deleted is past the read position, it
                 // means that the client has skipped some entries. We need to move
                 // read position forward
-                Position newReadPosition = getNextValidPosition(markDeletePosition);
+                Position newReadPosition = isNonDurableReadCompacted()
+                        ? markDeletePosition.getNext()
+                        : ledger.getNextValidPosition(markDeletePosition);
                 log.debug()
                         .attr("oldReadPosition", currentReadPosition)
                         .attr("readPosition", newReadPosition)
@@ -3158,11 +3160,8 @@ public class ManagedCursorImpl implements ManagedCursor {
         return newMarkDeletePosition;
     }
 
-    /**
-     * Returns the position that the read position moves to when the mark-delete position passes it at the given one.
-     */
-    Position getNextValidPosition(Position position) {
-        return ledger.getNextValidPosition(position);
+    private boolean isNonDurableReadCompacted() {
+        return this instanceof NonDurableCursorImpl cursor && cursor.isReadCompacted();
     }
 
     // Called under the cursor write lock. A lagging writer must not let the covered prefix grow

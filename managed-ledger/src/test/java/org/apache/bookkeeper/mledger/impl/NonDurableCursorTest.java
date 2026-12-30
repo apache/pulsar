@@ -759,8 +759,8 @@ public class NonDurableCursorTest extends MockedBookKeeperTestCase {
         // Acknowledge the trimmed entries. The compacted data doesn't have all of them.
         cursor.markDelete(positions.get(1));
         assertEstimatedBacklog(cursor, 2);
-        // The cursor had not read these entries. It can still read the next ones from the compacted data.
-        assertEquals(cursor.getReadPosition(), positions.get(2));
+        // A compacted read resumes just after the acknowledged position, even at a ledger boundary.
+        assertEquals(cursor.getReadPosition(), positions.get(1).getNext());
         cursor.markDelete(positions.get(2));
         assertEstimatedBacklog(cursor, 1);
         cursor.markDelete(positions.get(3));
@@ -815,13 +815,13 @@ public class NonDurableCursorTest extends MockedBookKeeperTestCase {
         // over it from a trimmed ledger, and the read position doesn't skip that ledger.
         cursor.markDelete(positions.get(1));
         assertEquals(cursor.getMarkDeletedPosition(), positions.get(1));
-        assertEquals(cursor.getReadPosition(), positions.get(2));
+        assertEquals(cursor.getReadPosition(), positions.get(1).getNext());
         assertEstimatedBacklog(cursor, 1);
 
         // All the entries are acknowledged now, including the one in the retained ledger
         cursor.markDelete(positions.get(3));
         assertEquals(cursor.getMarkDeletedPosition(), positions.get(3));
-        assertEquals(cursor.getReadPosition(), positions.get(4));
+        assertEquals(cursor.getReadPosition(), positions.get(3).getNext());
         assertEstimatedBacklog(cursor, 0);
 
         ledger.close();

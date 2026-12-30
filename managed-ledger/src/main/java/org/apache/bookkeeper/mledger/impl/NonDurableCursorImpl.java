@@ -163,25 +163,6 @@ public class NonDurableCursorImpl extends ManagedCursorImpl {
     }
 
     /**
-     * The managed ledger skips the ledgers that were trimmed ahead of this cursor. The cursor must not skip them, since
-     * the reader may still have to read their entries from the compacted data and acknowledge them.
-     */
-    @Override
-    Position getNextValidPosition(Position position) {
-        Position nextRetained = ledger.getNextValidPosition(position);
-        Position nextTrimmed = position.getNext();
-        Long trimmedEntries = trimmedLedgers.get(position.getLedgerId());
-        if (trimmedEntries == null || nextTrimmed.getEntryId() >= trimmedEntries) {
-            Long nextTrimmedLedger = trimmedLedgers.higherKey(position.getLedgerId());
-            if (nextTrimmedLedger == null) {
-                return nextRetained;
-            }
-            nextTrimmed = PositionFactory.create(nextTrimmedLedger, 0);
-        }
-        return nextTrimmed.compareTo(nextRetained) < 0 ? nextTrimmed : nextRetained;
-    }
-
-    /**
      * Remembers the entries of the ledgers that are about to be trimmed while this cursor stays before them. The
      * backlog keeps including them, since the reader may still have to read them from the compacted data.
      */

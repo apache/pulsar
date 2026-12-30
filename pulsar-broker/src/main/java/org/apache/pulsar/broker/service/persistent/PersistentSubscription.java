@@ -576,11 +576,8 @@ public class PersistentSubscription extends AbstractSubscription {
                     .log("Cumulative ack on");
             AckCallback callback = new AckCallback(previousMarkDeletePosition, future);
             if (dispatcher instanceof AbstractDispatcherSingleActiveConsumer singleConsumerDispatcher) {
-                // For compacted consumer, we should ignore the position that does not exist in the managed ledger,
-                // otherwise, the `asyncMarkDelete` call could jump the read position to the active ledger, which will
-                // skip all entries present in the compacted ledger but not present in the managed ledger.
-                // Only the cursor whose backlog still includes the trimmed ledger has to acknowledge the position, and
-                // it doesn't skip these entries.
+                // A compacted reader opened after a trim never counted the trimmed entries in its backlog.
+                // Only apply the cumulative ack if the cursor still counts that ledger.
                 final var consumer = singleConsumerDispatcher.getActiveConsumer();
                 final var ml = cursor.getManagedLedger();
                 if (consumer != null
