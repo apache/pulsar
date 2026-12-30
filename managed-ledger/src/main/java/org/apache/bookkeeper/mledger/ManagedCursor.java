@@ -954,8 +954,9 @@ public interface ManagedCursor {
     double getThrottleMarkDelete();
 
     /**
-     * Update throttle mark delete rate.
+     * Updates the mark-delete rate limit. Updates on the same cursor are serialized.
      *
+     * @param throttleMarkDelete maximum calls per second, or 0 to disable throttling
      */
     void setThrottleMarkDelete(double throttleMarkDelete);
 

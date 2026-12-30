@@ -4088,7 +4088,7 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
         ledger.setConfig(defaultConfig().setThrottleMarkDelete(0));
         assertThat(cursor.getThrottleMarkDelete()).isZero();
 
-        // The cursor can override the ledger's rate independently.
+        // The cursor can override the rate until the next ledger config update.
         cursor.setThrottleMarkDelete(20);
         assertThat(cursor.getThrottleMarkDelete()).isEqualTo(20.0);
     }
