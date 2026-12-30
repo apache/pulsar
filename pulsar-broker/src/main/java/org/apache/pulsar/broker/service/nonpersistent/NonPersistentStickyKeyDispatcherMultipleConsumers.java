@@ -100,8 +100,8 @@ public class NonPersistentStickyKeyDispatcherMultipleConsumers extends NonPersis
                 selector.addConsumer(consumer).handle((value, ex) -> {
                     if (ex != null) {
                         synchronized (NonPersistentStickyKeyDispatcherMultipleConsumers.this) {
-                            consumerSet.removeAll(consumer);
-                            removeConsumerFromList(consumer);
+                            removeConsumerInstance(consumer);
+                            removeConsumerInstanceFromList(consumer);
                         }
                         throw FutureUtil.wrapToCompletionException(ex);
                     }
@@ -112,8 +112,13 @@ public class NonPersistentStickyKeyDispatcherMultipleConsumers extends NonPersis
 
     @Override
     public synchronized void removeConsumer(Consumer consumer) throws BrokerServiceException {
+        boolean registered = isInConsumerList(consumer);
         super.removeConsumer(consumer);
-        selector.removeConsumer(consumer);
+        // A STICKY addition can finish after the removal, and its selector removes by instance. The auto-split
+        // selector would remove the replacement of an unregistered consumer, which equals it.
+        if (registered || keySharedMode == KeySharedMode.STICKY) {
+            selector.removeConsumer(consumer);
+        }
     }
 
     @Override
@@ -195,6 +200,11 @@ public class NonPersistentStickyKeyDispatcherMultipleConsumers extends NonPersis
                 });
             }
         }
+    }
+
+    @VisibleForTesting
+    public StickyKeyConsumerSelector getSelector() {
+        return selector;
     }
 
     public KeySharedMode getKeySharedMode() {

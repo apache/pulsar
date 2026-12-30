@@ -457,6 +457,25 @@ public class DualMetadataStoreTest extends BaseMetadataStoreTest {
         assertTrue(sourceStore.exists(MigrationState.PARTICIPANTS_PATH).join());
     }
 
+    /** Each participant deletes its own registration once it has prepared for the migration. */
+    @Test(timeOut = 60_000)
+    public void testParticipantsWithChrootPrepareForMigration() throws Exception {
+        String zkConnectString = zks.getConnectionString() + "/test-chroot-" + UUID.randomUUID();
+        // the second participant registers below a node that exists, which takes another way than the first one
+        @Cleanup
+        MetadataStore first = MetadataStoreFactory.create(zkConnectString, MetadataStoreConfig.builder().build());
+        @Cleanup
+        MetadataStore second = MetadataStoreFactory.create(zkConnectString, MetadataStoreConfig.builder().build());
+        assertEquals(first.getChildren(MigrationState.PARTICIPANTS_PATH).join().size(), 2);
+
+        MigrationState state = new MigrationState(MigrationPhase.PREPARATION, "memory:" + UUID.randomUUID());
+        first.put(MigrationState.MIGRATION_FLAG_PATH, ObjectMapperFactory.getMapper().writer()
+                .writeValueAsBytes(state), Optional.empty()).join();
+
+        Awaitility.await().untilAsserted(() ->
+                assertEquals(first.getChildren(MigrationState.PARTICIPANTS_PATH).join(), List.of()));
+    }
+
     @Test
     public void testExistsOperationRouting() throws Exception {
         String prefix = newKey();
