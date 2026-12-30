@@ -221,9 +221,11 @@ public record IotScenario(String serviceUrl, Warmup warmup, Measurement measurem
      *                                every this many seconds by a lookup; null to subscribe by the names
      * @param scalable makes each topic a scalable topic, {@code topic://}, which the launcher creates before the
      *                 workloads start and the workloads use through the V5 client; null for other topics
+     * @param namespaceBundles has the launcher create the prefix's namespace with this many bundles; null for a
+     *                         namespace that exists, such as {@code public/default}
      */
     public record Topics(int count, String prefix, Integer partitions, Integer patternDiscoverySeconds,
-                         Scalable scalable) {
+                         Scalable scalable, Integer namespaceBundles) {
         /** The values of the 16-bit hash that segments divide, and so the most segments. */
         static final int MAX_SEGMENTS = 65_536;
         /** The prefix of the scalable topics' names. */
@@ -233,6 +235,11 @@ public record IotScenario(String serviceUrl, Warmup warmup, Measurement measurem
             if (partitions == null) {
                 partitions = 0;
             }
+        }
+
+        public Topics(int count, String prefix, Integer partitions, Integer patternDiscoverySeconds,
+                      Scalable scalable) {
+            this(count, prefix, partitions, patternDiscoverySeconds, scalable, null);
         }
 
         public Topics(int count, String prefix, Integer partitions, Integer patternDiscoverySeconds) {
@@ -541,9 +548,10 @@ public record IotScenario(String serviceUrl, Warmup warmup, Measurement measurem
 
     /** What happens to the simulated system during the run, beyond the traffic. */
     public record Behaviors(PodRestarts podRestarts, PodPauses podPauses, ProcessingFailures processingFailures,
-                            ScheduledDelivery scheduledDelivery, PodCrash podCrash) {
+                            ScheduledDelivery scheduledDelivery, PodCrash podCrash,
+                            BrokerRestarts brokerRestarts) {
         static final Behaviors NONE = new Behaviors(PodRestarts.NONE, PodPauses.NONE, ProcessingFailures.NONE,
-                ScheduledDelivery.NONE, null);
+                ScheduledDelivery.NONE, null, null);
 
         public Behaviors {
             podRestarts = podRestarts != null ? podRestarts : PodRestarts.NONE;
@@ -552,8 +560,13 @@ public record IotScenario(String serviceUrl, Warmup warmup, Measurement measurem
             scheduledDelivery = scheduledDelivery != null ? scheduledDelivery : ScheduledDelivery.NONE;
         }
 
+        public Behaviors(PodRestarts podRestarts, PodPauses podPauses, ProcessingFailures processingFailures,
+                         ScheduledDelivery scheduledDelivery, PodCrash podCrash) {
+            this(podRestarts, podPauses, processingFailures, scheduledDelivery, podCrash, null);
+        }
+
         public Behaviors(PodRestarts podRestarts, PodPauses podPauses, ProcessingFailures processingFailures) {
-            this(podRestarts, podPauses, processingFailures, null, null);
+            this(podRestarts, podPauses, processingFailures, null, null, null);
         }
 
         public Behaviors(PodRestarts podRestarts, PodPauses podPauses) {
@@ -562,6 +575,23 @@ public record IotScenario(String serviceUrl, Warmup warmup, Measurement measurem
 
         public Behaviors(PodRestarts podRestarts) {
             this(podRestarts, null);
+        }
+    }
+
+    /**
+     * The launcher stops each broker once, one after the other, and starts it again, as a rolling upgrade does.
+     *
+     * @param startSeconds when the first broker stops, in seconds after the measurement starts
+     * @param intervalSeconds the shortest time from a broker's stop to the next one's, which also waits until every
+     *                        application receives from every partition or segment again
+     * @param stopTimeoutSeconds how long a broker may take to stop before it is killed, which fails the run; 90 by
+     *                           default, more than the broker's own {@code brokerShutdownTimeoutMs}
+     */
+    public record BrokerRestarts(int startSeconds, int intervalSeconds, Integer stopTimeoutSeconds) {
+        public BrokerRestarts {
+            if (stopTimeoutSeconds == null) {
+                stopTimeoutSeconds = 90;
+            }
         }
     }
 
@@ -1067,6 +1097,29 @@ public record IotScenario(String serviceUrl, Warmup warmup, Measurement measurem
                         && crash.startSeconds() < plannedSeconds(measurement, rate),
                 "behaviors.podCrash.startSeconds needs a rate, and a time from the latest of applications.joinSeconds"
                         + " to before the measurement's end, " + plannedSeconds(measurement, rate) + " s");
+        BrokerRestarts brokerRestarts = behaviors.brokerRestarts();
+        require(brokerRestarts == null || brokerRestarts.startSeconds() >= 1 && brokerRestarts.intervalSeconds() >= 1
+                        && brokerRestarts.stopTimeoutSeconds() >= 1
+                        && brokerRestarts.startSeconds() < plannedSeconds(measurement, rate),
+                "behaviors.brokerRestarts needs a rate, an intervalSeconds and stopTimeoutSeconds of at least 1, and a"
+                        + " startSeconds from 1 to before the measurement's end, " + plannedSeconds(measurement, rate)
+                        + " s");
+        require(brokerRestarts == null || (topics.partitioned() || topics.scalable() != null
+                        && !topics.scalable().autoScale())
+                        && applications.drainCheckSeconds() != null && latestJoinSeconds == 0
+                        && Applications.SUBSCRIPTION_MODE.equals(applications.mode())
+                        && (topics.scalable() != null ? "queue".equals(applications.scalableConsumer())
+                        : "Shared".equals(applications.subscriptionType())) && !podRestarts.enabled()
+                        && crash == null && !podPauses.enabled() && !behaviors.processingFailures().enabled()
+                        && !behaviors.scheduledDelivery().enabled() && producer.transactions() == null
+                        && batch == null,
+                "behaviors.brokerRestarts needs topics.partitions, or topics.scalable without autoScale,"
+                        + " queue consumers or Shared subscriptions, and applications.drainCheckSeconds. It doesn't"
+                        + " support applications.joinSeconds,"
+                        + " acknowledgmentBatch, other modes than subscription, gateways.producer.transactions or"
+                        + " other behaviors");
+        require(topics.namespaceBundles() == null || topics.namespaceBundles() >= 1,
+                "topics.namespaceBundles must be at least 1");
         require(podPauses.intervalSeconds() >= 0 && podPauses.fraction() >= 0 && podPauses.fraction() <= 1
                         && podPauses.pauseMillis() >= 0,
                 "behaviors.podPauses.intervalSeconds and pauseMillis must not be negative, and fraction must be from 0"
@@ -1274,7 +1327,13 @@ public record IotScenario(String serviceUrl, Warmup warmup, Measurement measurem
 
     /** Whether the applications count from the measurement's start, which the gateways then tell them. */
     boolean awaitsMeasurementStart() {
-        return hasLateApplications() || behaviors.podRestarts().scheduled() || behaviors.podCrash() != null;
+        return hasLateApplications() || behaviors.podRestarts().scheduled() || behaviors.podCrash() != null
+                || behaviors.brokerRestarts() != null;
+    }
+
+    /** The topics' namespace, as {@code tenant/namespace}. */
+    public String topicNamespace() {
+        return TopicName.get(topicNames().get(0)).getNamespace();
     }
 
     /**

@@ -104,6 +104,8 @@ public final class RunReport {
      * subscription by timestamp, or unloading a topic.
      */
     public static final String JOIN_PREPARATION_FILE = "join-preparation.csv";
+    /** With {@code behaviors.brokerRestarts}, each restart and the sources' longest times without a message. */
+    public static final String BROKER_RESTARTS_FILE = "broker-restarts.json";
     public static final String JOIN_PREPARATION_HEADER =
             "startEpochMillis,endEpochMillis,action,subscription,topic,argument,durationMillis";
     /**
@@ -449,6 +451,10 @@ public final class RunReport {
         appendCorrectness(report, "Correctness", run.workload(), consumers);
         appendPodRestarts(report, run.workload(), consumers);
         appendPodCrashes(report, run.workload(), consumers, measurementStart);
+        Path brokerRestarts = runDirectory.resolve(BROKER_RESTARTS_FILE);
+        if (Files.isRegularFile(brokerRestarts)) {
+            appendBrokerRestarts(report, mapper.readTree(brokerRestarts.toFile()), measurementStart);
+        }
         appendDeliveryGaps(report, run.workload(), consumers);
         appendCommits(report, run.workload(), consumers, measurementStart);
         if (lastMeasuredCommit(consumers) > 0) {
@@ -940,6 +946,50 @@ public final class RunReport {
                     resumed ? String.format(Locale.ROOT, "%,d ms", crash.path("firstResumedMillis").asLong()) : "–",
                     resumed ? String.format(Locale.ROOT, "%,d ms", crash.path("lastResumedMillis").asLong()) : "–"));
         }
+    }
+
+    /**
+     * With {@code behaviors.brokerRestarts}: how long each broker took to stop and to be back, and the longest time
+     * that the applications received nothing from a partition or segment.
+     */
+    static void appendBrokerRestarts(StringBuilder report, JsonNode restarts, long measurementStart) {
+        report.append("\n## Broker restarts\n\nEach broker was stopped once and started again. The times are from just"
+                + " before the stop was requested. A broker is ready when it says so and the other brokers list it, and"
+                + " every source, a partition or segment, delivers again when each application has received a message"
+                + " from it that was published after the process had ended. `broker-stop-<n>.log.txt` has what the"
+                + " supervisor and the broker logged for the n-th stop.\n\n"
+                + "| Broker | Stopped at | Sources | Bundles with sources | Process ended | How | Unloading | Ready"
+                + " | Every source delivers |\n|---|---:|---:|---:|---:|---|---:|---:|---:|\n");
+        for (JsonNode restart : restarts) {
+            long signal = restart.path("signalEpochMs").asLong();
+            boolean owned = restart.path("bundles").asInt() >= 0;
+            report.append(String.format(Locale.ROOT, "| %s | %.1f s | %s | %s | %.1f s | %s | %s | %.1f s | %.1f s |%n",
+                    restart.path("broker").asText(), (signal - measurementStart) / 1000.0,
+                    owned ? restart.path("sources").asText() : "–",
+                    owned ? restart.path("loadedBundles").asText() + " of " + restart.path("bundles").asText() : "–",
+                    (restart.path("stoppedEpochMs").asLong() - signal) / 1000.0, restart.path("exit").asText(),
+                    restart.path("unloadSeconds").isNumber()
+                            ? String.format(Locale.ROOT, "%.1f s", restart.path("unloadSeconds").asDouble()) : "–",
+                    (restart.path("readyEpochMs").asLong() - signal) / 1000.0,
+                    (restart.path("recoveredEpochMs").asLong() - signal) / 1000.0));
+        }
+        report.append("\nThe longest time that an application received no new message from a source, from the stop's"
+                + " request until 10 s after the broker was ready and every source delivered again. The"
+                + " sources of the brokers that stayed count too. \"Undisturbed\" is as long a time right before the"
+                + " first restart, since a source has such times without a cause.\n\n"
+                + "| Broker | Window | Median source | p99 source | Longest |\n|---|---|---:|---:|---:|\n");
+        for (JsonNode restart : restarts) {
+            appendGaps(report, restart.path("broker").asText(), "Restart", restart.path("gaps"));
+            appendGaps(report, restart.path("broker").asText(), "Undisturbed", restart.path("undisturbed"));
+        }
+    }
+
+    private static void appendGaps(StringBuilder report, String broker, String window, JsonNode gaps) {
+        report.append(gaps.isObject()
+                ? String.format(Locale.ROOT, "| %s | %s | %,d ms | %,d ms | %,d ms |%n", broker, window,
+                        gaps.path("medianMillis").asLong(), gaps.path("p99Millis").asLong(),
+                        gaps.path("longestMillis").asLong())
+                : String.format(Locale.ROOT, "| %s | %s | – | – | – |%n", broker, window));
     }
 
     /**
