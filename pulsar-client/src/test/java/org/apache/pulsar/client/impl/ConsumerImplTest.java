@@ -2374,6 +2374,35 @@ public class ConsumerImplTest {
         verify(cnx.ctx(), never()).writeAndFlush(any(), any());
     }
 
+    @Test
+    public void testMaxChunkExpiryTracksOrphanForRedelivery() {
+        RecordingAckInterceptor interceptor = new RecordingAckInterceptor();
+        consumerConf.setAckTimeoutMillis(TimeUnit.SECONDS.toMillis(10));
+        consumerConf.setExpireTimeOfIncompleteChunkedMessageMillis(Long.MAX_VALUE);
+        createConsumer(consumerConf, PERSISTENT_TOPIC, interceptor);
+        consumer.expireChunkMessageTaskScheduled.set(true);
+
+        sendChunk("uuid-orphan", 1, 2);
+
+        assertThat(interceptor.acked).as("a fresh orphan chunk must not be acknowledged").isEmpty();
+        assertThat(consumer.getUnAckedMessageTracker().contains(new MessageIdImpl(1L, 1L, -1)))
+                .as("the orphan chunk must be tracked for redelivery").isTrue();
+    }
+
+    @Test
+    public void testMaxChunkExpiryKeepsIncompleteMessage() {
+        consumer.expireTimeOfIncompleteChunkedMessageMillis = Long.MAX_VALUE;
+        consumer.expireChunkMessageTaskScheduled.set(true);
+        try {
+            sendChunk("uuid-live", 0, 2);
+            consumer.removeExpireIncompleteChunkedMessages();
+
+            assertThat(consumer.chunkedMessagesMap).containsKey("uuid-live");
+        } finally {
+            releasePendingChunkedMessages();
+        }
+    }
+
     /**
      * Acks decided under {@code chunkedMessageLock} are issued after it is released. The persistent acknowledgments
      * grouping tracker runs the consumer's acknowledgment interceptors inline, so while the expiry thread is held in
