@@ -120,6 +120,17 @@ public class RunReportTest {
     }
 
     @Test
+    public void showsHowManyPartitionsCaughtUp() throws Exception {
+        JsonNode workload = mapper.readTree("{\"applications\": {\"subscriptionPrefix\": \"app-\"}}");
+        ObjectNode behind = (ObjectNode) late(1, 60_000, 0, 1_000, 120_000);
+        behind.put("catchUpTopics", 16);
+        behind.put("caughtUpTopics", 15);
+        StringBuilder report = new StringBuilder();
+        RunReport.appendCatchUp(report, workload, List.of(behind), null, 0, 120_000);
+        assertThat(report.toString()).contains("| `app-1` | 60.0 s | – | not caught up (15 of 16) |");
+    }
+
+    @Test
     public void showsTheRestartedPodsOfEachApplication() throws Exception {
         JsonNode workload = mapper.readTree("{\"applications\": {\"subscriptionPrefix\": \"app-\"}}");
         String none = "\"podRestarts\": {\"restarted\": 0, \"scheduled\": 0}";
