@@ -4080,7 +4080,7 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
     }
 
     @Test
-    public void testThrottleMarkDeleteDisabledAndReenabled() throws Exception {
+    public void testThrottleMarkDeleteDisabledAndReEnabled() throws Exception {
         @Cleanup ManagedLedger ledger = factory.open("updated-rate", defaultConfig().setThrottleMarkDelete(10));
         @Cleanup ManagedCursor cursor = ledger.openCursor("sub");
         assertThat(cursor.getThrottleMarkDelete()).isEqualTo(10.0);
@@ -4094,7 +4094,7 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
     }
 
     @Test(timeOut = 20000)
-    public void testThrottleMarkDeleteDisableDuringEnable() throws Exception {
+    public void testDisableMarkDeleteThrottlingDuringLimiterCreation() throws Exception {
         @Cleanup ManagedLedger ledger = factory.open("concurrent-rate", defaultConfig().setThrottleMarkDelete(0));
         @Cleanup ManagedCursor cursor = ledger.openCursor("sub");
         RateLimiter limiter = RateLimiter.create(10);
