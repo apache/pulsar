@@ -18,6 +18,7 @@
  */
 package org.apache.pulsar.broker.service;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import jakarta.ws.rs.NotAllowedException;
 import jakarta.ws.rs.NotFoundException;
@@ -221,13 +222,12 @@ public class BrokerEntryMetadataE2ETest extends BrokerTestBase {
         final String topic = newTopicName();
         final String subscription = "my-sub";
         final long eventTime = 200;
-        final int msgNum = 2;
+        final int msgNum = 3;
 
         @Cleanup
         Producer<byte[]> producer = pulsarClient.newProducer()
                 .topic(topic)
-                 // make sure 2 messages in one batch, because if only one message in batch,
-                 // producer will not send batched messages
+                // Keep all messages in one batch.
                 .batchingMaxPublishDelay(Long.MAX_VALUE, TimeUnit.MILLISECONDS)
                 .batchingMaxMessages(msgNum)
                 .batchingMaxBytes(Integer.MAX_VALUE)
@@ -244,17 +244,17 @@ public class BrokerEntryMetadataE2ETest extends BrokerTestBase {
                 .sendAsync();
             messageIdsFuture.add(messageId);
         }
-        FutureUtil.waitForAll(messageIdsFuture);
+        FutureUtil.waitForAll(messageIdsFuture).get();
 
         // 1. test for peekMessages
         admin.topics().createSubscription(topic, subscription, MessageId.earliest);
         final List<Message<byte[]>> messages = admin.topics().peekMessages(topic, subscription, msgNum);
-        Assert.assertEquals(messages.size(), msgNum);
+        assertThat(messages).extracting(m -> m.getIndex().orElseThrow()).containsExactly(0L, 1L, 2L);
 
-        MessageImpl message;
+        MessageImpl<byte[]> message;
         BrokerEntryMetadata entryMetadata;
         for (int i = 0; i < msgNum; ++i) {
-            message = (MessageImpl) messages.get(i);
+            message = (MessageImpl<byte[]>) messages.get(i);
             Assert.assertEquals(message.getData(), ("hello" + i).getBytes());
             Assert.assertTrue(message.getPublishTime() >= sendTime);
             entryMetadata = message.getBrokerEntryMetadata();
@@ -266,11 +266,15 @@ public class BrokerEntryMetadataE2ETest extends BrokerTestBase {
             Assert.assertTrue(Integer.parseInt(message.getProperty(BATCH_SIZE_HEADER)) > 0);
         }
 
-        // getMessagesById and examineMessage only return the first messages in the batch
         // 2. test for getMessagesById
         MessageIdImpl messageId = (MessageIdImpl) messageIdsFuture.get(0).get();
-        message = (MessageImpl) admin.topics().getMessageById(topic, messageId.getLedgerId(), messageId.getEntryId());
-        // getMessagesById return the first message in the batch
+        assertThat(admin.topics().getMessagesById(topic, messageId.getLedgerId(), messageId.getEntryId()))
+                .extracting(m -> m.getIndex().orElseThrow()).containsExactly(0L, 1L, 2L);
+
+        // getMessageById and examineMessage return the first message in the batch.
+        message = (MessageImpl<byte[]>) admin.topics()
+                .getMessageById(topic, messageId.getLedgerId(), messageId.getEntryId());
+        assertThat(message.getIndex()).contains(0L);
         Assert.assertEquals(message.getData(), ("hello" + 0).getBytes());
         Assert.assertTrue(message.getPublishTime() >= sendTime);
         entryMetadata = message.getBrokerEntryMetadata();
@@ -282,7 +286,8 @@ public class BrokerEntryMetadataE2ETest extends BrokerTestBase {
         Assert.assertTrue(Integer.parseInt(message.getProperty(BATCH_SIZE_HEADER)) > 0);
 
         // 3. test for examineMessage
-        message = (MessageImpl) admin.topics().examineMessage(topic, "earliest", 1);
+        message = (MessageImpl<byte[]>) admin.topics().examineMessage(topic, "earliest", 1);
+        assertThat(message.getIndex()).contains(0L);
         Assert.assertEquals(message.getData(), ("hello" + 0).getBytes());
         Assert.assertTrue(message.getPublishTime() >= sendTime);
         entryMetadata = message.getBrokerEntryMetadata();
