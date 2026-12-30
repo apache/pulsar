@@ -21,6 +21,7 @@ package org.apache.pulsar.client.impl.v5;
 import java.time.Duration;
 import java.util.HashSet;
 import java.util.Map;
+import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import org.apache.pulsar.client.api.HashingScheme;
@@ -128,6 +129,7 @@ final class ProducerBuilderV5<T> implements ProducerBuilder<T> {
 
     @Override
     public ProducerBuilderV5<T> sendTimeout(Duration timeout) {
+        Objects.requireNonNull(timeout, "sendTimeout must not be null");
         if (timeout.isNegative()) {
             throw new IllegalArgumentException("sendTimeout must not be negative");
         }
