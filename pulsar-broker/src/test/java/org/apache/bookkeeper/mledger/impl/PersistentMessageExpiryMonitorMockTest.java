@@ -18,6 +18,7 @@
  */
 package org.apache.bookkeeper.mledger.impl;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.eq;
@@ -31,6 +32,7 @@ import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertTrue;
 import java.time.Clock;
 import java.util.NavigableMap;
+import java.util.Optional;
 import java.util.TreeMap;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Predicate;
@@ -38,6 +40,7 @@ import org.apache.bookkeeper.mledger.AsyncCallbacks;
 import org.apache.bookkeeper.mledger.Entry;
 import org.apache.bookkeeper.mledger.ManagedCursor;
 import org.apache.bookkeeper.mledger.ManagedLedger;
+import org.apache.bookkeeper.mledger.ManagedLedgerException;
 import org.apache.bookkeeper.mledger.Position;
 import org.apache.bookkeeper.mledger.PositionFactory;
 import org.apache.bookkeeper.mledger.proto.ManagedLedgerInfo;
@@ -46,6 +49,7 @@ import org.apache.pulsar.broker.ServiceConfiguration;
 import org.apache.pulsar.broker.service.BrokerService;
 import org.apache.pulsar.broker.service.persistent.PersistentMessageExpiryMonitor;
 import org.apache.pulsar.broker.service.persistent.PersistentTopic;
+import org.mockito.ArgumentCaptor;
 import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
@@ -115,6 +119,38 @@ public class PersistentMessageExpiryMonitorMockTest {
         verify(entry).getEntryTimestamp();
         verify(mockCursor, times(expired ? 1 : 0)).asyncMarkDelete(eq(last), isNull(), any(), any());
         verify(clock).millis();
+    }
+
+    @Test
+    public void testExpireByPositionRejectsOverlappingChecks() {
+        ManagedLedgerImpl ledger = mock(ManagedLedgerImpl.class);
+        Position first = PositionFactory.create(2, 0);
+        Position last = PositionFactory.create(2, 1);
+        when(mockCursor.getManagedLedger()).thenReturn(ledger);
+        when(mockCursor.getMarkDeletedPosition()).thenReturn(PositionFactory.create(2, -1));
+        when(ledger.getOptionalLedgerInfo(2L))
+                .thenReturn(Optional.of(new ManagedLedgerInfo.LedgerInfo().setLedgerId(2).setEntries(0)));
+        when(ledger.getLastConfirmedEntry()).thenReturn(last);
+        when(mockTopic.getLastPosition()).thenReturn(last);
+        PersistentMessageExpiryMonitor monitor = new PersistentMessageExpiryMonitor(mockTopic, "sub", mockCursor, null);
+
+        assertThat(monitor.expireMessages(first)).isTrue();
+        ArgumentCaptor<AsyncCallbacks.MarkDeleteCallback> callback = ArgumentCaptor.captor();
+        ArgumentCaptor<Object> context = ArgumentCaptor.captor();
+        verify(mockCursor).asyncMarkDelete(eq(first), isNull(), callback.capture(), context.capture());
+
+        // The cursor has advanced in memory, but the first mark-delete is still pending.
+        when(mockCursor.getMarkDeletedPosition()).thenReturn(first);
+        assertThat(monitor.expireMessages(last)).as("overlapping position expiry").isFalse();
+        assertThat(monitor.expireMessages(first)).as("already marked position").isFalse();
+        assertThat(monitor.expireMessages(1)).as("overlapping TTL expiry").isFalse();
+
+        callback.getValue().markDeleteComplete(context.getValue());
+        assertThat(monitor.expireMessages(last)).isTrue();
+        verify(mockCursor).asyncMarkDelete(eq(last), isNull(), callback.capture(), context.capture());
+        callback.getValue().markDeleteFailed(new ManagedLedgerException("Failed to persist position"),
+                context.getValue());
+        assertThat(monitor.isExpirationCheckInProgress()).isFalse();
     }
 
     /**

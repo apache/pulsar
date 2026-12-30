@@ -164,9 +164,9 @@ public class PersistentMessageExpiryMonitor implements FindEntryCallback, Messag
         if (topic.isClosingOrDeleting()) {
             return false;
         }
-        // If it's beyond last position of this topic, do nothing.
         Position topicLastPosition = this.topic.getLastPosition();
         ManagedLedger managedLedger = cursor.getManagedLedger();
+        boolean expireDirectly = false;
         if (managedLedger instanceof ManagedLedgerImpl ml) {
             // Confirm the position is valid.
             Optional<ManagedLedgerInfo.LedgerInfo> ledgerInfoOptional =
@@ -175,16 +175,12 @@ public class PersistentMessageExpiryMonitor implements FindEntryCallback, Messag
                 // The ledger info of the current ledger only gets its entry count when the ledger closes, so an
                 // entry of the current ledger is checked against the last confirmed entry instead.
                 Position lastConfirmedEntry = ml.getLastConfirmedEntry();
-                if (ledgerInfoOptional.get().getEntries() - 1 >= messagePosition.getEntryId()
+                expireDirectly = ledgerInfoOptional.get().getEntries() - 1 >= messagePosition.getEntryId()
                         || (messagePosition.getLedgerId() == lastConfirmedEntry.getLedgerId()
-                        && messagePosition.getEntryId() <= lastConfirmedEntry.getEntryId())) {
-                    findEntryComplete(messagePosition, null);
-                    return true;
-                }
+                        && messagePosition.getEntryId() <= lastConfirmedEntry.getEntryId());
             }
         }
-        // Fallback to the slower solution if the managed ledger is not an instance of ManagedLedgerImpl.
-        if (topicLastPosition.compareTo(messagePosition) < 0) {
+        if (!expireDirectly && topicLastPosition.compareTo(messagePosition) < 0) {
             log.debug()
                     .attr("messagePosition", messagePosition)
                     .attr("topicLastPosition", topicLastPosition)
@@ -193,6 +189,10 @@ public class PersistentMessageExpiryMonitor implements FindEntryCallback, Messag
             return false;
         }
         if (expirationCheckInProgressUpdater.compareAndSet(this, FALSE, TRUE)) {
+            if (expireDirectly) {
+                findEntryComplete(messagePosition, null);
+                return true;
+            }
             log.info()
                     .attr("messagePosition", messagePosition)
                     .log("Starting message expiry check");
