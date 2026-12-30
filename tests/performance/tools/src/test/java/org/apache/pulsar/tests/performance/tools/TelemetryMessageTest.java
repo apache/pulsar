@@ -45,6 +45,26 @@ public class TelemetryMessageTest {
     }
 
     @Test
+    public void marksAbortedMessagesAndTheEndOfASegment() {
+        int size = TelemetryMessage.HEADER_BYTES;
+        TelemetryMessage.Decoded ordinary = TelemetryMessage.decode(TelemetryMessage.encode(3, 7, true, size));
+        assertThat(ordinary.aborted()).isFalse();
+        assertThat(ordinary.endOfSegment()).isFalse();
+        for (boolean measurement : new boolean[] {false, true}) {
+            TelemetryMessage.Decoded aborted = TelemetryMessage.decode(
+                    TelemetryMessage.encodeAborted(3, 7, measurement, size));
+            assertThat(aborted.aborted()).isTrue();
+            assertThat(aborted.measurement()).isEqualTo(measurement);
+            assertThat(aborted.endOfSegment()).isFalse();
+            assertThat(aborted.sequence()).isEqualTo(7);
+        }
+        TelemetryMessage.Decoded end = TelemetryMessage.decode(TelemetryMessage.encodeEndOfSegment(3, 15, size));
+        assertThat(end.endOfSegment()).isTrue();
+        assertThat(end.aborted()).isFalse();
+        assertThat(end.sequence()).isEqualTo(15);
+    }
+
+    @Test
     public void matchesTheKeyOfTheDevice() {
         for (boolean stringKeys : new boolean[] {false, true}) {
             Map<String, Object> key = new HashMap<>();

@@ -29,8 +29,9 @@ import java.util.concurrent.CompletableFuture;
  * pulling — which lets the underlying v4 consumer's {@code receiverQueueSize} fill and
  * stop issuing flow permits, applying backpressure all the way back to the broker.
  *
- * <p>The default sink is {@link V5ReceiveQueue#offer}; the multi-topic wrappers inject a
- * sink that forwards into their shared mux so its fullness pauses every per-topic loop.
+ * <p>The default sink is {@link V5ReceiveQueue#offer}; the multi-topic queue consumer injects a
+ * sink that forwards into its shared mux so its fullness pauses every per-topic loop. Stream
+ * consumers use {@link StreamMessageSink} instead.
  */
 @FunctionalInterface
 interface MessageSink<T> {
