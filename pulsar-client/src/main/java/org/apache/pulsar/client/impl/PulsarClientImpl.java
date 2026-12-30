@@ -836,8 +836,7 @@ public class PulsarClientImpl implements PulsarClient {
             maxPendingMessages = Math.min(maxPendingMessages, maxPendingMessagesAcrossPartitions);
         }
 
-        // Resolve on a copy: the builder hands over its own configuration instance, so filling in a
-        // limit here would otherwise leak into the next producer built from the same builder.
+        // Resolve on a copy, so that filling in a limit here doesn't change the caller's configuration.
         ProducerConfigurationData resolved = conf.clone();
         resolved.setMaxPendingMessages(maxPendingMessages);
         resolved.setMaxPendingMessagesAcrossPartitions(maxPendingMessagesAcrossPartitions);
