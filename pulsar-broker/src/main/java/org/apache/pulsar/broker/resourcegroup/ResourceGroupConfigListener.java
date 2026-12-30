@@ -134,9 +134,10 @@ public class ResourceGroupConfigListener implements Consumer<Notification>, Auto
             pendingDeletes.remove(rgName);
         } catch (PulsarAdminException e) {
             // Namespace policy changes and the group list are processed independently.
-            pendingDeletes.add(rgName);
-            log.debug().attr("resourceGroup", rgName).exceptionMessage(e)
-                    .log("Deferring resource group deletion until its last reference is removed");
+            if (pendingDeletes.add(rgName)) {
+                log.warn().attr("resourceGroup", rgName).exceptionMessage(e)
+                        .log("Deferring resource group deletion until its last reference is removed");
+            }
         }
     }
 

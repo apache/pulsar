@@ -33,6 +33,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
+import org.apache.logging.log4j.Level;
 import org.apache.pulsar.broker.PulsarService;
 import org.apache.pulsar.broker.ServiceConfiguration;
 import org.apache.pulsar.broker.qos.MonotonicClock;
@@ -45,6 +46,7 @@ import org.apache.pulsar.common.naming.NamespaceName;
 import org.apache.pulsar.metadata.api.MetadataStore;
 import org.apache.pulsar.metadata.api.Notification;
 import org.apache.pulsar.metadata.api.NotificationType;
+import org.apache.pulsar.utils.TestLogAppender;
 import org.mockito.ArgumentCaptor;
 import org.testng.annotations.Test;
 
@@ -111,6 +113,29 @@ public class ResourceGroupConcurrentDeleteTest {
                     .thenReturn(CompletableFuture.completedFuture(Optional.of(replacement)));
             listener.accept(new Notification(NotificationType.Created, "/admin/resourcegroups/" + name));
             assertThat(service.getPublishRateLimiters(name).messages).isEqualTo(999);
+        }
+    }
+
+    @Test
+    public void testDeleteAfterLastTenantUnregisters() throws Exception {
+        String name = "rgDeferredTenantDelete-" + UUID.randomUUID();
+        try (ResourceGroupService service = newServiceWithMockedPulsar();
+             TestLogAppender logs = TestLogAppender.create(ResourceGroupConfigListener.class)) {
+            ResourceGroupResources resources = service.getPulsar().getPulsarResources().getResourcegroupResources();
+            Consumer<Notification> listener = getGroupListener(resources);
+            service.resourceGroupCreate(name, newRGConfig());
+            service.registerTenant(name, "tenant");
+
+            Notification changed = new Notification(NotificationType.ChildrenChanged, "/admin/resourcegroups");
+            listener.accept(changed);
+            listener.accept(changed);
+            assertThat(service.resourceGroupGet(name)).as("tenant still registered").isNotNull();
+            service.unRegisterTenant(name, "tenant");
+            assertThat(service.resourceGroupGet(name)).as("deleted group after its last tenant").isNull();
+            assertThat(logs.getEvents())
+                    .filteredOn(event -> event.getLevel() == Level.WARN
+                            && name.equals(event.getContextData().getValue("resourceGroup")))
+                    .as("one warning for repeated notifications of the same pending delete").hasSize(1);
         }
     }
 
