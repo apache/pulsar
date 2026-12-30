@@ -2479,6 +2479,9 @@ public class ManagedLedgerTest extends MockedBookKeeperTestCase {
         Position first = ledger.addEntry("entry-0".getBytes(UTF_8));
         @Cleanup
         ManagedCursor cursor = ledger.openCursor("cursor");
+        // The add notifies the waiting cursors after its callback. Let that finish before the read starts to wait, or
+        // it completes the read without entries.
+        CompletableFuture.runAsync(() -> { }, ledger.getExecutor()).get(5, TimeUnit.SECONDS);
         RecordingReadEntriesCallback read = new RecordingReadEntriesCallback();
         cursor.asyncReadEntriesOrWait(1, read, null, PositionFactory.LATEST);
         assertThat(ledger.getWaitingCursorsCount()).isOne();
@@ -6140,6 +6143,91 @@ public class ManagedLedgerTest extends MockedBookKeeperTestCase {
         cursor.close();
         cursor2.close();
         ledger.close();
+    }
+
+    @Test
+    public void testDeleteFailsAfterAnotherOwnerUpdatesMetadata() throws Exception {
+        String name = "delete-stale-metadata";
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open(name);
+        ledger.addEntry("entry".getBytes(UTF_8));
+        String path = "/managed-ledgers/" + name;
+        Stat stat = metadataStore.get(path).join().orElseThrow().getStat();
+        // Another broker changes the topic metadata, as when it takes the topic over.
+        metadataStore.put(path, ledger.getManagedLedgerInfo().toByteArray(), Optional.of(stat.getVersion())).join();
+
+        assertThatThrownBy(ledger::delete).isInstanceOf(ManagedLedgerException.BadVersionException.class);
+        assertThat(metadataStore.exists(path).join()).isTrue();
+    }
+
+    @Test(timeOut = 30000)
+    public void testFactoryDeleteFailsAfterAnotherOwnerUpdatesMetadata() throws Exception {
+        String name = "factory-delete-stale-metadata";
+        ManagedLedger ledger = factory.open(name);
+        ledger.addEntry("entry".getBytes(UTF_8));
+        ledger.close();
+        String path = "/managed-ledgers/" + name;
+        byte[] beforeUpdate = metadataStore.get(path).join().orElseThrow().getValue();
+        Stat stat = metadataStore.get(path).join().orElseThrow().getStat();
+
+        CompletableFuture<Void> deleteLedgerGate = bkc.promiseAfter(0);
+        CompletableFuture<ManagedLedgerException> result = new CompletableFuture<>();
+        factory.asyncDelete(name, new DeleteLedgerCallback() {
+            @Override
+            public void deleteLedgerComplete(Object ctx) {
+                result.complete(null);
+            }
+
+            @Override
+            public void deleteLedgerFailed(ManagedLedgerException exception, Object ctx) {
+                result.complete(exception);
+            }
+        }, null);
+        Awaitility.await().until(() -> deleteLedgerGate.getNumberOfDependents() > 0);
+
+        // Another broker updates the metadata while the factory deletion is deleting ledger data.
+        metadataStore.put(path, beforeUpdate, Optional.of(stat.getVersion())).join();
+        deleteLedgerGate.complete(null);
+
+        assertThat(result.get(10, TimeUnit.SECONDS))
+                .hasRootCauseInstanceOf(MetadataStoreException.BadVersionException.class);
+        assertThat(metadataStore.exists(path).join()).isTrue();
+    }
+
+    @DataProvider
+    public Object[][] closeBeforeDelete() {
+        return new Object[][] {{false}, {true}};
+    }
+
+    @Test(timeOut = 30000, dataProvider = "closeBeforeDelete")
+    public void testDeleteCallbackFiresOnceWhenCompletionThrows(boolean closeFirst) throws Exception {
+        String name = "delete-callback-throws-" + closeFirst;
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open(name);
+        ledger.addEntry("entry".getBytes(UTF_8));
+        AtomicInteger completeCalls = new AtomicInteger();
+        AtomicInteger failedCalls = new AtomicInteger();
+        CountDownLatch done = new CountDownLatch(1);
+        if (closeFirst) {
+            ledger.close();
+        }
+        factory.asyncDelete(name, new DeleteLedgerCallback() {
+            @Override
+            public void deleteLedgerComplete(Object ctx) {
+                completeCalls.incrementAndGet();
+                done.countDown();
+                throw new IllegalStateException("caller callback failed");
+            }
+
+            @Override
+            public void deleteLedgerFailed(ManagedLedgerException exception, Object ctx) {
+                failedCalls.incrementAndGet();
+                done.countDown();
+            }
+        }, null);
+        assertTrue(done.await(10, TimeUnit.SECONDS));
+        Awaitility.await().during(500, TimeUnit.MILLISECONDS).atMost(5, TimeUnit.SECONDS).untilAsserted(() -> {
+            assertThat(completeCalls.get()).isEqualTo(1);
+            assertThat(failedCalls.get()).isZero();
+        });
     }
 
     @Test
