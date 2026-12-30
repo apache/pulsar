@@ -605,6 +605,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             synchronized (ConsumerImpl.this) {
                 if (getState() == State.Closing) {
                     setState(State.Ready);
+                    resumeBatchReceiveTimeout();
                     // This subscription remains usable after a broker rejection. Return credits deferred
                     // by listener completion or resume(), unless a new connection attempt has replaced it.
                     if (!connectionHandler.isSupersededAttempt(cnx, cnxEpoch)) {
