@@ -1046,6 +1046,35 @@ public class KubernetesRuntimeTest {
         verifyGolangInstance(config);
     }
 
+    @Test
+    public void testGolangInstanceIdUsesPodShard() throws Exception {
+        InstanceConfig config = createGolangInstanceConfig();
+        config.setInstanceId(-1);
+        String userConfig = "{\"message\":\"literal $SHARD_ID\",\"instanceID\":-1}";
+        config.setFunctionDetails(config.getFunctionDetails().toBuilder()
+                .setParallelism(2).setUserConfig(userConfig).build());
+        factory = createKubernetesRuntimeFactory(null, 10, 1.0, 1.0);
+        KubernetesRuntime container = factory.createContainer(config, userJarFile, userJarFile,
+                null, null, 30L);
+        List<String> args = container.getProcessArgs();
+        String configArg = args.get(args.indexOf("-instance-conf") + 1);
+
+        // Expand the same command argument in each pod's shell, without running the Go binary.
+        for (int shardId = 0; shardId < 2; shardId++) {
+            Process shell = new ProcessBuilder("sh", "-c", "SHARD_ID=" + shardId + "; set -- " + configArg
+                    + "; [ \"$#\" -eq 1 ] && printf '%s' \"$1\"").start();
+            try {
+                assertThat(shell.waitFor(10, TimeUnit.SECONDS)).isTrue();
+                assertThat(shell.exitValue()).isZero();
+                var json = ObjectMapperFactory.getMapper().getObjectMapper().readTree(shell.getInputStream());
+                assertThat(json.get("instanceID").numberValue()).isEqualTo(shardId);
+                assertThat(json.get("userConfig").textValue()).isEqualTo(userConfig);
+            } finally {
+                shell.destroyForcibly();
+            }
+        }
+    }
+
     private void verifyGolangInstance(InstanceConfig config) throws Exception {
         KubernetesRuntime container = factory.createContainer(config, userJarFile, userJarFile,
                 null, null, 30L);
