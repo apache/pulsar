@@ -18,6 +18,7 @@
  */
 package org.apache.pulsar.broker.service;
 
+import java.time.Duration;
 import java.util.List;
 import java.util.Set;
 import org.apache.pulsar.broker.auth.MockedPulsarServiceBaseTest;
@@ -25,6 +26,7 @@ import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.policies.data.ClusterData;
 import org.apache.pulsar.common.policies.data.TenantInfoImpl;
 import org.apache.pulsar.common.policies.data.TopicPolicies;
+import org.awaitility.Awaitility;
 import org.testng.Assert;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
@@ -40,6 +42,8 @@ public class TopicPoliciesServiceDisableTest extends MockedPulsarServiceBaseTest
     @Override
     protected void setup() throws Exception {
         conf.setTopicLevelPoliciesEnabled(false);
+        conf.setSystemTopicEnabled(true);
+        conf.setTopicPoliciesServiceClassName(SystemTopicBasedTopicPoliciesService.class.getName());
         super.internalSetup();
         prepareData();
     }
@@ -63,32 +67,37 @@ public class TopicPoliciesServiceDisableTest extends MockedPulsarServiceBaseTest
 
     @DataProvider(name = "disabledConfig")
     public Object[][] disabledConfig() {
-        return new Object[][] {{"topicLevelPoliciesEnabled"}, {"systemTopicEnabled"}};
+        return new Object[][] {
+                {SystemTopicBasedTopicPoliciesService.class, true, false},
+                {SystemTopicBasedTopicPoliciesService.class, false, true},
+                {MetadataStoreTopicPoliciesService.class, true, false},
+                {MetadataStoreTopicPoliciesService.class, false, false}
+        };
     }
 
     @Test(dataProvider = "disabledConfig")
-    public void testDeleteTopicPoliciesWhileDisabled(String disabledConfig) throws Exception {
+    public void testDeleteTopicPoliciesWhileDisabled(Class<?> backend, boolean systemTopics,
+                                                     boolean enablePoliciesDuringDeletion) throws Exception {
         restartBroker(c -> {
+            c.setTopicPoliciesServiceClassName(backend.getName());
             c.setTopicLevelPoliciesEnabled(true);
-            c.setSystemTopicEnabled(true);
+            c.setSystemTopicEnabled(backend == SystemTopicBasedTopicPoliciesService.class || systemTopics);
         });
         createTenantAndNamespace();
 
         String loadedTopic = "persistent://test-tenant/test-ns/loaded-topic";
         String unloadedTopic = "persistent://test-tenant/test-ns/unloaded-topic";
         String keepGlobalTopic = "persistent://test-tenant/test-ns/keep-global-topic";
-        for (String topic : List.of(loadedTopic, unloadedTopic, keepGlobalTopic)) {
+        String policiesOnly = "persistent://test-tenant/test-ns/policies-only";
+        for (String topic : List.of(loadedTopic, unloadedTopic, keepGlobalTopic, policiesOnly)) {
             admin.topics().createNonPartitionedTopic(topic);
             admin.topicPolicies(false).setMaxConsumers(topic, 2);
             admin.topicPolicies(true).setMaxConsumers(topic, 4);
         }
 
         restartBroker(c -> {
-            if ("systemTopicEnabled".equals(disabledConfig)) {
-                c.setSystemTopicEnabled(false);
-            } else {
-                c.setTopicLevelPoliciesEnabled(false);
-            }
+            c.setSystemTopicEnabled(systemTopics);
+            c.setTopicLevelPoliciesEnabled(enablePoliciesDuringDeletion);
         });
         Assert.assertTrue(
                 pulsar.getTopicPoliciesService() instanceof TopicPoliciesService.TopicPoliciesServiceDisabled);
@@ -100,14 +109,15 @@ public class TopicPoliciesServiceDisableTest extends MockedPulsarServiceBaseTest
         Assert.assertFalse(pulsar.getBrokerService().getTopicsMap().containsKey(unloadedTopic));
         admin.topics().delete(loadedTopic, true);
         admin.topics().delete(unloadedTopic, true);
+        admin.topicPolicies(false).deleteTopicPolicies(policiesOnly);
         pulsar.getTopicPoliciesService().deleteTopicPoliciesAsync(TopicName.get(keepGlobalTopic), true).get();
 
         restartBroker(c -> {
             c.setTopicLevelPoliciesEnabled(true);
-            c.setSystemTopicEnabled(true);
+            c.setSystemTopicEnabled(backend == SystemTopicBasedTopicPoliciesService.class || systemTopics);
         });
         TopicPoliciesService service = pulsar.getTopicPoliciesService();
-        for (String topic : List.of(loadedTopic, unloadedTopic)) {
+        for (String topic : List.of(loadedTopic, unloadedTopic, policiesOnly)) {
             TopicName topicName = TopicName.get(topic);
             Assert.assertTrue(TopicPolicyTestUtils.getTopicPoliciesBypassCache(service, topicName, false).isEmpty());
             Assert.assertTrue(TopicPolicyTestUtils.getTopicPoliciesBypassCache(service, topicName, true).isEmpty());
@@ -122,6 +132,46 @@ public class TopicPoliciesServiceDisableTest extends MockedPulsarServiceBaseTest
         TopicPolicies globalPolicies = TopicPolicyTestUtils.getTopicPoliciesBypassCache(service, keepGlobalTopicName,
                 true).orElseThrow();
         Assert.assertEquals(globalPolicies.getMaxConsumerPerTopic(), Integer.valueOf(4));
+    }
+
+    @DataProvider
+    public Object[][] policyBackends() {
+        return new Object[][] {{SystemTopicBasedTopicPoliciesService.class}, {MetadataStoreTopicPoliciesService.class}};
+    }
+
+    @Test(dataProvider = "policyBackends")
+    public void testRemoveLocalClusterWhileDisabled(Class<?> backend) throws Exception {
+        restartBroker(c -> {
+            c.setTopicPoliciesServiceClassName(backend.getName());
+            c.setTopicLevelPoliciesEnabled(true);
+        });
+        createTenantAndNamespace();
+        TopicName topic = TopicName.get("persistent://test-tenant/test-ns/remove-local");
+        admin.topics().createNonPartitionedTopic(topic.toString());
+        admin.topicPolicies(false).setMaxConsumers(topic.toString(), 2);
+        admin.topicPolicies(true).setMaxConsumers(topic.toString(), 4);
+        restartBroker(c -> c.setTopicLevelPoliciesEnabled(false));
+        if (backend == SystemTopicBasedTopicPoliciesService.class) {
+            TopicName events = TopicName.get("persistent://test-tenant/test-ns/__change_events");
+            var resources = pulsar.getPulsarResources().getTopicResources();
+            Assert.assertTrue(resources.persistentTopicExists(events).get()
+                    || resources.persistentTopicExists(events.getPartition(0)).get());
+        }
+        admin.lookups().lookupTopic(topic.toString());
+        Assert.assertTrue(pulsar.getBrokerService().getTopic(topic.toString(), true).get().isPresent());
+
+        pulsar.getPulsarResources().getNamespaceResources().setPolicies(topic.getNamespaceObject(), policies -> {
+            policies.replication_clusters = Set.of("other");
+            return policies;
+        });
+        Awaitility.await().atMost(Duration.ofSeconds(10)).untilAsserted(() ->
+                Assert.assertFalse(pulsar.getPulsarResources().getTopicResources().persistentTopicExists(topic).get()));
+        if (backend == MetadataStoreTopicPoliciesService.class) {
+            Assert.assertFalse(pulsar.getLocalMetadataStore()
+                    .exists(MetadataStoreTopicPoliciesService.pathFor(topic, false)).get());
+            Assert.assertTrue(pulsar.getConfigurationMetadataStore()
+                    .exists(MetadataStoreTopicPoliciesService.pathFor(topic, true)).get());
+        }
     }
 
     @Test

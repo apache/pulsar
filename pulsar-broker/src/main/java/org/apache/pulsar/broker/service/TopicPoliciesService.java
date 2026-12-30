@@ -167,20 +167,26 @@ public interface TopicPoliciesService extends AutoCloseable {
                     || SystemTopicBasedTopicPoliciesService.isSelf(topicName)) {
                 return CompletableFuture.completedFuture(null);
             }
-            return SystemTopicBasedTopicPoliciesService
-                    .changeEventsTopicExists(pulsarService, topicName.getNamespaceObject())
-                    .thenCompose(exists -> {
-                        if (!exists) {
-                            return CompletableFuture.completedFuture(null);
+            var namespace = topicName.getNamespaceObject();
+            return pulsarService.getPulsarResources().getNamespaceResources().getPoliciesAsync(namespace)
+                    .thenCompose(policies -> {
+                        boolean removed = policies.isPresent() && !pulsarService.getBrokerService()
+                                .isCurrentClusterAllowed(namespace, policies.get());
+                        CompletableFuture<Void> cleanup = CompletableFuture.completedFuture(null);
+                        if (MetadataStoreTopicPoliciesService.class.getName()
+                                .equals(pulsarService.getConfiguration().getTopicPoliciesServiceClassName())) {
+                            cleanup = MetadataStoreTopicPoliciesService.deleteWhileDisabled(
+                                    pulsarService, topicName, keepGlobalPoliciesAfterDeleting || removed);
                         }
-                        return pulsarService.getPulsarResources().getNamespaceResources()
-                                .getPoliciesAsync(topicName.getNamespaceObject())
-                                .thenCompose(namespacePolicies -> {
-                                    if (namespacePolicies.isPresent() && namespacePolicies.get().deleted) {
-                                        return CompletableFuture.completedFuture(null);
-                                    }
-                                    return writeTombstones(topicName, keepGlobalPoliciesAfterDeleting);
-                                });
+                        // A removed cluster can no longer open a producer on the namespace's system topic.
+                        if (removed || policies.isEmpty() || policies.get().deleted) {
+                            return cleanup;
+                        }
+                        return cleanup.thenCompose(__ -> SystemTopicBasedTopicPoliciesService
+                                .changeEventsTopicExists(pulsarService, namespace))
+                                .thenCompose(exists -> exists
+                                        ? writeTombstones(topicName, keepGlobalPoliciesAfterDeleting)
+                                        : CompletableFuture.completedFuture(null));
                     });
         }
 

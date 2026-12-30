@@ -94,6 +94,17 @@ public class MetadataStoreTopicPoliciesService implements TopicPoliciesService {
         return CompletableFuture.allOf(deleteLocal, deleteGlobal);
     }
 
+    // The disabled service has no policy caches or listeners. Use the same paths without starting the service.
+    static CompletableFuture<Void> deleteWhileDisabled(PulsarService pulsar, TopicName topicName, boolean keepGlobal) {
+        CompletableFuture<Void> local = pulsar.getLocalMetadataStore()
+                .deleteIfExists(pathFor(topicName, false), Optional.empty());
+        if (keepGlobal) {
+            return local;
+        }
+        return CompletableFuture.allOf(local, pulsar.getConfigurationMetadataStore()
+                .deleteIfExists(pathFor(topicName, true), Optional.empty()));
+    }
+
     @Override
     public CompletableFuture<Void> updateTopicPoliciesAsync(TopicName topicName, boolean isGlobalPolicy,
                                                             boolean skipUpdateWhenTopicPolicyDoesntExist,
