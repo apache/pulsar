@@ -29,10 +29,12 @@ import static org.testng.Assert.assertSame;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.expectThrows;
 import io.netty.buffer.ByteBuf;
+import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
+import org.HdrHistogram.Histogram;
 import org.apache.bookkeeper.mledger.AsyncCallbacks.AddEntryCallback;
 import org.apache.bookkeeper.mledger.AsyncCallbacks.OpenLedgerCallback;
 import org.apache.bookkeeper.mledger.ManagedLedger;
@@ -67,19 +69,50 @@ public class ManagedLedgerWriterShutdownTest {
             verify(factories.constructed().get(0)).shutdown();
 
             // No write completes before the timeout. Both interval and final reports must print the zero values.
-            var messages = appender.getEvents().stream()
-                    .filter(event -> event.getLoggerName().equals(ManagedLedgerWriter.class.getName()))
-                    .map(event -> event.getMessage().getFormattedMessage().replaceAll("\\s+", " "))
-                    .toList();
             String latency = ("Latency: mean: %1$.3f ms - med: %1$.3f - 95pct: %1$.3f - 99pct: %1$.3f"
                     + " - 99.9pct: %1$.3f - 99.99pct: %1$.3f").formatted(0.0);
-            assertThat(messages).contains(
+            assertThat(writerMessages(appender)).contains(
                     "Throughput produced: %d msg --- %.1f msg/s --- %.1f Mbit/s --- ".formatted(0, 0.0, 0.0)
                             + latency + " - Max: %.3f".formatted(0.0),
                     "Aggregated throughput stats --- %d records sent --- %.3f msg/s --- %.3f Mbit/s"
                             .formatted(0, 0.0, 0.0),
                     "Aggregated latency stats --- " + latency + " - 99.999pct: %.3f - Max: %.3f".formatted(0.0, 0.0));
         }
+    }
+
+    @Test
+    public void reportsEachStatisticUnderItsOwnLabel() throws Exception {
+        // 100,000 samples put the 99.999th percentile one sample below the maximum.
+        Histogram latencies = new Histogram(PerfClientUtils.LATENCY_HISTOGRAM_SIGNIFICANT_DIGITS);
+        latencies.recordValueWithCount(100, 50_000);
+        latencies.recordValueWithCount(200, 45_000);
+        latencies.recordValueWithCount(300, 4_000);
+        latencies.recordValueWithCount(400, 900);
+        latencies.recordValueWithCount(500, 90);
+        latencies.recordValueWithCount(600, 9);
+        latencies.recordValue(700);
+
+        try (TestLogAppender appender = TestLogAppender.create(ManagedLedgerWriter.class)) {
+            ManagedLedgerWriter.printIntervalStats(12, 2.5, 1.5, latencies);
+            ManagedLedgerWriter.printAggregatedThroughput(12, 1024 * 1024, 2.0);
+            ManagedLedgerWriter.printAggregatedStats(latencies);
+
+            String latency = ("Latency: mean: %.3f ms - med: %.3f - 95pct: %.3f - 99pct: %.3f"
+                    + " - 99.9pct: %.3f - 99.99pct: %.3f").formatted(0.156, 0.1, 0.2, 0.3, 0.4, 0.5);
+            assertThat(writerMessages(appender)).contains(
+                    "Throughput produced: %d msg --- %.1f msg/s --- %.1f Mbit/s --- ".formatted(12, 2.5, 1.5)
+                            + latency + " - Max: %.3f".formatted(0.7),
+                    "Aggregated throughput stats --- %d records sent --- %.3f msg/s --- %.3f Mbit/s"
+                            .formatted(12, 6.0, 4.0),
+                    "Aggregated latency stats --- " + latency + " - 99.999pct: %.3f - Max: %.3f".formatted(0.6, 0.7));
+        }
+    }
+
+    private static List<String> writerMessages(TestLogAppender appender) {
+        return appender.getEvents().stream()
+                .filter(event -> event.getLoggerName().equals(ManagedLedgerWriter.class.getName()))
+                .map(event -> event.getMessage().getFormattedMessage().replaceAll("\\s+", " "))
+                .toList();
     }
 
     @Test(dataProvider = "limits", timeOut = 15000)

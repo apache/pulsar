@@ -22,6 +22,7 @@ import static java.util.concurrent.TimeUnit.NANOSECONDS;
 import static org.apache.pulsar.testclient.PerfClientUtils.LATENCY_HISTOGRAM_SIGNIFICANT_DIGITS;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.ObjectWriter;
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.util.concurrent.RateLimiter;
 import io.netty.buffer.ByteBuf;
 import io.netty.util.concurrent.DefaultThreadFactory;
@@ -229,8 +230,9 @@ public class ManagedLedgerWriter extends CmdBase{
                 .newCachedThreadPool(new DefaultThreadFactory("pulsar-perf-managed-ledger-exec"));
         Thread shutdownHookThread = PerfClientUtils.addShutdownHook(() -> {
             executor.shutdownNow();
-            printAggregatedThroughput(start);
-            printAggregatedStats();
+            double elapsed = (System.nanoTime() - start) / 1e9;
+            printAggregatedThroughput(totalMessagesSent.sum(), totalBytesSent.sum(), elapsed);
+            printAggregatedStats(cumulativeRecorder.getIntervalHistogram());
         });
 
         Collections.shuffle(managedLedgers);
@@ -379,24 +381,27 @@ public class ManagedLedgerWriter extends CmdBase{
             double throughput = bytesSent.sumThenReset() / elapsed / 1024 / 1024 * 8;
 
             reportHistogram = recorder.getIntervalHistogram(reportHistogram);
-
-            log.infof("Throughput produced: %7d msg --- %8.1f msg/s --- %8.1f Mbit/s"
-                            + " --- Latency: mean: %7.3f ms - med: %7.3f"
-                            + " - 95pct: %7.3f - 99pct: %7.3f"
-                            + " - 99.9pct: %7.3f - 99.99pct: %7.3f - Max: %7.3f",
-                    total, rate, throughput,
-                    reportHistogram.getMean() / 1000.0,
-                    reportHistogram.getValueAtPercentile(50) / 1000.0,
-                    reportHistogram.getValueAtPercentile(95) / 1000.0,
-                    reportHistogram.getValueAtPercentile(99) / 1000.0,
-                    reportHistogram.getValueAtPercentile(99.9) / 1000.0,
-                    reportHistogram.getValueAtPercentile(99.99) / 1000.0,
-                    reportHistogram.getMaxValue() / 1000.0);
-
+            printIntervalStats(total, rate, throughput, reportHistogram);
             reportHistogram.reset();
 
             oldTime = now;
         }
+    }
+
+    @VisibleForTesting
+    static void printIntervalStats(long total, double rate, double throughput, Histogram reportHistogram) {
+        log.infof("Throughput produced: %7d msg --- %8.1f msg/s --- %8.1f Mbit/s"
+                        + " --- Latency: mean: %7.3f ms - med: %7.3f"
+                        + " - 95pct: %7.3f - 99pct: %7.3f"
+                        + " - 99.9pct: %7.3f - 99.99pct: %7.3f - Max: %7.3f",
+                total, rate, throughput,
+                reportHistogram.getMean() / 1000.0,
+                reportHistogram.getValueAtPercentile(50) / 1000.0,
+                reportHistogram.getValueAtPercentile(95) / 1000.0,
+                reportHistogram.getValueAtPercentile(99) / 1000.0,
+                reportHistogram.getValueAtPercentile(99.9) / 1000.0,
+                reportHistogram.getValueAtPercentile(99.99) / 1000.0,
+                reportHistogram.getMaxValue() / 1000.0);
     }
 
     long getTotalMessagesSent() {
@@ -438,18 +443,16 @@ public class ManagedLedgerWriter extends CmdBase{
         return map;
     }
 
-    private void printAggregatedThroughput(long start) {
-        double elapsed = (System.nanoTime() - start) / 1e9;
-        long total = totalMessagesSent.sum();
+    @VisibleForTesting
+    static void printAggregatedThroughput(long total, long bytes, double elapsed) {
         double rate = total / elapsed;
-        double throughput = totalBytesSent.sum() / elapsed / 1024 / 1024 * 8;
+        double throughput = bytes / elapsed / 1024 / 1024 * 8;
         log.infof("Aggregated throughput stats --- %d records sent --- %.3f msg/s --- %.3f Mbit/s",
                 total, rate, throughput);
     }
 
-    private void printAggregatedStats() {
-        Histogram reportHistogram = cumulativeRecorder.getIntervalHistogram();
-
+    @VisibleForTesting
+    static void printAggregatedStats(Histogram reportHistogram) {
         log.infof("Aggregated latency stats --- Latency: mean: %7.3f ms"
                         + " - med: %7.3f - 95pct: %7.3f - 99pct: %7.3f"
                         + " - 99.9pct: %7.3f - 99.99pct: %7.3f"
