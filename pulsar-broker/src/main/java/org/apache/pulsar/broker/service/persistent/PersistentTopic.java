@@ -1183,6 +1183,7 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                         consumerName, isDurable, cnx, cnx.getAuthRole(), metadata,
                         readCompacted, keySharedMeta, startMessageId, consumerEpoch, schemaType,
                         consumerInstanceId);
+                consumer.setRollbackRequested(startMessageRollbackDurationSec > 0);
                 created.set(consumer);
 
                 return addConsumerToSubscription(subscription, consumer).thenCompose(v -> {

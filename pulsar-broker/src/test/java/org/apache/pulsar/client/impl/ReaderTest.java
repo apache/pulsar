@@ -47,6 +47,7 @@ import lombok.CustomLog;
 import org.apache.bookkeeper.mledger.PositionFactory;
 import org.apache.pulsar.broker.BrokerTestUtil;
 import org.apache.pulsar.broker.auth.MockedPulsarServiceBaseTest;
+import org.apache.pulsar.broker.service.BrokerServiceException.ConsumerBusyException;
 import org.apache.pulsar.broker.service.StickyKeyConsumerSelector;
 import org.apache.pulsar.broker.service.persistent.PersistentTopic;
 import org.apache.pulsar.client.admin.PulsarAdminException;
@@ -245,6 +246,30 @@ public class ReaderTest extends MockedPulsarServiceBaseTest {
         message.getMetadataBuilder().setPublishTime(System.currentTimeMillis() - TimeUnit.HOURS.toMillis(5))
                 .setProducerName(producer.getProducerName()).setSequenceId(0).setReplicatedFrom("us-west1");
         message.send();
+    }
+
+    @Test(timeOut = 30000)
+    public void testCompactedEarliestAfterRefusedRollback() throws Exception {
+        String topic = BrokerTestUtil.newUniqueName("persistent://my-property/my-ns/refused-rollback");
+        @Cleanup
+        Producer<byte[]> producer = pulsarClient.newProducer().topic(topic).enableBatching(false).create();
+        sendOldKey(producer);
+        producer.newMessage().key("fresh").value(new byte[]{2}).send();
+        ((PulsarCompactionServiceFactory) pulsar.getCompactionServiceFactory()).getCompactor().compact(topic).get();
+        PersistentTopic persistent = (PersistentTopic) pulsar.getBrokerService().getTopicIfExists(topic).get().get();
+        admin.topicPolicies().setMaxConsumers(topic, 1);
+        try (Reader<byte[]> blocker = pulsarClient.newReader().topic(topic).startMessageId(MessageId.latest).create()) {
+            Awaitility.await().until(persistent::isConsumersExceededOnTopic);
+            var cnx = persistent.getProducers().get(producer.getProducerName()).getCnx();
+            assertThatThrownBy(() -> persistent.subscribe(cnx, subscription, 42, SubType.Exclusive, 0, "reader",
+                    false, MessageId.earliest, Map.of(), true, InitialPosition.Latest, 7200, false, null).get())
+                    .hasCauseInstanceOf(ConsumerBusyException.class);
+        }
+        Awaitility.await().until(() -> !persistent.isConsumersExceededOnTopic());
+        @Cleanup
+        Reader<byte[]> reader = pulsarClient.newReader().topic(topic).subscriptionName(subscription)
+                .readCompacted(true).startMessageId(MessageId.earliest).create();
+        assertEquals(reader.readNext(2, TimeUnit.SECONDS).getKey(), "k0");
     }
 
     @Test(dataProvider = "compactedReconnect")

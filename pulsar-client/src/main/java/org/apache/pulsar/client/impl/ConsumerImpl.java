@@ -1154,8 +1154,10 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
     }
 
     private boolean startsFromRollbackPosition() {
+        // A rejected seek leaves seekMessageId set. Successful seeks increment seekCount before clearing the status.
         return startMessageRollbackDurationInSec > 0 && startMessageId != null
-                && startMessageId.equals(initialStartMessageId) && (!readCompacted || seekMessageId == null);
+                && startMessageId.equals(initialStartMessageId)
+                && (!readCompacted || (!isSeekSent() && seekCount.get() == 0));
     }
 
     @Override

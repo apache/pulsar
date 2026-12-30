@@ -503,9 +503,11 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
                 final CompletableFuture<List<Entry>> entriesFuture;
                 final AtomicReference<Position> originalLedgerRead = new AtomicReference<>();
                 if (consumer.readCompacted()) {
-                    // Time-based readers also send earliest, but their cursor already has the requested position.
-                    boolean resetByTimestamp = cursor instanceof NonDurableCursorImpl reader
-                            && reader.isResetByTimestamp();
+                    // A rejected or concurrent rollback can leave a time position on a reused subscription.
+                    boolean resetByTimestamp = isFirstRead && cursor instanceof NonDurableCursorImpl reader
+                            && reader.isResetByTimestamp()
+                            && (consumer.isRollbackRequested()
+                                || reader.wasResetFor(consumer.cnx(), consumer.consumerId()));
                     boolean readFromEarliest = isFirstRead && !resetByTimestamp
                             && MessageId.earliest.equals(consumer.getStartMessageId())
                             && (!cursor.isDurable() || cursor.getName().equals(Compactor.COMPACTION_SUBSCRIPTION)
