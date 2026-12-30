@@ -282,9 +282,10 @@ public class PulsarSink<T> implements Sink<T> {
             });
         }
 
-        // Source connectors run the identity function on the instance thread. Apply backpressure there
-        // instead of queuing unbounded records behind a send with no timeout. A cumulative commit covers
-        // the whole source partition, even when records are routed to different destination topics.
+        // Block the caller of write() to avoid queuing unbounded records behind a send with no timeout.
+        // Source connectors normally reach write() on the instance thread through IdentityFunction.
+        // For CompletableFuture results, write() runs on JavaInstance's dedicated result executor.
+        // A cumulative commit covers the whole source partition, even across destination topics.
         private synchronized boolean beginSourcePublish(String partitionId) {
             while (!closed && !pendingSourcePartitions.add(partitionId)) {
                 try {
