@@ -1156,6 +1156,13 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         unAckedMessageTracker.remove(MessageIdAdvUtils.discardBatch(message.getMessageId()));
     }
 
+    private boolean startsFromRollbackPosition(MessageIdAdv startMessageId) {
+        // A rejected seek leaves seekMessageId set. Successful seeks increment seekCount before clearing the status.
+        return startMessageRollbackDurationInSec > 0 && startMessageId != null
+                && startMessageId.equals(initialStartMessageId)
+                && (!readCompacted || (!isSeekSent() && seekCount.get() == 0));
+    }
+
     @Override
     public CompletableFuture<Void> connectionOpened(final ClientCnx cnx) {
         previousExceptionCount.set(0);
@@ -1225,10 +1232,8 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                 si = AutoConsumeSchema.SCHEMA_INFO;
             }
         }
-        // startMessageRollbackDurationInSec should be consider only once when consumer connects to first time
-        long startMessageRollbackDuration = (startMessageRollbackDurationInSec > 0
-                && startMessageId != null
-                && startMessageId.equals(initialStartMessageId)) ? startMessageRollbackDurationInSec : 0;
+        long startMessageRollbackDuration = startsFromRollbackPosition(startMessageId)
+                ? startMessageRollbackDurationInSec : 0;
 
         // synchronized this, because redeliverUnAckMessage eliminate the epoch inconsistency between them
         final CompletableFuture<Void> future = new CompletableFuture<>();
@@ -3984,7 +3989,8 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         // we haven't read yet. use startMessageId for comparison
         if (lastDequeuedMessageId == MessageId.earliest) {
             final MessageIdAdv startMessageId = this.startMessageId;
-            if (startMessageId == null) {
+            // For a compacted rollback, earliest is a placeholder for the broker's time-based cursor.
+            if (startMessageId == null || (readCompacted && startsFromRollbackPosition(startMessageId))) {
                 internalGetLastMessageIdAsync().thenAccept(response -> {
                     lastMessageIdInBroker = response.lastMessageId;
                     completehasMessageAvailableWithValue(booleanFuture,

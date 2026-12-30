@@ -605,7 +605,8 @@ public class GatewaySendersTransactionsTest {
                 new IotScenario.Topics(1, "topic://public/default/iot-", null, null,
                         new IotScenario.Scalable(SEGMENTS)),
                 new IotScenario.Applications(1, 2, "app-", new IotScenario.Client(1, 1), null, null, null, null,
-                        false, null, null, null, 1, null, IotScenario.Applications.STREAM_CONSUMER, null, null),
+                        false, null, null, null, 1, null, IotScenario.Applications.STREAM_CONSUMER, null, null, null,
+                        false, null),
                 null, 300);
         return new GatewaySenders(scenario, new GatewayProducer[GATEWAYS], (gateway, topic) -> new GatewayProducer() {
             @Override

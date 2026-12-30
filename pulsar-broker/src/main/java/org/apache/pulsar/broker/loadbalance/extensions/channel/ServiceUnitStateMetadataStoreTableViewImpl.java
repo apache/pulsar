@@ -142,7 +142,7 @@ public class ServiceUnitStateMetadataStoreTableViewImpl extends ServiceUnitState
 
     @Override
     public CompletableFuture<ServiceUnitStateData> getLatestAsync(String key, Duration timeout) {
-        if (!isValidState()) {
+        if (tableview == null) {
             return CompletableFuture.failedFuture(new IllegalStateException(INVALID_STATE_ERROR_MSG));
         }
         // Reads the store, because the tableview and its cache only change with the store's notifications.
