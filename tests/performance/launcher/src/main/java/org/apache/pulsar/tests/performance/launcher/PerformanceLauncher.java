@@ -498,12 +498,23 @@ public class PerformanceLauncher implements Callable<Integer> {
                     + " cluster.brokers.env.transactionCoordinatorEnabled \"true\", also in mode plain, and"
                     + " PULSAR_PREFIX_transactionCoordinatorScalableTopicsEnabled not \"false\"");
         }
+        IotScenario.BrokerRestarts restartSettings = iotScenario.behaviors().brokerRestarts();
+        if (restartSettings != null) {
+            BrokerRestarts.requireSupported(restartSettings, clusterSettings, profilingSettings.broker().profiled());
+            brokerMounts.put(BrokerRestarts.writeSupervisorFile(runOutput, restartSettings.stopTimeoutSeconds())
+                    .toString(), BrokerRestarts.SUPERVISOR_FILE);
+            // The image's script would replace the mounted file, which has the broker start with the container
+            brokerEnv = new LinkedHashMap<>(brokerEnv);
+            brokerEnv.put("NO_AUTOSTART", "true");
+        }
         // The launcher's topic admin requests go through a proxy, which forwards each to the broker that owns the
         // topic: a broker redirects them to the owner's name in the cluster's network, which the launcher's host
         // can't resolve. Only offloading and the late applications' join preparation send them, which the random
-        // seeks are part of, and with several brokers the check of the backlog
+        // seeks are part of, and with several brokers the check of the backlog and the late applications' subscriptions
+        // on scalable topics
         boolean sendsTopicRequests = offloadSettings != null || iotScenario.preparesJoin()
-                || iotScenario.backlogCheckSeconds() != null && clusterSettings.brokers().replicas() > 1;
+                || clusterSettings.brokers().replicas() > 1 && (iotScenario.backlogCheckSeconds() != null
+                || iotScenario.scalable() && iotScenario.hasLateApplications());
         PulsarClusterSpec spec = PulsarClusterSpec.builder()
                 .clusterName(clusterName)
                 .numBrokers(clusterSettings.brokers().replicas())
@@ -601,6 +612,7 @@ public class PerformanceLauncher implements Callable<Integer> {
         NetworkImpairments network = null;
         JoinPreparation joinPreparation = null;
         BacklogCheck backlogCheck = null;
+        BrokerRestarts brokerRestarts = null;
         OxiaRecord oxiaRecord = null;
         Exception networkCleanupFailure = null;
         Instant gatewaysStarted = null;
@@ -660,6 +672,9 @@ public class PerformanceLauncher implements Callable<Integer> {
                 runInfo.write(runOutput);
                 status("The cluster runs Pulsar " + (clusterVersion.isEmpty() ? "of unknown version" : clusterVersion)
                         + " from " + clusterPulsarImage);
+            }
+            if (iotScenario.topics().namespaceBundles() != null) {
+                createNamespace(cluster, iotScenario, adminToken);
             }
             if (offloadSettings != null) {
                 setOffloadPolicies(cluster, offloadSettings, adminToken);
@@ -776,6 +791,14 @@ public class PerformanceLauncher implements Callable<Integer> {
                     warmupMessageCount(workload), measurementMessageCount(workload), workload.path("rate").intValue(),
                     workload.path("gateways").path("count").intValue(),
                     workload.path("topics").path("count").intValue()));
+            if (restartSettings != null) {
+                Set<String> sources = (layouts != null ? layouts.segmentNames() : partitionNames(iotScenario)).values()
+                        .stream().flatMap(List::stream).collect(Collectors.toSet());
+                brokerRestarts = new BrokerRestarts(List.copyOf(cluster.getBrokers()), adminToken, iotScenario, sources,
+                        BrokerRestarts.shutdownTimeoutMillis(clusterSettings), runOutput, coordinationDirectory, runId,
+                        PerformanceLauncher::status);
+                brokerRestarts.start();
+            }
             startWorkload(producer, ".*CONTROL_READY.*", "The gateways", producerOutput.resolve(CONTAINER_LOG));
             if (network != null) {
                 // The gateways wait before they create their clients, so that their first lookups and connections
@@ -822,6 +845,9 @@ public class PerformanceLauncher implements Callable<Integer> {
             if (joinPreparation != null) {
                 runFailure = CompletableFuture.anyOf(runFailure, joinPreparation.failure());
             }
+            if (brokerRestarts != null) {
+                runFailure = CompletableFuture.anyOf(runFailure, brokerRestarts.failure());
+            }
             if (iotScenario.backlogCheckSeconds() != null) {
                 // Its time starts with that of awaitWorkloads, after any wait for the host to cool down
                 backlogCheck = BacklogCheck.start(cluster.getHttpServiceUrl(), adminToken, iotScenario,
@@ -832,6 +858,12 @@ public class PerformanceLauncher implements Callable<Integer> {
             awaitWorkloads(workloads, workloadLimitSeconds(workload.path("timeoutSeconds").intValue(),
                     acknowledgmentBatch, iotScenario.applications().drainCheckSeconds(),
                     iotScenario.applicationCount()), runFailure);
+            if (brokerRestarts != null) {
+                JsonNode gatewaysSummary = loader.mapper().readTree(
+                        runOutput.resolve(GATEWAYS_DIRECTORY).resolve("gateways-summary.json").toFile());
+                brokerRestarts.finish(requiredLong(gatewaysSummary, "measurementStartEpochMs"),
+                        requiredLong(gatewaysSummary, "measurementEndEpochMs"), applicationsOutput);
+            }
             if (backlogCheck != null) {
                 backlogCheck.requirePassed();
             }
@@ -871,11 +903,12 @@ public class PerformanceLauncher implements Callable<Integer> {
                 // Taken, so that a failure below doesn't record them again
                 ScalableTopicLayouts recorded = layouts;
                 layouts = null;
-                if (metricsSource) {
+                // A restarted broker's counters begin anew, and those of what moved do too
+                if (metricsSource && restartSettings == null) {
                     writeMessagesPerPartition(cluster, recorded.segmentNames(), runOutput);
                 }
                 recorded.verifyUnchanged();
-            } else if (metricsSource && iotScenario.topics().partitioned()) {
+            } else if (metricsSource && restartSettings == null && iotScenario.topics().partitioned()) {
                 writeMessagesPerPartition(cluster, partitionNames(iotScenario), runOutput);
             }
             status("Every application has received every message; verifying the device sequences");
@@ -907,6 +940,10 @@ public class PerformanceLauncher implements Callable<Integer> {
         } catch (Exception e) {
             // Reported before the shutdown, which takes a while, so that the failure is the last thing on the console
             reportFailure(e);
+            if (brokerRestarts != null) {
+                // So that no broker stops while the layouts are recorded
+                shutDown("stopping the broker restarts", brokerRestarts::close);
+            }
             if (layouts != null) {
                 // The segments may explain the failure
                 try {
@@ -927,6 +964,12 @@ public class PerformanceLauncher implements Callable<Integer> {
             shutDown("stopping the join preparation", () -> {
                 if (joinPreparationToClose != null) {
                     joinPreparationToClose.close();
+                }
+            });
+            BrokerRestarts brokerRestartsToClose = brokerRestarts;
+            shutDown("stopping the broker restarts", () -> {
+                if (brokerRestartsToClose != null) {
+                    brokerRestartsToClose.close();
                 }
             });
             BacklogCheck backlogCheckToClose = backlogCheck;
@@ -1254,6 +1297,25 @@ public class PerformanceLauncher implements Callable<Integer> {
                 offload.deletionLagMillis()));
     }
 
+    /** Creates the topics' namespace. As with the topics, a cluster that a previous run left has it. */
+    private static void createNamespace(PulsarCluster cluster, IotScenario scenario, String adminToken)
+            throws PulsarClientException, PulsarAdminException {
+        String namespace = scenario.topicNamespace();
+        int bundles = scenario.topics().namespaceBundles();
+        try (PulsarAdmin admin = JwtSettings.adminBuilder(cluster.getHttpServiceUrl(), adminToken).build()) {
+            try {
+                admin.namespaces().createNamespace(namespace, bundles);
+            } catch (PulsarAdminException.ConflictException e) {
+                int existing = admin.namespaces().getBundles(namespace).getNumBundles();
+                if (existing != bundles) {
+                    throw new IllegalStateException("The namespace " + namespace + " exists with " + existing
+                            + " bundles, not " + bundles, e);
+                }
+            }
+        }
+        status("Created the namespace " + namespace + " of " + bundles + " bundles");
+    }
+
     /**
      * Creates the workload's topics as partitioned topics, before the workloads start, since a producer would create
      * a non-partitioned topic.
@@ -1492,7 +1554,9 @@ public class PerformanceLauncher implements Callable<Integer> {
     private static void recordConsumers(PulsarCluster cluster, String adminToken, ScalableTopicLayouts layouts,
                                         IotScenario scenario) throws InterruptedException {
         try (PulsarAdmin admin = JwtSettings.adminBuilder(cluster.getHttpServiceUrl(), adminToken).build()) {
-            layouts.recordConsumers(admin, scenario.applicationCount(), scenario.podsPerApplication());
+            layouts.recordConsumers(admin, IntStream.range(0, scenario.applicationCount())
+                    .filter(application -> scenario.joinSeconds(application) == 0)
+                    .mapToObj(scenario::subscriptionName).toList(), scenario.podsPerApplication());
         } catch (IOException | PulsarAdminException e) {
             status("Couldn't read the consumers' segments: " + e);
         }

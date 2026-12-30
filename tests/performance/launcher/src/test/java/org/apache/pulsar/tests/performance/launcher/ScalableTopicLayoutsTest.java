@@ -187,7 +187,7 @@ public class ScalableTopicLayoutsTest {
         when(scalableTopics.getStats(TOPIC)).thenReturn(stats);
 
         ScalableTopicLayouts layouts = ScalableTopicLayouts.create(admin, scenario(false), run);
-        layouts.recordConsumers(admin, 1, 1);
+        layouts.recordConsumers(admin, List.of("app-0"), 1);
         layouts.recordAfter(admin);
 
         assertThat(recorded().at("/topics/0/before/segments/0/entryBuckets").asInt()).isEqualTo(1);

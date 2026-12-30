@@ -20,6 +20,7 @@ package org.apache.bookkeeper.mledger.impl;
 
 import com.google.common.base.MoreObjects;
 import com.google.common.collect.Range;
+import java.lang.ref.WeakReference;
 import java.util.List;
 import java.util.Map;
 import java.util.NavigableMap;
@@ -37,11 +38,29 @@ import org.apache.pulsar.common.api.proto.CommandSubscribe;
 public class NonDurableCursorImpl extends ManagedCursorImpl {
 
     private final boolean readCompacted;
+    // A seek recreates the subscription but reuses this cursor when the reader reconnects.
+    private volatile boolean resetByTimestamp;
+    private volatile Pair<WeakReference<Object>, Long> resetReader;
 
     // Number of entries, by ledger id, of the ledgers that were trimmed before this cursor acknowledged them. The
     // managed ledger can't count these entries anymore, but they are part of the backlog until the mark-delete position
     // moves past them. Only used when reading compacted data, and guarded by the lock of the cursor.
     private final NavigableMap<Long, Long> trimmedLedgers = new TreeMap<>();
+
+    public boolean wasResetFor(Object connection, long consumerId) {
+        var reader = resetReader;
+        return reader != null && reader.getLeft().refersTo(connection) && reader.getRight() == consumerId;
+    }
+
+    public boolean isResetByTimestamp() {
+        return resetByTimestamp;
+    }
+
+    public void recordReset(boolean resetByTimestamp, Object connection, long consumerId) {
+        this.resetByTimestamp = resetByTimestamp;
+        // Consumer IDs are connection-local. A cached cursor must not keep the connection alive.
+        resetReader = connection == null ? null : Pair.of(new WeakReference<>(connection), consumerId);
+    }
 
     NonDurableCursorImpl(BookKeeper bookkeeper, ManagedLedgerImpl ledger, String cursorName,
                          Position startCursorPosition, CommandSubscribe.InitialPosition initialPosition,

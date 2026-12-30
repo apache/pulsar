@@ -120,6 +120,17 @@ public class RunReportTest {
     }
 
     @Test
+    public void showsHowManyPartitionsCaughtUp() throws Exception {
+        JsonNode workload = mapper.readTree("{\"applications\": {\"subscriptionPrefix\": \"app-\"}}");
+        ObjectNode behind = (ObjectNode) late(1, 60_000, 0, 1_000, 120_000);
+        behind.put("catchUpTopics", 16);
+        behind.put("caughtUpTopics", 15);
+        StringBuilder report = new StringBuilder();
+        RunReport.appendCatchUp(report, workload, List.of(behind), null, 0, 120_000);
+        assertThat(report.toString()).contains("| `app-1` | 60.0 s | – | not caught up (15 of 16) |");
+    }
+
+    @Test
     public void showsTheRestartedPodsOfEachApplication() throws Exception {
         JsonNode workload = mapper.readTree("{\"applications\": {\"subscriptionPrefix\": \"app-\"}}");
         String none = "\"podRestarts\": {\"restarted\": 0, \"scheduled\": 0}";
@@ -141,6 +152,21 @@ public class RunReportTest {
         RunReport.appendPodRestarts(without, workload, List.of(mapper.readTree("{\"applicationIndex\": 0}"),
                 mapper.readTree("{\"applicationIndex\": 1, " + none + "}")));
         assertThat(without.toString()).isEmpty();
+    }
+
+    @Test
+    public void showsTheBrokerRestarts() throws Exception {
+        StringBuilder report = new StringBuilder();
+        RunReport.appendBrokerRestarts(report, mapper.readTree("[{\"broker\": \"pulsar-broker-0\","
+                + " \"signalEpochMs\": 61000, \"stoppedEpochMs\": 64500, \"readyEpochMs\": 73000,"
+                + " \"recoveredEpochMs\": 66000, \"exit\": \"exit status 143\", \"unloadSeconds\": 2.25,"
+                + " \"bundles\": 64, \"loadedBundles\": 50, \"sources\": 97, \"gaps\": {\"count\": 768,"
+                + " \"medianMillis\": 120, \"p99Millis\": 2400, \"longestMillis\": 3100}, \"undisturbed\": null},"
+                + " {\"broker\": \"pulsar-broker-1\", \"bundles\": -1, \"unloadSeconds\": null}]"), 1_000);
+        assertThat(report.toString()).contains("## Broker restarts",
+                "| pulsar-broker-0 | 60.0 s | 97 | 50 of 64 | 3.5 s | exit status 143 | 2.3 s | 12.0 s | 5.0 s |",
+                "| pulsar-broker-0 | Restart | 120 ms | 2,400 ms | 3,100 ms |",
+                "| pulsar-broker-0 | Undisturbed | – | – | – |", "| pulsar-broker-1 | -1.0 s | – | – |");
     }
 
     @Test
