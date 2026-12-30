@@ -115,6 +115,10 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
         }
     }
 
+    boolean isFirstRead() {
+        return isFirstRead;
+    }
+
     protected synchronized void scheduleReadOnActiveConsumer() {
         cancelPendingRead();
 

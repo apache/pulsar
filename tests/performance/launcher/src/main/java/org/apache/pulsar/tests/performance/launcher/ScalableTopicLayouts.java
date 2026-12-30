@@ -32,6 +32,7 @@ import org.apache.pulsar.client.admin.PulsarAdmin;
 import org.apache.pulsar.client.admin.PulsarAdminException;
 import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.policies.data.AutoScalePolicyOverride;
+import org.apache.pulsar.common.policies.data.ScalableSubscriptionType;
 import org.apache.pulsar.common.policies.data.ScalableTopicMetadata;
 import org.apache.pulsar.common.policies.data.ScalableTopicStats;
 import org.apache.pulsar.common.scalable.HashRange;
@@ -113,6 +114,14 @@ final class ScalableTopicLayouts {
                 admin.scalableTopics().setAutoScalePolicy(topic,
                         AutoScalePolicyOverride.builder().enabled(false).build());
             }
+            for (int application = 0; application < scenario.applicationCount(); application++) {
+                if (scenario.joinSeconds(application) > 0) {
+                    // Its backlog builds up from the first message until it joins
+                    admin.scalableTopics().createSubscription(topic, scenario.subscriptionName(application),
+                            scenario.streamConsumers() ? ScalableSubscriptionType.STREAM
+                                    : ScalableSubscriptionType.QUEUE);
+                }
+            }
             Layout layout = read(admin, topic);
             if (layout.activeSegments() != settings.initialSegments()) {
                 throw new IllegalStateException("The topic " + topic + " was created with "
@@ -126,10 +135,10 @@ final class ScalableTopicLayouts {
     }
 
     /**
-     * Records which segments each consumer has, once every pod's consumer of every subscription is connected. For a
-     * stream subscription, the topic's controller assigned them.
+     * Records which segments each consumer has, once every pod's consumer of the subscriptions is connected, those of
+     * the applications that don't join later. For a stream subscription, the topic's controller assigned them.
      */
-    void recordConsumers(PulsarAdmin admin, int subscriptions, int podsPerApplication)
+    void recordConsumers(PulsarAdmin admin, List<String> subscriptions, int podsPerApplication)
             throws PulsarAdminException, IOException, InterruptedException {
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(CONSUMERS_TIMEOUT_SECONDS);
         List<Topic> recorded = new ArrayList<>();
@@ -137,8 +146,9 @@ final class ScalableTopicLayouts {
             Map<String, Map<String, List<Long>>> consumers;
             while (true) {
                 consumers = consumers(admin.scalableTopics().getStats(topic.topic()));
-                if (consumers.size() == subscriptions && consumers.values().stream()
-                        .allMatch(subscription -> subscription.size() == podsPerApplication)
+                Map<String, Map<String, List<Long>>> latest = consumers;
+                if (subscriptions.stream().allMatch(subscription ->
+                        latest.getOrDefault(subscription, Map.of()).size() == podsPerApplication)
                         || System.nanoTime() - deadline > 0) {
                     break;
                 }
