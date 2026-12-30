@@ -1930,6 +1930,10 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
             //  3. We want to kick out everyone and forcefully delete the topic.
             //     In this case, we shouldn't care if the usageCount is 0 or not, just proceed
             if (!closeIfClientsConnected) {
+                // A shadow policy may have been added since the inactivity check. Only GC sets these flags.
+                if ((failIfHasSubscriptions || failIfHasBacklogs) && hasConfiguredShadowTopics()) {
+                    return FutureUtil.failedFuture(new TopicBusyException("Topic has configured shadow topics"));
+                }
                 if (failIfHasSubscriptions && !subscriptions.isEmpty()) {
                     return FutureUtil.failedFuture(new TopicBusyException("Topic has subscriptions: "
                             + subscriptions.keySet().stream().toList()));
@@ -1941,9 +1945,6 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                                         .map(PersistentSubscription::getName).toList();
                         return FutureUtil.failedFuture(
                                 new TopicBusyException("Topic has subscriptions did not catch up: " + backlogSubs));
-                    } else if (hasShadowReplicatorBacklog()) {
-                        return FutureUtil.failedFuture(new TopicBusyException(
-                                "Topic has shadow replicators did not catch up: " + shadowReplicators.keySet()));
                     } else if (!producers.isEmpty()) {
                         return FutureUtil.failedFuture(new TopicBusyException(
                                 "Topic has " + producers.size() + " connected producers"));
@@ -4002,7 +4003,8 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
     }
 
     public boolean isActive(InactiveTopicDeleteMode deleteMode) {
-        if (hasConfiguredShadowTopics()) {
+        // Shadows share the source ledgers. Closing keeps the ledgers but can interrupt replication.
+        if (hasConfiguredShadowTopics() && (!isCloseWhileInactive() || hasShadowReplicatorBacklog())) {
             return true;
         }
         switch (deleteMode) {
@@ -4012,8 +4014,7 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                 }
                 break;
             case delete_when_subscriptions_caught_up:
-                if (subscriptions.values().stream().anyMatch(this::hasBacklogForInactiveTopicDeletion)
-                        || hasShadowReplicatorBacklog()) {
+                if (subscriptions.values().stream().anyMatch(this::hasBacklogForInactiveTopicDeletion)) {
                     return true;
                 }
                 break;
@@ -4023,8 +4024,7 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
     }
 
     private boolean hasConfiguredShadowTopics() {
-        return brokerService.pulsar().getConfiguration().isEnableShadowTopics()
-                && CollectionUtils.isNotEmpty(shadowTopics);
+        return CollectionUtils.isNotEmpty(shadowTopics);
     }
 
     private boolean hasShadowReplicatorBacklog() {

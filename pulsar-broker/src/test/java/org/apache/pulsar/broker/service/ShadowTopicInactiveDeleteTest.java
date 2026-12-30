@@ -46,7 +46,8 @@ public class ShadowTopicInactiveDeleteTest extends BrokerTestBase {
     protected void setup() throws Exception {
         conf.setEnableShadowTopics(true);
         conf.setBrokerDeleteInactiveTopicsEnabled(true);
-        conf.setBrokerDeleteInactiveTopicsFrequencySeconds(1);
+        // Tests drive GC explicitly after the source and its shadow have been configured.
+        conf.setBrokerDeleteInactiveTopicsFrequencySeconds(600);
         conf.setBrokerDeleteInactiveTopicsMaxInactiveDurationSeconds(1);
         super.baseSetup();
     }
@@ -73,6 +74,43 @@ public class ShadowTopicInactiveDeleteTest extends BrokerTestBase {
         admin.topicPolicies().setInactiveTopicPolicies(topicName, new InactiveTopicPolicies(mode, 1, true));
         Awaitility.await().untilAsserted(() -> assertThat(topic.getInactiveTopicPolicies()
                 .getInactiveTopicDeleteMode()).isEqualTo(mode));
+    }
+
+    @Test(timeOut = 60000)
+    public void testReloadedSourceProtectedWhenShadowTopicsDisabled() throws Exception {
+        String source = BrokerTestUtil.newUniqueName("persistent://prop/ns-abc/source");
+        String shadow = source + "-shadow";
+        createSourceAndShadow(source, shadow);
+        admin.topics().unload(source);
+        conf.setEnableShadowTopics(false);
+        try {
+            PersistentTopic reloaded = (PersistentTopic) pulsar.getBrokerService()
+                    .getTopicIfExists(source).get().orElseThrow();
+            assertThat(reloaded.getShadowReplicators()).isEmpty();
+            assertThat(reloaded.isActive(InactiveTopicDeleteMode.delete_when_no_subscriptions)).isTrue();
+            assertThat(reloaded.isActive(InactiveTopicDeleteMode.delete_when_subscriptions_caught_up)).isTrue();
+            admin.topics().removeShadowTopics(source);
+            Awaitility.await().untilAsserted(() ->
+                    assertThat(reloaded.isActive(InactiveTopicDeleteMode.delete_when_no_subscriptions)).isFalse());
+        } finally {
+            conf.setEnableShadowTopics(true);
+        }
+    }
+
+    @Test(timeOut = 60000)
+    public void testCloseInactiveSourceAfterShadowCatchesUp() throws Exception {
+        String source = BrokerTestUtil.newUniqueName("persistent://prop/ns-abc/source");
+        PersistentTopic sourceTopic = createSourceAndShadow(source, source + "-shadow");
+        conf.setBrokerCloseInactiveTopicsEnabled(true);
+        try {
+            sourceTopic.getInactiveTopicPolicies().setMaxInactiveDurationSeconds(0);
+            sourceTopic.checkGC();
+            Awaitility.await().untilAsserted(() ->
+                    assertThat(pulsar.getBrokerService().getTopicReference(source)).isEmpty());
+            assertThat(admin.topics().getList("prop/ns-abc")).contains(source);
+        } finally {
+            conf.setBrokerCloseInactiveTopicsEnabled(false);
+        }
     }
 
     @Test(timeOut = 60000)
@@ -141,6 +179,15 @@ public class ShadowTopicInactiveDeleteTest extends BrokerTestBase {
         Thread.sleep(200);
         assertThat(pulsar.getBrokerService().getTopicReference(source))
                 .as("source topic must not be deleted while the shadow replicator has a backlog").isPresent();
+
+        admin.topics().deleteSubscription(source, subscription);
+        conf.setBrokerCloseInactiveTopicsEnabled(true);
+        try {
+            assertThat(shadowReplicator.hasBacklog()).isTrue();
+            assertThat(sourceTopic.isActive(InactiveTopicDeleteMode.delete_when_no_subscriptions)).isTrue();
+        } finally {
+            conf.setBrokerCloseInactiveTopicsEnabled(false);
+        }
     }
 
     @Test(timeOut = 60000)
