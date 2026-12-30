@@ -73,7 +73,8 @@ public class PerformanceTool implements Callable<Integer> {
 
         @Option(names = "--run-id",
                 description = "Shared correlation ID, required when warmup is enabled, applications join"
-                        + " later, or behaviors.podRestarts.startSeconds, applications.drainCheckSeconds or"
+                        + " later, or behaviors.podRestarts.startSeconds, behaviors.podCrash,"
+                        + " applications.drainCheckSeconds or"
                         + " applications.acknowledgmentBatch is set; use a new ID per run")
         String runId;
 
@@ -88,8 +89,8 @@ public class PerformanceTool implements Callable<Integer> {
                         "Applications that join later require the same --run-id for the producer and all consumers");
             }
             if (scenario.awaitsMeasurementStart() && (runId == null || runId.isBlank())) {
-                throw new IllegalArgumentException("behaviors.podRestarts.startSeconds requires the same --run-id for"
-                        + " the producer and all consumers");
+                throw new IllegalArgumentException("behaviors.podRestarts.startSeconds and podCrash require the same"
+                        + " --run-id for the producer and all consumers");
             }
             if (scenario.backlogCheckSeconds() != null && (runId == null || runId.isBlank())) {
                 throw new IllegalArgumentException("applications.acknowledgmentBatch and drainCheckSeconds require"
