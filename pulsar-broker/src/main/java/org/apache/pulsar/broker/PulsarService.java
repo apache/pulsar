@@ -1053,6 +1053,7 @@ public class PulsarService implements AutoCloseable, ShutdownService {
 
             // needs load management service and before start broker service,
             this.startNamespaceService();
+            nsService.addNamespaceBundleOwnershipListener(restProducerContext);
 
             schemaStorage = createAndStartSchemaStorage();
             schemaRegistryService = SchemaRegistryService.create(
