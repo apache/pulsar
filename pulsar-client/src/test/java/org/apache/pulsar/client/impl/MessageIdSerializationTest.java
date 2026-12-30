@@ -25,6 +25,7 @@ import io.netty.buffer.ByteBuf;
 import io.netty.buffer.ByteBufUtil;
 import io.netty.buffer.Unpooled;
 import java.io.IOException;
+import java.util.BitSet;
 import org.apache.pulsar.client.api.MessageId;
 import org.apache.pulsar.client.api.MessageIdAdv;
 import org.apache.pulsar.client.api.TopicMessageId;
@@ -83,6 +84,28 @@ public class MessageIdSerializationTest {
         assertThat(decoded).isNotInstanceOf(TopicMessageId.class);
         assertThat(decoded).isEqualTo(last);
         assertThat(decoded.getFirstChunkMessageId()).isEqualTo(first);
+    }
+
+    @Test
+    public void testDecodedBatchMessageIdsHaveIndependentAckSets() throws IOException {
+        // Put the last message in the second word of the acknowledgment bit set.
+        int batchSize = Long.SIZE + 1;
+        int lastIndex = batchSize - 1;
+        byte[] serialized = new BatchMessageIdImpl(1, 2, 3, lastIndex, batchSize,
+                BatchMessageIdImpl.newAckSet(batchSize)).toByteArray();
+
+        MessageIdAdv plain = (MessageIdAdv) MessageId.fromByteArray(serialized);
+        MessageIdAdv withTopic = (MessageIdAdv) MessageId.fromByteArrayWithTopic(serialized, "my-topic");
+        BitSet pending = new BitSet();
+        pending.set(0, batchSize);
+        assertThat(plain.getBatchSize()).isEqualTo(batchSize);
+        assertThat(withTopic.getBatchSize()).isEqualTo(batchSize);
+        assertThat(withTopic.getAckSet()).isEqualTo(pending);
+
+        assertThat(MessageIdAdvUtils.acknowledge(withTopic, true)).isFalse();
+        assertThat(plain.getAckSet()).isEqualTo(pending);
+        pending.clear(lastIndex);
+        assertThat(withTopic.getAckSet()).isEqualTo(pending);
     }
 
     @Test
