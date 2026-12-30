@@ -640,6 +640,79 @@ public class OpenLongPairRangeSetTest {
         assertOnlyRange(set, Range.openClosed(new LongPair(2, -1), new LongPair(2, 5)));
     }
 
+    @Test(dataProvider = "longPairRangeSets")
+    public void testValuesNearIntegerMaxValue(LongPairRangeSet<LongPair> set) {
+        long highValue = Integer.MAX_VALUE - 63L;
+        set.addOpenClosed(1, 4, 1, highValue);
+        assertTrue(set.contains(1, highValue));
+        assertFalse(set.contains(1, 4));
+        Range<LongPair> expected = Range.openClosed(new LongPair(1, 4), new LongPair(1, highValue));
+        assertEquals(set.size(), 1);
+        assertEquals(set.toString(), "[(1:4..1:2147483584]]");
+        assertEquals(set.asRanges(), List.of(expected));
+        assertEquals(set.span(), expected);
+        assertEquals(set.lastRange(), expected);
+        assertEquals(set.firstRange(), expected);
+
+        set.addOpenClosed(1, 4, 2, 5);
+        assertTrue(set.contains(2, 5));
+        assertEquals(set.size(), 2);
+
+        removeRange(set, Range.closed(new LongPair(1, 0), new LongPair(2, 3)));
+        assertFalse(set.contains(1, 100));
+        assertFalse(set.contains(2, 3));
+        assertTrue(set.contains(2, 4));
+    }
+
+    @Test(dataProvider = "longPairRangeSets")
+    public void testClosedUpperBoundAtIntegerMaxValue(LongPairRangeSet<LongPair> set) {
+        long maxValue = Integer.MAX_VALUE;
+        set.addOpenClosed(1, maxValue - 2, 1, maxValue);
+        assertTrue(set.contains(1, maxValue - 1));
+        assertTrue(set.contains(1, maxValue));
+        assertFalse(set.contains(1, maxValue - 2));
+        Range<LongPair> expected = Range.openClosed(new LongPair(1, maxValue - 2), new LongPair(1, maxValue));
+        assertEquals(set.size(), 1);
+        assertEquals(set.toString(), "[(1:2147483645..1:2147483647]]");
+        assertEquals(set.asRanges(), List.of(expected));
+        assertEquals(set.span(), expected);
+        assertEquals(set.firstRange(), expected);
+        assertEquals(set.lastRange(), expected);
+
+        removeRange(set, Range.closed(new LongPair(1, maxValue - 1), new LongPair(1, maxValue)));
+        assertTrue(set.isEmpty());
+    }
+
+    @Test(dataProvider = "longPairRangeSets")
+    public void testAddAcrossKeysWhenLowerKeyContainsIntegerMaxValue(LongPairRangeSet<LongPair> set) {
+        long maxValue = Integer.MAX_VALUE;
+        set.addOpenClosed(1, maxValue - 2, 1, maxValue);
+        set.addOpenClosed(1, -1, 2, 5);
+        assertTrue(set.contains(1, 0));
+        assertTrue(set.contains(1, maxValue));
+        assertTrue(set.contains(2, 5));
+        assertEquals(set.size(), 2);
+        assertEquals(set.toString(), "[(1:-1..1:2147483647],(2:-1..2:5]]");
+    }
+
+    @Test(dataProvider = "longPairRangeSets")
+    public void testRemoveAcrossKeysWithUpperBoundAtIntegerMaxValue(LongPairRangeSet<LongPair> set) {
+        long maxValue = Integer.MAX_VALUE;
+        set.addOpenClosed(2, maxValue - 2, 2, maxValue);
+        removeRange(set, Range.closed(new LongPair(1, 0), new LongPair(2, maxValue)));
+        assertTrue(set.isEmpty());
+    }
+
+    private static void removeRange(LongPairRangeSet<LongPair> set, Range<LongPair> range) {
+        if (set instanceof OpenLongPairRangeSet<LongPair> openSet) {
+            openSet.remove(range);
+        } else if (set instanceof ConcurrentOpenLongPairRangeSet<LongPair> concurrentSet) {
+            concurrentSet.remove(range);
+        } else {
+            throw new IllegalArgumentException("Unsupported set type " + set.getClass());
+        }
+    }
+
     private static void assertOnlyRange(LongPairRangeSet<LongPair> set, Range<LongPair> expected) {
         assertEquals(set.asRanges(), List.of(expected));
         assertEquals(set.size(), 1);

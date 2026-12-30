@@ -92,9 +92,9 @@ public class ConcurrentOpenLongPairRangeSet<T extends Comparable<T>> implements 
                 // a. bitSet already exist and given value is not the last value in the bitset.
                 // it will prevent setting up values which are not actually expected to set
                 // eg: (2:10..4:10] in this case, don't set any value for 2:10 and set [4:0..4:10]
-                if (rangeBitSet != null && (rangeBitSet.previousSetBit(rangeBitSet.size()) > lowerValueOpen)) {
-                    int lastValue = rangeBitSet.previousSetBit(rangeBitSet.size());
-                    rangeBitSet.set((int) lowerValue, (int) Math.max(lastValue, lowerValue) + 1);
+                if (rangeBitSet != null && (lastSetBit(rangeBitSet) > lowerValueOpen)) {
+                    int lastValue = lastSetBit(rangeBitSet);
+                    setClosedRange(rangeBitSet, (int) lowerValue, Math.max(lastValue, lowerValue));
                 }
             }
             // (2) set 0th-index to upper-index in upperRange.getKey()
@@ -111,7 +111,7 @@ public class ConcurrentOpenLongPairRangeSet<T extends Comparable<T>> implements 
             // lastRange and span read the first and the last bitSet without checking for it
             long key = lowerKey;
             BitSet rangeBitSet = rangeBitSetMap.computeIfAbsent(key, (k) -> createNewBitSet());
-            rangeBitSet.set((int) lowerValue, (int) upperValue + 1);
+            setClosedRange(rangeBitSet, (int) lowerValue, upperValue);
         }
         updatedAfterCachedForSize = true;
         updatedAfterCachedForToString = true;
@@ -182,7 +182,7 @@ public class ConcurrentOpenLongPairRangeSet<T extends Comparable<T>> implements 
         Entry<Long, BitSet> firstSet = rangeBitSetMap.firstEntry();
         Entry<Long, BitSet> lastSet = rangeBitSetMap.lastEntry();
         int first = firstSet.getValue().nextSetBit(0);
-        int last = lastSet.getValue().previousSetBit(lastSet.getValue().size());
+        int last = lastSetBit(lastSet.getValue());
         return Range.openClosed(consumer.apply(firstSet.getKey(), first - 1), consumer.apply(lastSet.getKey(), last));
     }
 
@@ -223,13 +223,16 @@ public class ConcurrentOpenLongPairRangeSet<T extends Comparable<T>> implements 
                 return;
             }
             int first = set.nextSetBit(0);
-            int last = set.previousSetBit(set.size());
+            int last = lastSetBit(set);
             int currentClosedMark = first;
             while (currentClosedMark != -1 && currentClosedMark <= last) {
                 int nextOpenMark = set.nextClearBit(currentClosedMark);
                 if (!processor.processRawRange(key, currentClosedMark - 1,
                         key, nextOpenMark - 1)) {
                     completed.set(true);
+                    break;
+                }
+                if (nextOpenMark < 0) {
                     break;
                 }
                 currentClosedMark = set.nextSetBit(nextOpenMark);
@@ -255,7 +258,7 @@ public class ConcurrentOpenLongPairRangeSet<T extends Comparable<T>> implements 
             return null;
         }
         Entry<Long, BitSet> lastSet = rangeBitSetMap.lastEntry();
-        int upper = lastSet.getValue().previousSetBit(lastSet.getValue().size());
+        int upper = lastSetBit(lastSet.getValue());
         int lower = Math.min(lastSet.getValue().previousClearBit(upper), upper);
         return Range.openClosed(consumer.apply(lastSet.getKey(), lower), consumer.apply(lastSet.getKey(), upper));
     }
@@ -429,15 +432,15 @@ public class ConcurrentOpenLongPairRangeSet<T extends Comparable<T>> implements 
         // remove all the keys between two endpoint keys
         rangeBitSetMap.forEach((key, set) -> {
             if (lowerEndpoint.getKey() == upperEndpoint.getKey() && key == upperEndpoint.getKey()) {
-                set.clear((int) lower, (int) upper + 1);
+                clearClosedRange(set, (int) lower, upper);
             } else {
                 // eg: remove-range: [(3,5) - (5,5)] -> Delete all items from 3,6->3,N,4.*,5,0->5,5
                 if (key == lowerEndpoint.getKey()) {
                     // remove all entries from given position to last position
-                    set.clear((int) lower, set.previousSetBit(set.size()));
+                    set.clear((int) lower, lastSetBit(set));
                 } else if (key == upperEndpoint.getKey()) {
                     // remove all entries from 0 to given position
-                    set.clear(0, (int) upper + 1);
+                    clearClosedRange(set, 0, upper);
                 } else if (key > lowerEndpoint.getKey() && key < upperEndpoint.getKey()) {
                     rangeBitSetMap.remove(key);
                 }
@@ -450,6 +453,33 @@ public class ConcurrentOpenLongPairRangeSet<T extends Comparable<T>> implements 
 
         updatedAfterCachedForSize = true;
         updatedAfterCachedForToString = true;
+    }
+
+    private static int lastSetBit(BitSet set) {
+        int length = set instanceof ConcurrentBitSet ? ((ConcurrentBitSet) set).safeLength() : set.length();
+        return length - 1;
+    }
+
+    private static void setClosedRange(BitSet set, int fromIndex, long toIndex) {
+        if (toIndex == Integer.MAX_VALUE) {
+            if (fromIndex < Integer.MAX_VALUE) {
+                set.set(fromIndex, Integer.MAX_VALUE);
+            }
+            set.set(Integer.MAX_VALUE);
+        } else {
+            set.set(fromIndex, (int) toIndex + 1);
+        }
+    }
+
+    private static void clearClosedRange(BitSet set, int fromIndex, long toIndex) {
+        if (toIndex == Integer.MAX_VALUE) {
+            if (fromIndex < Integer.MAX_VALUE) {
+                set.clear(fromIndex, Integer.MAX_VALUE);
+            }
+            set.clear(Integer.MAX_VALUE);
+        } else {
+            set.clear(fromIndex, (int) toIndex + 1);
+        }
     }
 
     private int getSafeEntry(LongPair position) {
