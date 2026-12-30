@@ -41,8 +41,8 @@ into the workload containers.
   these settings and its disk use. Oxia doesn't work with `remote` or `network`. The IoT telemetry scenarios get it from a
   [memory configuration](../README.md#memory-configurations), which also sets the workload containers' `PULSAR_MEM`.
   A scenario with `offload`, or whose late applications skip messages, reset their subscriptions or unload their
-  topics before they join, or with `applications.acknowledgmentBatch` and several brokers, also starts one Pulsar
-  proxy, through which the launcher sends its admin requests, such as
+  topics before they join, or with several brokers and `applications.acknowledgmentBatch`,
+  `applications.drainCheckSeconds`, or late applications on scalable topics, also starts one Pulsar proxy, through which the launcher sends its admin requests, such as
   setting the offload policies and skipping or resetting subscriptions: the proxy forwards a topic's request to the
   broker that owns the topic, whose name in the cluster's network the launcher's host can't resolve. The workloads
   connect to the brokers directly, and the remote cluster has no proxy.

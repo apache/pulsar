@@ -76,11 +76,11 @@ import picocli.CommandLine.Command;
  *
  * <p>An application with {@code applications.joinSeconds} after the measurement's start creates its subscription at
  * startup, so that the backlog builds up from the start, and opens its pods when it joins. It records when it joined
- * and when it caught up: when it first received a measured message within {@code applications.caughtUpLatencyMillis}
- * of its publishing. When the launcher prepares the join, by moving the late applications' subscriptions forward with
- * {@code applications.skipMessages} or unloading the topics with {@code applications.unloadBeforeJoin}, the late
- * applications wait for it at their join time; one that skips messages expects every message but those, each
- * device's from the first one it receives.
+ * and when it caught up: when each topic, partition or segment had delivered a measured message within
+ * {@code applications.caughtUpLatencyMillis} of its publishing. When the launcher prepares the join, by moving the late
+ * applications' subscriptions forward with {@code applications.skipMessages} or unloading the topics with
+ * {@code applications.unloadBeforeJoin}, the late applications wait for it at their join time; one that skips messages
+ * expects every message but those, each device's from the first one it receives.
  *
  * <p>With {@code applications.acknowledgmentBatch}, a warmup round and the run are complete when every message is
  * committed rather than received. The pods then stay open until the launcher has seen the subscriptions without a
@@ -178,6 +178,7 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
                 application.checkRestarts();
                 application.checkJoin();
                 application.markWarmupRounds(coordinationDirectory(), runId);
+                application.followBrokerRestarts();
                 if (application.receivedEveryMessage()) {
                     if (backlogCheckSeconds != null) {
                         completedInTime &= System.nanoTime() - deadline < 0;
@@ -209,6 +210,11 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
             // The launcher fails the run at its timeout, which says more than this one
             succeeded &= BacklogCheckMarkers.check(committedInTime, coordinationDirectory(), runId, deadline,
                     backlogCheckSeconds + BacklogCheckMarkers.MARGIN_SECONDS);
+            // The last message can be counted before its receipt shows that a source recovered. Without a backlog,
+            // every receipt is there
+            for (Application application : committed) {
+                application.followBrokerRestarts();
+            }
         }
         // The applications that timed out write what they received too, and those whose pods stayed open finish now
         receiving.addAll(committed);
@@ -372,6 +378,13 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
         // that any arrived before it
         private final AtomicLong earlyDeliveries = new AtomicLong();
         private final AtomicLong maxEarlyMillis = new AtomicLong();
+        // With behaviors.brokerRestarts; null without them
+        private final SourceGaps sourceGaps;
+        // The broker's stop to wait for, or whose recovery to wait for
+        private int brokerRestart;
+        private long brokerStoppedEpochMs;
+        // When a late application's last pod was open; 0 before that, and for one that joined at the start
+        private volatile long openedEpochMs;
         // With applications.deliveryGapMillis; null without it
         private final DeliveryGaps gaps;
         // With behaviors.podCrash without reconnect, the gate of the pod that crashes, which closes with the crash
@@ -399,10 +412,13 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
                     scenario.keepsDeviceOrder());
             // Unknown until the launcher has reset the subscription, which it tells with the prepared join
             expectedMessages = scenario.resetToMillis(index) >= 0 ? -1 : scenario.expectedMessageCount(index);
-            catchUp = new CatchUpTracker(scenario.topicCount(), scenario.applications().caughtUpLatencyMillis());
+            catchUp = new CatchUpTracker(scenario.catchUpSources(),
+                    scenario.applications().caughtUpLatencyMillis());
             pods = new ArrayList<>(scenario.podsPerApplication());
             Integer deliveryGapMillis = scenario.applications().deliveryGapMillis();
             gaps = deliveryGapMillis != null ? new DeliveryGaps(deliveryGapMillis) : null;
+            sourceGaps = scenario.behaviors().brokerRestarts() != null
+                    ? new SourceGaps(scenario.catchUpSources(), scenario.measurementMessageCount()) : null;
             IotScenario.PodCrash crash = scenario.behaviors().podCrash();
             crashReceipts = crash != null && !crash.reconnect() ? new ReceiptGate() : null;
             restarts = new PodRestartLog(scenario.scheduledRestartRounds()
@@ -434,6 +450,10 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
          * consumer, so that it keeps the backlog until the application joins.
          */
         void createSubscription(PodClients clients) throws Exception {
+            if (scenario.scalable()) {
+                // The launcher has created it with the topics
+                return;
+            }
             try (PodClient client = clients.client(index, 0)) {
                 client.client().newConsumer(Schema.BYTES)
                         .topics(scenario.topicNames())
@@ -482,6 +502,10 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
                     catchUp.joined(joinEpochMs);
                     System.out.println("JOIN application=" + index + " epochMs=" + joinEpochMs);
                     openPods(clients, new AtomicLong());
+                    if (stopping.get()) {
+                        return;
+                    }
+                    openedEpochMs = System.currentTimeMillis();
                     startRestarts(clients, deadlineNanos);
                 } catch (InterruptedException interrupted) {
                     Thread.currentThread().interrupt();
@@ -583,6 +607,27 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
             }
         }
 
+        /** Learns from the launcher that a broker stopped, and tells it when every source delivers again. */
+        void followBrokerRestarts() throws IOException {
+            if (sourceGaps == null) {
+                return;
+            }
+            if (brokerStoppedEpochMs == 0) {
+                brokerStoppedEpochMs = BrokerRestartMarkers.stoppedEpochMs(coordinationDirectory, runId, brokerRestart);
+            }
+            long recovered = brokerStoppedEpochMs != 0 ? sourceGaps.recoveredEpochMs(brokerStoppedEpochMs) : 0;
+            if (recovered > 0) {
+                BrokerRestartMarkers.markRecovered(coordinationDirectory, runId, brokerRestart, index, recovered);
+                brokerRestart++;
+                brokerStoppedEpochMs = 0;
+            }
+        }
+
+        // Whether every pod is open, of an application that joins later
+        private boolean opened() {
+            return !joinsLater() || openedEpochMs != 0;
+        }
+
         boolean receivedEveryMessage() throws IOException {
             if (scenario.applications().keepsLatestState()) {
                 long now = System.nanoTime();
@@ -593,6 +638,10 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
                 completed = staleDevices() == 0
                         || applicationState != null && finalSequences != null && now - lastReceiptNanos > QUIET_NANOS;
                 return completed;
+            }
+            if (!opened()) {
+                // The first pods can have received everything while the others open, which may still fail
+                return false;
             }
             if (transactionalDelivery != null) {
                 // Nothing comes after the segments' ends, so finish() finds a missing message as well
@@ -694,7 +743,7 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
             return summary.valid(scenario.applications().failOnRepublishedDuplicates())
                     && expectedMessages >= 0 && summary.uniqueMessages() == expectedMessages
                     && deadLetters.get() == expectedDeadLetters && unexpectedDeadLetters.get() == 0
-                    && earlyDeliveries.get() == 0 && restarts.complete() && crashDone()
+                    && earlyDeliveries.get() == 0 && restarts.complete() && crashDone() && opened()
                     && committedOnce(summary)
                     && (transactionalDelivery == null || transactionalDelivery.valid(index, summary));
         }
@@ -728,6 +777,9 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
             tracker.writeViolationSamples(output.resolve("ordering-violations.txt"));
             tracker.writeRepublishedSamples(output.resolve("republished-duplicates.txt"));
             restarts.write(output.resolve(PodRestartLog.FILE_NAME));
+            if (sourceGaps != null) {
+                sourceGaps.write(output.resolve(SourceGaps.FILE_NAME));
+            }
             DeliveryGaps.Result gapsResult = gaps != null ? gaps.result() : null;
             if (gaps != null) {
                 gapsResult.write(output);
@@ -748,6 +800,10 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
                     + lastMeasurementReceiptEpochMs.get() + ",\n"
                     + "  \"joinSeconds\": " + scenario.joinSeconds(index) + ",\n"
                     + "  \"joinEpochMs\": " + catchUp.joinEpochMs() + ",\n"
+                    + "  \"openedEpochMs\": " + openedEpochMs + ",\n"
+                    + "  \"catchUpTopics\": " + catchUp.topics() + ",\n"
+                    + "  \"caughtUpTopics\": " + catchUp.caughtUpTopics() + ",\n"
+                    + "  \"firstCaughtUpEpochMs\": " + catchUp.firstCaughtUpEpochMs() + ",\n"
                     + "  \"caughtUpLatencyMillis\": " + catchUp.thresholdMillis() + ",\n"
                     + "  \"caughtUpEpochMs\": " + catchUp.caughtUpEpochMs() + ",\n"
                     + "  \"messagesWhenCaughtUp\": " + catchUp.messagesWhenCaughtUp() + ",\n"
@@ -1026,15 +1082,19 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
         private void recordReceipt(Message<byte[]> message, TelemetryMessage.Decoded decoded, long receivedEpochMs,
                                    int podIndex) {
             long latencyMillis = receivedEpochMs - deliveryDue(message, receivedEpochMs);
-            if (tracker.received(decoded.deviceId(), decoded.sequence(), message.getMessageId(), decoded.sentNanos(),
-                    message.getTopicName(), Thread.currentThread().getName(), message.getRedeliveryCount(),
-                    receivedEpochMs)) {
+            boolean first = tracker.received(decoded.deviceId(), decoded.sequence(), message.getMessageId(),
+                    decoded.sentNanos(), message.getTopicName(), Thread.currentThread().getName(),
+                    message.getRedeliveryCount(), receivedEpochMs);
+            if (first) {
                 if (decoded.measurement()) {
                     firstMeasurementReceiptEpochMs.accumulateAndGet(receivedEpochMs,
                             (current, received) -> current == 0 ? received : Math.min(current, received));
                     lastMeasurementReceiptEpochMs.accumulateAndGet(receivedEpochMs, Math::max);
                 }
                 receiveLatency.recordMillis(latencyMillis, decoded.measurement());
+            }
+            if (sourceGaps != null && first && decoded.measurement()) {
+                sourceGaps.received(message.getTopicName(), message.getPublishTime(), receivedEpochMs);
             }
             if (gaps != null && decoded.measurement()) {
                 gaps.received(message.getTopicName(), podIndex, receivedEpochMs);

@@ -257,9 +257,13 @@ public class IotScenarioTest {
                 new IotScenario.Applications(2, 2, "app-", new IotScenario.Client(2, 2), null, List.of(0, 30), null,
                         null, true)))
                 .hasMessageContaining("topics.partitions doesn't support");
-        assertThatThrownBy(() -> withTopics(new IotScenario.Topics(2, "persistent://public/default/iot-", 2),
-                new IotScenario.Applications(2, 2, "app-", new IotScenario.Client(2, 2), null, List.of(0, 30), null)))
-                .hasMessageContaining("topics.partitions doesn't support applications.joinSeconds");
+        // each partition of each topic has to deliver a recent message
+        IotScenario late = withTopics(new IotScenario.Topics(2, "persistent://public/default/iot-", 2),
+                new IotScenario.Applications(2, 2, "app-", new IotScenario.Client(2, 2), null, List.of(0, 30), null));
+        assertThat(late.catchUpSources()).isEqualTo(4);
+        assertThatThrownBy(() -> withTopics(new IotScenario.Topics(2, "non-persistent://public/default/iot-", 2),
+                late.applications())).hasMessageContaining("needs persistent topics");
+        assertThat(plain.catchUpSources()).isEqualTo(2);
         // a scenario file without the setting keeps non-partitioned topics
         IotScenario.Topics fromYaml = new YamlScenarioLoader().mapper().convertValue(Map.of("count", 2,
                 "prefix", "persistent://public/default/iot-"), IotScenario.Topics.class);
@@ -689,7 +693,7 @@ public class IotScenarioTest {
                 {"applications.scalableConsumer", "shared", "one of [queue, stream], not shared"},
                 {"applications.subscriptionType", "Shared", "doesn't support applications.subscriptionType"},
                 {"applications.acknowledgment", "cumulative", "doesn't support applications.subscriptionType and ack"},
-                {"applications.joinSeconds", List.of(0, 20), "doesn't support applications.joinSeconds"},
+                {"applications.skipMessages", List.of(0, 20), "skipMessages"},
                 {"applications.mode", "compactedReaders", "needs applications.mode subscription"},
                 {"applications.mode", "latestState", "needs applications.mode subscription"},
                 {"applications.receiveThreads", 0, "receiveThreads must be at least 1"},
@@ -772,10 +776,44 @@ public class IotScenarioTest {
     }
 
     @Test
+    public void letsApplicationsJoinScalableTopicsLate() {
+        // each segment has to deliver a recent message
+        IotScenario late = scalable("applications.joinSeconds", List.of(0, 60));
+        assertThat(late.awaitsMeasurementStart()).isTrue();
+        assertThat(late.catchUpSources()).isEqualTo(late.topicCount() * late.topics().scalable().initialSegments());
+        assertThatThrownBy(() -> scalable("topics.scalable.autoScale", true, "applications.joinSeconds",
+                List.of(0, 60))).hasMessageContaining("needs topics.scalable.autoScale false");
+    }
+
+    @Test
     public void failsOnRepublishedDuplicatesOnlyWhenAskedTo() {
         assertThat(scalable().applications().failOnRepublishedDuplicates()).isFalse();
         assertThat(scalable("applications.failOnRepublishedDuplicates", true).applications()
                 .failOnRepublishedDuplicates()).isTrue();
+    }
+
+    @Test
+    public void restartsBrokersOfTopicsWithAFixedLayout() {
+        Object[] valid = {"applications.drainCheckSeconds", 60, "measurement", Map.of("seconds", 240, "messages", 0),
+                "timeoutSeconds", 600, "behaviors.brokerRestarts", Map.of("startSeconds", 60, "intervalSeconds", 60)};
+        IotScenario restarts = scalable(with(valid, "applications.scalableConsumer", "queue"));
+        assertThat(restarts.behaviors().brokerRestarts()).isEqualTo(new IotScenario.BrokerRestarts(60, 60, 90));
+        assertThat(restarts.awaitsMeasurementStart()).isTrue();
+        assertThat(partitioned(with(valid, "applications.subscriptionType", "Shared")).topicNamespace())
+                .isEqualTo("public/default");
+        for (String unsupported : List.of("Failover", "Key_Shared")) {
+            assertThatThrownBy(() -> partitioned(with(valid, "applications.subscriptionType", unsupported)))
+                    .hasMessageContaining("queue consumers or Shared subscriptions");
+        }
+        assertThatThrownBy(() -> scalable(with(valid, "applications.scalableConsumer", "stream")))
+                .hasMessageContaining("queue consumers or Shared subscriptions");
+        assertThatThrownBy(() -> scalable(with(valid, "behaviors.brokerRestarts",
+                Map.of("startSeconds", 240, "intervalSeconds", 60))))
+                .hasMessageContaining("startSeconds from 1 to before the measurement's end, 240 s");
+        assertThatThrownBy(() -> scalable(with(valid, "applications.drainCheckSeconds", null)))
+                .hasMessageContaining("behaviors.brokerRestarts needs topics.partitions, or topics.scalable without");
+        assertThatThrownBy(() -> scalable(with(valid, "topics.namespaceBundles", 0)))
+                .hasMessageContaining("topics.namespaceBundles must be at least 1");
     }
 
     @Test
@@ -932,6 +970,13 @@ public class IotScenarioTest {
         assertThatThrownBy(() -> scalable("applications.scalableConsumer", "stream", batch, valid,
                 "behaviors.podRestarts", Map.of("intervalSeconds", 30, "fraction", 0.1)))
                 .hasMessageContaining("doesn't support behaviors.podRestarts");
+        Object[] late = {"applications.scalableConsumer", "stream", batch, valid, "applications.joinSeconds",
+                List.of(0, 60)};
+        assertThat(scalable(late).joinSeconds(1)).isEqualTo(60);
+        assertThatThrownBy(() -> scalable(with(late, "warmup", Map.of("seconds", 5))))
+                .hasMessageContaining("acknowledgmentBatch doesn't support a warmup together with");
+        assertThatThrownBy(() -> scalable(with(late, "warmup", Map.of("messages", 500))))
+                .hasMessageContaining("acknowledgmentBatch doesn't support a warmup together with");
     }
 
     @Test

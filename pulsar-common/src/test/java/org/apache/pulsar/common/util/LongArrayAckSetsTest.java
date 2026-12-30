@@ -276,6 +276,15 @@ public class LongArrayAckSetsTest {
     }
 
     @Test
+    public void testIntersectPreservesLeadingAndInteriorZeroWords() {
+        long[] first = {1L, Long.MIN_VALUE, 1L, 1L, 1L};
+        long[] second = {2L, Long.MIN_VALUE, 2L, 1L, 2L};
+
+        // Only the trailing zero word can be dropped without shifting batch indexes 127 and 192.
+        Assert.assertEquals(LongArrayAckSets.intersect(first, second), new long[]{0L, Long.MIN_VALUE, 0L, 1L});
+    }
+
+    @Test
     public void testIntersectTrimsAllZeroResultToEmpty() {
         Assert.assertEquals(
                 LongArrayAckSets.intersect(new long[]{0b1010L, 0b01L}, new long[]{0b0101L, 0b10L}),
