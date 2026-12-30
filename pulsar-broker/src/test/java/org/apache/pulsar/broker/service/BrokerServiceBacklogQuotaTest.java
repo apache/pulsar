@@ -18,6 +18,7 @@
  */
 package org.apache.pulsar.broker.service;
 
+import static java.util.concurrent.TimeUnit.MILLISECONDS;
 import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.apache.pulsar.common.policies.data.BacklogQuota.BacklogQuotaType.destination_storage;
 import static org.apache.pulsar.common.policies.data.BacklogQuota.BacklogQuotaType.message_age;
@@ -28,8 +29,10 @@ import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
+import io.prometheus.metrics.core.metrics.Histogram;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.RejectedExecutionException;
@@ -37,6 +40,7 @@ import org.apache.bookkeeper.mledger.ManagedCursor;
 import org.apache.bookkeeper.mledger.ManagedLedger;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
 import org.apache.bookkeeper.mledger.PositionFactory;
+import org.apache.bookkeeper.mledger.util.MockClock;
 import org.apache.pulsar.broker.service.persistent.PersistentMessageExpiryMonitor;
 import org.apache.pulsar.broker.service.persistent.PersistentSubscription;
 import org.apache.pulsar.broker.service.persistent.PersistentTopic;
@@ -49,6 +53,77 @@ import org.testng.annotations.Test;
 
 @Test(groups = "broker")
 public class BrokerServiceBacklogQuotaTest {
+
+    @Test
+    public void testBacklogQuotaDurationSkipsEmptyRound() throws Exception {
+        try (PulsarTestContext context = PulsarTestContext.builderForNonStartableContext().build()) {
+            Histogram duration = newDurationHistogram();
+            context.getBrokerService().monitorBacklogQuota(duration);
+            assertThat(duration.getCount()).isZero();
+        }
+    }
+
+    @Test(timeOut = 30000)
+    public void testBacklogQuotaDurationPreservesFractionalSeconds() throws Exception {
+        try (PulsarTestContext context = PulsarTestContext.builderForNonStartableContext()
+                .spyConfigCustomizer(spies -> spies.brokerService(SpyType.SPY))
+                .build()) {
+            BrokerService broker = context.getBrokerService();
+            var clock = new MockClock();
+            doReturn(clock).when(broker).getClock();
+            Histogram duration = newDurationHistogram();
+            try {
+                PersistentTopic topic = addTopic(broker, "persistent://public/default/single");
+                var pendingRead = new CompletableFuture<Void>();
+                when(topic.updateOldPositionInfo()).thenReturn(pendingRead);
+
+                broker.monitorBacklogQuota(duration);
+                // Advance time while the read is pending. Whole-second conversion would report zero.
+                clock.advance(250, MILLISECONDS);
+                pendingRead.complete(null);
+
+                assertThat(duration.getCount()).isEqualTo(1L);
+                assertThat(duration.getSum()).isEqualTo(0.25);
+            } finally {
+                broker.getTopics().clear();
+            }
+        }
+    }
+
+    @Test(timeOut = 30000)
+    public void testBacklogQuotaDurationRecordedOnceAfterAllTopics() throws Exception {
+        try (PulsarTestContext context = PulsarTestContext.builderForNonStartableContext()
+                .spyConfigCustomizer(spies -> spies.brokerService(SpyType.SPY))
+                .build()) {
+            BrokerService broker = context.getBrokerService();
+            var clock = new MockClock();
+            doReturn(clock).when(broker).getClock();
+            Histogram duration = newDurationHistogram();
+            try {
+                PersistentTopic firstTopic = addTopic(broker, "persistent://public/default/first");
+                PersistentTopic pendingTopic = addTopic(broker, "persistent://public/default/pending");
+                var pendingRead = new CompletableFuture<Void>();
+                when(firstTopic.updateOldPositionInfo()).thenAnswer(invocation -> {
+                    // The round must include synchronous work done during topic traversal.
+                    clock.advance(2, SECONDS);
+                    return CompletableFuture.completedFuture(null);
+                });
+                when(pendingTopic.updateOldPositionInfo()).thenReturn(pendingRead);
+
+                broker.monitorBacklogQuota(duration);
+                verify(firstTopic).updateOldPositionInfo();
+                verify(pendingTopic).updateOldPositionInfo();
+                assertThat(duration.getCount()).as("one topic is still pending").isZero();
+
+                clock.advance(250, MILLISECONDS);
+                pendingRead.complete(null);
+                assertThat(duration.getCount()).as("one completed round").isEqualTo(1L);
+                assertThat(duration.getSum()).isEqualTo(2.25);
+            } finally {
+                broker.getTopics().clear();
+            }
+        }
+    }
 
     @Test
     public void testSizeQuotaEnforcedBeforeBacklogAgeReadFails() throws Exception {
@@ -221,5 +296,17 @@ public class BrokerServiceBacklogQuotaTest {
                     .failsWithin(5, SECONDS)
                     .withThrowableOfType(ExecutionException.class).havingCause().isSameAs(failure);
         }
+    }
+
+    private static Histogram newDurationHistogram() {
+        return Histogram.builder().name("quota_check_seconds").help("Quota check duration").build();
+    }
+
+    private static PersistentTopic addTopic(BrokerService broker, String topicName) {
+        PersistentTopic topic = mock(PersistentTopic.class);
+        when(topic.getName()).thenReturn(topicName);
+        when(topic.checkTimeBacklogExceeded(false)).thenReturn(CompletableFuture.completedFuture(false));
+        broker.getTopics().put(topicName, CompletableFuture.completedFuture(Optional.of(topic)));
+        return topic;
     }
 }
