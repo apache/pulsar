@@ -1263,6 +1263,39 @@ public class ConsumerImplTest {
         assertThat(consumer.batchReceivePolicy.getTimeoutMs()).isEqualTo(expectedTimeoutMs);
     }
 
+    @DataProvider
+    public Object[][] batchReceiveByteLimits() {
+        return new Object[][] {{-1, 2000}, {5, 2000}, {5, 1000}, {5, 999}};
+    }
+
+    @Test(dataProvider = "batchReceiveByteLimits")
+    public void testPendingBatchReceiveAfterByteLimit(int maxNumMessages, int secondSize) {
+        consumerConf.setReceiverQueueSize(10);
+        consumerConf.setBatchReceivePolicy(BatchReceivePolicy.builder()
+                .maxNumMessages(maxNumMessages).maxNumBytes(1000).build());
+        setupDirectSharedConsumer(PERSISTENT_TOPIC, consumerConf);
+        ClientCnx cnx = consumer.getClientCnx();
+        var first = consumer.batchReceiveAsync();
+        var second = consumer.batchReceiveAsync();
+
+        deliverValidMessage(cnx, 1, 1, "a".repeat(100));
+        assertThat(first).isNotDone();
+        deliverValidMessage(cnx, 1, 2, "b".repeat(secondSize));
+
+        assertThat(first).isCompleted();
+        assertThat(first.join()).extracting(Message::size).containsExactly(100);
+        if (secondSize < 1000) {
+            assertThat(second).isNotDone();
+            deliverValidMessage(cnx, 1, 3, "c");
+            assertThat(second).isCompleted();
+            assertThat(second.join()).extracting(Message::size).containsExactly(secondSize, 1);
+        } else {
+            assertThat(second).as("queued bytes: %d", consumer.getIncomingMessageSize()).isCompleted();
+            assertThat(second.join()).extracting(Message::size).containsExactly(secondSize);
+        }
+        assertThat(consumer.getIncomingMessageSize()).isZero();
+    }
+
     @Test(timeOut = 30000)
     public void testBatchReceiveChecksAndDequeuesMessageAtomically() throws Exception {
         // A batch receive checks whether the message at the head of the queue fits in the batch before dequeuing
