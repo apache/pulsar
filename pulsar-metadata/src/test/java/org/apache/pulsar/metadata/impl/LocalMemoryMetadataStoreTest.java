@@ -267,6 +267,22 @@ public class LocalMemoryMetadataStoreTest {
         assertEquals(store1.get(path).get().get().getValue(), value2);
     }
 
+    @Test
+    public void testSyncListenerAcceptsAlreadyDeletedPath() throws Exception {
+        TestMetadataEventSynchronizer sync = new TestMetadataEventSynchronizer();
+        @Cleanup
+        MetadataStore store = MetadataStoreFactory.create("memory:local",
+                MetadataStoreConfig.builder().synchronizer(sync).build());
+
+        String path = "/test";
+        store.put(path, new byte[0], Optional.empty()).get(5, TimeUnit.SECONDS);
+        store.delete(path, Optional.empty()).get(5, TimeUnit.SECONDS);
+
+        MetadataEvent event = sync.notifiedEvents.get(path);
+        assertThat(event.getType()).isEqualTo(NotificationType.Deleted);
+        assertThat(sync.listener.apply(event)).succeedsWithin(5, TimeUnit.SECONDS);
+    }
+
     static class TestMetadataEventSynchronizer implements MetadataEventSynchronizer {
         public Map<String, MetadataEvent> notifiedEvents = new ConcurrentHashMap<>();
         public String clusterName = "test";
