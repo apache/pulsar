@@ -26,6 +26,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
+import java.net.URI;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.List;
@@ -63,7 +64,16 @@ public class TestCmdConsume {
         String topicNameV2 = "persistent://public/default/issue-11067";
         assertEquals(cmdConsume.getWebSocketConsumeUri(topicNameV2),
                 "ws://localhost:8080/ws/v2/consumer/persistent/public/default/issue-11067/my-sub"
-                        + "?subscriptionType=Exclusive&subscriptionMode=Durable");
+                        + "?subscriptionType=Exclusive&subscriptionMode=Durable&subscriptionInitialPosition=Latest");
+    }
+
+    @Test
+    public void testWebSocketConsumeUriWithEarliestSubscriptionPosition() {
+        String topic = "persistent://public/default/t";
+        new CommandLine(cmdConsume).parseArgs("-s", "my-sub", "-p", "Earliest", topic);
+
+        URI uri = URI.create(cmdConsume.getWebSocketConsumeUri(topic));
+        assertThat(uri.getRawQuery().split("&")).contains("subscriptionInitialPosition=Earliest");
     }
 
     @DataProvider(name = "mixedCaseEnumArgs")

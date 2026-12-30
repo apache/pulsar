@@ -262,9 +262,10 @@ public class CmdConsume extends AbstractCmdConsume {
         String wsTopic = String.format("%s/%s/%s/%s", topicName.getDomain(), topicName.getTenant(),
                 topicName.getNamespacePortion(), topicName.getLocalName());
 
-        return String.format("%s/ws/v2/consumer/%s/%s?subscriptionType=%s&subscriptionMode=%s",
+        return String.format("%s/ws/v2/consumer/%s/%s"
+                        + "?subscriptionType=%s&subscriptionMode=%s&subscriptionInitialPosition=%s",
                 serviceURLWithoutTrailingSlash, wsTopic, subscriptionName,
-                subscriptionType.toString(), subscriptionMode.toString());
+                subscriptionType.toString(), subscriptionMode.toString(), subscriptionInitialPosition.name());
     }
 
     @SuppressWarnings("deprecation")
