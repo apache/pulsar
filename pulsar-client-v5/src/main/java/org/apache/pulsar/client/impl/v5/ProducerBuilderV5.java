@@ -128,6 +128,9 @@ final class ProducerBuilderV5<T> implements ProducerBuilder<T> {
 
     @Override
     public ProducerBuilderV5<T> sendTimeout(Duration timeout) {
+        if (timeout.isNegative()) {
+            throw new IllegalArgumentException("sendTimeout must not be negative");
+        }
         conf.setSendTimeoutMs(V5Utils.toMillisKeepingPositive(timeout));
         return this;
     }

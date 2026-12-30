@@ -96,6 +96,7 @@ public interface ProducerBuilder<T> {
      *
      * @param timeout the send timeout duration
      * @return this builder instance for chaining
+     * @throws IllegalArgumentException if the timeout is negative
      */
     ProducerBuilder<T> sendTimeout(Duration timeout);
 
