@@ -273,7 +273,7 @@ public class ScenarioFilesTest {
         return new Object[][] {{"iot-scalable-telemetry", "queue"}, {"iot-scalable-telemetry-max-rate", "queue"},
                 {"iot-scalable-telemetry-stream-max-rate", "stream"},
                 {"iot-scalable-telemetry-restarts", "queue"}, {"iot-scalable-telemetry-stream-restarts", "stream"},
-                {"iot-scalable-telemetry-stream-crash", "stream"}};
+                {"iot-scalable-telemetry-stream-crash", "stream"}, {"iot-scalable-telemetry-catch-up", "queue"}};
     }
 
     @Test(dataProvider = "scalableScenarios")

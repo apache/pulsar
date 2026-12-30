@@ -292,8 +292,8 @@ public record IotScenario(String serviceUrl, Warmup warmup, Measurement measurem
      * @param joinSeconds when each application opens its pods, in seconds after the measurement starts, 0 for at the
      *                    start; empty for every application at the start. An application that joins later has its
      *                    subscription from the start, so it catches up on the backlog that builds up until it joins
-     * @param caughtUpLatencyMillis an application that joined later has caught up when it first receives a measured
-     *                              message within this time of its publishing
+     * @param caughtUpLatencyMillis an application that joined later has caught up when each topic, partition or segment
+     *                              has delivered a measured message within this time of its publishing
      * @param skipMessages how many messages of each topic each application that joins later skips before it joins:
      *                     the launcher moves its subscription's position forward by that many entries, which are
      *                     messages since the gateways mustn't batch then, so that the applications read the backlog
@@ -853,6 +853,12 @@ public record IotScenario(String serviceUrl, Warmup warmup, Measurement measurem
                         && !podRestarts.enabled(),
                 "applications.acknowledgmentBatch needs applications.scalableConsumer stream, and doesn't support"
                         + " behaviors.podRestarts");
+        // The gateways wait for the other applications' commits of the warmup before they send the measured messages.
+        // An application that joins later has both in its backlog, and a batch of it could too
+        require(batch == null || warmupSeconds == 0 && warmupMessages == 0
+                        || applications.joinSeconds().stream().allMatch(seconds -> seconds == 0),
+                "applications.acknowledgmentBatch doesn't support a warmup together with applications.joinSeconds above"
+                        + " 0");
         if (producer.transactions() != null) {
             requireSendTransactions(producer, topics, devices, applications, podRestarts);
             int groupMessages = producer.transactions().messages();
@@ -987,14 +993,14 @@ public record IotScenario(String serviceUrl, Warmup warmup, Measurement measurem
                         + " characters, and doesn't support topics.partitions,"
                         + " applications.mode compactedReaders, applications.joinSeconds or"
                         + " behaviors.processingFailures");
-        // The launcher prepares a join with each topic's stats, which a partitioned topic keeps per partition, and a
-        // late application's catch-up counts the topics that it receives from, which are the partitions
+        require(!topics.partitioned() || !topics.prefix().startsWith("non-persistent://")
+                        || applications.joinSeconds().stream().allMatch(seconds -> seconds == null || seconds == 0),
+                "topics.partitions with applications.joinSeconds needs persistent topics, which keep a backlog");
+        // The launcher prepares a join with each topic's stats, which a partitioned topic keeps per partition
         require(!topics.partitioned() || !applications.unloadBeforeJoin()
-                        && applications.joinSeconds().stream().allMatch(seconds -> seconds == null || seconds == 0)
                         && applications.skipMessages().stream().allMatch(skipped -> skipped == null || skipped == 0)
                         && applications.resetToMillis().stream().allMatch(resetTo -> resetTo == null || resetTo == -1),
-                "topics.partitions doesn't support applications.joinSeconds, skipMessages, unloadBeforeJoin or"
-                        + " resetToMillis");
+                "topics.partitions doesn't support applications.skipMessages, unloadBeforeJoin or resetToMillis");
         require(producer.chunkMaxMessageSizeBytes() == null
                         || producer.chunkMaxMessageSizeBytes() >= 1024 && !producer.batchingEnabled(),
                 "gateways.producer.chunkMaxMessageSizeBytes must be at least 1024, and needs batchingEnabled: false");
@@ -1161,12 +1167,14 @@ public record IotScenario(String serviceUrl, Warmup warmup, Measurement measurem
                         + " applications.scalableConsumer decides");
         require(Devices.STRING_KEYS.equals(devices.keyType()),
                 "topics.scalable needs devices.keyType string, the only keys of the V5 client");
-        require(applications.joinSeconds().stream().allMatch(seconds -> seconds == null || seconds == 0)
-                        && applications.skipMessages().stream().allMatch(skipped -> skipped == null || skipped == 0)
+        require(applications.skipMessages().stream().allMatch(skipped -> skipped == null || skipped == 0)
                         && applications.resetToMillis().stream().allMatch(resetTo -> resetTo == null || resetTo == -1)
                         && !applications.unloadBeforeJoin(),
-                "topics.scalable doesn't support applications.joinSeconds, skipMessages, unloadBeforeJoin or"
-                        + " resetToMillis");
+                "topics.scalable doesn't support applications.skipMessages, unloadBeforeJoin or resetToMillis");
+        require(!topics.scalable().autoScale()
+                        || applications.joinSeconds().stream().allMatch(seconds -> seconds == null || seconds == 0),
+                "applications.joinSeconds needs topics.scalable.autoScale false, since an application has caught up"
+                        + " with a known number of segments");
         require(Applications.SUBSCRIPTION_MODE.equals(applications.mode()),
                 "topics.scalable needs applications.mode subscription, not " + applications.mode());
         require(!behaviors.podPauses().enabled() && !behaviors.processingFailures().enabled()
@@ -1267,6 +1275,18 @@ public record IotScenario(String serviceUrl, Warmup warmup, Measurement measurem
     /** Whether the applications count from the measurement's start, which the gateways then tell them. */
     boolean awaitsMeasurementStart() {
         return hasLateApplications() || behaviors.podRestarts().scheduled() || behaviors.podCrash() != null;
+    }
+
+    /**
+     * How many topics have to deliver a recent message for an application to have caught up, each partition or segment
+     * counted.
+     */
+    int catchUpSources() {
+        if (!scalable()) {
+            // A message's topic is its partition
+            return topics.count() * Math.max(1, topics.partitions());
+        }
+        return topics.count() * topics.scalable().initialSegments();
     }
 
     /** With scheduled restarts, how many times each application restarts pods. */
