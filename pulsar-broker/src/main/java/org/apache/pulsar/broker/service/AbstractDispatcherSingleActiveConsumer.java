@@ -38,6 +38,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicIntegerFieldUpdater;
 import org.apache.bookkeeper.mledger.ManagedCursor;
+import org.apache.bookkeeper.mledger.Position;
 import org.apache.pulsar.broker.ServiceConfiguration;
 import org.apache.pulsar.broker.loadbalance.extensions.data.BrokerLookupData;
 import org.apache.pulsar.broker.service.BrokerServiceException.ConsumerBusyException;
@@ -72,6 +73,8 @@ public abstract class AbstractDispatcherSingleActiveConsumer extends AbstractBas
     private volatile int isClosed = FALSE;
 
     protected volatile boolean isFirstRead = true;
+    // The mark-delete position when the first read was issued, or null if it was not issued yet
+    protected Position firstReadMarkDeletePosition;
     private static final int CONSUMER_CONSISTENT_HASH_REPLICAS = 100;
     // Above this many (partition, consumer) pairs the balanced selection falls back to the hash ring
     private static final long MAX_BALANCED_HASHING_PAIRS = 1_000_000;
@@ -363,6 +366,7 @@ public abstract class AbstractDispatcherSingleActiveConsumer extends AbstractBas
 
         if (consumers.isEmpty()) {
             isFirstRead = true;
+            firstReadMarkDeletePosition = null;
         }
 
         consumers.add(consumer);

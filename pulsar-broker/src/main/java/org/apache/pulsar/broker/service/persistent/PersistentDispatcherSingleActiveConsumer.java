@@ -120,7 +120,7 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
                 log.debug("[{}] Rewind cursor and read more entries without delay", name);
             }
             Consumer activeConsumer = getActiveConsumer();
-            cursor.rewind(activeConsumer != null && activeConsumer.readCompacted());
+            rewindCursor(activeConsumer != null && activeConsumer.readCompacted());
 
             notifyActiveConsumerChanged(activeConsumer);
             readMoreEntries(activeConsumer);
@@ -140,7 +140,7 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
                         serviceConfig.getActiveConsumerFailoverDelayTimeMillis());
             }
             Consumer activeConsumer = getActiveConsumer();
-            cursor.rewind(activeConsumer != null && activeConsumer.readCompacted());
+            rewindCursor(activeConsumer != null && activeConsumer.readCompacted());
 
             notifyActiveConsumerChanged(activeConsumer);
             readMoreEntries(activeConsumer);
@@ -149,6 +149,14 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
             }
         }, serviceConfig.getActiveConsumerFailoverDelayTimeMillis(), TimeUnit.MILLISECONDS);
 
+    }
+
+    private void rewindCursor(boolean readCompacted) {
+        cursor.rewind(readCompacted);
+        // The compacted ledger can have unacknowledged messages before the mark-delete position, because a new cursor
+        // starts at the first retained ledger. The first read starts before them, so repeat it. readMoreEntries
+        // doesn't repeat it if the mark-delete position has moved by then.
+        isFirstRead = true;
     }
 
     @Override
@@ -220,7 +228,7 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
                 }
             }
             entries.forEach(Entry::release);
-            cursor.rewind(currentConsumer != null ? currentConsumer.readCompacted() : readConsumer.readCompacted());
+            rewindCursor(currentConsumer != null ? currentConsumer.readCompacted() : readConsumer.readCompacted());
             if (currentConsumer != null && consumers.contains(currentConsumer)) {
                 notifyActiveConsumerChanged(currentConsumer);
                 readMoreEntries(currentConsumer);
@@ -381,7 +389,7 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
         }
         cursor.cancelPendingReadRequest();
         havePendingRead = false;
-        cursor.rewind(consumer.readCompacted());
+        rewindCursor(consumer.readCompacted());
         if (log.isDebugEnabled()) {
             log.debug("[{}-{}] Cursor rewinded, redelivering unacknowledged messages. ", name, consumer);
         }
@@ -458,6 +466,9 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
                     // Apply the reset after any earlier read has finished. An explicit position at the start of
                     // the first retained ledger can have the same mark-delete position as an earliest reset.
                     isFirstRead = PositionFactory.EARLIEST.equals(cursorResetPosition);
+                    // After a reset to the earliest position, this is the first read that later rewinds repeat. After
+                    // a reset to another position they repeat none, as no mark-delete position equals EARLIEST.
+                    firstReadMarkDeletePosition = isFirstRead ? null : PositionFactory.EARLIEST;
                     cursorResetPosition = null;
                 }
 
@@ -473,6 +484,16 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
                 //   https://github.com/apache/pulsar/issues/13690
                 final var epoch = consumer.readCompacted() ? DEFAULT_CONSUMER_EPOCH : consumer.getConsumerEpoch();
                 final CompletableFuture<List<Entry>> entriesFuture;
+                if (isFirstRead) {
+                    Position markDeletePosition = cursor.getMarkDeletedPosition();
+                    if (firstReadMarkDeletePosition == null) {
+                        firstReadMarkDeletePosition = markDeletePosition;
+                    } else if (!firstReadMarkDeletePosition.equals(markDeletePosition)) {
+                        // The position can move after the rewind, while the consumer has no permits. A repeated first
+                        // read would then deliver acknowledged messages again.
+                        isFirstRead = false;
+                    }
+                }
                 if (consumer.readCompacted()) {
                     boolean readFromEarliest = isFirstRead && MessageId.earliest.equals(consumer.getStartMessageId())
                             && (!cursor.isDurable() || cursor.getName().equals(Compactor.COMPACTION_SUBSCRIPTION)
