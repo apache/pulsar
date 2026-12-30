@@ -251,6 +251,7 @@ public class ResourceGroupConcurrencyTest {
         try {
             // The initial load can delete the in-memory group because the mocked metadata is empty.
             // The namespace listener is registered only after the initial load completes.
+            // Using any() would also match the resource group listener registered before the initial load.
             verify(metadataStore, timeout(5000))
                     .registerCancellableListener(any(ResourceGroupNamespaceConfigListener.class));
             NamespaceName firstNamespace = NamespaceName.get("test-tenant/first-namespace");
