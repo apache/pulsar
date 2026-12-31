@@ -134,6 +134,27 @@ public class SchemaTest extends SharedPulsarBaseTest {
     }
 
     @Test
+    public void testAutoProduceBytesToTopicWithPrimitiveJsonSchema() throws Exception {
+        final String topic = "persistent://" + getNamespace() + "/test-auto-produce-primitive-json";
+
+        @Cleanup
+        Producer<String> jsonProducer = pulsarClient.newProducer(Schema.JSON(String.class)).topic(topic).create();
+        @Cleanup
+        Consumer<String> consumer = pulsarClient.newConsumer(Schema.JSON(String.class))
+                .topic(topic).subscriptionName("sub").subscribe();
+        @Cleanup
+        Producer<byte[]> autoProducer = pulsarClient.newProducer(Schema.AUTO_PRODUCE_BYTES()).topic(topic).create();
+
+        autoProducer.send(Schema.JSON(String.class).encode("hello"));
+
+        Message<String> message = consumer.receive(10, TimeUnit.SECONDS);
+        assertNotNull(message);
+        assertEquals(message.getValue(), "hello");
+        // The producer must not register another version of the schema that the topic has.
+        assertEquals(admin.schemas().getAllSchemas(topic).size(), 1);
+    }
+
+    @Test
     public void testGetSchemaWithPatternTopic() throws Exception {
         final String topicPrefix = "persistent://" + getNamespace() + "/test-getSchema";
 
