@@ -33,10 +33,8 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Random;
-import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
@@ -100,6 +98,7 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
     private static final long STARTUP_PROGRESS_INTERVAL_SECONDS = 5;
     private static final long ACKNOWLEDGE_TIMEOUT_MILLIS = 1000;
     private static final long LISTENER_TIMEOUT_MILLIS = 30_000;
+    private static final long LATE_DEAD_LETTERS_MILLIS = 5_000;
 
     @Override
     public Integer call() throws Exception {
@@ -217,6 +216,11 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
             // every receipt is there
             for (Application application : committed) {
                 application.followBrokerRestarts();
+            }
+            if (scenario.behaviors().processingFailures().enabled()) {
+                // Every message is acknowledged at its source, so nothing goes to the dead letter topics anymore. Their
+                // consumers get what is still on its way, in case it's a second copy
+                Thread.sleep(LATE_DEAD_LETTERS_MILLIS);
             }
         }
         // The applications that timed out write what they received too, and those whose pods stayed open finish now
@@ -368,15 +372,11 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
         private volatile boolean restartsFinished;
         // Checking every device of every pod takes time under the pods' lock, so the receive loop checks once a second
         private long nextStaleCheckNanos;
-        // With processing failures: the failed attempts, and the messages that reached the dead letter topic, which
-        // the application also consumes, of which those that weren't to fail at every attempt are unexpected
-        private final AtomicLong failedAttempts = new AtomicLong();
-        private final AtomicLong deadLetters = new AtomicLong();
-        // The messages that reached the dead letter topic, by device and sequence: the client can dead-letter a
-        // message again when a reconnection loses the acknowledgment of its first dead-lettering, which the tracker
-        // counts as a duplicate
-        private final Set<Long> deadLettered = ConcurrentHashMap.newKeySet();
-        private final AtomicLong unexpectedDeadLetters = new AtomicLong();
+        private final FailedMessages failedMessages;
+        // The latency of the messages that never fail, and the time from a negative acknowledgment to the next
+        // delivery; null without processing failures, and the second one with a retry topic too
+        private final HdrLatencyRecorder healthyLatency;
+        private final HdrLatencyRecorder redeliveryDelay;
         // The retries that the retry topic couldn't take, which the client redelivers instead
         private final AtomicLong retryPublishFailures = new AtomicLong();
         // With scheduled delivery: the messages that arrived earlier than their delivery time allows, and the most
@@ -409,7 +409,7 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
         // With gateways.producer.transactions; null without it
         private final TransactionalDelivery transactionalDelivery;
         // Guarded by pods
-        private ClientAndConsumer deadLetterPod;
+        private Pod deadLetterPod;
 
         Application(IotScenario scenario, int index, Path output, Path coordinationDirectory, String runId)
                 throws IOException {
@@ -453,6 +453,13 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
                     ? new TransactionalDelivery(scenario.topics().scalable().initialSegments()) : null;
             receiveLatency = new HdrLatencyRecorder(output.resolve("application-latency.hdr"),
                     PerformanceTool.MAX_LATENCY_MICROS);
+            IotScenario.ProcessingFailures failures = scenario.behaviors().processingFailures();
+            healthyLatency = failures.enabled() ? new HdrLatencyRecorder(output.resolve("healthy-latency.hdr"),
+                    PerformanceTool.MAX_LATENCY_MICROS) : null;
+            redeliveryDelay = failures.enabled() && !failures.retriesThroughTopic()
+                    ? new HdrLatencyRecorder(output.resolve("redelivery-delay.hdr"),
+                    PerformanceTool.MAX_LATENCY_MICROS) : null;
+            failedMessages = new FailedMessages(failures, redeliveryDelay);
         }
 
         /** The messages that the application expects, or all of them while it doesn't know yet. */
@@ -557,7 +564,7 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
 
         void openPods(PodClients clients, AtomicLong opened) throws Exception {
             if (scenario.behaviors().processingFailures().enabled()) {
-                ClientAndConsumer created = createDeadLetterPod(clients);
+                Pod created = createDeadLetterPod(clients);
                 synchronized (pods) {
                     if (stopping.get()) {
                         created.closeAsync().exceptionally(failure -> null).join();
@@ -778,8 +785,9 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
             closing.finish();
             // with skipped messages, the count tells a lost message from a skipped one
             return summary.valid(scenario.applications().failOnRepublishedDuplicates())
+                    && failedMessages.valid(expectedDeadLetters,
+                    scenario.applications().failOnRepublishedDuplicates())
                     && expectedMessages >= 0 && summary.uniqueMessages() == expectedMessages
-                    && deadLetters.get() == expectedDeadLetters && unexpectedDeadLetters.get() == 0
                     && earlyDeliveries.get() == 0 && restarts.complete() && crashDone() && opened()
                     && (stall == null || stall.done())
                     && committedOnce(summary)
@@ -817,6 +825,12 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
         private void writeOutputs(DeviceSequenceTracker.Summary summary, long expectedDeadLetters)
                 throws IOException {
             receiveLatency.close();
+            if (healthyLatency != null) {
+                healthyLatency.close();
+            }
+            if (redeliveryDelay != null) {
+                redeliveryDelay.close();
+            }
             tracker.writeState(output.resolve("application-state.bin"));
             tracker.writeViolationSamples(output.resolve("ordering-violations.txt"));
             tracker.writeRepublishedSamples(output.resolve("republished-duplicates.txt"));
@@ -861,10 +875,7 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
                     + (gaps != null ? "  \"deliveryGaps\": " + gapsResult.toJson() + ",\n" : "")
                     + (gaps != null && gaps.hasCrash() ? "  \"podCrash\": " + gapsResult.crashJson() + ",\n" : "")
                     + (stall != null ? "  \"podStall\": " + stall.toJson() + ",\n" : "")
-                    + "  \"failedAttempts\": " + failedAttempts.get() + ",\n"
-                    + "  \"deadLetters\": " + deadLetters.get() + ",\n"
-                    + "  \"expectedDeadLetters\": " + expectedDeadLetters + ",\n"
-                    + "  \"unexpectedDeadLetters\": " + unexpectedDeadLetters.get() + ",\n"
+                    + failedMessages.toJsonFields(expectedDeadLetters)
                     + "  \"retryPublishFailures\": " + retryPublishFailures.get() + ",\n"
                     + "  \"earlyDeliveries\": " + earlyDeliveries.get() + ",\n"
                     + "  \"maxEarlyMillis\": " + maxEarlyMillis.get()
@@ -1080,6 +1091,7 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
                         .messageListener((currentConsumer, message) -> {
                             awaitStall(podStall);
                             long receivedEpochMs = System.currentTimeMillis();
+                            long receivedNanos = redeliveryDelay != null ? System.nanoTime() : 0;
                             if (!podReceipts.enter()) {
                                 return;
                             }
@@ -1089,7 +1101,8 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
                                 // that succeeds, since its last publication, which is to the retry topic for a
                                 // message that the retry topic retries, or since its delivery time when scheduled,
                                 // which the retry topic keeps
-                                if (failedAttempt(currentConsumer, message, decoded)) {
+                                if (failedAttempt(message, decoded, receivedNanos)) {
+                                    retry(currentConsumer, message);
                                     return;
                                 }
                                 if (applicationState != null) {
@@ -1160,6 +1173,10 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
             if (first) {
                 phase.received(receivedEpochMs);
                 receiveLatency.recordMillis(latencyMillis, decoded.phase());
+                if (healthyLatency != null && !scenario.behaviors().processingFailures()
+                        .fails(decoded.deviceId(), decoded.sequence(), 0)) {
+                    healthyLatency.recordMillis(latencyMillis, decoded.phase());
+                }
                 if (stall != null && podIndex == 0) {
                     stall.processed(message.getPublishTime(), receivedEpochMs);
                 }
@@ -1188,6 +1205,10 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
             long receivedEpochMs = System.currentTimeMillis();
             try {
                 TelemetryMessage.Decoded decoded = decode(message);
+                if (failedAttempt(message, decoded, receivedNanos)) {
+                    // The pod acknowledges it negatively
+                    return false;
+                }
                 if (transactionalDelivery == null || transactionalDelivery.received(decoded)) {
                     boolean first = recordReceipt(message, decoded, receivedEpochMs, podIndex, recent,
                             receivedNanos);
@@ -1246,21 +1267,16 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
             consumer.acknowledgeAsync(message);
         }
 
-        /**
-         * Fails the attempt to process the message when the processing failures fail it, and retries it then.
-         * Returns whether it failed.
-         */
-        private boolean failedAttempt(Consumer<byte[]> consumer, Message<byte[]> message,
-                                      TelemetryMessage.Decoded decoded) {
+        /** Whether the processing failures fail this attempt to process the message, which then has to be retried. */
+        private boolean failedAttempt(Message<byte[]> message, TelemetryMessage.Decoded decoded, long receivedNanos) {
             IotScenario.ProcessingFailures failures = scenario.behaviors().processingFailures();
-            if (!failures.enabled()) {
-                return false;
-            }
-            int attempt = failures.retriesThroughTopic() ? reconsumeTimes(message) : message.getRedeliveryCount();
-            if (!failures.fails(decoded.deviceId(), decoded.sequence(), attempt)) {
-                return false;
-            }
-            failedAttempts.incrementAndGet();
+            return failures.enabled() && failedMessages.fails(decoded,
+                    failures.retriesThroughTopic() ? reconsumeTimes(message) : message.getRedeliveryCount(),
+                    receivedNanos);
+        }
+
+        private void retry(Consumer<byte[]> consumer, Message<byte[]> message) {
+            IotScenario.ProcessingFailures failures = scenario.behaviors().processingFailures();
             if (failures.retriesThroughTopic()) {
                 consumer.reconsumeLaterAsync(message, failures.retryDelayMillis(), TimeUnit.MILLISECONDS)
                         .exceptionally(failure -> {
@@ -1270,7 +1286,6 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
             } else {
                 consumer.negativeAcknowledge(message);
             }
-            return true;
         }
 
         // The times that the retry topic has retried the message, 0 for a message from its topic
@@ -1283,14 +1298,21 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
          * The application's consumer of its dead letter topic, which receives the messages that failed every
          * attempt: they count as received, once, and those that weren't to fail every attempt are unexpected.
          */
-        private ClientAndConsumer createDeadLetterPod(PodClients clients) throws Exception {
+        private Pod createDeadLetterPod(PodClients clients) throws Exception {
+            String name = "iot-application-" + index + "-dead-letters";
+            if (scenario.scalable()) {
+                return ScalablePod.openDeadLetters(clients.scalableClient(index, 0), scenario, index, name,
+                        (message, recent, receivedNanos) -> {
+                            receivedDeadLetter(message);
+                            return true;
+                        }, receipts, details, error -> receiveFailure.compareAndSet(null, error));
+            }
             PodClient client = clients.client(index, 0);
-            IotScenario.ProcessingFailures failures = scenario.behaviors().processingFailures();
             try {
                 Consumer<byte[]> consumer = client.client().newConsumer(Schema.BYTES)
                         .topic(scenario.deadLetterTopicName(index))
                         .subscriptionName(scenario.subscriptionName(index))
-                        .consumerName("iot-application-" + index + "-dead-letters")
+                        .consumerName(name)
                         .subscriptionType(SubscriptionType.Shared)
                         .subscriptionInitialPosition(SubscriptionInitialPosition.Earliest)
                         .messageListener((currentConsumer, message) -> {
@@ -1298,22 +1320,7 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
                                 return;
                             }
                             try {
-                                TelemetryMessage.Decoded decoded = decode(message);
-                                if (deadLettered.add((decoded.deviceId() << 40) | decoded.sequence())) {
-                                    deadLetters.incrementAndGet();
-                                    if (!failures.poison(decoded.deviceId(), decoded.sequence())) {
-                                        unexpectedDeadLetters.incrementAndGet();
-                                    }
-                                }
-                                long receivedEpochMs = System.currentTimeMillis();
-                                // The pod of the dead letters has no index
-                                addDetails(tracker.received(decoded.deviceId(), decoded.sequence(),
-                                        message.getMessageId(), decoded.sentNanos(), message.getTopicName(),
-                                        Thread.currentThread().getName(), message.getRedeliveryCount(),
-                                        receivedEpochMs), message, decoded, -1, null, 0);
-                                currentConsumer.acknowledgeAsync(message);
-                            } catch (RuntimeException error) {
-                                tracker.invalidMessage();
+                                receivedDeadLetter(message);
                                 currentConsumer.acknowledgeAsync(message);
                             } finally {
                                 receipts.exit();
@@ -1324,6 +1331,20 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
             } catch (Throwable error) {
                 client.closeAsync().exceptionally(failure -> null).join();
                 throw error;
+            }
+        }
+
+        // Counts a dead letter. An invalid one counts as such
+        private void receivedDeadLetter(Message<byte[]> message) {
+            try {
+                TelemetryMessage.Decoded decoded = decode(message);
+                failedMessages.deadLetter(decoded, message.getMessageId());
+                // The pod of the dead letters has no index
+                addDetails(tracker.received(decoded.deviceId(), decoded.sequence(), message.getMessageId(),
+                        decoded.sentNanos(), message.getTopicName(), Thread.currentThread().getName(),
+                        message.getRedeliveryCount(), System.currentTimeMillis()), message, decoded, -1, null, 0);
+            } catch (RuntimeException error) {
+                tracker.invalidMessage();
             }
         }
 

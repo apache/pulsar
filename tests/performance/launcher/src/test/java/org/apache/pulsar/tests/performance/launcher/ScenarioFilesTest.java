@@ -278,7 +278,7 @@ public class ScenarioFilesTest {
                 {"iot-scalable-telemetry-stream-crash", "stream"}, {"iot-scalable-telemetry-catch-up", "queue"},
                 {"iot-scalable-telemetry-broker-restarts", "queue"},
                 {"iot-scalable-telemetry-reconnects", "queue"},
-                {"iot-scalable-telemetry-stuck-pod", "queue"}};
+                {"iot-scalable-telemetry-stuck-pod", "queue"}, {"iot-scalable-telemetry-failures", "queue"}};
     }
 
     @Test(dataProvider = "scalableScenarios")
@@ -320,6 +320,21 @@ public class ScenarioFilesTest {
                 "iot-scalable-telemetry-stuck-pod-control")) {
             assertThat(workload(resolve(SCENARIOS.resolve(scenario + ".yaml"), List.of())).behaviors().podStall())
                     .isEqualTo(new IotScenario.PodStall(30, 30));
+        }
+    }
+
+    @Test
+    public void theFailuresScenariosFailMessagesAndCheckTheDeadLetters() throws IOException {
+        for (String scenario : List.of("iot-scalable-telemetry-failures", "iot-scalable-telemetry-failures-control")) {
+            ObjectNode resolved = resolve(SCENARIOS.resolve(scenario + ".yaml"), List.of());
+            IotScenario workload = workload(resolved);
+            assertThat(workload.behaviors().processingFailures())
+                    .isEqualTo(new IotScenario.ProcessingFailures(0.05, 0.001, "negativeAck", 2000, 3));
+            assertThat(workload.applications().failOnRepublishedDuplicates()).isTrue();
+            assertThat(workload.applications().drainCheckSeconds()).isEqualTo(60);
+            // The same run without them, to compare with
+            loader.set(resolved, "workloads.iotTelemetry.behaviors.processingFailures=null");
+            assertThat(workload(resolved).behaviors().processingFailures().enabled()).isFalse();
         }
     }
 

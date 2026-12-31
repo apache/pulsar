@@ -776,6 +776,26 @@ public class IotScenarioTest {
     }
 
     @Test
+    public void queueConsumersFailMessagesWithNegativeAcknowledgments() {
+        Map<String, Object> failures = Map.of("fraction", 0.1, "poisonFraction", 0.01);
+        IotScenario scenario = scalable("gateways.producer.batchingEnabled", false,
+                "applications.drainCheckSeconds", 60, "applications.failOnRepublishedDuplicates", true,
+                "behaviors.processingFailures", failures);
+        assertThat(scenario.handsOverFinalSequences()).isTrue();
+        assertThat(scenario.deadLetterTopicName(1)).isEqualTo("topic://public/default/iot-app-1-DLQ");
+        assertThatThrownBy(() -> scalable("gateways.producer.batchingEnabled", false,
+                "behaviors.processingFailures", Map.of("fraction", 0.1, "retry", "retryTopic")))
+                .hasMessageContaining("needs retry negativeAck and applications.scalableConsumer queue");
+        assertThatThrownBy(() -> scalable("gateways.producer.batchingEnabled", false,
+                "applications.scalableConsumer", "stream", "behaviors.processingFailures", failures))
+                .hasMessageContaining("needs retry negativeAck and applications.scalableConsumer queue");
+        assertThatThrownBy(() -> scalable("gateways.producer.batchingEnabled", false,
+                "applications.failOnRepublishedDuplicates", true,
+                "behaviors.processingFailures", Map.of("fraction", 0.1, "retry", "retryTopic")))
+                .hasMessageContaining("retryTopic, which publishes a message again");
+    }
+
+    @Test
     public void aPodHangsWithinTheMeasurementWithAClientOfItsOwn() {
         IotScenario scenario = scalable("behaviors.podStall", Map.of("startSeconds", 30, "seconds", 30));
         assertThat(scenario.behaviors().podStall()).isEqualTo(new IotScenario.PodStall(30, 30));

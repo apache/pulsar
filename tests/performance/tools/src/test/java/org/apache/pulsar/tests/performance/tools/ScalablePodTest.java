@@ -21,6 +21,7 @@ package org.apache.pulsar.tests.performance.tools;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.Mockito.RETURNS_SELF;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.inOrder;
@@ -41,10 +42,14 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import org.apache.pulsar.client.api.Consumer;
 import org.apache.pulsar.client.api.v5.Message;
+import org.apache.pulsar.client.api.v5.MessageId;
 import org.apache.pulsar.client.api.v5.PulsarClient;
 import org.apache.pulsar.client.api.v5.PulsarClientException;
+import org.apache.pulsar.client.api.v5.QueueConsumer;
+import org.apache.pulsar.client.api.v5.QueueConsumerBuilder;
 import org.apache.pulsar.client.api.v5.StreamConsumer;
 import org.apache.pulsar.client.api.v5.StreamConsumerBuilder;
+import org.apache.pulsar.client.api.v5.async.AsyncQueueConsumer;
 import org.apache.pulsar.client.api.v5.async.AsyncStreamConsumer;
 import org.apache.pulsar.client.impl.MessageIdImpl;
 import org.mockito.InOrder;
@@ -192,6 +197,63 @@ public class ScalablePodTest {
         verify(closers.get(0)).close();
         verify(closers.get(2)).close();
         assertThat(failures).isEmpty();
+    }
+
+    @Test
+    public void redeliversFailedMessagesAfterTheDelayAndNamesTheDeadLetterTopic() throws Exception {
+        IotScenario scenario = new IotScenario("pulsar://localhost:6650", new IotScenario.Warmup(0, 0, 1, 0),
+                new IotScenario.Measurement(120, 0), 10, new IotScenario.Payload(64),
+                new IotScenario.Devices(1_000, "string"),
+                new IotScenario.Gateways(1, new IotScenario.Producer(1, 1, 100, false, true, null), null, 1),
+                new IotScenario.Topics(1, "topic://public/default/iot-", null, null,
+                        new IotScenario.Scalable(2, false)),
+                new IotScenario.Applications(1, 1, "app-", new IotScenario.Client(1, 1), null, null, null, null, false,
+                        null, null, null, 1, null, "queue", null),
+                new IotScenario.Behaviors(null, null, new IotScenario.ProcessingFailures(0.1, 0.1, null, 2_000, 3)),
+                300);
+        Message<byte[]> message = message();
+        QueueConsumer<byte[]> consumer = queueConsumer(message);
+        QueueConsumerBuilder<byte[]> builder = mock(RETURNS_SELF);
+        when(builder.subscribeAsync()).thenReturn(CompletableFuture.completedFuture(consumer));
+        PulsarClient client = mock();
+        when(client.newQueueConsumer(any())).thenAnswer(call -> builder);
+        List<Throwable> failures = new CopyOnWriteArrayList<>();
+        // Every message fails
+        ScalablePod pod = ScalablePod.open(client, scenario, 0, 0, (received, recent, receivedNanos) -> false,
+                new ReceiptGate(), null, details, failures::add);
+        verify(consumer, timeout(10_000)).negativeAcknowledge(message.id());
+        pod.closeAsync().get(10, TimeUnit.SECONDS);
+        verify(consumer, never()).acknowledge(any(MessageId.class));
+        verify(builder).negativeAckRedeliveryBackoff(argThat(backoff ->
+                backoff.initialInterval().equals(Duration.ofSeconds(2))
+                        && backoff.maxInterval().equals(Duration.ofSeconds(2))));
+        verify(builder).deadLetterPolicy(argThat(policy -> policy.maxRedeliverCount() == 3
+                && "topic://public/default/iot-app-0-DLQ".equals(policy.deadLetterTopic())));
+
+        Message<byte[]> deadLetter = message();
+        QueueConsumer<byte[]> deadLetters = queueConsumer(deadLetter);
+        QueueConsumerBuilder<byte[]> deadLetterBuilder = mock(RETURNS_SELF);
+        when(deadLetterBuilder.subscribe()).thenReturn(deadLetters);
+        when(client.newQueueConsumer(any())).thenAnswer(call -> deadLetterBuilder);
+        ScalablePod deadLetterPod = ScalablePod.openDeadLetters(client, scenario, 0, "dead-letters",
+                (received, recent, receivedNanos) -> true, new ReceiptGate(), details, failures::add);
+        verify(deadLetters, timeout(10_000)).acknowledge(deadLetter.id());
+        deadLetterPod.closeAsync().get(10, TimeUnit.SECONDS);
+        verify(deadLetterBuilder).topic("topic://public/default/iot-app-0-DLQ");
+        assertThat(failures).isEmpty();
+    }
+
+    // With one message, and then none
+    private static QueueConsumer<byte[]> queueConsumer(Message<byte[]> message) throws Exception {
+        QueueConsumer<byte[]> consumer = mock();
+        AsyncQueueConsumer<byte[]> async = mock();
+        when(async.close()).thenReturn(CompletableFuture.completedFuture(null));
+        when(consumer.async()).thenReturn(async);
+        doReturn(message).doAnswer(call -> {
+            Thread.sleep(((Duration) call.getArgument(0)).toMillis());
+            return null;
+        }).when(consumer).receive(any());
+        return consumer;
     }
 
     @Test
