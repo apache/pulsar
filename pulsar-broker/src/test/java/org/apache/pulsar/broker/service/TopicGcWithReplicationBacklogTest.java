@@ -19,11 +19,16 @@
 package org.apache.pulsar.broker.service;
 
 import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertFalse;
+import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertTrue;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
+import org.apache.bookkeeper.mledger.ManagedCursor;
+import org.apache.bookkeeper.mledger.ManagedLedger;
 import org.apache.pulsar.broker.BrokerTestUtil;
 import org.apache.pulsar.broker.PulsarService;
 import org.apache.pulsar.broker.ServiceConfiguration;
@@ -35,10 +40,14 @@ import org.apache.pulsar.client.api.Producer;
 import org.apache.pulsar.client.api.PulsarClient;
 import org.apache.pulsar.client.api.Schema;
 import org.apache.pulsar.client.api.SubscriptionInitialPosition;
+import org.apache.pulsar.common.policies.data.InactiveTopicDeleteMode;
+import org.apache.pulsar.common.policies.data.InactiveTopicPolicies;
 import org.apache.pulsar.zookeeper.LocalBookkeeperEnsemble;
 import org.apache.pulsar.zookeeper.ZookeeperServerTest;
+import org.awaitility.Awaitility;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 @Test(groups = "broker-replication")
@@ -60,6 +69,9 @@ public class TopicGcWithReplicationBacklogTest extends OneWayReplicatorTestBase 
     protected void setConfigDefaults(ServiceConfiguration config, String clusterName,
                                      LocalBookkeeperEnsemble bookkeeperEnsemble, ZookeeperServerTest brokerConfigZk) {
         super.setConfigDefaults(config, clusterName, bookkeeperEnsemble, brokerConfigZk);
+        if (cluster1.equals(clusterName)) {
+            config.setTopicFactoryClassName(DelayedReplicationTopicFactory.class.getName());
+        }
         config.setBrokerDeleteInactiveTopicsEnabled(true); // the default, but the test base turns it off
         config.setBrokerDeleteInactiveTopicsFrequencySeconds(1); // 60 by default
         config.setBrokerDeleteInactiveTopicsMaxInactiveDurationSeconds(3); // 60 by default
@@ -91,6 +103,72 @@ public class TopicGcWithReplicationBacklogTest extends OneWayReplicatorTestBase 
         broker2 = pulsar2.getBrokerService();
         admin2 = PulsarAdmin.builder().serviceHttpUrl(url2.toString()).build();
         client2 = PulsarClient.builder().serviceUrl(url2.toString()).build();
+    }
+
+    public static class DelayedReplicationTopicFactory implements TopicFactory {
+        @Override
+        public <T extends Topic> T create(String topic, ManagedLedger ledger, BrokerService broker, Class<T> type) {
+            return type == PersistentTopic.class && topic.endsWith("-delay-registration")
+                    ? type.cast(new DelayedReplicationTopic(topic, ledger, broker)) : null;
+        }
+    }
+
+    private static class DelayedReplicationTopic extends PersistentTopic {
+        private final CompletableFuture<ManagedCursor> cursorOpened = new CompletableFuture<>();
+        private final CompletableFuture<Void> resume = new CompletableFuture<>();
+
+        DelayedReplicationTopic(String topic, ManagedLedger ledger, BrokerService broker) {
+            super(topic, ledger, broker);
+        }
+
+        @Override
+        protected CompletableFuture<Void> addReplicationCluster(String remoteCluster, ManagedCursor cursor,
+                                                                 String localCluster) {
+            cursorOpened.complete(cursor);
+            return resume.thenCompose(__ -> super.addReplicationCluster(remoteCluster, cursor, localCluster));
+        }
+    }
+
+    @DataProvider
+    public Object[][] deleteModes() {
+        return new Object[][]{
+                {InactiveTopicDeleteMode.delete_when_no_subscriptions},
+                {InactiveTopicDeleteMode.delete_when_subscriptions_caught_up}
+        };
+    }
+
+    @Test(dataProvider = "deleteModes", timeOut = 180000)
+    public void testGcBeforeReplicatorRegistration(InactiveTopicDeleteMode mode) throws Exception {
+        String topic = BrokerTestUtil.newUniqueName("persistent://" + nonReplicatedNamespace + "/tp")
+                + "-delay-registration";
+        config1.setReplicationStartAt("Earliest");
+        try (Consumer<String> consumer = client2.newConsumer(Schema.STRING).topic(topic).subscriptionName("s")
+                .subscribe()) {
+            admin1.topics().createNonPartitionedTopic(topic);
+            DelayedReplicationTopic source = (DelayedReplicationTopic) source(topic);
+            try {
+                ManagedCursor cursor;
+                try (Producer<String> producer = client1.newProducer(Schema.STRING).topic(topic).create()) {
+                    InactiveTopicPolicies policies = new InactiveTopicPolicies(mode, 0, true);
+                    admin1.namespaces().setInactiveTopicPolicies(nonReplicatedNamespace, policies);
+                    Awaitility.await().untilAsserted(() -> assertEquals(source.getInactiveTopicPolicies(), policies));
+                    admin1.topicPolicies().setReplicationClusters(topic, List.of(cluster1, cluster2));
+                    cursor = source.cursorOpened.get(30, TimeUnit.SECONDS);
+                    assertNotNull(producer.send("pending"));
+                }
+                Awaitility.await().until(() -> source.getProducers().isEmpty());
+                assertEquals(cursor.getNumberOfEntriesInBacklog(true), 1L);
+                assertTrue(source.getReplicators().isEmpty());
+                source.checkGC();
+                assertFalse(source.isClosingOrDeleting());
+                assertTrue(source.isActive(mode));
+            } finally {
+                source.resume.complete(null);
+            }
+            Message<String> message = consumer.receive(30, TimeUnit.SECONDS);
+            assertNotNull(message);
+            assertEquals(message.getValue(), "pending");
+        }
     }
 
     @Test(timeOut = 180000)

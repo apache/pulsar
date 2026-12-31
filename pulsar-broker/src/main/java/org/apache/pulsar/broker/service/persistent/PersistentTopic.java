@@ -1975,7 +1975,7 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                         .append(" ").append(replicatorCount).append(" replicators.");
                     return FutureUtil.failedFuture(new TopicBusyException(errorMsg.toString()));
                 }
-                if ((failIfHasSubscriptions || failIfHasBacklogs) && isReplicationBacklogExist()) {
+                if ((failIfHasSubscriptions || failIfHasBacklogs) && hasReplicationBacklogForGC()) {
                     return FutureUtil.failedFuture(new TopicBusyException("Topic has replication backlog"));
                 }
             }
@@ -4024,7 +4024,25 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                 break;
         }
         // no local producers
-        return hasProducersActive() || hasActiveReplicators() || isReplicationBacklogExist();
+        return hasProducersActive() || hasActiveReplicators() || hasReplicationBacklogForGC();
+    }
+
+    private boolean hasReplicationBacklogForGC() {
+        List<String> clusters = topicPolicies.getReplicationClusters().get();
+        if (clusters.size() <= 1) {
+            return isReplicationBacklogExist();
+        }
+        // startReplicator opens the cursor before addReplicationCluster registers the replicator.
+        // Check the cursor directly, even if the replicator is being started or replaced.
+        for (ManagedCursor cursor : ledger.getCursors()) {
+            Optional<String> remoteCluster = PersistentReplicator.getRemoteCluster(replicatorPrefix, cursor.getName());
+            if (remoteCluster.isPresent()
+                    && (clusters.contains(remoteCluster.get()) || replicators.containsKey(remoteCluster.get()))
+                    && cursor.hasBacklog()) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private boolean hasBacklogForInactiveTopicDeletion(PersistentSubscription sub) {
