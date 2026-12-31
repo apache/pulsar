@@ -2648,9 +2648,11 @@ public class ServiceConfiguration implements PulsarConfiguration {
 
     @FieldContext(
             category = CATEGORY_STORAGE_BK,
-            doc = "Number of BookKeeper client IO threads. Default is Runtime.getRuntime().availableProcessors() * 2"
+            doc = "Number of BookKeeper client IO threads. Default is 4. Unless enableBusyWait is true, "
+                    + "increase it when the busiest bookkeeper-io thread stays busy. Only used when "
+                    + "bookkeeperClientSeparatedIoThreadsEnabled is true"
     )
-    private int bookkeeperClientNumIoThreads = Runtime.getRuntime().availableProcessors() * 2;
+    private int bookkeeperClientNumIoThreads = 4;
 
     @FieldContext(
             category = CATEGORY_STORAGE_BK,
@@ -3115,7 +3117,11 @@ public class ServiceConfiguration implements PulsarConfiguration {
             + " A cursor whose cursor ledger fails to open or read is rewound to the mark-delete position last"
             + " saved in the cursor metadata, so the messages acknowledged after it are delivered again. A last"
             + " data ledger whose recovery fails, even because bookies are only down temporarily, is skipped,"
-            + " so its messages are lost; it is left in BookKeeper. Enable it only for disaster recovery."
+            + " so its messages are lost; it is left in BookKeeper. Pending ack replay records a skip through the"
+            + " recovery boundary for missing data or a ledger that stays unavailable after three retries."
+            + " Later loads honor the skip. Messages covered by a skipped ack or a discarded pending cumulative ack"
+            + " may be redelivered."
+            + " Enable it only for disaster recovery."
     )
     private boolean managedLedgerForceRecovery = false;
     @FieldContext(
@@ -3155,10 +3161,16 @@ public class ServiceConfiguration implements PulsarConfiguration {
     private boolean managedLedgerTraceTaskExecution = true;
 
     @FieldContext(category = CATEGORY_STORAGE_ML,
-            doc = "New entries check delay for the cursor under the managed ledger. \n"
-                    + "If no new messages in the topic, the cursor will try to check again after the delay time. \n"
-                    + "For consumption latency sensitive scenario, can set to a smaller value or set to 0.\n"
-                    + "Of course, this may degrade consumption throughput. Default is 10ms.")
+            doc = "How long, in milliseconds, a cursor, such as that of a subscription, waits before it checks "
+                    + "again when it finds no new messages to read. If there are still none then, it is notified "
+                    + "when the next message is stored.\n"
+                    + "The delay lets messages that arrive close together be read and dispatched together. It can "
+                    + "add about its own length to the end-to-end latency of consumers that keep up with the "
+                    + "topic.\n"
+                    + "A smaller value can lower that latency, but can lead to more frequent reads and dispatches. "
+                    + "This can cost more CPU in the broker and in the consuming applications, and may degrade "
+                    + "consumption throughput. How much depends on the workload.\n"
+                    + "With 0, the cursor is notified of new messages without this delay. Default is 10.")
     private int managedLedgerNewEntriesCheckDelayInMillis = 10;
 
     @FieldContext(category = CATEGORY_STORAGE_ML,

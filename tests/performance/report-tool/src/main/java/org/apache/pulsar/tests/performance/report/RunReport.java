@@ -37,11 +37,14 @@ import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.LongSummaryStatistics;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.TreeSet;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import java.util.stream.Collectors;
 import java.util.stream.Stream;
 import org.HdrHistogram.Histogram;
 
@@ -65,10 +68,26 @@ public final class RunReport {
     static final String TEMPERATURE_CHART = "host-temperature";
     static final String FREQUENCY_CHART = "host-frequency";
     public static final String RESOLVED_CONFIG = "resolved-config.yaml";
-    /** The broker's topic stats sampled during a run, one row per topic, subscription and sample. */
+    /**
+     * The broker's topic stats sampled during a run, one row per topic, subscription and sample; of scalable topics,
+     * one per segment. A value that couldn't be sampled is empty.
+     */
     public static final String TOPIC_STATS_FILE = "topic-stats.csv";
     public static final String TOPIC_STATS_HEADER =
             "epochMillis,topic,subscription,msgBacklog,msgInCounter,msgOutCounter,msgInReplay";
+    /** With scalable topics, each topic's epoch and segments before and after the workloads. */
+    public static final String SCALABLE_TOPICS_FILE = "scalable-topics.json";
+    /** With Oxia as the cluster's metadata store, its version, settings and disk use. */
+    public static final String METADATA_STORE_FILE = "metadata-store.json";
+    /** The messages published to each partition of the partitioned topics, or segment of the scalable ones. */
+    public static final String MESSAGES_PER_PARTITION_FILE = "messages-per-partition.csv";
+    public static final String MESSAGES_PER_PARTITION_HEADER = "topic,partition,messages";
+    /** With {@code topicStats.source: metrics}, the operations of all the brokers on the metadata store so far. */
+    public static final String METADATA_OPERATIONS_FILE = "metadata-operations.csv";
+    public static final String METADATA_OPERATIONS_HEADER = "startEpochMillis,endEpochMillis,gets,puts,deletes,"
+            + "failedPuts,failedDeletes";
+    /** With the topic stats sampled from the brokers' metrics, how often and what the requests took. */
+    public static final String TOPIC_STATS_SAMPLING_FILE = "topic-stats-sampling.json";
     /**
      * With offloading, each topic's ledgers and how many of them the brokers had offloaded, when the late applications
      * joined (phase {@code join}) and at the run's end (phase {@code end}).
@@ -85,6 +104,8 @@ public final class RunReport {
      * subscription by timestamp, or unloading a topic.
      */
     public static final String JOIN_PREPARATION_FILE = "join-preparation.csv";
+    /** With {@code behaviors.brokerRestarts}, each restart and the sources' longest times without a message. */
+    public static final String BROKER_RESTARTS_FILE = "broker-restarts.json";
     public static final String JOIN_PREPARATION_HEADER =
             "startEpochMillis,endEpochMillis,action,subscription,topic,argument,durationMillis";
     /**
@@ -145,6 +166,10 @@ public final class RunReport {
      * {@link #applicationDirectory}.
      */
     public static final String APPLICATIONS_DIRECTORY = "applications";
+    private static final String DELIVERY_DETAILS_FILE = "delivery-details.csv";
+    // The first one is for anything else too
+    private static final List<String> DELIVERY_OUTCOMES = List.of("UNKNOWN", "WENT_ON", "CLOSED_LATER", "CLOSING",
+            "ACKNOWLEDGING", "ACKNOWLEDGED_LATER", "NEVER");
     /** The remote applications' outputs in a run with a remote cluster, laid out as the applications'. */
     public static final String REMOTE_APPLICATIONS_DIRECTORY = "remote-applications";
     /** The remote applications' configuration: the resolved one with their service URL and their settings. */
@@ -157,6 +182,9 @@ public final class RunReport {
     private static final List<String> REMOTE_FILES = List.of(REMOTE_APPLICATIONS_CONFIG, REMOTE_TOPIC_STATS_FILE,
             REPLICATION_STATS_FILE, REMOTE_APPLICATIONS_DIRECTORY + "/" + CONTAINER_LOG,
             REMOTE_APPLICATIONS_DIRECTORY + "/" + CLIENT_LOG);
+    // Less than any sampled value
+    private static final String SEGMENT_DOMAIN = "segment://";
+    private static final long MISSING_STAT = Long.MIN_VALUE;
     private static final String MEASUREMENT_RECORDING_SUFFIX = ".measurement.jfr";
     private static final DateTimeFormatter FOOTER_START = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
     // The guide to the performance tests, which the report links to
@@ -346,12 +374,53 @@ public final class RunReport {
      *
      * @param replay the entries in each subscription's replay queue, a batch counting once, empty for files sampled
      *               before they were
+     * @param firstRounds the first round that has each subscription, 0 when it isn't there
+     * @param lastRounds the last round before each subscription was removed, the last one when it isn't there
      */
     record Samples(long[] epochMillis, double[] published, Map<String, double[]> dispatched,
-                   Map<String, double[]> backlog, Map<String, double[]> replay) {
+                   Map<String, double[]> backlog, Map<String, double[]> replay, Map<String, Integer> firstRounds,
+                   Map<String, Integer> lastRounds) {
         Samples(long[] epochMillis, double[] published, Map<String, double[]> dispatched,
                 Map<String, double[]> backlog) {
-            this(epochMillis, published, dispatched, backlog, Map.of());
+            this(epochMillis, published, dispatched, backlog, Map.of(), Map.of(), Map.of());
+        }
+
+        /** The backlog of all subscriptions, unknown, NaN, in a round that doesn't know that of one of them. */
+        double[] totalBacklog() {
+            return total(backlog, 0);
+        }
+
+        /**
+         * The rate of all subscriptions, unknown, NaN, in a round that doesn't know that of one of them, as in the
+         * round where a subscription appears, and in the one after its last, since it received messages until then.
+         */
+        double[] totalDispatched() {
+            return total(dispatched, 1);
+        }
+
+        /** Whether the subscription was removed before the round, such as that of a reader that closed. */
+        boolean removed(String subscription, int round) {
+            return round > lastRounds.getOrDefault(subscription, epochMillis.length - 1);
+        }
+
+        // A subscription counts while it exists: from its first round to the given number of rounds after its last
+        private double[] total(Map<String, double[]> bySubscription, int roundsAfterLast) {
+            double[] total = nanArray(epochMillis.length);
+            for (int round = 0; round < total.length; round++) {
+                double sum = 0;
+                boolean any = false;
+                for (Map.Entry<String, double[]> values : bySubscription.entrySet()) {
+                    if (round >= firstRounds.getOrDefault(values.getKey(), 0)
+                            && !removed(values.getKey(), round - roundsAfterLast)) {
+                        sum += values.getValue()[round];
+                        any = true;
+                    }
+                }
+                if (any) {
+                    total[round] = sum;
+                }
+            }
+            return total;
         }
     }
 
@@ -379,11 +448,23 @@ public final class RunReport {
         HostSummary host = hostSamples != null ? summarize(hostSamples, measurementStart, measurementEnd) : null;
         StringBuilder report = new StringBuilder();
         report.append("# ").append(title(run.scenario(), run.info())).append("\n\n");
-        appendRun(report, runDirectory, run, producer, host);
+        appendRun(report, runDirectory, run, producer, host, mapper);
         // The profiles come first so that a profiled run leads to its flame graphs
         appendProfiles(report, runDirectory, mapper);
         NetworkReport.append(report, runDirectory, mapper, measurementStart);
         appendCorrectness(report, "Correctness", run.workload(), consumers);
+        appendDeliveryDetails(report, runDirectory, run.workload(), consumers);
+        appendPodRestarts(report, run.workload(), consumers);
+        appendPodCrashes(report, run.workload(), consumers, measurementStart);
+        Path brokerRestarts = runDirectory.resolve(BROKER_RESTARTS_FILE);
+        if (Files.isRegularFile(brokerRestarts)) {
+            appendBrokerRestarts(report, mapper.readTree(brokerRestarts.toFile()), measurementStart);
+        }
+        appendDeliveryGaps(report, run.workload(), consumers);
+        appendCommits(report, run.workload(), consumers, measurementStart);
+        if (lastMeasuredCommit(consumers) > 0) {
+            appendMetadataOperations(report, runDirectory, measurementStart, lastMeasuredCommit(consumers));
+        }
         appendDeviceStates(report, run.workload(), consumers);
         appendProcessingFailures(report, run.workload(), consumers);
         appendScheduledDelivery(report, run.workload(), consumers);
@@ -398,6 +479,8 @@ public final class RunReport {
         appendSeeks(report, runDirectory.resolve(SEEKS_FILE), storageRequests);
         appendLatency(report, runDirectory, run, consumerHistograms, measurementStart);
         appendRemoteApplications(report, runDirectory, run.workload(), mapper);
+        appendScalableTopics(report, runDirectory, mapper);
+        appendMessagesPerPartition(report, runDirectory);
         if (samples != null) {
             appendTopicStats(report, runDirectory, samples, measurementStart, measurementEnd,
                     run.cooldowns(), chartFooter(run.info(), run.finished()));
@@ -407,6 +490,7 @@ public final class RunReport {
                     chartFooter(run.info(), run.finished()));
         }
         ContainerStatsReport.append(report, runDirectory, measurementStart, measurementEnd,
+                lastMeasuredReceipt(consumers), lastMeasuredCommit(consumers),
                 producer.path("measurementMessages").asLong());
         appendMetrics(report, runDirectory, mapper);
         appendHeapDumps(report, runDirectory);
@@ -419,14 +503,18 @@ public final class RunReport {
     }
 
     private static void appendRun(StringBuilder report, Path runDirectory, Run run, JsonNode producer,
-                                  HostSummary host) {
+                                  HostSummary host, ObjectMapper mapper) throws IOException {
         JsonNode workload = run.workload();
         JsonNode cluster = run.cluster();
         // The launcher copies the scenario file and writes its resolved form into the run directory
         String scenarioName = run.scenario().replaceFirst("\\.ya?ml$", "");
         boolean resolved = Files.isRegularFile(runDirectory.resolve(RESOLVED_CONFIG));
         boolean release = run.info() != null && run.info().cluster() != null;
-        report.append(clusterNote(run.info()));
+        Path metadataStore = runDirectory.resolve(METADATA_STORE_FILE);
+        JsonNode oxia = Files.isRegularFile(metadataStore) ? mapper.readTree(metadataStore.toFile()) : null;
+        // A released cluster's image runs ZooKeeper, but not Oxia
+        report.append(oxia == null ? clusterNote(run.info())
+                : clusterNote(run.info()).replaceFirst("^ZooKeeper, the", "The"));
         report.append("Run `").append(run.runId()).append("`, image `").append(run.image())
                 .append(release ? "` for the gateways and the applications" : "`").append(". The [Pulsar")
                 .append(" performance testing README](").append(README_URL).append(") describes the tests and how")
@@ -437,6 +525,9 @@ public final class RunReport {
                 .append(row("Cluster", cluster.path("brokers").path("replicas").asInt() + " broker(s), "
                         + cluster.path("bookies").path("replicas").asInt() + " bookies"
                         + (resolved ? ", [configuration](" + RESOLVED_CONFIG + ")" : "")));
+        if (oxia != null) {
+            report.append(row("Metadata store", metadataStore(oxia)));
+        }
         JsonNode brokerEnvs = cluster.path("brokers").path("env");
         if (brokerEnvs.has("managedLedgerDefaultEnsembleSize")) {
             report.append(row("Ledger replication", "E=" + brokerEnvs.path("managedLedgerDefaultEnsembleSize")
@@ -445,15 +536,19 @@ public final class RunReport {
         }
         report.append(row("Gateways", workload.path("gateways").path("count").asInt() + " gateway(s) × "
                         + workload.path("topics").path("count").asInt() + " topic(s)"
-                        + (workload.path("topics").path("partitions").asInt(0) > 0
-                        ? " of " + workload.path("topics").path("partitions").asInt() + " partitions" : "")))
+                        + topicDivision(workload.path("topics"))))
                 .append(row("Applications", workload.path("applications").path("count").asInt() + " × "
                         + workload.path("applications").path("podsPerApplication").asInt()
-                        + " pods, " + ("compactedReaders".equals(workload.path("applications").path("mode").asText())
-                        ? "compacted readers" : workload.path("applications").path("subscriptionType")
-                        .asText("Key_Shared") + ("latestState".equals(workload.path("applications").path("mode")
-                        .asText()) ? ", latest state" : ""))))
-                .append(row("Messages", String.format(Locale.ROOT, "%,d measured, %,d warmup",
+                        + " pods, " + consumerType(workload)));
+        JsonNode batch = workload.path("applications").path("acknowledgmentBatch");
+        if (batch.isObject()) {
+            report.append(row("Transaction support", transactionSupport(brokerEnvs, batch)));
+        }
+        String clients = sharedClients(workload);
+        if (!clients.isEmpty()) {
+            report.append(row("Pulsar clients", clients));
+        }
+        report.append(row("Messages", String.format(Locale.ROOT, "%,d measured, %,d warmup",
                         messageCount(producer, "measurementMessages",
                                 workload.path("measurement").path("messages").asLong()),
                         messageCount(producer, "warmupMessages", workload.path("warmup").path("messages").asLong()
@@ -466,6 +561,81 @@ public final class RunReport {
             report.append(row("Host CPU", hostSummaryLine(host)));
         }
         appendRunInfo(report, run.info());
+    }
+
+    /** The Oxia that was the metadata store: its version, the settings that matter for its speed, and its disk use. */
+    static String metadataStore(JsonNode oxia) {
+        int shards = oxia.path("shards").asInt();
+        String version = oxia.path("version").asText();
+        String revision = oxia.path("revision").asText();
+        return "Oxia" + (version.isEmpty() ? "" : " " + version) + " (" + code(oxia.path("image").asText())
+                + (revision.isEmpty() ? "" : ", revision " + code(revision.substring(0, Math.min(12,
+                revision.length())))) + "), " + shards + (shards == 1 ? " shard" : " shards")
+                + ", write-ahead log " + (oxia.path("walSyncData").asBoolean() ? "synced" : "not synced")
+                + " to the disk; database in `/oxia/data/db` " + diskUse(oxia, "databaseKilobytes")
+                + ", write-ahead log in `/oxia/data/wal` "
+                + diskUse(oxia, "walKilobytes") + " from the start to the end of the workloads";
+    }
+
+    private static String diskUse(JsonNode oxia, String name) {
+        return megabytes(oxia.path("start").path(name)) + " to " + megabytes(oxia.path("end").path(name));
+    }
+
+    private static String megabytes(JsonNode kilobytes) {
+        return kilobytes.isNumber() ? String.format(Locale.ROOT, "%,.1f MB", kilobytes.asLong() / 1024.0) : "unknown";
+    }
+
+    /** Whether the brokers run the transaction coordinator, and whether the applications' clients connect to it. */
+    static String transactionSupport(JsonNode brokerEnvs, JsonNode batch) {
+        return "`transactionCoordinatorEnabled` "
+                + (brokerEnvs.has("transactionCoordinatorEnabled")
+                ? code(brokerEnvs.path("transactionCoordinatorEnabled").asText()) : "not set")
+                + " on the brokers, `transactionClient` " + code(batch.path("transactionClient").asText("true"))
+                + " for the applications";
+    }
+
+    /** How the topics are divided: into partitions, or a scalable topic's segments; empty for undivided topics. */
+    static String topicDivision(JsonNode topics) {
+        if (topics.path("scalable").isObject()) {
+            return " of " + topics.path("scalable").path("initialSegments").asInt() + " segments"
+                    + (topics.path("scalable").path("autoScale").asBoolean() ? " at the start, scaled by the broker"
+                    : "") + " (scalable topics, V5 client)";
+        }
+        int partitions = topics.path("partitions").asInt(0);
+        return partitions > 0 ? " of " + partitions + " partitions" : "";
+    }
+
+    /** The type of the applications' consumers: of their subscription, or of the scalable topics' consumers. */
+    static String consumerType(JsonNode workload) {
+        JsonNode applications = workload.path("applications");
+        if (workload.path("topics").path("scalable").isObject()) {
+            String type = applications.path("scalableConsumer").asText();
+            JsonNode batch = applications.path("acknowledgmentBatch");
+            return type + " consumers, " + ("stream".equals(type) ? "cumulative" : "individual") + " acknowledgment"
+                    + (batch.isObject() ? String.format(Locale.ROOT, " after %s%s",
+                    batchSize(batch), "transaction".equals(batch.path("mode").asText())
+                            ? ", in a transaction" : "") : "");
+        }
+        String mode = applications.path("mode").asText();
+        return "compactedReaders".equals(mode) ? "compacted readers"
+                : applications.path("subscriptionType").asText("Key_Shared")
+                + ("latestState".equals(mode) ? ", latest state" : "")
+                + ("cumulative".equals(applications.path("acknowledgment").asText())
+                ? ", cumulative acknowledgment" : "");
+    }
+
+    // The number of clients that the gateways and the pods share, of those that share them
+    private static String sharedClients(JsonNode workload) {
+        List<String> parts = new ArrayList<>();
+        int gatewayClients = workload.path("gateways").path("clientCount").asInt(0);
+        if (gatewayClients > 0) {
+            parts.add(gatewayClients + " shared by the gateways");
+        }
+        int podClients = workload.path("applications").path("clientCount").asInt(0);
+        if (podClients > 0) {
+            parts.add(podClients + " shared by the applications' pods");
+        }
+        return String.join(", ", parts);
     }
 
     /**
@@ -514,8 +684,9 @@ public final class RunReport {
         } catch (IOException e) {
             return;
         }
-        report.append("\n## Metrics\n\nVictoriaMetrics scraped the metrics of the brokers, the bookies and ZooKeeper "
-                        + "every ")
+        report.append("\n## Metrics\n\nVictoriaMetrics scraped the metrics of the brokers, the bookies and ")
+                .append(Files.isRegularFile(runDirectory.resolve(METADATA_STORE_FILE)) ? "Oxia" : "ZooKeeper")
+                .append(" every ")
                 .append(metrics.path("intervalSeconds").asInt()).append(" s, with the cluster label `")
                 .append(metrics.path("cluster").asText()).append("`: [the run on the Pulsar / Messaging dashboard](")
                 .append(metrics.path("grafanaDashboard").asText())
@@ -594,8 +765,9 @@ public final class RunReport {
     private static void appendFiles(StringBuilder report, Path runDirectory, JsonNode workload) {
         List<String> links = new ArrayList<>();
         // The scenario and its resolved configuration are linked from the settings table
-        for (String name : List.of(CONSOLE_LOG, RunInfo.FILE_NAME, METRICS_FILE, NETWORK_SUMMARY_FILE,
-                NETWORK_EVENTS_FILE, "gateways/gateways-summary.json",
+        for (String name : List.of(CONSOLE_LOG, RunInfo.FILE_NAME, METRICS_FILE, SCALABLE_TOPICS_FILE,
+                METADATA_STORE_FILE,
+                NETWORK_SUMMARY_FILE, NETWORK_EVENTS_FILE, "gateways/gateways-summary.json",
                 "gateways/" + CONTAINER_LOG, "gateways/" + CLIENT_LOG, APPLICATIONS_DIRECTORY + "/" + CONTAINER_LOG,
                 APPLICATIONS_DIRECTORY + "/" + CLIENT_LOG)) {
             Path file = runDirectory.resolve(name);
@@ -712,6 +884,197 @@ public final class RunReport {
                     + " with the same message ID, redelivered, and %,d with another one: the broker persisted the"
                     + " message twice%s.%n", redelivered, republished, republished > 0
                     ? ", see each application's `republished-duplicates.txt`" : ""));
+        }
+    }
+
+    /**
+     * For the first duplicates and messages out of order of each application, what the pod that had the delivery before
+     * had done with it. Nothing without any, or without the applications' files.
+     */
+    static void appendDeliveryDetails(StringBuilder report, Path runDirectory, JsonNode workload,
+                                      List<JsonNode> consumers) throws IOException {
+        StringBuilder rows = new StringBuilder();
+        for (JsonNode consumer : consumers) {
+            int application = consumer.path("applicationIndex").asInt();
+            Path file = applicationDirectory(runDirectory, workload, application).resolve(DELIVERY_DETAILS_FILE);
+            if (!Files.isRegularFile(file)) {
+                continue;
+            }
+            for (String kind : List.of("DUPLICATE", "OUT_OF_ORDER")) {
+                int[] counts = new int[7];
+                int recorded = 0;
+                for (String line : Files.readAllLines(file)) {
+                    if (line.startsWith(kind + ",")) {
+                        recorded++;
+                        // The outcome is before the topic, whose name can have a comma
+                        counts[Math.max(0, DELIVERY_OUTCOMES.indexOf(line.split(",", 3)[1]))]++;
+                    }
+                }
+                if (recorded > 0) {
+                    rows.append(String.format(Locale.ROOT, "| %s | %s | %d | %d | %d | %d | %d | %d | %d | %d |%n",
+                            applicationName(workload, application),
+                            kind.equals("DUPLICATE") ? "Duplicates" : "Out of order", recorded, counts[1], counts[2],
+                            counts[3], counts[4], counts[5], counts[6], counts[0]));
+                }
+            }
+        }
+        if (!rows.isEmpty()) {
+            report.append("\nUp to 100 of each application, by what the pod that got the delivery before had done"
+                    + " when this one came: the same message's, or for one out of order the device's last. It had"
+                    + " called the client to acknowledge it and went on, or closed afterwards; the call ended when it"
+                    + " had begun to close, which may be too late; the call was still going on or had failed; it"
+                    + " acknowledged it only later, or never. Whether an"
+                    + " acknowledgment succeeded isn't known. Only the pods of scalable topics keep their last"
+                    + " deliveries. Each application's `" + DELIVERY_DETAILS_FILE + "` has the messages, pods and"
+                    + " times.\n\n"
+                    + "| Application | Kind | Recorded | Pod went on | Pod closed later | Pod was closing |"
+                    + " Acknowledging | Acknowledged later | Never acknowledged | Unknown |\n"
+                    + "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|\n").append(rows);
+        }
+    }
+
+    /**
+     * With pod restarts: how many pods each application closed and opened again, and the longest that either took.
+     * Nothing when none was restarted and none was scheduled.
+     */
+    static void appendPodRestarts(StringBuilder report, JsonNode workload, List<JsonNode> consumers) {
+        List<JsonNode> restarted = consumers.stream().filter(consumer ->
+                consumer.path("podRestarts").path("restarted").asLong() > 0
+                        || consumer.path("podRestarts").path("scheduled").asLong() > 0).toList();
+        if (restarted.isEmpty()) {
+            return;
+        }
+        report.append("\n## Pod restarts\n\nThe applications closed some of their pods' consumers and opened them"
+                + " again, after the pods had acknowledged what they worked on. A message whose acknowledgment the"
+                + " broker didn't have yet is delivered again, so duplicates can occur here. The times are those of the"
+                + " client's calls, not"
+                + " of the other pods taking over. The pods of a scheduled round restart one after the other;"
+                + " `pod-restarts.csv` of each application has every restart.\n\n"
+                + "| Application | Restarted pods | Scheduled | Latest after its time | Longest close"
+                + " | Longest open |\n"
+                + "|---|---:|---:|---:|---:|---:|\n");
+        for (JsonNode consumer : restarted) {
+            JsonNode restarts = consumer.path("podRestarts");
+            long scheduled = restarts.path("scheduled").asLong();
+            report.append(String.format(Locale.ROOT, "| %s | %,d | %s | %s | %,d ms | %,d ms |%n",
+                    applicationName(workload, consumer.path("applicationIndex").asInt()),
+                    restarts.path("restarted").asLong(),
+                    scheduled > 0 ? String.format(Locale.ROOT, "%,d", scheduled) : "–",
+                    scheduled > 0 && restarts.path("restarted").asLong() > 0 && restarts.has("maxLateMillis")
+                            ? String.format(Locale.ROOT, "%,d ms", restarts.path("maxLateMillis").asLong()) : "–",
+                    restarts.path("maxCloseMillis").asLong(), restarts.path("maxOpenMillis").asLong()));
+        }
+    }
+
+    /**
+     * With a pod crash: which pod of each application lost its connections and when, and how long the topics,
+     * partitions or segments that it had took to deliver again. Nothing without one.
+     */
+    static void appendPodCrashes(StringBuilder report, JsonNode workload, List<JsonNode> consumers,
+                                 long measurementStart) {
+        List<JsonNode> crashed = consumers.stream().filter(consumer -> consumer.path("podCrash").isObject()).toList();
+        if (crashed.isEmpty()) {
+            return;
+        }
+        boolean reconnect = crashed.get(0).path("podCrash").path("reconnect").asBoolean();
+        report.append("\n## Pod crash\n\nOne pod of each application lost its connections without having closed its"
+                + " consumers").append(reconnect ? ", and its client stayed, to connect again by itself"
+                : ", and was gone until the end of the run")
+                .append(". The sources are the topics, partitions or segments whose last message it had received. The"
+                        + " times are from the crash until the first and the last of them delivered a message to"
+                        + " another pod")
+                .append(reconnect ? ". That its client got them back shows in the brokers' log, not here" : "")
+                .append("; `pod-crash.csv` of each application has every source.\n\n"
+                        + "| Application | Pod | Crashed at | Its sources | Delivered to another pod | First after"
+                        + " | Last after |\n"
+                        + "|---|---:|---:|---:|---:|---:|---:|\n");
+        for (JsonNode consumer : crashed) {
+            JsonNode crash = consumer.path("podCrash");
+            boolean resumed = crash.path("resumed").asLong() > 0;
+            report.append(String.format(Locale.ROOT, "| %s | %d | %.1f s | %,d | %,d | %s | %s |%n",
+                    applicationName(workload, consumer.path("applicationIndex").asInt()), crash.path("pod").asInt(),
+                    (crash.path("epochMs").asLong() - measurementStart) / 1000.0, crash.path("sources").asLong(),
+                    crash.path("resumed").asLong(),
+                    resumed ? String.format(Locale.ROOT, "%,d ms", crash.path("firstResumedMillis").asLong()) : "–",
+                    resumed ? String.format(Locale.ROOT, "%,d ms", crash.path("lastResumedMillis").asLong()) : "–"));
+        }
+    }
+
+    /**
+     * With {@code behaviors.brokerRestarts}: how long each broker took to stop and to be back, and the longest time
+     * that the applications received nothing from a partition or segment.
+     */
+    static void appendBrokerRestarts(StringBuilder report, JsonNode restarts, long measurementStart) {
+        report.append("\n## Broker restarts\n\nEach broker was stopped once and started again. The times are from just"
+                + " before the stop was requested. A broker is ready when it says so and the other brokers list it, and"
+                + " every source, a partition or segment, delivers again when each application has received a message"
+                + " from it that was published after the process had ended. `broker-stop-<n>.log.txt` has what the"
+                + " supervisor and the broker logged for the n-th stop.\n\n"
+                + "| Broker | Stopped at | Sources | Bundles with sources | Process ended | How | Unloading | Ready"
+                + " | Every source delivers |\n|---|---:|---:|---:|---:|---|---:|---:|---:|\n");
+        for (JsonNode restart : restarts) {
+            long signal = restart.path("signalEpochMs").asLong();
+            boolean owned = restart.path("bundles").asInt() >= 0;
+            report.append(String.format(Locale.ROOT, "| %s | %.1f s | %s | %s | %.1f s | %s | %s | %.1f s | %.1f s |%n",
+                    restart.path("broker").asText(), (signal - measurementStart) / 1000.0,
+                    owned ? restart.path("sources").asText() : "–",
+                    owned ? restart.path("loadedBundles").asText() + " of " + restart.path("bundles").asText() : "–",
+                    (restart.path("stoppedEpochMs").asLong() - signal) / 1000.0, restart.path("exit").asText(),
+                    restart.path("unloadSeconds").isNumber()
+                            ? String.format(Locale.ROOT, "%.1f s", restart.path("unloadSeconds").asDouble()) : "–",
+                    (restart.path("readyEpochMs").asLong() - signal) / 1000.0,
+                    (restart.path("recoveredEpochMs").asLong() - signal) / 1000.0));
+        }
+        report.append("\nThe longest time that an application received no new message from a source, from the stop's"
+                + " request until 10 s after the broker was ready and every source delivered again. The"
+                + " sources of the brokers that stayed count too. \"Undisturbed\" is as long a time right before the"
+                + " first restart, since a source has such times without a cause.\n\n"
+                + "| Broker | Window | Median source | p99 source | Longest |\n|---|---|---:|---:|---:|\n");
+        for (JsonNode restart : restarts) {
+            appendGaps(report, restart.path("broker").asText(), "Restart", restart.path("gaps"));
+            appendGaps(report, restart.path("broker").asText(), "Undisturbed", restart.path("undisturbed"));
+        }
+    }
+
+    private static void appendGaps(StringBuilder report, String broker, String window, JsonNode gaps) {
+        report.append(gaps.isObject()
+                ? String.format(Locale.ROOT, "| %s | %s | %,d ms | %,d ms | %,d ms |%n", broker, window,
+                        gaps.path("medianMillis").asLong(), gaps.path("p99Millis").asLong(),
+                        gaps.path("longestMillis").asLong())
+                : String.format(Locale.ROOT, "| %s | %s | – | – | – |%n", broker, window));
+    }
+
+    /**
+     * With {@code applications.deliveryGapMillis}: each application's times without a message from a topic, a partition
+     * or a segment. Nothing without it.
+     */
+    static void appendDeliveryGaps(StringBuilder report, JsonNode workload, List<JsonNode> consumers) {
+        List<JsonNode> recorded = consumers.stream().filter(consumer -> consumer.path("deliveryGaps").isObject())
+                .toList();
+        if (recorded.isEmpty()) {
+            return;
+        }
+        report.append(String.format(Locale.ROOT, "%n## Delivery gaps%n%nThe times of at least %,d ms in which an"
+                        + " application received no measured message from a source, a topic, partition or segment. A"
+                        + " source with little traffic has gaps without a cause. `delivery-gaps.csv` of each"
+                        + " application has every gap with its time and the pods before and after it.%n%n"
+                        + "| Application | Sources | Gaps | Longest | On |%n|---|---:|---:|---:|---|%n",
+                recorded.get(0).path("deliveryGaps").path("thresholdMillis").asInt()));
+        for (JsonNode consumer : recorded) {
+            JsonNode gaps = consumer.path("deliveryGaps");
+            boolean any = gaps.path("gaps").asLong() > 0;
+            report.append(String.format(Locale.ROOT, "| %s | %,d | %,d | %s | %s |%n",
+                    applicationName(workload, consumer.path("applicationIndex").asInt()),
+                    gaps.path("sources").asLong(), gaps.path("gaps").asLong(),
+                    any ? String.format(Locale.ROOT, "%,d ms", gaps.path("longestMillis").asLong()) : "–",
+                    any ? code(gaps.path("longestSource").asText()) : "–"));
+        }
+        long late = recorded.stream().mapToLong(consumer -> consumer.path("deliveryGaps").path("lateReceipts").asLong())
+                .sum();
+        if (late > 0) {
+            report.append(String.format(Locale.ROOT, "%n**These gaps aren't reliable**, nor are the times after a pod's"
+                    + " crash: %,d message(s) were recorded too late to be put in the order of their times"
+                    + " (`lateReceipts`), and are left out of them.%n", late));
         }
     }
 
@@ -848,12 +1211,105 @@ public final class RunReport {
         }
     }
 
+    /** When the slowest application received its last measured message, or 0 when none recorded it. */
+    private static long lastMeasuredReceipt(List<JsonNode> consumers) {
+        return consumers.stream().mapToLong(consumer -> consumer.path("lastMeasurementMessageReceivedEpochMs")
+                .asLong()).max().orElse(0);
+    }
+
+    /** With acknowledgmentBatch, when the slowest application committed its last measured batch, or 0 without it. */
+    private static long lastMeasuredCommit(List<JsonNode> consumers) {
+        return consumers.stream().mapToLong(consumer -> consumer.path("acknowledgmentBatch")
+                .path("lastMeasuredCommitEpochMs").asLong()).max().orElse(0);
+    }
+
+    /**
+     * With {@code applications.acknowledgmentBatch}: each application's batches, their sizes, their rate until the last
+     * commit, and the latencies of the transactions. Nothing without it.
+     */
+    static void appendCommits(StringBuilder report, JsonNode workload, List<JsonNode> consumers,
+                              long measurementStart) {
+        JsonNode settings = workload.path("applications").path("acknowledgmentBatch");
+        if (!settings.isObject()) {
+            return;
+        }
+        boolean transactions = "transaction".equals(settings.path("mode").asText());
+        report.append(String.format(Locale.ROOT, "%n## Committed batches%n%nEach pod acknowledged once after %s, or"
+                        + " after those that it had %,d ms after the first, %s. The run fails"
+                        + " unless the backlog of every subscription on every segment reaches 0 before the pods close."
+                        + " An acknowledgment that was lost isn't visible when a later one covers its messages. The"
+                        + " numbers are the measured messages', and the rates are until the last commit.%n%n"
+                        + "| Application | Batches | Partial | Failed | Messages per batch, min / p10 / p50 / max |"
+                        + " Batches/s | Messages/s | Create p50 / p99 | Commit p50 / p99 |"
+                        + " Publish to commit p50 / p99 |%n"
+                        + "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|%n",
+                batchSize(settings), settings.path("maxMillis").asInt(1000), transactions
+                        ? "in a transaction, and waited for its commit" : "without a transaction, which counts as"
+                        + " committed when the client has taken the acknowledgment"));
+        for (JsonNode consumer : consumers) {
+            JsonNode batches = consumer.path("acknowledgmentBatch");
+            JsonNode sizes = batches.path("batchMessages");
+            double seconds = (batches.path("lastMeasuredCommitEpochMs").asLong() - measurementStart) / 1000.0;
+            report.append(String.format(Locale.ROOT, "| %s | %,d | %,d | %,d | %,d / %,d / %,d / %,d | %s | %s | %s"
+                            + " | %s | %s |%n", applicationName(workload, consumer.path("applicationIndex").asInt()),
+                    batches.path("measuredBatches").asLong(), batches.path("measuredPartialBatches").asLong(),
+                    batches.path("failedCommits").asLong(), sizes.path("min").asLong(), sizes.path("p10").asLong(),
+                    sizes.path("p50").asLong(), sizes.path("max").asLong(),
+                    rate(batches.path("measuredBatches").asLong(), seconds),
+                    rate(batches.path("measuredMessages").asLong(), seconds), latencies(batches.path("createMillis")),
+                    latencies(batches.path("commitMillis")), latencies(batches.path("publishToCommitMillis"))));
+        }
+    }
+
+    /**
+     * The brokers' metadata operations per second between the first and the last sample that were collected within the
+     * time, so that neither has operations from outside it. A sample counts at the middle of its requests, since the
+     * brokers answer at different times within them. Nothing without two samples.
+     */
+    static void appendMetadataOperations(StringBuilder report, Path runDirectory, long from, long to)
+            throws IOException {
+        Path file = runDirectory.resolve(METADATA_OPERATIONS_FILE);
+        if (!Files.isRegularFile(file)) {
+            return;
+        }
+        List<long[]> samples = Files.readAllLines(file).stream().skip(1)
+                .map(line -> Stream.of(line.split(",")).mapToLong(Long::parseLong).toArray())
+                .filter(sample -> sample.length == 7 && sample[0] >= from && sample[1] <= to).toList();
+        if (samples.size() < 2) {
+            return;
+        }
+        long[] first = samples.get(0);
+        long[] last = samples.get(samples.size() - 1);
+        double seconds = (last[0] + last[1] - first[0] - first[1]) / 2000.0;
+        report.append(String.format(Locale.ROOT, "%nThe brokers made %s gets, %s puts and %s deletes per second in"
+                        + " their metadata stores, the configuration metadata store included, and %s puts and %s"
+                        + " deletes per second failed, over %.0f s of the measured time until the last commit. The"
+                        + " brokers' metric doesn't count other operations, such as the range scan of each commit."
+                        + " [The samples](%s)%n", rate(last[2] - first[2], seconds),
+                rate(last[3] - first[3], seconds), rate(last[4] - first[4], seconds),
+                rate(last[5] - first[5], seconds), rate(last[6] - first[6], seconds), seconds,
+                METADATA_OPERATIONS_FILE));
+    }
+
+    private static String batchSize(JsonNode settings) {
+        int messages = settings.path("messages").asInt();
+        return messages == 1 ? "every message" : String.format(Locale.ROOT, "up to %,d messages", messages);
+    }
+
+    private static String rate(long count, double seconds) {
+        return seconds > 0 ? String.format(Locale.ROOT, "%,.1f", count / seconds) : "–";
+    }
+
+    private static String latencies(JsonNode millis) {
+        return millis.isObject() ? String.format(Locale.ROOT, "%,.1f / %,.1f ms", millis.path("p50").asDouble(),
+                millis.path("p99").asDouble()) : "–";
+    }
+
     private static void appendThroughput(StringBuilder report, JsonNode producer, List<JsonNode> consumers) {
         long measured = producer.path("measurementMessages").asLong();
         long start = producer.path("measurementStartEpochMs").asLong();
         long end = producer.path("measurementEndEpochMs").asLong();
-        long lastReceived = consumers.stream().mapToLong(c -> c.path("lastMeasurementMessageReceivedEpochMs")
-                .asLong()).max().orElse(end);
+        long lastReceived = consumers.isEmpty() ? end : lastMeasuredReceipt(consumers);
         report.append("\n## Throughput\n\n| Measure | Value |\n|---|---:|\n")
                 .append(row("Gateways' throughput", String.format(Locale.ROOT, "%,.0f msg/s",
                         producer.path("messagesPerSecond").asDouble())))
@@ -868,6 +1324,12 @@ public final class RunReport {
                     + " the time the applications were still receiving are mostly those of the last one to finish;"
                     + " the Catch-up section has each one's.\n");
         }
+    }
+
+    /** A sampled backlog with the time between the moment that it is reported for and its sample. */
+    private static String sampled(double backlog, double secondsAfter) {
+        return String.format(Locale.ROOT, "%,.0f (%.1f s %s)", backlog, Math.abs(secondsAfter),
+                secondsAfter < 0 ? "before" : "after");
     }
 
     /**
@@ -886,7 +1348,8 @@ public final class RunReport {
                 .asInt(workload.path("applications").path("caughtUpLatencyMillis").asInt(1000));
         report.append("\n## Catch-up\n\nThe applications that joined after the measurement started. Each had its"
                         + " subscription from the start, so its backlog built up until it joined. An application has"
-                        + " caught up when each of its topics delivered a measured message within ")
+                        + " caught up when each of its topics, partitions or segments delivered a measured message"
+                        + " within ")
                 .append(String.format(Locale.ROOT, "%,d", caughtUpLatency))
                 .append(" ms of its publishing; the time includes opening its pods. Its catch-up rate is the messages"
                         + " that it received until then, warmup included, per second since it joined; for an"
@@ -912,7 +1375,7 @@ public final class RunReport {
             if (backlogs != null) {
                 for (int round = samples.epochMillis().length - 1; round >= 0; round--) {
                     if (samples.epochMillis()[round] <= joined && !Double.isNaN(backlogs[round])) {
-                        backlog = String.format(Locale.ROOT, "%,.0f", backlogs[round]);
+                        backlog = sampled(backlogs[round], (samples.epochMillis()[round] - joined) / 1000.0);
                         break;
                     }
                 }
@@ -925,7 +1388,13 @@ public final class RunReport {
                 rate = caughtUp > joined ? String.format(Locale.ROOT, "%,.0f msg/s",
                         consumer.path("messagesWhenCaughtUp").asLong() * 1000.0 / (caughtUp - joined)) : "–";
             } else {
-                caughtUpAfter = "not caught up";
+                // With splits, the segments to catch up on aren't known. Older summaries don't have the field
+                caughtUpAfter = consumer.path("tracksCatchUp").asBoolean(true) ? "not caught up" : "not tracked";
+                int topics = consumer.path("catchUpTopics").asInt();
+                if (topics > 1) {
+                    caughtUpAfter += String.format(Locale.ROOT, " (%d of %d)", consumer.path("caughtUpTopics").asInt(),
+                            topics);
+                }
                 rate = lastReceived > joined ? String.format(Locale.ROOT, "%,.0f msg/s until its last message",
                         consumer.path("uniqueMessages").asLong() * 1000.0 / (lastReceived - joined)) : "–";
             }
@@ -1237,6 +1706,125 @@ public final class RunReport {
         report.append("\n</details>\n");
     }
 
+    /** The scalable topics' epochs and segments before and after the workloads, as the launcher recorded them. */
+    static void appendScalableTopics(StringBuilder report, Path runDirectory, ObjectMapper mapper)
+            throws IOException {
+        Path file = runDirectory.resolve(SCALABLE_TOPICS_FILE);
+        if (!Files.isRegularFile(file)) {
+            return;
+        }
+        JsonNode recorded = mapper.readTree(file.toFile());
+        boolean complete = true;
+        for (JsonNode topic : recorded.path("topics")) {
+            complete &= topic.path("after").isObject();
+        }
+        report.append("\n## Scalable topics\n\nEach topic's layout epoch and segments, by ID, before the workloads")
+                .append(" started and after they finished, with the broker's splits and merges ")
+                .append(recorded.path("autoScale").asBoolean() ? "on" : "off")
+                .append(recorded.path("changed").asBoolean() ? ". **The layout changed during the run.**"
+                        : complete ? ". The layout didn't change during the run."
+                        : ". Whether the layout changed is unknown, since it wasn't read after the run.");
+        report.append(" [The recorded layouts](").append(SCALABLE_TOPICS_FILE)
+                .append(") have the segments' names, which the sampled topic stats have too.\n\n")
+                .append("| Topic | Epoch before | Segments before | Epoch after | Segments after |\n")
+                .append("|---|---:|---|---:|---|\n");
+        for (JsonNode topic : recorded.path("topics")) {
+            report.append("| `").append(topic.path("topic").asText()).append("` | ")
+                    .append(layoutColumns(topic.path("before"))).append(" | ")
+                    .append(layoutColumns(topic.path("after"))).append(" |\n");
+        }
+        report.append("\nEach consumer's segments, by ID, when the gateways started. Consumers share a segment when")
+                .append(" several have it: queue consumers have every segment, and stream consumers share one only")
+                .append(" when it has several entry buckets.\n\n| Topic | Subscription | Consumer | Segments |\n")
+                .append("|---|---|---|---|\n");
+        for (JsonNode topic : recorded.path("topics")) {
+            if (!topic.path("consumers").isObject()) {
+                report.append("| `").append(topic.path("topic").asText()).append("` | not recorded | | |\n");
+            }
+            topic.path("consumers").properties().forEach(subscription -> subscription.getValue().properties()
+                    .forEach(consumer -> {
+                        List<String> ids = new ArrayList<>();
+                        consumer.getValue().forEach(id -> ids.add(id.asText()));
+                        report.append("| `").append(topic.path("topic").asText()).append("` | `")
+                                .append(subscription.getKey()).append("` | `").append(consumer.getKey())
+                                .append("` | ").append(ids.size()).append(" (").append(String.join(", ", ids))
+                                .append(") |\n");
+                    }));
+        }
+    }
+
+    /**
+     * How evenly the messages of each topic spread over its partitions or segments, from the counters that the
+     * launcher read after the run.
+     */
+    static void appendMessagesPerPartition(StringBuilder report, Path runDirectory) throws IOException {
+        Path file = runDirectory.resolve(MESSAGES_PER_PARTITION_FILE);
+        if (!Files.isRegularFile(file)) {
+            return;
+        }
+        Map<String, List<Long>> messages = new LinkedHashMap<>();
+        for (String line : Files.readAllLines(file).stream().skip(1).toList()) {
+            String[] fields = line.split(",", -1);
+            messages.computeIfAbsent(fields[0], topic -> new ArrayList<>()).add(parseStat(fields[2]));
+        }
+        report.append("\n## Messages per partition\n\nThe messages, warmup included, that the gateways published to")
+                .append(" each partition of a partitioned topic, or segment of a scalable one, from the brokers'")
+                .append(" counters after the run ([all of them](").append(MESSAGES_PER_PARTITION_FILE)
+                .append(")). A counter starts over when a broker loads the topic again, and a segment that was split")
+                .append(" or merged has only the messages from before, and is missing, with its messages, once the")
+                .append(" broker has deleted it.\n\n| Topic | Partitions or segments |")
+                .append(" Messages | Minimum | Mean | Maximum | Maximum / mean |")
+                .append("\n|---|---:|---:|---:|---:|---:|---:|\n");
+        messages.forEach((topic, counts) -> {
+            report.append("| `").append(topic).append("` | ").append(counts.size()).append(" | ");
+            if (counts.contains(MISSING_STAT)) {
+                long unknown = counts.stream().filter(count -> count == MISSING_STAT).count();
+                report.append("unknown for ").append(unknown).append(" | | | | |\n");
+                return;
+            }
+            LongSummaryStatistics stats = counts.stream().mapToLong(Long::longValue).summaryStatistics();
+            report.append(String.format(Locale.ROOT, "%,d | %,d | %,.0f | %,d | %s |%n", stats.getSum(),
+                    stats.getMin(), stats.getAverage(), stats.getMax(), stats.getSum() == 0 ? ""
+                            : String.format(Locale.ROOT, "%.3f", stats.getMax() / stats.getAverage())));
+        });
+    }
+
+    // A layout's epoch and segments, such as "2 | 3 active (1, 2, 3), 1 sealed (0); entry buckets per segment: 1"
+    private static String layoutColumns(JsonNode layout) {
+        if (!layout.isObject()) {
+            return "not recorded | not recorded";
+        }
+        Map<String, List<String>> segments = new TreeMap<>();
+        TreeSet<Integer> buckets = new TreeSet<>();
+        for (JsonNode segment : layout.path("segments")) {
+            buckets.add(segment.path("entryBuckets").asInt());
+            segments.computeIfAbsent(segment.path("state").asText().toLowerCase(Locale.ROOT),
+                    state -> new ArrayList<>()).add(segment.path("segmentId").asText());
+        }
+        return layout.path("epoch").asLong() + " | " + segments.entrySet().stream()
+                .map(state -> state.getValue().size() + " " + state.getKey() + " ("
+                        + String.join(", ", state.getValue()) + ")").collect(Collectors.joining(", "))
+                + "; entry buckets per segment: " + (buckets.isEmpty() ? "unknown"
+                : buckets.first().equals(buckets.last()) ? buckets.first() : buckets.first() + " to " + buckets.last());
+    }
+
+    // Where the topic stats come from, and what sampling the brokers' metrics took
+    private static String sampling(Path runDirectory) throws IOException {
+        Path file = runDirectory.resolve(TOPIC_STATS_SAMPLING_FILE);
+        if (!Files.isRegularFile(file)) {
+            // The sampler of the brokers' metrics writes the file at its end, which it may not have reached
+            return Files.isRegularFile(runDirectory.resolve(SCALABLE_TOPICS_FILE)) ? "the brokers' Prometheus metrics"
+                    : "the broker's topic stats once per second, or every topics / 100 seconds with"
+                    + " more than 100 topics";
+        }
+        JsonNode sampling = new ObjectMapper().readTree(file.toFile());
+        return String.format(Locale.ROOT, "the brokers' Prometheus metrics %d s after the previous sample (%d samples"
+                        + " of %,d kB, which took %d ms on average and %d ms at most, %d failed requests)",
+                sampling.path("intervalSeconds").asInt(), sampling.path("samples").asInt(),
+                sampling.path("meanBytes").asLong() / 1000, sampling.path("meanMillis").asLong(),
+                sampling.path("maxMillis").asLong(), sampling.path("failures").asInt());
+    }
+
     private static void appendTopicStats(StringBuilder report, Path runDirectory, Samples samples,
                                          long measurementStart, long measurementEnd, List<Cooldown> cooldowns,
                                          String footer)
@@ -1250,25 +1838,23 @@ public final class RunReport {
             seconds[round] = (samples.epochMillis()[round] - measurementStart) / 1000.0;
         }
         double finished = (measurementEnd - measurementStart) / 1000.0;
-        double[] totalDispatched = new double[rounds];
-        for (double[] rates : samples.dispatched().values()) {
-            for (int round = 0; round < rounds; round++) {
-                totalDispatched[round] += rates[round];
-            }
-        }
-        report.append("\n## Backlog and rates\n\nSampled from the broker's topic stats once per second, or every"
-                + " topics / 100 seconds with more than 100 topics; the rates are the deltas of its message counters"
+        report.append("\n## Backlog and rates\n\nSampled from ").append(sampling(runDirectory))
+                .append("; the rates are the deltas of its message counters"
                 + " per second between samples, and a sampled maximum is not the exact peak between samples."
                 + " The backlogs are in entries, as the broker counts them: a batch counts once, however many"
                 + " messages it has. The rates are those of the whole seconds within the measurement (0 to ")
                 .append(String.format(Locale.ROOT, "%.1f", finished))
                 .append(" s), leaving out its first and last second, where the gateways start and finish. The")
-                .append(" [sampled topic stats](").append(TOPIC_STATS_FILE).append(") are a CSV file.\n\n")
+                .append(" [sampled topic stats](").append(TOPIC_STATS_FILE).append(") are a CSV file.")
+                .append(Files.isRegularFile(runDirectory.resolve(SCALABLE_TOPICS_FILE))
+                        ? " A scalable topic's stats are those of its segments." : "")
+                .append(" A sum that lacks a topic's stats is left out.")
+                .append("\n\n")
                 .append("| Measure | Median | Minimum |\n|---|---:|---:|\n")
                 .append(rateRow("Published msg/s", samples.published(), seconds, finished))
-                .append(rateRow("Dispatched msg/s, all subscriptions", totalDispatched, seconds, finished))
+                .append(rateRow("Dispatched msg/s, all subscriptions", samples.totalDispatched(), seconds, finished))
                 .append("\n| Subscription | Sampled maximum backlog during the measurement | At |"
-                        + " Backlog when the gateways finished |\n|---|---:|---:|---:|\n");
+                        + " Backlog when the gateways finished (time of its sample) |\n|---|---:|---:|---:|\n");
         for (Map.Entry<String, double[]> entry : samples.backlog().entrySet()) {
             double[] backlog = entry.getValue();
             int atFinish = rounds - 1;
@@ -1290,8 +1876,10 @@ public final class RunReport {
             if (peak < 0) {
                 continue;
             }
-            report.append(String.format(Locale.ROOT, "| `%s` | %,.0f | %.0f s | %,.0f |%n", entry.getKey(),
-                    backlog[peak], seconds[peak], backlog[atFinish]));
+            report.append(String.format(Locale.ROOT, "| `%s` | %,.0f | %.0f s | %s |%n", entry.getKey(),
+                    backlog[peak], seconds[peak], samples.removed(entry.getKey(), atFinish) ? "–"
+                            : Double.isNaN(backlog[atFinish]) ? "unknown"
+                            : sampled(backlog[atFinish], seconds[atFinish] - finished)));
         }
         ChartTimeline timeline = chartTimeline(samples.epochMillis(), measurementStart, cooldowns);
         List<TimeSeriesRenderer.Series> throughput = new ArrayList<>();
@@ -1661,7 +2249,11 @@ public final class RunReport {
      * Reads {@code topic-stats.csv} into per-round published and dispatched rates and backlogs. The dispatched rates
      * and the backlogs are those of each subscription, summed over its topics: an application consumes all of its
      * topics through one subscription, and a line for each topic and subscription would make the charts and the
-     * backlog table unreadable for many topics. {@code topic-stats.csv} keeps the values of each topic.
+     * backlog table unreadable for many topics. {@code topic-stats.csv} keeps the values of each topic. A sum over
+     * the topics is unknown, NaN, when a topic's value is empty or its row is missing, which the sampler couldn't read,
+     * and a rate also when the previous round's is. A topic is expected in every round after its first, but for a
+     * segment, which goes away for good once it's sealed and drained. A subscription is expected on its topics until
+     * they are sampled without it for good, as after a reader closed.
      */
     static Samples readSamples(Path csv) throws IOException {
         // epoch -> topic -> in counter; epoch -> [topic, subscription] -> [backlog, out counter]
@@ -1671,66 +2263,108 @@ public final class RunReport {
         // a file sampled before the replay column existed has none
         boolean hasReplay = !lines.isEmpty() && lines.get(0).split(",").length > 6;
         for (String line : lines.subList(1, lines.size())) {
-            String[] fields = line.split(",");
+            String[] fields = line.split(",", -1);
             long epoch = Long.parseLong(fields[0]);
-            inCounters.computeIfAbsent(epoch, e -> new LinkedHashMap<>()).put(fields[1], Long.parseLong(fields[4]));
+            inCounters.computeIfAbsent(epoch, e -> new LinkedHashMap<>()).put(fields[1], parseStat(fields[4]));
             subscriptions.computeIfAbsent(epoch, e -> new HashMap<>())
-                    .put(List.of(fields[1], fields[2]), new long[] {Long.parseLong(fields[3]),
-                            Long.parseLong(fields[5]), fields.length > 6 ? Long.parseLong(fields[6]) : 0});
+                    .put(List.of(fields[1], fields[2]), new long[] {parseStat(fields[3]),
+                            parseStat(fields[5]), fields.length > 6 ? parseStat(fields[6]) : 0});
         }
         long[] epochs = inCounters.keySet().stream().mapToLong(Long::longValue).toArray();
         int rounds = epochs.length;
-        double[] published = new double[rounds];
-        Arrays.fill(published, Double.NaN);
+        double[] published = nanArray(rounds);
         Map<String, double[]> dispatched = new TreeMap<>();
         Map<String, double[]> backlog = new TreeMap<>();
         Map<String, double[]> replay = new TreeMap<>();
+        Map<String, Integer> firstRounds = new HashMap<>();
+        Map<String, Integer> lastRounds = new HashMap<>();
+        // The last round of each topic, and of each subscription on a topic
+        Map<String, Integer> lastTopicRounds = new HashMap<>();
+        Map<List<String>, Integer> lastKeyRounds = new HashMap<>();
         for (int round = 0; round < rounds; round++) {
-            Map<List<String>, long[]> current = subscriptions.get(epochs[round]);
-            for (Map.Entry<List<String>, long[]> entry : current.entrySet()) {
-                double[] values = backlog.computeIfAbsent(entry.getKey().get(1), k -> nanArray(rounds));
-                values[round] = (Double.isNaN(values[round]) ? 0 : values[round]) + entry.getValue()[0];
-                if (hasReplay) {
-                    double[] inReplay = replay.computeIfAbsent(entry.getKey().get(1), k -> nanArray(rounds));
-                    inReplay[round] = (Double.isNaN(inReplay[round]) ? 0 : inReplay[round]) + entry.getValue()[2];
-                }
-                dispatched.computeIfAbsent(entry.getKey().get(1), k -> nanArray(rounds));
-            }
-            if (round == 0) {
-                continue;
-            }
-            double elapsed = (epochs[round] - epochs[round - 1]) / 1000.0;
-            Map<String, Long> previousIn = inCounters.get(epochs[round - 1]);
-            Map<String, Long> currentIn = inCounters.get(epochs[round]);
-            if (previousIn.keySet().equals(currentIn.keySet())) {
-                long delta = 0;
-                for (Map.Entry<String, Long> entry : currentIn.entrySet()) {
-                    delta += entry.getValue() - previousIn.get(entry.getKey());
-                }
-                // A negative delta means a counter restarted, for example after a topic was reloaded.
-                published[round] = delta >= 0 ? delta / elapsed : Double.NaN;
-            }
-            // A subscription's rate is known when every one of its topics has a rate, so that a partial sum isn't
-            // mistaken for a drop in the rate
-            Map<List<String>, long[]> previous = subscriptions.get(epochs[round - 1]);
-            Map<String, Double> rates = new HashMap<>();
-            Set<String> incomplete = new HashSet<>();
-            for (Map.Entry<List<String>, long[]> entry : current.entrySet()) {
-                String subscription = entry.getKey().get(1);
-                long[] before = previous.get(entry.getKey());
-                if (before != null && entry.getValue()[1] >= before[1]) {
-                    rates.merge(subscription, (entry.getValue()[1] - before[1]) / elapsed, Double::sum);
-                } else {
-                    incomplete.add(subscription);
-                }
-            }
-            for (Map.Entry<String, Double> rate : rates.entrySet()) {
-                if (!incomplete.contains(rate.getKey())) {
-                    dispatched.get(rate.getKey())[round] = rate.getValue();
-                }
+            for (List<String> key : subscriptions.get(epochs[round]).keySet()) {
+                lastTopicRounds.put(key.get(0), round);
+                lastKeyRounds.put(key, round);
             }
         }
-        return new Samples(epochs, published, dispatched, backlog, replay);
+        // What the previous round had to have, and has: a sum without one of them would be partial
+        Set<String> previousTopics = Set.of();
+        Set<List<String>> previousKeys = Set.of();
+        for (int round = 0; round < rounds; round++) {
+            Map<String, Long> currentIn = inCounters.get(epochs[round]);
+            Map<List<String>, long[]> current = subscriptions.get(epochs[round]);
+            int currentRound = round;
+            Set<String> topics = new HashSet<>(previousTopics);
+            topics.addAll(currentIn.keySet());
+            topics.removeIf(topic -> topic.startsWith(SEGMENT_DOMAIN) && lastTopicRounds.get(topic) < currentRound);
+            Set<List<String>> keys = new HashSet<>(previousKeys);
+            keys.addAll(current.keySet());
+            keys.removeIf(key -> lastKeyRounds.get(key) < currentRound
+                    && (!topics.contains(key.get(0)) || currentIn.containsKey(key.get(0))));
+            Map<String, Double> backlogs = new HashMap<>();
+            Map<String, Double> replays = new HashMap<>();
+            for (List<String> key : keys) {
+                String subscription = key.get(1);
+                long[] values = current.get(key);
+                backlogs.merge(subscription, values != null ? statOrNaN(values[0]) : Double.NaN, Double::sum);
+                if (hasReplay) {
+                    replays.merge(subscription, values != null ? statOrNaN(values[2]) : Double.NaN, Double::sum);
+                }
+                dispatched.computeIfAbsent(subscription, k -> nanArray(rounds));
+                firstRounds.putIfAbsent(subscription, round);
+                lastRounds.put(subscription, round);
+            }
+            backlogs.forEach((subscription, sum) ->
+                    backlog.computeIfAbsent(subscription, k -> nanArray(rounds))[currentRound] = sum);
+            replays.forEach((subscription, sum) ->
+                    replay.computeIfAbsent(subscription, k -> nanArray(rounds))[currentRound] = sum);
+            if (round > 0) {
+                double elapsed = (epochs[round] - epochs[round - 1]) / 1000.0;
+                Map<String, Long> previousIn = inCounters.get(epochs[round - 1]);
+                Map<List<String>, long[]> previous = subscriptions.get(epochs[round - 1]);
+                // What only one of the two rounds has makes the rate unknown too: the messages of a topic or a
+                // subscription that went away since the previous round are missing from this one
+                Set<String> rateTopics = new HashSet<>(previousTopics);
+                rateTopics.addAll(topics);
+                double messages = 0;
+                for (String topic : rateTopics) {
+                    messages += delta(previousIn.get(topic), currentIn.get(topic));
+                }
+                published[round] = messages / elapsed;
+                Set<List<String>> rateKeys = new HashSet<>(previousKeys);
+                rateKeys.addAll(keys);
+                Map<String, Double> dispatches = new HashMap<>();
+                for (List<String> key : rateKeys) {
+                    long[] before = previous.get(key);
+                    long[] after = current.get(key);
+                    dispatches.merge(key.get(1),
+                            delta(before != null ? before[1] : null, after != null ? after[1] : null), Double::sum);
+                }
+                dispatches.forEach((subscription, sum) ->
+                        dispatched.get(subscription)[currentRound] = sum / elapsed);
+            }
+            previousTopics = topics;
+            previousKeys = keys;
+        }
+        return new Samples(epochs, published, dispatched, backlog, replay, firstRounds, lastRounds);
+    }
+
+    /**
+     * The messages that a counter counted between two rounds. Unknown, NaN, when either round lacks it, or when it
+     * restarted, for example after the topic was reloaded, which the other topics' messages would hide in a sum.
+     */
+    private static double delta(Long before, Long after) {
+        return before == null || after == null || before == MISSING_STAT || after == MISSING_STAT || after < before
+                ? Double.NaN : after - before;
+    }
+
+    // An empty column is a value that the sampler couldn't read, which mustn't pass for 0
+    private static long parseStat(String field) {
+        return field.isEmpty() ? MISSING_STAT : Long.parseLong(field);
+    }
+
+    private static double statOrNaN(long stat) {
+        return stat == MISSING_STAT ? Double.NaN : stat;
     }
 
     private static double[] nanArray(int length) {

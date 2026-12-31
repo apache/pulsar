@@ -225,7 +225,7 @@ final class ScalableCheckpointConsumer<T> implements CheckpointConsumer<T> {
         this.properties = properties;
         this.receiveQueue = new V5ReceiveQueue<>(
                 client.v4Client().externalExecutorProvider().getExecutor(), client.v4Client().timer(),
-                DEFAULT_RECEIVER_QUEUE_SIZE);
+                DEFAULT_RECEIVER_QUEUE_SIZE, this::advanceCheckpoint);
         this.log = LOG.with().attr("topic", topicName).build();
         this.asyncView = new AsyncCheckpointConsumerV5<>(this);
     }
@@ -325,31 +325,26 @@ final class ScalableCheckpointConsumer<T> implements CheckpointConsumer<T> {
 
     @Override
     public Message<T> receive() throws PulsarClientException {
-        return advanceCheckpoint(receiveQueue.take());
+        return receiveQueue.take();
     }
 
     @Override
     public Message<T> receive(Duration timeout) throws PulsarClientException {
-        return advanceCheckpoint(receiveQueue.poll(timeout));
+        return receiveQueue.poll(timeout);
     }
 
     @Override
     public Messages<T> receiveMulti(int maxMessages, Duration timeout) throws PulsarClientException {
-        List<Message<T>> batch = receiveQueue.receiveMulti(maxMessages, timeout);
-        batch.forEach(this::advanceCheckpoint);
-        return new MessagesV5<>(batch);
+        return new MessagesV5<>(receiveQueue.receiveMulti(maxMessages, timeout));
     }
 
     /**
-     * Update the checkpoint position for the segment this message belongs to. Called as
+     * Update the checkpoint position for the segment this message belongs to. Called by the receive queue as
      * messages cross the boundary from the wire-buffer to the application — that's the
      * point at which a subsequent {@link #checkpoint()} should reflect "I have processed
-     * this message".
-     *
-     * <p>{@code msg} may be null (timeout or interrupt path); returns it unchanged so the
-     * caller can pass through the receive result without an extra null-check.
+     * this message". A receive that is cancelled takes no message, so it doesn't advance the position either.
      */
-    private Message<T> advanceCheckpoint(Message<T> msg) {
+    private void advanceCheckpoint(Message<T> msg) {
         if (msg instanceof MessageV5<?> message && msg.id() instanceof MessageIdV5 id) {
             lastReceivedPositions.computeIfPresent(id.segmentId(), (__, position) -> {
                 if (position.attachment == message.checkpointAttachment()) {
@@ -358,7 +353,6 @@ final class ScalableCheckpointConsumer<T> implements CheckpointConsumer<T> {
                 return position;
             });
         }
-        return msg;
     }
 
     @Override
@@ -404,18 +398,15 @@ final class ScalableCheckpointConsumer<T> implements CheckpointConsumer<T> {
     // --- Async internals ---
 
     CompletableFuture<Message<T>> receiveAsync() {
-        return receiveQueue.receiveAsync().thenApply(this::advanceCheckpoint);
+        return receiveQueue.receiveAsync();
     }
 
     CompletableFuture<Message<T>> receiveAsync(Duration timeout) {
-        return receiveQueue.receiveAsync(timeout).thenApply(this::advanceCheckpoint);
+        return receiveQueue.receiveAsync(timeout);
     }
 
     CompletableFuture<List<Message<T>>> receiveMultiAsync(int maxMessages, Duration timeout) {
-        return receiveQueue.receiveMultiAsync(maxMessages, timeout).thenApply(batch -> {
-            batch.forEach(this::advanceCheckpoint);
-            return batch;
-        });
+        return receiveQueue.receiveMultiAsync(maxMessages, timeout);
     }
 
     CompletableFuture<Checkpoint> checkpointAsync() {

@@ -18,6 +18,8 @@
  */
 package org.apache.pulsar.metadata;
 
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.Mockito.mockConstruction;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNotNull;
@@ -27,16 +29,23 @@ import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.EnumSet;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.stream.Collectors;
 import lombok.Cleanup;
 import org.apache.commons.lang3.reflect.FieldUtils;
 import org.apache.pulsar.common.util.FutureUtil;
 import org.apache.pulsar.metadata.api.GetResult;
+import org.apache.pulsar.metadata.api.MetadataCache;
+import org.apache.pulsar.metadata.api.MetadataStore;
 import org.apache.pulsar.metadata.api.MetadataStoreConfig;
+import org.apache.pulsar.metadata.api.MetadataStoreFactory;
 import org.apache.pulsar.metadata.api.Notification;
 import org.apache.pulsar.metadata.api.NotificationType;
 import org.apache.pulsar.metadata.api.coordination.CoordinationService;
@@ -50,7 +59,11 @@ import org.apache.pulsar.metadata.api.extended.SessionEvent;
 import org.apache.pulsar.metadata.coordination.impl.CoordinationServiceImpl;
 import org.apache.pulsar.metadata.impl.DualMetadataStore;
 import org.apache.pulsar.metadata.impl.ZKMetadataStore;
+import org.apache.pulsar.metadata.impl.batching.ZKMetadataStoreBatchStrategy;
+import org.apache.zookeeper.Watcher;
+import org.apache.zookeeper.ZooKeeper;
 import org.awaitility.Awaitility;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 @Test
@@ -335,5 +348,99 @@ public class ZKSessionTest extends BaseMetadataStoreTest {
 
 
         assertTrue(store.get(path).join().isPresent());
+    }
+
+    @DataProvider
+    public Object[][] withSessionEvents() {
+        return new Object[][]{{true}, {false}};
+    }
+
+    /**
+     * The notifications and the caches have to work again after an expired session, also in a store that is created
+     * without asking for session events, such as the broker's separate configuration store.
+     */
+    @Test(dataProvider = "withSessionEvents")
+    public void testNotificationsAndCacheAfterExpiredSession(boolean withSessionEvents) throws Exception {
+        MetadataStoreConfig config = MetadataStoreConfig.builder().build();
+        @Cleanup
+        MetadataStore store = withSessionEvents ? MetadataStoreExtended.create(zks.getConnectionString(), config)
+                : MetadataStoreFactory.create(zks.getConnectionString(), config);
+        @Cleanup
+        MetadataStore otherStore = new ZKMetadataStore(zks.getConnectionString(), config, false);
+        String path = newKey();
+        BlockingQueue<Notification> notifications = new LinkedBlockingQueue<>();
+        store.registerCancellableListener(notification -> {
+            if (notification.getPath().equals(path)) {
+                notifications.add(notification);
+            }
+        });
+        MetadataCache<Integer> cache = store.getMetadataCache(Integer.class);
+        AtomicInteger value = new AtomicInteger();
+        Runnable write = () -> otherStore.put(path, Integer.toString(value.incrementAndGet()).getBytes(
+                StandardCharsets.UTF_8), Optional.empty()).join();
+
+        write.run();
+        assertNotNull(notifications.poll(10, TimeUnit.SECONDS));
+        assertEquals(cache.get(path).join(), Optional.of(1));
+        write.run();
+        assertNotNull(notifications.poll(10, TimeUnit.SECONDS));
+        Awaitility.await().untilAsserted(() -> assertEquals(cache.get(path).join(), Optional.of(2)));
+
+        // A value that changes while there is no watch, and isn't written again later
+        String unwatchedPath = newKey();
+        CountDownLatch created = new CountDownLatch(1);
+        store.registerCancellableListener(notification -> {
+            if (notification.getPath().equals(unwatchedPath)) {
+                created.countDown();
+            }
+        });
+        otherStore.put(unwatchedPath, "1".getBytes(StandardCharsets.UTF_8), Optional.empty()).join();
+        // Otherwise this notification could refresh the cache after the next change
+        assertTrue(created.await(10, TimeUnit.SECONDS));
+        assertEquals(cache.get(unwatchedPath).join(), Optional.of(1));
+        ZKMetadataStore source = (ZKMetadataStore) ((DualMetadataStore) store).getSourceStore();
+        source.getZkClient().removeAllWatches("/", Watcher.WatcherType.Any, false);
+        otherStore.put(unwatchedPath, "2".getBytes(StandardCharsets.UTF_8), Optional.empty()).join();
+        write.run();
+        assertNull(notifications.poll(1, TimeUnit.SECONDS));
+        assertEquals(cache.get(unwatchedPath).join(), Optional.of(1));
+
+        long sessionId = source.getZkSessionId();
+        zks.expireSession(sessionId);
+        Awaitility.await().atMost(Duration.ofSeconds(30)).ignoreExceptions().until(() ->
+                source.getZkSessionId() != sessionId && store.get(path).join().isPresent());
+        cache.get(path).join();
+
+        // The watch is installed again some time after the new session, so write until a notification arrives
+        notifications.clear();
+        Awaitility.await().atMost(Duration.ofSeconds(20)).until(() -> {
+            write.run();
+            return notifications.poll(1, TimeUnit.SECONDS) != null;
+        });
+        Awaitility.await().untilAsserted(() -> assertEquals(cache.get(path).join(), Optional.of(value.get())));
+        Awaitility.await().untilAsserted(() -> assertEquals(cache.get(unwatchedPath).join(), Optional.of(2)));
+    }
+
+    @Test
+    public void testFailedStartClosesClientAndSessionWatcher() {
+        Set<Thread> threadsBefore = sessionWatcherThreads();
+        AtomicReference<ZooKeeper> client = new AtomicReference<>();
+        // This is constructed last, after the session watcher was started
+        try (var ignored = mockConstruction(ZKMetadataStoreBatchStrategy.class, (strategy, context) -> {
+            client.set((ZooKeeper) context.arguments().get(3));
+            assertFalse(threadsBefore.containsAll(sessionWatcherThreads()));
+            throw new IllegalStateException("Injected failure");
+        })) {
+            assertThatThrownBy(() -> MetadataStoreFactory.create(zks.getConnectionString(),
+                    MetadataStoreConfig.builder().build())).hasRootCauseMessage("Injected failure");
+        }
+        assertFalse(client.get().getState().isAlive());
+        Awaitility.await().untilAsserted(() -> assertTrue(threadsBefore.containsAll(sessionWatcherThreads())));
+    }
+
+    private static Set<Thread> sessionWatcherThreads() {
+        return Thread.getAllStackTraces().keySet().stream()
+                .filter(thread -> thread.getName().startsWith("metadata-store-zk-session-watcher"))
+                .collect(Collectors.toSet());
     }
 }
