@@ -72,12 +72,11 @@ public class MultiConsumerPulsarSource<T> extends PushPulsarSource<T> implements
             cb.messageListener(this);
 
             Consumer<T> consumer = cb.subscribeAsync().join();
+            inputConsumers.add(consumer);
 
             if (pulsarSourceConfig.getSkipToLatest() != null && pulsarSourceConfig.getSkipToLatest()) {
                 consumer.seek(MessageId.latest);
             }
-
-            inputConsumers.add(consumer);
         }
     }
 

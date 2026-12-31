@@ -18,6 +18,7 @@
  */
 package org.apache.pulsar.functions.source;
 
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
@@ -41,6 +42,7 @@ import lombok.Setter;
 import org.apache.pulsar.client.api.Consumer;
 import org.apache.pulsar.client.api.ConsumerBuilder;
 import org.apache.pulsar.client.api.Message;
+import org.apache.pulsar.client.api.MessageId;
 import org.apache.pulsar.client.api.PulsarClientException;
 import org.apache.pulsar.client.api.Schema;
 import org.apache.pulsar.client.api.SubscriptionInitialPosition;
@@ -323,6 +325,33 @@ public class PulsarSourceTest {
             fail();
         }
 
+    }
+
+    @Test
+    public void testCloseConsumersAfterSeekFailure() throws Exception {
+        MultiConsumerPulsarSourceConfig config = getMultiConsumerPulsarConfigs(true);
+        config.setSkipToLatest(true);
+        PulsarClientImpl client = mock(PulsarClientImpl.class);
+        when(client.getSchema(anyString())).thenReturn(CompletableFuture.completedFuture(Optional.empty()));
+        ConsumerBuilder<?> builder = mock(ConsumerBuilder.class, Mockito.RETURNS_SELF);
+        Mockito.doReturn(builder).when(client).newConsumer(any());
+        Consumer<?> first = mock(Consumer.class);
+        Consumer<?> second = mock(Consumer.class);
+        Mockito.doReturn(CompletableFuture.completedFuture(first), CompletableFuture.completedFuture(second))
+                .when(builder).subscribeAsync();
+        var failure = new PulsarClientException.TimeoutException("Seek timed out");
+        Mockito.doThrow(failure).when(second).seek(MessageId.latest);
+
+        try (var source = new MultiConsumerPulsarSource<String>(client, config, Map.of(),
+                Thread.currentThread().getContextClassLoader())) {
+            assertThatThrownBy(() -> source.open(Map.of(), mock(SourceContext.class))).isSameAs(failure);
+        }
+
+        Mockito.verify(builder, Mockito.times(2)).subscribeAsync();
+        Mockito.verify(first).seek(MessageId.latest);
+        Mockito.verify(first).close();
+        Mockito.verify(second).close();
+        Mockito.verify(client, Mockito.never()).close();
     }
 
     @Test(dataProvider = "sourceImpls")
