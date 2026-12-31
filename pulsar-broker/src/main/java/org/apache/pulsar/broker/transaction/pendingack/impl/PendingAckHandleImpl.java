@@ -187,13 +187,20 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
     private void init() {
         pendingAckStoreProvider.checkInitializedBefore(persistentSubscription)
                 .thenAcceptAsync(init -> {
-                    if (init) {
-                        initPendingAckStore();
-                    } else {
+                    if (!init) {
                         completeHandleFuture();
+                    }
+                    // The first open may have failed before creating the ledger, leaving requests queued.
+                    if (init || !acceptQueue.isEmpty()) {
+                        initPendingAckStore();
                     }
                 }, internalPinnedExecutor)
                 .exceptionallyAsync(e -> {
+                    // A request can start opening the store while the check is in flight. A late failure
+                    // must not reset the state and let the retry open the same store again.
+                    if (state == State.Initializing || state == State.Ready) {
+                        return null;
+                    }
                     Throwable t = FutureUtil.unwrapCompletionException(e);
                     // Handling the exceptions in `exceptionHandleFuture`,
                     // it will be helpful to make the exception handling clearer.
