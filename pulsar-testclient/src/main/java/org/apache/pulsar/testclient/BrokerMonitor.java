@@ -31,6 +31,7 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import lombok.CustomLog;
+import org.apache.pulsar.broker.BitRateUnit;
 import org.apache.pulsar.broker.loadbalance.extensions.data.BrokerLoadData;
 import org.apache.pulsar.client.api.PulsarClient;
 import org.apache.pulsar.client.api.Schema;
@@ -373,9 +374,9 @@ public class BrokerMonitor extends CmdBase {
             final double allocatedCpuUsage = percentUsage(loadReport.getAllocatedCPU(), cpu.limit);
             final double allocatedMemoryUsage = percentUsage(loadReport.getAllocatedMemory(), memory.limit);
             final double allocatedBandwidthInUsage = percentUsage(loadReport.getAllocatedBandwidthIn(),
-                    bandwidthIn.limit);
+                    BitRateUnit.Kilobit.toByte(bandwidthIn.limit));
             final double allocatedBandwidthOutUsage = percentUsage(loadReport.getAllocatedBandwidthOut(),
-                    bandwidthOut.limit);
+                    BitRateUnit.Kilobit.toByte(bandwidthOut.limit));
             final double maxAllocatedUsage = Math.max(
                     Math.max(Math.max(allocatedCpuUsage, allocatedMemoryUsage), allocatedBandwidthInUsage),
                     allocatedBandwidthOutUsage);
