@@ -226,6 +226,9 @@ public class ScalableTopics extends AdminResource {
                     if (policies.isEmpty() || policies.get().deleted) {
                         throw new RestException(Response.Status.NOT_FOUND, "Namespace does not exist");
                     }
+                    return validateGlobalNamespaceOwnershipAsync(namespaceName);
+                })
+                .thenCompose(__ -> {
                     Map<String, String> props = properties != null ? properties : Map.of();
                     ScalableTopicMetadata metadata = ScalableTopicController.createInitialMetadata(
                             numInitialSegments,

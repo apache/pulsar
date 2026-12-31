@@ -19,6 +19,8 @@
 package org.apache.pulsar.broker.service;
 
 import static org.apache.pulsar.broker.auth.MockedPulsarServiceBaseTest.retryStrategically;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNotNull;
@@ -27,10 +29,13 @@ import static org.testng.Assert.fail;
 import com.google.common.collect.Sets;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import lombok.Cleanup;
 import org.apache.pulsar.broker.BrokerTestUtil;
 import org.apache.pulsar.broker.service.persistent.PersistentTopic;
+import org.apache.pulsar.broker.service.scalable.DagWatchSession;
+import org.apache.pulsar.broker.web.RestException;
 import org.apache.pulsar.client.admin.PulsarAdminException;
 import org.apache.pulsar.client.api.Producer;
 import org.apache.pulsar.client.api.PulsarClient;
@@ -38,6 +43,7 @@ import org.apache.pulsar.client.api.PulsarClientException;
 import org.apache.pulsar.common.naming.NamespaceBundle;
 import org.apache.pulsar.common.naming.NamespaceBundles;
 import org.apache.pulsar.common.naming.NamespaceName;
+import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.policies.data.TopicStats;
 import org.testng.annotations.AfterClass;
 import org.testng.annotations.BeforeClass;
@@ -167,6 +173,37 @@ public class PeerReplicatorTest extends ReplicatorTestBase {
         producer.close();
 
 
+    }
+
+    @Test(timeOut = 60000)
+    public void testScalableTopicCreationOutsideNamespaceClusters() throws Exception {
+        String namespace = BrokerTestUtil.newUniqueName("pulsar/scalable");
+        admin1.namespaces().createNamespace(namespace, Set.of(cluster1));
+        TopicName topic = TopicName.get("topic://" + namespace + "/orders");
+        var localResources = pulsar2.getPulsarResources().getScalableTopicResources();
+        admin2.clusters().updatePeerClusterNames(cluster2, null);
+
+        assertThatThrownBy(() -> admin2.scalableTopics().createScalableTopic(topic.toString(), 1))
+                .isInstanceOf(PulsarAdminException.PreconditionFailedException.class);
+        assertThat(localResources.getScalableTopicMetadataAsync(topic, true).get()).isEmpty();
+
+        @Cleanup
+        DagWatchSession lookup = new DagWatchSession(1, topic, new ServerCnx(pulsar2), localResources, ns2, true);
+        assertThatThrownBy(() -> lookup.start().get()).cause().isInstanceOfSatisfying(RestException.class,
+                e -> assertThat(e.getResponse().getStatus()).isEqualTo(412));
+        assertThat(localResources.getScalableTopicMetadataAsync(topic, true).get()).isEmpty();
+
+        // Only the admin request can redirect to the peer. Neither path should write locally.
+        admin2.clusters().updatePeerClusterNames(cluster2, Sets.newLinkedHashSet(List.of(cluster1)));
+        try {
+            assertThatThrownBy(() -> ns2.getScalableTopicService().createScalableTopic(topic, 1).get())
+                    .hasCauseInstanceOf(IllegalStateException.class);
+            admin2.scalableTopics().createScalableTopic(topic.toString(), 1);
+            assertThat(admin1.scalableTopics().getMetadata(topic.toString()).getSegments()).hasSize(1);
+            assertThat(localResources.getScalableTopicMetadataAsync(topic, true).get()).isEmpty();
+        } finally {
+            admin2.clusters().updatePeerClusterNames(cluster2, null);
+        }
     }
 
     @Test(timeOut = 10000)
