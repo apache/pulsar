@@ -1250,8 +1250,6 @@ public abstract class ComponentImpl implements Component<PulsarWorkerService> {
             }
             producer = worker().getClient().newProducer(Schema.AUTO_PRODUCE_BYTES())
                     .topic(inputTopicToWrite)
-                    .producerName(worker().getWorkerConfig().getWorkerId() + "-trigger-"
-                            + FunctionCommon.getFullyQualifiedName(tenant, namespace, functionName))
                     .create();
             byte[] targetArray;
             if (uploadedInputStream != null) {

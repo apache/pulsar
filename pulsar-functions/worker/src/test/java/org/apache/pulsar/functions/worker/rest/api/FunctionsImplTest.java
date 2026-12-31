@@ -20,6 +20,7 @@ package org.apache.pulsar.functions.worker.rest.api;
 
 import static org.mockito.Mockito.any;
 import static org.mockito.Mockito.anyInt;
+import static org.mockito.Mockito.anyString;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.eq;
 import static org.mockito.Mockito.mock;
@@ -44,6 +45,14 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import org.apache.distributedlog.api.namespace.Namespace;
 import org.apache.pulsar.broker.authentication.AuthenticationDataSource;
 import org.apache.pulsar.broker.authentication.AuthenticationParameters;
@@ -56,7 +65,12 @@ import org.apache.pulsar.client.admin.PulsarAdmin;
 import org.apache.pulsar.client.admin.PulsarAdminException;
 import org.apache.pulsar.client.admin.Tenants;
 import org.apache.pulsar.client.admin.Topics;
+import org.apache.pulsar.client.api.MessageId;
+import org.apache.pulsar.client.api.Producer;
+import org.apache.pulsar.client.api.ProducerBuilder;
+import org.apache.pulsar.client.api.PulsarClient;
 import org.apache.pulsar.client.api.PulsarClientException;
+import org.apache.pulsar.client.api.Schema;
 import org.apache.pulsar.common.configuration.PulsarConfigurationLoader;
 import org.apache.pulsar.common.functions.FunctionConfig;
 import org.apache.pulsar.common.naming.NamespaceName;
@@ -447,6 +461,73 @@ public class FunctionsImplTest {
                 function, "value", null, inputTopic,
                 AuthenticationParameters.builder().clientRole(superUser).build()));
         assertEquals(e.getResponse().getStatus(), Response.Status.BAD_REQUEST.getStatusCode());
+    }
+
+    @SuppressWarnings("unchecked")
+    @Test
+    public void testConcurrentTriggerFunctionsUseUniqueProducerNames() throws Exception {
+        final String inputTopic = "persistent://" + tenant + "/" + namespace + "/input";
+        FunctionConfig functionConfig = createDefaultFunctionConfig();
+        functionConfig.setOutput(null);
+        functionConfig.setCustomSerdeInputs(Collections.singletonMap(inputTopic, TopicSchema.DEFAULT_SERDE));
+        FunctionMetaData functionMetaData = new FunctionMetaData();
+        functionMetaData.setFunctionDetails().copyFrom(FunctionConfigUtils.convert(functionConfig));
+        when(mockedManager.getFunctionMetaData(tenant, namespace, function)).thenReturn(functionMetaData);
+
+        Topics mockedTopics = mock(Topics.class);
+        when(mockedPulsarAdmin.topics()).thenReturn(mockedTopics);
+        when(mockedTopics.getSubscriptions(inputTopic)).thenReturn(Collections.emptyList());
+
+        PulsarClient mockedClient = mock(PulsarClient.class);
+        when(mockedWorkerService.getClient()).thenReturn(mockedClient);
+
+        Set<String> activeProducerNames = ConcurrentHashMap.newKeySet();
+        AtomicInteger generatedNames = new AtomicInteger();
+        CountDownLatch bothCreateAttempted = new CountDownLatch(2);
+        when(mockedClient.newProducer(any(Schema.class))).thenAnswer(invocation -> {
+            ProducerBuilder<byte[]> builder = mock(ProducerBuilder.class);
+            AtomicReference<String> producerName = new AtomicReference<>();
+            when(builder.topic(anyString())).thenReturn(builder);
+            when(builder.producerName(anyString())).thenAnswer(nameInvocation -> {
+                producerName.set(nameInvocation.getArgument(0));
+                return builder;
+            });
+            when(builder.create()).thenAnswer(createInvocation -> {
+                String name = producerName.get();
+                if (name == null) {
+                    name = "auto-generated-" + generatedNames.incrementAndGet();
+                }
+                final String resolvedName = name;
+                bothCreateAttempted.countDown();
+                if (!activeProducerNames.add(resolvedName)) {
+                    throw new PulsarClientException.ProducerBusyException(
+                            "Producer with name '" + resolvedName + "' is already connected");
+                }
+                Producer<byte[]> producer = mock(Producer.class);
+                when(producer.send(any(byte[].class))).thenAnswer(sendInvocation -> {
+                    bothCreateAttempted.await(5, TimeUnit.SECONDS);
+                    return MessageId.earliest;
+                });
+                when(producer.closeAsync()).thenAnswer(closeInvocation -> {
+                    activeProducerNames.remove(resolvedName);
+                    return CompletableFuture.completedFuture(null);
+                });
+                return producer;
+            });
+            return builder;
+        });
+
+        ExecutorService executor = Executors.newFixedThreadPool(2);
+        try {
+            Future<String> first = executor.submit(() -> resource.triggerFunction(tenant, namespace, function,
+                    "value", null, inputTopic, null));
+            Future<String> second = executor.submit(() -> resource.triggerFunction(tenant, namespace, function,
+                    "value", null, inputTopic, null));
+            first.get(10, TimeUnit.SECONDS);
+            second.get(10, TimeUnit.SECONDS);
+        } finally {
+            executor.shutdownNow();
+        }
     }
 
     public static FunctionConfig createDefaultFunctionConfig() {
