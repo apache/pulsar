@@ -22,6 +22,7 @@ import static com.google.common.base.Preconditions.checkArgument;
 import io.opentelemetry.api.OpenTelemetry;
 import java.net.InetSocketAddress;
 import java.time.Clock;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -497,12 +498,13 @@ public class ClientBuilderImpl implements ClientBuilder {
 
     @Override
     public ClientBuilder dnsServerAddresses(List<InetSocketAddress> addresses) {
-        for (InetSocketAddress address : addresses) {
+        List<InetSocketAddress> dnsServers = new ArrayList<>(addresses);
+        for (InetSocketAddress address : dnsServers) {
             String ip = address.getHostString();
             checkArgument(InetAddressUtils.isIPv4Address(ip) || InetAddressUtils.isIPv6Address(ip),
                     "DnsServerAddresses need to be valid IPv4 or IPv6 addresses");
         }
-        conf.setDnsServerAddresses(addresses);
+        conf.setDnsServerAddresses(dnsServers);
         return this;
     }
 
