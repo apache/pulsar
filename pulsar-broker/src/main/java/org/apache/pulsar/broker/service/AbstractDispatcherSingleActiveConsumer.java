@@ -76,7 +76,9 @@ public abstract class AbstractDispatcherSingleActiveConsumer extends AbstractBas
             AtomicIntegerFieldUpdater.newUpdater(AbstractDispatcherSingleActiveConsumer.class, "isClosed");
     private volatile int isClosed = FALSE;
 
-    protected boolean isFirstRead = true;
+    protected volatile boolean isFirstRead = true;
+    // The mark-delete position when the first read was issued, or null if it was not issued yet
+    protected Position firstReadMarkDeletePosition;
     // For compacted reads: the position from which the subscription has been reading the original ledger, after its
     // compacted snapshot. Later compactions must not move it back to the compacted ledger past that point.
     protected Position originalLedgerReadPosition;
@@ -410,6 +412,7 @@ public abstract class AbstractDispatcherSingleActiveConsumer extends AbstractBas
 
         if (consumers.isEmpty()) {
             isFirstRead = true;
+            firstReadMarkDeletePosition = null;
             originalLedgerReadPosition = null;
         }
 
@@ -430,7 +433,8 @@ public abstract class AbstractDispatcherSingleActiveConsumer extends AbstractBas
 
     public synchronized void removeConsumer(Consumer consumer) throws BrokerServiceException {
         log.info().attr("consumer", consumer).log("Removing consumer");
-        if (!consumers.remove(consumer)) {
+        // By instance: a late second close must not remove the replacement, which equals the consumer it replaced.
+        if (!consumers.removeIf(registered -> registered == consumer)) {
             throw new ServerMetadataException("Consumer was not connected");
         }
 
@@ -519,6 +523,8 @@ public abstract class AbstractDispatcherSingleActiveConsumer extends AbstractBas
 
     public void reset() {
         resetCloseFuture();
+        // close() has closed the rate limiter. Restore it before the dispatcher accepts consumers again.
+        updateRateLimiter();
         IS_CLOSED_UPDATER.set(this, FALSE);
     }
 

@@ -43,6 +43,31 @@ import org.testng.annotations.Test;
 public class GrowableArrayBlockingQueueTest {
 
     @Test
+    public void rejectsNullElementsWithoutGrowingOrChangingTheQueue() {
+        GrowableArrayBlockingQueue<Integer> queue = new GrowableArrayBlockingQueue<>(2);
+        queue.addAll(List.of(1, 2));
+
+        assertThatThrownBy(() -> queue.put(null)).isInstanceOf(NullPointerException.class);
+        assertThatThrownBy(() -> queue.add(null)).isInstanceOf(NullPointerException.class);
+        assertThatThrownBy(() -> queue.offer(null)).isInstanceOf(NullPointerException.class);
+        assertThatThrownBy(() -> queue.offer(null, 1, TimeUnit.SECONDS)).isInstanceOf(NullPointerException.class);
+
+        assertThat(queue.capacity()).isEqualTo(2);
+        assertThat(queue.toList()).containsExactly(1, 2);
+    }
+
+    @Test
+    public void rejectsNullElementsBeforeCallingTerminationHandler() {
+        GrowableArrayBlockingQueue<Integer> queue = new GrowableArrayBlockingQueue<>();
+        List<Integer> lateItems = new ArrayList<>();
+        queue.terminate(lateItems::add);
+
+        assertThatThrownBy(() -> queue.put(null)).isInstanceOf(NullPointerException.class);
+        queue.put(1);
+        assertThat(lateItems).containsExactly(1);
+    }
+
+    @Test
     public void arraySnapshotsPreserveOrderAcrossWrapAndGrowth() {
         GrowableArrayBlockingQueue<Integer> queue = new GrowableArrayBlockingQueue<>(4);
         queue.addAll(List.of(1, 2, 3, 4));
@@ -57,6 +82,51 @@ public class GrowableArrayBlockingQueueTest {
         assertEquals(target, new Integer[]{3, 4, 5, 6, 7, null, 99});
         queue.clear();
         assertEquals(wrapped, new Object[]{3, 4, 5, 6});
+    }
+
+    @Test
+    public void containsChecksOnlyQueuedElementsAcrossWrapAndGrowth() {
+        GrowableArrayBlockingQueue<Integer> queue = new GrowableArrayBlockingQueue<>(4);
+        queue.addAll(List.of(1, 2, 3, 4));
+        queue.poll();
+        queue.poll();
+        queue.addAll(List.of(5, 6));
+
+        assertTrue(queue.contains(6));
+        assertTrue(queue.containsAll(List.of(3, 5)));
+        assertFalse(queue.contains(1));
+        assertFalse(queue.contains(null));
+        assertThat(queue.toList()).containsExactly(3, 4, 5, 6);
+
+        queue.add(7);
+        assertTrue(queue.contains(7));
+        assertFalse(queue.containsAll(List.of(4, 8)));
+        assertThat(queue.toList()).containsExactly(3, 4, 5, 6, 7);
+    }
+
+    @Test
+    public void containsUsesValueEquality() {
+        GrowableArrayBlockingQueue<List<Integer>> queue = new GrowableArrayBlockingQueue<>();
+        assertFalse(queue.contains(List.of(1)));
+        queue.add(List.of(1));
+
+        assertTrue(queue.contains(new ArrayList<>(List.of(1))));
+    }
+
+    @Test
+    public void drainToRejectsNullTargetEvenWhenEmpty() {
+        GrowableArrayBlockingQueue<Integer> queue = new GrowableArrayBlockingQueue<>();
+
+        assertThatThrownBy(() -> queue.drainTo(null)).isInstanceOf(NullPointerException.class);
+    }
+
+    @Test
+    public void drainToRejectsItselfWithoutReorderingElements() {
+        GrowableArrayBlockingQueue<Integer> queue = new GrowableArrayBlockingQueue<>(4);
+        queue.addAll(List.of(1, 2));
+
+        assertThatThrownBy(() -> queue.drainTo(queue, 1)).isInstanceOf(IllegalArgumentException.class);
+        assertThat(queue.toList()).containsExactly(1, 2);
     }
 
     @Test

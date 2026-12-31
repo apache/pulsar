@@ -31,8 +31,6 @@ import org.apache.pulsar.common.util.FutureUtil;
 import org.apache.pulsar.metadata.api.MetadataStoreException;
 import org.apache.pulsar.metadata.api.extended.CreateOption;
 import org.apache.pulsar.metadata.api.extended.MetadataStoreExtended;
-import org.apache.pulsar.metadata.impl.DualMetadataStore;
-import org.apache.pulsar.metadata.impl.ZKMetadataStore;
 
 @CustomLog
 public class PulsarLedgerIdGenerator implements LedgerIdGenerator {
@@ -106,7 +104,7 @@ public class PulsarLedgerIdGenerator implements LedgerIdGenerator {
                 EnumSet.of(CreateOption.Ephemeral, CreateOption.Sequential))
                 .thenCompose(stat -> {
                     // delete the znode for id generation
-                    store.delete(handleTheDeletePath(stat.getPath()), Optional.empty()).
+                    store.delete(stat.getPath(), Optional.empty()).
                             exceptionally(ex -> {
                                 log.warn().exception(ex).log("Exception during deleting node for id generation");
                                 return null;
@@ -234,7 +232,7 @@ public class PulsarLedgerIdGenerator implements LedgerIdGenerator {
                 .put(prefix, new byte[0], Optional.of(-1L), EnumSet.of(CreateOption.Ephemeral, CreateOption.Sequential))
                 .thenCompose(stat -> {
                     // delete the znode for id generation
-                    store.delete(handleTheDeletePath(stat.getPath()), Optional.empty()).
+                    store.delete(stat.getPath(), Optional.empty()).
                             exceptionally(ex -> {
                                 log.warn().exception(ex).log("Exception during deleting node for id generation");
                                 return null;
@@ -285,20 +283,5 @@ public class PulsarLedgerIdGenerator implements LedgerIdGenerator {
         }
 
         return ledgerIdGenPath + "/" + "ID-";
-    }
-
-    //If the config rootPath when use zk metadata store, it will append rootPath as the prefix of the path.
-    //So when we get the path from the stat, we should truncate the rootPath.
-    private String handleTheDeletePath(String path) {
-        if (store instanceof DualMetadataStore dms) {
-            if (dms.getSourceStore() instanceof ZKMetadataStore zkStore) {
-                String rootPath = zkStore.getRootPath();
-                if (rootPath == null) {
-                    return path;
-                }
-                return path.replaceFirst(rootPath, "");
-            }
-        }
-        return path;
     }
 }

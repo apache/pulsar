@@ -268,7 +268,14 @@ public class FunctionsImpl extends ComponentImpl implements Functions<PulsarWork
                                final FunctionConfig functionConfig,
                                final AuthenticationParameters authParams,
                                UpdateOptionsImpl updateOptions) {
+        updateFunction(tenant, namespace, functionName, uploadedInputStream, fileDetail, functionPkgUrl,
+                functionConfig, authParams, updateOptions, false);
+    }
 
+    void updateFunction(String tenant, String namespace, String functionName, InputStream uploadedInputStream,
+                        FormDataContentDisposition fileDetail, String functionPkgUrl, FunctionConfig functionConfig,
+                        AuthenticationParameters authParams, UpdateOptionsImpl updateOptions,
+                        boolean preserveBatchingEnabled) {
         if (!isWorkerServiceAvailable()) {
             throwUnavailableException();
         }
@@ -310,6 +317,11 @@ public class FunctionsImpl extends ComponentImpl implements Functions<PulsarWork
 
         FunctionConfig existingFunctionConfig = FunctionConfigUtils
                 .convertFromDetails(existingComponent.getFunctionDetails());
+        if (preserveBatchingEnabled) {
+            var existingBatching = existingFunctionConfig.getProducerConfig().getBatchingConfig();
+            functionConfig.getProducerConfig().getBatchingConfig()
+                    .setEnabled(existingBatching == null || existingBatching.isEnabled());
+        }
         // The rest end points take precedence over whatever is there in function config
         functionConfig.setTenant(tenant);
         functionConfig.setNamespace(namespace);
@@ -321,12 +333,18 @@ public class FunctionsImpl extends ComponentImpl implements Functions<PulsarWork
             throw new RestException(Response.Status.BAD_REQUEST, e.getMessage());
         }
 
-        if (existingFunctionConfig.equals(mergedConfig) && isBlank(functionPkgUrl) && uploadedInputStream == null
+        boolean hasNewPackage = isNotBlank(functionPkgUrl) || uploadedInputStream != null;
+        if (existingFunctionConfig.equals(mergedConfig) && !hasNewPackage
                 && (updateOptions == null || !updateOptions.isUpdateAuthData())) {
             log.error().attr("tenant", tenant).attr("namespace", namespace).attr("componentName", functionName)
 
                     .log("/ / Update contains no changes");
             throw new RestException(Response.Status.BAD_REQUEST, "Update contains no change");
+        }
+
+        boolean replacingBuiltin = hasNewPackage && isNotBlank(existingComponent.getFunctionDetails().getBuiltin());
+        if (replacingBuiltin) {
+            mergedConfig.setJar(null);
         }
 
         FunctionDetails functionDetails;
@@ -344,6 +362,7 @@ public class FunctionsImpl extends ComponentImpl implements Functions<PulsarWork
                         mergedConfig, componentPackageFile);
                 if (existingComponent.getPackageLocation().getPackagePath().startsWith(Utils.BUILTIN)
                         && !isFunctionCodeBuiltin(functionDetails)
+                        && isBlank(functionPkgUrl)
                         && (componentPackageFile == null || fileDetail == null)) {
                     throw new IllegalArgumentException(ComponentTypeUtils.toString(componentType)
                             + " Package is not provided");
@@ -372,7 +391,32 @@ public class FunctionsImpl extends ComponentImpl implements Functions<PulsarWork
             // merge from existing metadata
             FunctionMetaData functionMetaDataObj = new FunctionMetaData();
             functionMetaDataObj.copyFrom(existingComponent);
-            functionMetaDataObj.setFunctionDetails().copyFrom(functionDetails);
+            var details = functionMetaDataObj.getFunctionDetails();
+            if (replacingBuiltin) {
+                details.clearBuiltin();
+            }
+            if (functionConfig.getSecrets() != null) {
+                details.clearSecretsMap();
+            }
+            details.getSource().clearCleanupSubscription();
+            if (functionConfig.getMaxMessageRetries() != null) {
+                details.clearRetryDetails();
+            }
+            prepareProducerUpdate(details, functionDetails, functionConfig.getProducerConfig());
+            if (functionConfig.getUserConfig() != null) {
+                details.clearUserConfig();
+            }
+            if (functionConfig.getPulsarClientMemoryLimit() != null) {
+                details.clearPulsarClientMemoryLimit();
+            }
+            // LightProto copyFrom merges entries and skips default values. Replace changed specs, including zeros.
+            mergedConfig.getInputSpecs().forEach((topic, input) -> {
+                if (!input.equals(existingFunctionConfig.getInputSpecs().get(topic))) {
+                    details.getSource().getInputSpecs(topic).clear();
+                }
+            });
+            details.getSource().clearSkipToLatest();
+            details.copyFrom(functionDetails);
 
             // update auth data if need
             if (worker().getWorkerConfig().isAuthenticationEnabled()) {
@@ -419,7 +463,7 @@ public class FunctionsImpl extends ComponentImpl implements Functions<PulsarWork
             }
 
             PackageLocationMetaData packageLocationMetaData;
-            if (isNotBlank(functionPkgUrl) || uploadedInputStream != null) {
+            if (hasNewPackage) {
                 FunctionMetaData metaData = FunctionMetaDataUtils.incrMetadataVersion(functionMetaDataObj,
                         functionMetaDataObj);
                 try {

@@ -173,7 +173,8 @@ public class ModularLoadManagerImplTest {
             "testLoadSheddingPassesBundleNameAndCompletesAttempt",
             "testNamespaceIsolationPoliciesForPrimaryAndSecondaryBrokers",
             "testNeedBrokerDataUpdate",
-            "testOwnBrokerZnodeByMultipleBroker");
+            "testOwnBrokerZnodeByMultipleBroker",
+            "testSynchronousWriteRejectsUpdateWorker");
 
     public static class RecordingLoadSheddingStrategy implements LoadSheddingStrategy, ModularLoadManagerStrategy {
         private static final AtomicReference<RecordingLoadSheddingStrategy> INSTANCE = new AtomicReference<>();
@@ -561,6 +562,15 @@ public class ModularLoadManagerImplTest {
     }
 
     @Test
+    public void testSynchronousWriteRejectsUpdateWorker() throws Exception {
+        CompletableFuture<Void> round = primaryLoadManager.getUpdateExecutor().submit(() -> {
+            expectThrows(IllegalStateException.class, primaryLoadManager::writeBundleDataOnZooKeeper);
+            return primaryLoadManager.writeBundleDataOnZooKeeperAsync();
+        }).get(10, TimeUnit.SECONDS);
+        round.get(10, TimeUnit.SECONDS);
+    }
+
+    @Test
     public void testBundleDataWriteStopsWhenLeadershipChangesBeforeMetadataWrite() throws Exception {
         String bundle = mockBundleName(99);
         BundleData bundleData = new BundleData(10, 1000);
@@ -916,7 +926,9 @@ public class ModularLoadManagerImplTest {
         final NamespaceBundleStats stats1 = new NamespaceBundleStats();
         final NamespaceBundleStats stats2 = new NamespaceBundleStats();
         stats1.msgRateIn = 100;
+        stats1.msgThroughputIn = 100;
         stats2.msgRateIn = 200;
+        stats2.msgThroughputIn = 200;
         final Map<String, NamespaceBundleStats> statsMap = new ConcurrentHashMap<>();
         statsMap.put(mockBundleName(1), stats1);
         statsMap.put(mockBundleName(2), stats2);
@@ -1071,7 +1083,9 @@ public class ModularLoadManagerImplTest {
         final NamespaceBundleStats stats1 = new NamespaceBundleStats();
         final NamespaceBundleStats stats2 = new NamespaceBundleStats();
         stats1.msgRateIn = 100;
+        stats1.msgThroughputIn = 100;
         stats2.msgRateIn = 200;
+        stats2.msgThroughputIn = 200;
         final Map<String, NamespaceBundleStats> statsMap = new ConcurrentHashMap<>();
         statsMap.put(mockBundleName(1), stats1);
         statsMap.put(mockBundleName(2), stats2);
