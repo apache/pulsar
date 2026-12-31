@@ -26,8 +26,11 @@ import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.fail;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Random;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
+import lombok.Cleanup;
+import org.apache.bookkeeper.client.BKException;
 import org.apache.bookkeeper.mledger.AsyncCallbacks;
 import org.apache.bookkeeper.mledger.Entry;
 import org.apache.bookkeeper.mledger.ManagedLedger;
@@ -37,6 +40,7 @@ import org.apache.bookkeeper.mledger.Position;
 import org.apache.bookkeeper.mledger.PositionFactory;
 import org.apache.bookkeeper.mledger.ReadOnlyCursor;
 import org.apache.bookkeeper.test.MockedBookKeeperTestCase;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 public class ReadOnlyCursorTest extends MockedBookKeeperTestCase {
@@ -160,6 +164,81 @@ public class ReadOnlyCursorTest extends MockedBookKeeperTestCase {
         assertThat(cursor.getReadPosition()).isEqualTo(end);
 
         cursor.close();
+    }
+
+    @DataProvider
+    public Object[][] readOnlySequences() {
+        return new Object[][] {{0x5EEDL, 3, true}, {0xC0FFEEL, 5, false}, {0xACCE55L, 8, true}};
+    }
+
+    @Test(dataProvider = "readOnlySequences", timeOut = 30000)
+    void skipAndReadAcrossLedgerBoundaries(long seed, int capacity, boolean failOnResume) throws Exception {
+        String name = "read-only-skip-" + seed;
+        Random random = new Random(seed);
+        @Cleanup ManagedLedger ledger = factory.open(name, defaultConfig().setMaxEntriesPerLedger(capacity)
+                .setRetentionTime(-1, TimeUnit.HOURS).setRetentionSizeInMB(-1));
+        List<Position> written = new ArrayList<>();
+        for (int i = 0; i < 5 * capacity + 2; i++) {
+            if (i == capacity) {
+                bkc.addEntryFailAfter(0, BKException.Code.BookieHandleNotAvailableException);
+            }
+            written.add(ledger.addEntry(new byte[] {(byte) i}));
+        }
+        assertThat(written.get(capacity).getLedgerId()).isGreaterThan(written.get(0).getLedgerId() + 1);
+        @Cleanup ReadOnlyCursor cursor = factory.openReadOnlyCursor(name, PositionFactory.EARLIEST, defaultConfig());
+        // The first skip leaves the cursor one past the old tail. The second must skip entry zero
+        // of the successor, even when the ledger IDs are not consecutive.
+        cursor.skipEntries(capacity);
+        cursor.skipEntries(1);
+        int offset = capacity + 1;
+        while (offset < written.size() - 1) {
+            String context = "seed=" + seed + ", offset=" + offset;
+            int count = Math.min(1 + random.nextInt(capacity + 1), written.size() - 1 - offset);
+            if (offset > capacity + 1 && random.nextBoolean()) {
+                cursor.skipEntries(count);
+                offset += count;
+            } else {
+                List<Entry> entries = cursor.readEntries(count);
+                try {
+                    assertThat(entries.size()).as(context).isBetween(1, count);
+                    assertThat(entries).as(context).extracting(Entry::getPosition)
+                            .isEqualTo(written.subList(offset, offset + entries.size()));
+                    offset += entries.size();
+                } finally {
+                    entries.forEach(Entry::release);
+                }
+            }
+            assertThat(cursor.getNumberOfEntries()).as(context).isEqualTo(written.size() - offset);
+        }
+        // Skip beyond the final entry, then skip again. Neither may wrap back into the last ledger.
+        Position end = written.getLast().getNext();
+        for (int count : List.of(2, 1)) {
+            cursor.skipEntries(count);
+            assertThat(cursor.getReadPosition()).as("seed=%s, skip=%s", seed, count).isEqualTo(end);
+            assertThat(cursor.hasMoreEntries()).isFalse();
+            assertThat(cursor.getNumberOfEntries()).isZero();
+        }
+
+        // Reuse the saved position whether the next write succeeds here or retries on another ledger.
+        Position saved = cursor.getReadPosition();
+        if (failOnResume) {
+            bkc.addEntryFailAfter(0, BKException.Code.BookieHandleNotAvailableException);
+        }
+        Position next = ledger.addEntry(new byte[] {42});
+        if (failOnResume) {
+            assertThat(next.getLedgerId()).isGreaterThan(saved.getLedgerId());
+            assertThat(next.getEntryId()).isZero();
+        } else {
+            assertThat(next).isEqualTo(saved);
+        }
+        @Cleanup ReadOnlyCursor resumed = factory.openReadOnlyCursor(name, saved, defaultConfig());
+        List<Entry> entries = resumed.readEntries(2);
+        try {
+            assertThat(entries).extracting(Entry::getPosition).containsExactly(next);
+        } finally {
+            entries.forEach(Entry::release);
+        }
+        assertThat(resumed.hasMoreEntries()).isFalse();
     }
 
     @Test
