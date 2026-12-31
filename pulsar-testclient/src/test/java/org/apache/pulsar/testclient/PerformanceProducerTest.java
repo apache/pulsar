@@ -19,10 +19,13 @@
 package org.apache.pulsar.testclient;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.fail;
 import com.google.common.collect.Range;
 import com.google.common.collect.Sets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -73,6 +76,24 @@ public class PerformanceProducerTest extends MockedPulsarServiceBaseTest {
         int exitCode = lastExitCode.get();
         if (exitCode != 0) {
             fail("Unexpected JVM exit code " + exitCode);
+        }
+    }
+
+    @Test(timeOut = 60000)
+    public void testMessageLimit() throws Exception {
+        for (String api : new String[]{"v4", "v5"}) {
+            String topic = testTopic + UUID.randomUUID();
+            try (Consumer<byte[]> consumer = pulsarClient.newConsumer().topic(topic).subscriptionName("limit")
+                    .subscribe()) {
+                String args = String.format("%s --client-api %s -r 10000 -u %s -m 1000 -threads 4",
+                        topic, api, pulsar.getBrokerServiceUrl());
+                new PerformanceProducer().run(args.split(" "));
+                long stored = 0;
+                while (consumer.receive(1, TimeUnit.SECONDS) != null) {
+                    stored++;
+                }
+                Assert.assertEquals(stored, 1000L, api);
+            }
         }
     }
 
@@ -198,11 +219,23 @@ public class PerformanceProducerTest extends MockedPulsarServiceBaseTest {
         Assert.assertEquals(10, pulsar.getAdminClient().topics().getPartitionedTopicMetadata(topic).partitions);
     }
 
-    @Test
-    public void testNotExistIMessageFormatter() {
-        IMessageFormatter msgFormatter =
-                PerformanceProducerBase.getMessageFormatter("org.apache.pulsar.testclient.NonExistentFormatter");
-        Assert.assertNull(msgFormatter);
+    @Test(timeOut = 30000)
+    public void testMissingMessageFormatter() throws Exception {
+        String formatterClass = "org.apache.pulsar.testclient.NonExistentFormatter";
+        Path payload = Files.createTempFile("payload", ".txt");
+        try {
+            Files.writeString(payload, "message-%i");
+            PerformanceProducer producer = new PerformanceProducer();
+            producer.parse(new String[]{"-f", payload.toString(), "--format-payload", "--format-class", formatterClass,
+                    "-m", "1", "-u", pulsar.getBrokerServiceUrl(), testTopic + UUID.randomUUID()});
+
+            assertThatThrownBy(producer::call)
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining(formatterClass)
+                    .hasCauseInstanceOf(ClassNotFoundException.class);
+        } finally {
+            Files.deleteIfExists(payload);
+        }
     }
 
     @Test

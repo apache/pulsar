@@ -100,6 +100,21 @@ public class ComparisonChartsTest {
     }
 
     @Test
+    public void chartsOnlyTheLatenciesWhenARunHasNoTopicStats() throws Exception {
+        Path a = writeRun("baseline/run-a", 1_000, 0, 10, 2_000, 200_000);
+        Path b = writeRun("change/run-b", 4_000, 4_000, 5, 1_000, 2_000);
+        Files.delete(b.resolve(RunReport.TOPIC_STATS_FILE));
+
+        List<Path> charts = ComparisonCharts.render(ComparisonCharts.read(a, null), ComparisonCharts.read(b, null),
+                directory.resolve("charts"), false);
+
+        assertThat(charts.stream().map(path -> path.getFileName().toString()).toList()).containsExactly(
+                "latency-percentiles.svg", "latency-percentiles-separate.svg", "latency-percentiles-log.svg",
+                "latency-percentiles-log-separate.svg");
+        assertThat(Files.readString(charts.get(0))).contains("A (baseline): Publish").contains("B (change): Publish");
+    }
+
+    @Test
     public void namesTheChartsAfterTheRunsLabels() throws Exception {
         Path a = writeRun("baseline/run-a", 1_000, 0, 10, 2_000, 200_000);
         Path b = writeRun("change/run-b", 4_000, 4_000, 5, 1_000, 2_000);

@@ -127,6 +127,24 @@ public interface ServiceUnitStateChannel extends Closeable {
     boolean isOwnedInLocalView(String serviceUnit);
 
     /**
+     * Checks if the current broker still owns the service unit after its view has caught up with the channel's store,
+     * for a caller that is about to delete data. A broker that has lost its registration can be back before it
+     * receives that its service units were given to another broker, and {@link #isOwnedInLocalView(String)} is true
+     * until then.
+     *
+     * <p>It answers false without catching up if {@link #isOwnedInLocalView(String)} is false, and it fails if the
+     * view can't catch up in time. Like that check, it does not lock anything: the owner can change after
+     * it answers. How far the view catches up depends on the store, see
+     * {@link ServiceUnitStateTableView#getLatestAsync}.
+     *
+     * @param serviceUnit (e.g. bundle)
+     * @return a future of true if the service unit is Owned by the current broker. It fails with a
+     *         {@link org.apache.pulsar.broker.service.BrokerServiceException.ServiceUnitNotReadyException} if that is
+     *         not known.
+     */
+    CompletableFuture<Boolean> isOwnedInLatestStateAsync(String serviceUnit);
+
+    /**
      * Asynchronously publishes the service unit assignment event to this channel.
      * @param serviceUnit (e.g bundle)
      * @param brokerId the assigned brokerId
