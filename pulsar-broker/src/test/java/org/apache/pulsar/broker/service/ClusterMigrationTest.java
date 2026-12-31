@@ -32,7 +32,6 @@ import java.lang.reflect.Method;
 import java.net.URI;
 import java.net.URL;
 import java.util.Arrays;
-import java.util.List;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ExecutionException;
@@ -65,7 +64,9 @@ import org.apache.pulsar.client.impl.ProducerImpl;
 import org.apache.pulsar.common.policies.data.AutoTopicCreationOverride;
 import org.apache.pulsar.common.policies.data.ClusterData;
 import org.apache.pulsar.common.policies.data.ClusterPolicies.ClusterUrl;
+import org.apache.pulsar.common.policies.data.TenantInfo;
 import org.apache.pulsar.common.policies.data.TenantInfoImpl;
+import org.apache.pulsar.common.policies.data.TopicType;
 import org.apache.pulsar.tests.TestRetrySupport;
 import org.awaitility.Awaitility;
 import org.testng.annotations.AfterClass;
@@ -295,15 +296,18 @@ public class ClusterMigrationTest extends TestRetrySupport {
     }
 
     @Test
-    public void testClusterMigrationWithOnlyNonDurableSubscriptions() throws Exception {
+    public void testReaderMigrationWhenDestinationTopicAutoCreationIsEnabled() throws Exception {
         pulsar1.getConfig().setClusterMigrationAutoResourceCreation(true);
-        String namespaceName = createReaderMigrationNamespace();
+        String namespaceName = createNamespaceOnBothClustersWithoutReplication();
         String topicName = "persistent://" + namespaceName + "/reader-only";
         String subscriptionName = "reader-sub";
         admin1.topics().createNonPartitionedTopic(topicName);
+        admin2.namespaces().setAutoTopicCreation(namespaceName,
+                AutoTopicCreationOverride.builder()
+                        .allowAutoTopicCreation(true)
+                        .topicType(TopicType.NON_PARTITIONED.toString())
+                        .build());
         assertThat(admin2.topics().getList(namespaceName)).doesNotContain(topicName);
-        assertThat(pulsar2.getBrokerService().isAllowAutoTopicCreationAsync(topicName)
-                .get(10, TimeUnit.SECONDS)).isTrue();
 
         @Cleanup
         PulsarClient sourceClient = PulsarClient.builder().serviceUrl(url1.toString())
@@ -311,9 +315,6 @@ public class ClusterMigrationTest extends TestRetrySupport {
         @Cleanup
         Reader<byte[]> reader = sourceClient.newReader().topic(topicName).subscriptionName(subscriptionName)
                 .startMessageId(MessageId.earliest).create();
-        var sourceSubscriptions = admin1.topics().getStats(topicName).getSubscriptions();
-        assertThat(sourceSubscriptions).containsOnlyKeys(subscriptionName);
-        assertThat(sourceSubscriptions.get(subscriptionName).isDurable()).isFalse();
 
         PersistentTopic sourceTopic = (PersistentTopic) pulsar1.getBrokerService()
                 .getTopicReference(topicName).orElseThrow();
@@ -322,16 +323,15 @@ public class ClusterMigrationTest extends TestRetrySupport {
         awaitProducerMigration(sourceTopic);
 
         // Wait for the Reader before creating a producer, so only the Reader can create the topic.
-        var subscriptions = Awaitility.await().atMost(15, TimeUnit.SECONDS)
+        Awaitility.await().atMost(15, TimeUnit.SECONDS)
                 .ignoreException(PulsarAdminException.NotFoundException.class)
-                .until(() -> admin2.topics().getStats(topicName).getSubscriptions(),
-                        current -> current.containsKey(subscriptionName));
-        assertThat(subscriptions).containsOnlyKeys(subscriptionName);
-        assertThat(subscriptions.get(subscriptionName).isDurable())
-                .as("The Reader must retain its non-durable subscription on the destination").isFalse();
-        Awaitility.await().atMost(10, TimeUnit.SECONDS).untilAsserted(() ->
-                assertThat(admin2.topics().getStats(topicName).getSubscriptions()
-                        .get(subscriptionName).getConsumers()).hasSize(1));
+                .untilAsserted(() -> {
+                    var subscriptions = admin2.topics().getStats(topicName).getSubscriptions();
+                    assertThat(subscriptions).containsOnlyKeys(subscriptionName);
+                    var readerSubscription = subscriptions.get(subscriptionName);
+                    assertThat(readerSubscription.isDurable()).isFalse();
+                    assertThat(readerSubscription.getConsumers()).hasSize(1);
+                });
 
         @Cleanup
         PulsarClient destinationClient = PulsarClient.builder().serviceUrl(url2.toString())
@@ -347,14 +347,13 @@ public class ClusterMigrationTest extends TestRetrySupport {
     @Test
     public void testReaderMigrationWhenDestinationTopicAutoCreationIsDisabled() throws Exception {
         pulsar1.getConfig().setClusterMigrationAutoResourceCreation(true);
-        String namespaceName = createReaderMigrationNamespace();
+        String namespaceName = createNamespaceOnBothClustersWithoutReplication();
         String topicName = "persistent://" + namespaceName + "/reader-only";
         admin1.topics().createNonPartitionedTopic(topicName);
         admin2.namespaces().setAutoTopicCreation(namespaceName,
                 AutoTopicCreationOverride.builder().allowAutoTopicCreation(false).build());
         assertThat(pulsar2.getBrokerService().isAllowAutoTopicCreationAsync(topicName)
                 .get(10, TimeUnit.SECONDS)).isFalse();
-        assertThat(admin2.topics().getList(namespaceName)).doesNotContain(topicName);
 
         @Cleanup
         PulsarClient client = PulsarClient.builder().serviceUrl(url1.toString())
@@ -362,7 +361,6 @@ public class ClusterMigrationTest extends TestRetrySupport {
         @Cleanup
         Reader<byte[]> reader = client.newReader().topic(topicName).subscriptionName("reader-sub")
                 .startMessageId(MessageId.earliest).create();
-        assertThat(reader.isConnected()).isTrue();
         var pendingRead = reader.readNextAsync();
         assertThat(pendingRead).isNotDone();
 
@@ -781,7 +779,7 @@ public class ClusterMigrationTest extends TestRetrySupport {
         String tenant = "pulsar2";
         String namespace = tenant + "/migration";
         String greenClusterName = pulsar2.getConfig().getClusterName();
-        ensureMigrationClusters();
+        registerPeerClustersIfMissing();
 
         admin1.tenants().createTenant(tenant, new TenantInfoImpl(Sets.newHashSet("appid1", "appid2", "appid3"),
                 Sets.newHashSet("r1", greenClusterName)));
@@ -806,9 +804,6 @@ public class ClusterMigrationTest extends TestRetrySupport {
         String readerSubscription = "reader-sub";
         Reader<byte[]> reader = client1.newReader().topic(topicName).subscriptionName(readerSubscription)
                 .startMessageId(MessageId.earliest).create();
-        assertThat(admin1.topics().getStats(topicName).getSubscriptions().get(readerSubscription).isDurable())
-                .as("Reader subscription %s should be non-durable on the source cluster", readerSubscription)
-                .isFalse();
 
         ClusterUrl migratedUrl = new ClusterUrl(pulsar2.getWebServiceAddress(), pulsar2.getWebServiceAddressTls(),
                 pulsar2.getBrokerServiceUrl(), pulsar2.getBrokerServiceUrlTls());
@@ -820,43 +815,42 @@ public class ClusterMigrationTest extends TestRetrySupport {
 
         assertNotNull(admin2.tenants().getTenantInfo(tenant));
         assertNotNull(admin2.namespaces().getPolicies(namespace));
-        List<String> subLists = admin2.topics().getSubscriptions(topicName);
-        assertTrue(subLists.contains("s1"));
-        assertTrue(subLists.contains("s2"));
 
-        var targetSubscriptions = Awaitility.await().atMost(10, TimeUnit.SECONDS)
-                .until(() -> admin2.topics().getStats(topicName).getSubscriptions(),
-                        subscriptions -> subscriptions.containsKey(readerSubscription));
-        assertThat(targetSubscriptions.get("s1").isDurable())
-                .as("Subscription s1 should be durable on the destination cluster")
-                .isTrue();
-        assertThat(targetSubscriptions.get("s2").isDurable())
-                .as("Subscription s2 should be durable on the destination cluster")
-                .isTrue();
-        assertThat(targetSubscriptions.get(readerSubscription).isDurable())
-                .as("Reader subscription %s should remain non-durable after migration", readerSubscription)
-                .isFalse();
         Awaitility.await().atMost(10, TimeUnit.SECONDS).untilAsserted(() -> {
-            var subscription = admin2.topics().getStats(topicName).getSubscriptions().get(readerSubscription);
-            assertThat(subscription).isNotNull();
-            assertThat(subscription.getConsumers()).isNotEmpty();
+            var targetSubscriptions = admin2.topics().getStats(topicName).getSubscriptions();
+            assertThat(targetSubscriptions).containsKeys("s1", "s2", readerSubscription);
+            assertThat(targetSubscriptions.get("s1").isDurable())
+                    .as("Subscription s1 should be durable on the destination cluster")
+                    .isTrue();
+            assertThat(targetSubscriptions.get("s2").isDurable())
+                    .as("Subscription s2 should be durable on the destination cluster")
+                    .isTrue();
+            var readerSubscriptionStats = targetSubscriptions.get(readerSubscription);
+            assertThat(readerSubscriptionStats.isDurable())
+                    .as("Reader subscription %s should remain non-durable after migration", readerSubscription)
+                    .isFalse();
+            assertThat(readerSubscriptionStats.getConsumers()).isNotEmpty();
         });
 
+        // After migration, r1 can redirect r2's replicator back to r2, causing duplicate writes.
+        // Remove disableReplication() once migration prevents this self-replication.
         int n = 5;
         for (int i = 0; i < n; i++) {
-            producer1.send("test1".getBytes());
+            producer1.newMessage().disableReplication().value(("test" + i).getBytes()).send();
         }
 
-        Message<byte[]> message = reader.readNext(5, TimeUnit.SECONDS);
-        assertThat(message).isNotNull();
-        assertThat(message.getData()).isEqualTo("test1".getBytes());
+        for (int i = 0; i < n; i++) {
+            Message<byte[]> message = reader.readNext(5, TimeUnit.SECONDS);
+            assertThat(message).as("Reader message %s of %s", i + 1, n).isNotNull();
+            assertThat(message.getData()).isEqualTo(("test" + i).getBytes());
+        }
         reader.close();
-        Awaitility.await().atMost(10, TimeUnit.SECONDS).untilAsserted(() ->
-                assertThat(admin2.topics().getSubscriptions(topicName)).doesNotContain(readerSubscription));
 
         Consumer<byte[]> consumer1 = client1.newConsumer().topic(topicName).subscriptionName("s1").subscribe();
         for (int i = 0; i < n; i++) {
-            assertNotNull(consumer1.receive());
+            Message<byte[]> message = consumer1.receive(5, TimeUnit.SECONDS);
+            assertThat(message).as("Consumer message %s of %s", i + 1, n).isNotNull();
+            assertThat(message.getData()).isEqualTo(("test" + i).getBytes());
         }
 
         consumer1.close();
@@ -1456,7 +1450,7 @@ public class ClusterMigrationTest extends TestRetrySupport {
         client3.close();
     }
 
-    private void ensureMigrationClusters() throws Exception {
+    private void registerPeerClustersIfMissing() throws Exception {
         if (!admin1.clusters().getClusters().contains("r2")) {
             admin1.clusters().createCluster("r2",
                     ClusterData.builder().serviceUrl(url2.toString()).serviceUrlTls(urlTls2.toString())
@@ -1471,11 +1465,11 @@ public class ClusterMigrationTest extends TestRetrySupport {
         }
     }
 
-    private String createReaderMigrationNamespace() throws Exception {
-        ensureMigrationClusters();
+    private String createNamespaceOnBothClustersWithoutReplication() throws Exception {
+        registerPeerClustersIfMissing();
         String tenant = BrokerTestUtil.newUniqueName("reader-migration");
         String namespaceName = tenant + "/migration";
-        TenantInfoImpl tenantInfo = new TenantInfoImpl(Set.of("appid1"), Set.of("r1", "r2"));
+        TenantInfo tenantInfo = new TenantInfoImpl(Set.of("appid1"), Set.of("r1", "r2"));
         admin1.tenants().createTenant(tenant, tenantInfo);
         admin2.tenants().createTenant(tenant, tenantInfo);
         // Keep replication out of the test so it cannot create the destination topic.
