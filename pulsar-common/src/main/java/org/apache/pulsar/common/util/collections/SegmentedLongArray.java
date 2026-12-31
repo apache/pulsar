@@ -21,6 +21,7 @@ package org.apache.pulsar.common.util.collections;
 import static com.google.common.base.Preconditions.checkArgument;
 import com.google.common.annotations.VisibleForTesting;
 import java.util.Arrays;
+import java.util.Objects;
 import javax.annotation.concurrent.NotThreadSafe;
 import lombok.Getter;
 
@@ -140,13 +141,19 @@ public class SegmentedLongArray implements AutoCloseable {
     }
 
     public void writeLong(long offset, long value) {
-        long[] segment = segments[(int) (offset >>> segmentShift)];
+        long[] segment = segmentFor(offset);
         segment[(int) (offset & segmentMask)] = value;
     }
 
     public long readLong(long offset) {
-        long[] segment = segments[(int) (offset >>> segmentShift)];
+        long[] segment = segmentFor(offset);
         return segment[(int) (offset & segmentMask)];
+    }
+
+    private long[] segmentFor(long offset) {
+        Objects.requireNonNull(segments, "SegmentedLongArray is closed");
+        Objects.checkIndex(offset, capacity);
+        return segments[(int) (offset >>> segmentShift)];
     }
 
     /**

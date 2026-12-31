@@ -61,8 +61,8 @@ public class ProgressStreamTest {
                 assertThat(first.has("final")).isFalse();
 
                 // Warmup latencies reach the stream too
-                latency.recordMillis(2, false);
-                latency.recordMillis(4, true);
+                latency.recordMillis(2, TelemetryMessage.WARMUP);
+                latency.recordMillis(4, TelemetryMessage.MEASUREMENT);
                 long streamed = 0;
                 Histogram merged = new Histogram(3);
                 while (streamed < 2) {
@@ -106,8 +106,8 @@ public class ProgressStreamTest {
                 Iterator<String> iterator = lines.iterator();
                 // The first line is written once the stream has registered its recorder with both logs
                 mapper.readTree(iterator.next());
-                first.recordMillis(2, true);
-                second.recordMillis(4, true);
+                first.recordMillis(2, TelemetryMessage.MEASUREMENT);
+                second.recordMillis(4, TelemetryMessage.MEASUREMENT);
                 long streamed = 0;
                 Histogram merged = new Histogram(3);
                 while (streamed < 2) {
