@@ -377,6 +377,21 @@ public class ConsumerBuilderImplTest {
         consumerBuilderImpl.patternAutoDiscoveryPeriod(-1, TimeUnit.MINUTES);
     }
 
+    @Test
+    public void testPatternAutoDiscoveryPeriodDoesNotOverflow() {
+        ConsumerBuilderImpl<byte[]> builder = new ConsumerBuilderImpl<>(null, Schema.BYTES);
+        int maxWholeMinutes = Integer.MAX_VALUE / 60;
+        builder.patternAutoDiscoveryPeriod(maxWholeMinutes);
+        assertThat(builder.getConf().getPatternAutoDiscoveryPeriod()).isEqualTo(maxWholeMinutes * 60);
+
+        builder.patternAutoDiscoveryPeriod(maxWholeMinutes + 1);
+        assertThat(builder.getConf().getPatternAutoDiscoveryPeriod()).isEqualTo(Integer.MAX_VALUE);
+
+        // Narrowing directly to int would wrap this interval to a positive value.
+        builder.patternAutoDiscoveryPeriod(50_000, TimeUnit.DAYS);
+        assertThat(builder.getConf().getPatternAutoDiscoveryPeriod()).isEqualTo(Integer.MAX_VALUE);
+    }
+
     @Test(expectedExceptions = IllegalArgumentException.class)
     public void testConsumerBuilderImplWhenBatchReceivePolicyIsNull() {
         consumerBuilderImpl.batchReceivePolicy(null);
