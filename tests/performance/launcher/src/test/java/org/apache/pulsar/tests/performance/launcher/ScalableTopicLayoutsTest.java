@@ -187,12 +187,26 @@ public class ScalableTopicLayoutsTest {
         when(scalableTopics.getStats(TOPIC)).thenReturn(stats);
 
         ScalableTopicLayouts layouts = ScalableTopicLayouts.create(admin, scenario(false), run);
-        layouts.recordConsumers(admin, 1, 1);
+        layouts.recordConsumers(admin, List.of("app-0"), 1);
         layouts.recordAfter(admin);
 
         assertThat(recorded().at("/topics/0/before/segments/0/entryBuckets").asInt()).isEqualTo(1);
         assertThat(recorded().at("/topics/0/before/segments/1/entryBuckets").asInt()).isEqualTo(4);
         assertThat(recorded().at("/topics/0/consumers/app-0/pod-0").toString()).isEqualTo("[0,1]");
+    }
+
+    @Test
+    public void acceptsExactlyTheLaunchersSplits() throws Exception {
+        when(scalableTopics.getMetadata(TOPIC)).thenReturn(TWO_SEGMENTS, SPLIT);
+        ScalableTopicLayouts layouts = ScalableTopicLayouts.create(admin, scenario(false), run);
+        layouts.recordAfter(admin);
+
+        SegmentSplits.Split split = new SegmentSplits.Split(TOPIC, 0, List.of(2L, 3L), 1, 2);
+        assertThatCode(() -> layouts.verifySplits(List.of(split))).doesNotThrowAnyException();
+        assertThatThrownBy(() -> layouts.verifySplits(List.of())).hasMessageContaining("aren't those that the splits");
+        assertThatThrownBy(() -> layouts.verifySplits(List.of(split,
+                new SegmentSplits.Split(TOPIC, 1, List.of(4L, 5L), 1, 2))))
+                .hasMessageContaining("aren't those that the splits");
     }
 
     private JsonNode recorded() throws IOException {

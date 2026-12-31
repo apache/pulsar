@@ -460,11 +460,7 @@ public class OpenLongPairRangeSet<T extends Comparable<T>> implements LongPairRa
             } else {
                 // eg: remove-range: [(3,5) - (5,5)] -> Delete all items from 3,6->3,N,4.*,5,0->5,5
                 if (key == lowerEndpoint.getKey()) {
-                    // remove all entries from given position to last position
-                    int lastValue = set.previousSetBit(set.size());
-                    if (lastValue >= 0 && lower <= lastValue) {
-                        set.clear((int) Math.max(lower, 0), lastValue);
-                    }
+                    clearRange(set, lower, Integer.MAX_VALUE);
                 } else if (key == upperEndpoint.getKey()) {
                     // remove all entries from 0 to given position
                     clearRange(set, 0, upper);
