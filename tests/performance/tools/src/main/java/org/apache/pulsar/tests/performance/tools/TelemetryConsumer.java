@@ -399,6 +399,9 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
         // With pod restarts and the v4 client, the gate of each pod that was opened, which closes before its consumer
         private final List<ReceiptGate> restartReceipts = new CopyOnWriteArrayList<>();
         private volatile Thread crasher;
+        // With behaviors.podStall, for the application whose first pod hangs; null for the others
+        private final PodStall stall;
+        private volatile Thread staller;
         // The pods that were closed and opened again
         private final PodRestartLog restarts;
         // With applications.acknowledgmentBatch, what the pods committed; null without it
@@ -441,6 +444,7 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
             uniqueMessages = tracker::uniqueMessages;
             IotScenario.PodCrash crash = scenario.behaviors().podCrash();
             crashReceipts = crash != null && !crash.reconnect() ? new ReceiptGate() : null;
+            stall = scenario.behaviors().podStall() != null && index == 0 ? new PodStall() : null;
             restarts = new PodRestartLog(scenario.scheduledRestartRounds()
                     * scenario.behaviors().podRestarts().podsPerRestart(scenario.podsPerApplication()));
             batches = scenario.applications().acknowledgmentBatch() != null
@@ -588,6 +592,11 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
                 Thread thread = new Thread(() -> crashPod(clients, deadlineNanos), "iot-client-crasher-" + index);
                 thread.setDaemon(true);
                 crasher = thread;
+                thread.start();
+            }
+            if (stall != null && !stopping.get()) {
+                Thread thread = new Thread(() -> stallPod(deadlineNanos), "iot-client-staller-" + index);
+                staller = thread;
                 thread.start();
             }
             if (scenario.behaviors().podPauses().enabled() && !stopping.get()) {
@@ -772,6 +781,7 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
                     && expectedMessages >= 0 && summary.uniqueMessages() == expectedMessages
                     && deadLetters.get() == expectedDeadLetters && unexpectedDeadLetters.get() == 0
                     && earlyDeliveries.get() == 0 && restarts.complete() && crashDone() && opened()
+                    && (stall == null || stall.done())
                     && committedOnce(summary)
                     && (transactionalDelivery == null || transactionalDelivery.valid(index, summary));
         }
@@ -850,6 +860,7 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
                     + "  \"podRestarts\": " + restarts.toJson() + ",\n"
                     + (gaps != null ? "  \"deliveryGaps\": " + gapsResult.toJson() + ",\n" : "")
                     + (gaps != null && gaps.hasCrash() ? "  \"podCrash\": " + gapsResult.crashJson() + ",\n" : "")
+                    + (stall != null ? "  \"podStall\": " + stall.toJson() + ",\n" : "")
                     + "  \"failedAttempts\": " + failedAttempts.get() + ",\n"
                     + "  \"deadLetters\": " + deadLetters.get() + ",\n"
                     + "  \"expectedDeadLetters\": " + expectedDeadLetters + ",\n"
@@ -991,6 +1002,7 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
             interruptAndAwait(joiner);
             interruptAndAwait(restarter);
             interruptAndAwait(crasher);
+            interruptAndAwait(staller);
             interruptAndAwait(pauser);
         }
 
@@ -1040,9 +1052,13 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
             if (ownReceipts) {
                 restartReceipts.add(podReceipts);
             }
+            PodStall podStall = podIndex == 0 ? stall : null;
             if (scenario.scalable()) {
                 return ScalablePod.open(clients.scalableClient(index, podIndex), scenario, index, podIndex,
-                        (message, recent, receivedNanos) -> receivedScalable(message, podIndex, recent, receivedNanos),
+                        (message, recent, receivedNanos) -> {
+                            awaitStall(podStall);
+                            return receivedScalable(message, podIndex, recent, receivedNanos);
+                        },
                         podReceipts, batches, details,
                         error -> receiveFailure.compareAndSet(null, error));
             }
@@ -1062,6 +1078,7 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
                         .subscriptionInitialPosition(SubscriptionInitialPosition.Earliest)
                         .receiverQueueSize(receiverQueueSize())
                         .messageListener((currentConsumer, message) -> {
+                            awaitStall(podStall);
                             long receivedEpochMs = System.currentTimeMillis();
                             if (!podReceipts.enter()) {
                                 return;
@@ -1143,6 +1160,9 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
             if (first) {
                 phase.received(receivedEpochMs);
                 receiveLatency.recordMillis(latencyMillis, decoded.phase());
+                if (stall != null && podIndex == 0) {
+                    stall.processed(message.getPublishTime(), receivedEpochMs);
+                }
             }
             // after counting the message, which then counts for the catch-up
             phase.receivedFrom(message.getTopicName(), podIndex, message.getPublishTime(), receivedEpochMs, first,
@@ -1432,6 +1452,29 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
         // The same pod in each run, and another one for the next application
         private int crashingPod() {
             return index % scenario.podsPerApplication();
+        }
+
+        // Waits while the pod hangs, before it processes a message
+        private static void awaitStall(PodStall stall) {
+            if (stall != null) {
+                stall.await();
+            }
+        }
+
+        private void stallPod(long deadlineNanos) {
+            IotScenario.PodStall settings = scenario.behaviors().podStall();
+            try {
+                stall.run(MeasurementStartMarker.await(coordinationDirectory, runId, deadlineNanos)
+                        + TimeUnit.SECONDS.toMillis(settings.startSeconds()), settings.seconds());
+                System.out.println("STALL application=" + index + " pod=0 seconds=" + settings.seconds());
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+            } catch (Exception error) {
+                // Also without a measurement: the receive loop's timeout fails the run too
+                if (!stopping.get()) {
+                    restartFailure.compareAndSet(null, error);
+                }
+            }
         }
 
         // Takes a pod's client down, or only its connections, without closing the pod's consumers

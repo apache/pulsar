@@ -478,9 +478,10 @@ public class PerformanceLauncher implements Callable<Integer> {
         // The gateways' measurement start and the backlog check's answer are only in the first cluster's too
         if (remote != null && (iotScenario.applications().drainCheckSeconds() != null
                 || iotScenario.behaviors().podRestarts().startSeconds() != null
-                || iotScenario.behaviors().podCrash() != null || iotScenario.splits() != null)) {
+                || iotScenario.behaviors().podCrash() != null || iotScenario.splits() != null
+                || iotScenario.behaviors().podStall() != null)) {
             throw new IllegalArgumentException("applications.drainCheckSeconds, behaviors.podRestarts.startSeconds,"
-                    + " behaviors.podCrash and topics.scalable.splits don't support cluster.remote");
+                    + " behaviors.podCrash and podStall, and topics.scalable.splits don't support cluster.remote");
         }
         IotScenario.AcknowledgmentBatch acknowledgmentBatch = iotScenario.applications().acknowledgmentBatch();
         if (acknowledgmentBatch != null && acknowledgmentBatch.transactionClient()

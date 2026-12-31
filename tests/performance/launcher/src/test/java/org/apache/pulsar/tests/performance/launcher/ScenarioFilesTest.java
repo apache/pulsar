@@ -277,7 +277,8 @@ public class ScenarioFilesTest {
                 {"iot-scalable-telemetry-restarts", "queue"}, {"iot-scalable-telemetry-stream-restarts", "stream"},
                 {"iot-scalable-telemetry-stream-crash", "stream"}, {"iot-scalable-telemetry-catch-up", "queue"},
                 {"iot-scalable-telemetry-broker-restarts", "queue"},
-                {"iot-scalable-telemetry-reconnects", "queue"}};
+                {"iot-scalable-telemetry-reconnects", "queue"},
+                {"iot-scalable-telemetry-stuck-pod", "queue"}};
     }
 
     @Test(dataProvider = "scalableScenarios")
@@ -311,6 +312,15 @@ public class ScenarioFilesTest {
             ((ObjectNode) workload.path("applications").path("client")).remove("maxTotalReceiverQueueSize");
         }
         assertThat(scalable).isEqualTo(control);
+    }
+
+    @Test
+    public void onePodHangsInTheStuckPodScenarios() throws IOException {
+        for (String scenario : List.of("iot-scalable-telemetry-stuck-pod",
+                "iot-scalable-telemetry-stuck-pod-control")) {
+            assertThat(workload(resolve(SCENARIOS.resolve(scenario + ".yaml"), List.of())).behaviors().podStall())
+                    .isEqualTo(new IotScenario.PodStall(30, 30));
+        }
     }
 
     @Test
