@@ -27,6 +27,9 @@ num_broker_nodes    = 2
 num_proxy_nodes     = 1
 base_cidr_block     = "10.0.0.0/16"
 
+# The addresses that can connect to the nodes with SSH. Terraform asks for the value if it isn't set here.
+# ssh_cidr_blocks   = ["203.0.113.10/32"]
+
 instance_types      = {
   "zookeeper"   = "t3.small"
   "bookie"      = "i3.4xlarge"
