@@ -22,6 +22,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.CALLS_REAL_METHODS;
 import static org.mockito.Mockito.any;
+import static org.mockito.Mockito.anyBoolean;
 import static org.mockito.Mockito.anyInt;
 import static org.mockito.Mockito.anyLong;
 import static org.mockito.Mockito.anyString;
@@ -64,6 +65,7 @@ import java.util.List;
 import java.util.Optional;
 import java.util.TreeSet;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
@@ -71,6 +73,13 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import org.apache.commons.lang3.reflect.FieldUtils;
 import org.apache.commons.lang3.tuple.Pair;
+import org.apache.logging.log4j.Level;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.core.LogEvent;
+import org.apache.logging.log4j.core.LoggerContext;
+import org.apache.logging.log4j.core.appender.AbstractAppender;
+import org.apache.logging.log4j.core.config.LoggerConfig;
+import org.apache.logging.log4j.core.layout.PatternLayout;
 import org.apache.pulsar.client.api.BatcherBuilder;
 import org.apache.pulsar.client.api.CryptoKeyReader;
 import org.apache.pulsar.client.api.MessageCrypto;
@@ -1106,6 +1115,80 @@ public class ProducerImplTest {
             assertThatThrownBy(waiting.created::join).hasRootCause(keyReaderError);
             assertEquals(waiting.producer.getState(), HandlerState.State.Closed);
             verify(waiting.client).cleanupProducer(waiting.producer);
+        }
+    }
+
+    @DataProvider
+    public Object[][] keyRefreshFailures() {
+        return new Object[][] {{new PulsarClientException.CryptoException("injected")},
+                {new IllegalStateException("injected")}, {new NoClassDefFoundError("injected")}};
+    }
+
+    /** A later refresh of the data key that fails is logged for each kind of failure, and the producer goes on. */
+    @Test(dataProvider = "keyRefreshFailures")
+    public void testLaterKeyRefreshFailureIsLogged(Throwable failure) throws Exception {
+        try (ProducerWaitingForItsKey waiting = new ProducerWaitingForItsKey(null);
+             ProducerLogCapture logs = new ProducerLogCapture()) {
+            waiting.connect();
+            waiting.keyTask.get().run();
+            assertSame(waiting.created.get(10, TimeUnit.SECONDS), waiting.producer);
+
+            doThrow(failure).when(waiting.crypto).addPublicKeyCipher(any(), any());
+            waiting.keyTask.get().run();
+
+            assertThat(logs.messages()).filteredOn(message -> message.contains("Failed to refresh the data key"))
+                    .hasSize(1);
+            assertEquals(waiting.producer.getState(), HandlerState.State.Ready);
+            verify(waiting.keyTaskFuture, never()).cancel(anyBoolean());
+        }
+    }
+
+    /** A key reader that fails after the creation has timed out must not announce another attempt. */
+    @Test(dataProvider = "keyRefreshFailures")
+    public void testNoRefreshIsAnnouncedAfterAFailedCreation(Throwable failure) throws Exception {
+        try (ProducerWaitingForItsKey waiting = new ProducerWaitingForItsKey(null);
+             ProducerLogCapture logs = new ProducerLogCapture()) {
+            waiting.connect();
+            waiting.timerTasks.get(0).run(waiting.timeouts.get(0));
+            doThrow(failure).when(waiting.crypto).addPublicKeyCipher(any(), any());
+            waiting.keyTask.get().run();
+
+            assertThat(logs.messages()).noneMatch(message -> message.contains("Failed to refresh the data key"))
+                    .anyMatch(message -> message.contains("The producer is closed"));
+        }
+    }
+
+    /** Collects what the producer logs with the level warn and above. */
+    private static class ProducerLogCapture implements AutoCloseable {
+        private final LoggerContext context = (LoggerContext) LogManager.getContext(false);
+        private final LoggerConfig loggerConfig =
+                context.getConfiguration().getLoggerConfig(ProducerImpl.class.getName());
+        private final List<String> messages = new CopyOnWriteArrayList<>();
+        private final AbstractAppender appender = new AbstractAppender(
+                "ProducerLogCapture", null, PatternLayout.createDefaultLayout(), false, null) {
+            @Override
+            public void append(LogEvent event) {
+                if (ProducerImpl.class.getName().equals(event.getLoggerName())) {
+                    messages.add(event.getMessage().getFormattedMessage());
+                }
+            }
+        };
+
+        ProducerLogCapture() {
+            appender.start();
+            loggerConfig.addAppender(appender, Level.WARN, null);
+            context.updateLoggers();
+        }
+
+        List<String> messages() {
+            return messages;
+        }
+
+        @Override
+        public void close() {
+            loggerConfig.removeAppender(appender.getName());
+            context.updateLoggers();
+            appender.stop();
         }
     }
 
