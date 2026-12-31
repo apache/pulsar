@@ -199,14 +199,17 @@ public class WebSocketService implements Closeable {
     @SuppressWarnings("deprecation")
     private PulsarClient createClientInstance(ClusterData clusterData) throws IOException {
         ClientBuilder clientBuilder = PulsarClient.builder() //
-                .memoryLimit(SizeUnit.MEGA_BYTES.toBytes(config.getWebSocketPulsarClientMemoryLimitInMB()),
-                        SizeUnit.BYTES)
                 .statsInterval(0, TimeUnit.SECONDS) //
                 .allowTlsInsecureConnection(config.isTlsAllowInsecureConnection()) //
                 .enableTlsHostnameVerification(config.isTlsHostnameVerificationEnabled())
                 .tlsTrustCertsFilePath(config.getBrokerClientTrustCertsFilePath()) //
                 .ioThreads(config.getWebSocketNumIoThreads()) //
                 .connectionsPerBroker(config.getWebSocketConnectionsPerBroker());
+        // Keep the default of the client when no limit is configured: 0 would disable it, and with it the only
+        // backpressure that the producers of the proxy have.
+        if (config.getWebSocketPulsarClientMemoryLimitInMB() != null) {
+            clientBuilder.memoryLimit(config.getWebSocketPulsarClientMemoryLimitInMB(), SizeUnit.MEGA_BYTES);
+        }
         if (clientBuilder instanceof  ClientBuilderImpl) {
             ((ClientBuilderImpl) clientBuilder).originalPrincipal(WEBSOCKET_DUMMY_ORIGINAL_PRINCIPLE);
         }

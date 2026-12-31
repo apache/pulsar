@@ -21,11 +21,16 @@ package org.apache.pulsar.websocket;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
+import static org.testng.Assert.assertEquals;
 import java.io.InputStream;
 import java.util.Properties;
 import lombok.Cleanup;
+import org.apache.pulsar.client.impl.PulsarClientImpl;
+import org.apache.pulsar.client.impl.conf.ClientConfigurationData;
 import org.apache.pulsar.common.configuration.PulsarConfigurationLoader;
+import org.apache.pulsar.common.policies.data.ClusterData;
 import org.apache.pulsar.websocket.service.WebSocketProxyConfiguration;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 public class WebSocketServiceTest {
@@ -45,6 +50,35 @@ public class WebSocketServiceTest {
         WebSocketService service = spy(new WebSocketService(config));
         service.start();
         verify(service).createConfigMetadataStore(eq("memory:127.0.0.1:2181"), eq(30000), eq(true));
+    }
+
+    @DataProvider
+    public Object[][] memoryLimits() {
+        long clientDefault = new ClientConfigurationData().getMemoryLimitBytes();
+        return new Object[][] {
+                {null, clientDefault},
+                {"", clientDefault},
+                {"0", 0L},
+                {"16", 16L * 1024 * 1024},
+        };
+    }
+
+    @Test(dataProvider = "memoryLimits")
+    public void testClientMemoryLimit(String configured, long expectedBytes) throws Exception {
+        Properties properties = new Properties();
+        if (configured != null) {
+            properties.setProperty("webSocketPulsarClientMemoryLimitInMB", configured);
+        }
+        WebSocketProxyConfiguration config = PulsarConfigurationLoader.create(properties,
+                WebSocketProxyConfiguration.class);
+        @Cleanup
+        WebSocketService service = new WebSocketService(config);
+        service.setLocalCluster(ClusterData.builder().serviceUrl("http://localhost:8080")
+                .brokerServiceUrl("pulsar://localhost:6650").build());
+
+        PulsarClientImpl client = (PulsarClientImpl) service.getPulsarClient();
+
+        assertEquals(client.getConfiguration().getMemoryLimitBytes(), expectedBytes);
     }
 
 }

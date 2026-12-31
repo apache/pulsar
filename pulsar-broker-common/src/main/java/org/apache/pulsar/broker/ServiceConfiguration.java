@@ -4107,9 +4107,10 @@ public class ServiceConfiguration implements PulsarConfiguration {
 
     @FieldContext(
             category = CATEGORY_WEBSOCKET,
-            doc = "Memory limit in MBs for direct memory in Pulsar Client used in WebSocket proxy"
+            doc = "Memory limit in MBs for direct memory in Pulsar Client used in WebSocket proxy. "
+                    + "If not set, the default memory limit of the Pulsar Client is used. (0 to disable the limit)"
     )
-    private int webSocketPulsarClientMemoryLimitInMB = 0;
+    private Integer webSocketPulsarClientMemoryLimitInMB = null;
 
     @FieldContext(
         category = CATEGORY_WEBSOCKET,
