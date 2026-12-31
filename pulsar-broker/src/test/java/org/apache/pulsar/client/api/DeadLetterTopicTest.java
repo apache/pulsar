@@ -594,10 +594,11 @@ public class DeadLetterTopicTest extends SharedPulsarBaseTest {
         assertTrue(messageContent.isEmpty());
 
         deadLetterConsumer.close();
-        consumer.close();
+        try (consumer) {
+            // DLQ delivery can precede the send callback that acknowledges the source message.
+            waitForEmptyBacklog(topic, "my-subscription");
+        }
 
-        // Every message was acknowledged once it was in the DLQ
-        waitForEmptyBacklog(topic, "my-subscription");
         Consumer<byte[]> checkConsumer = this.pulsarClient.newConsumer(Schema.BYTES)
                 .topic(topic)
                 .subscriptionName("my-subscription")
@@ -1087,11 +1088,11 @@ public class DeadLetterTopicTest extends SharedPulsarBaseTest {
         } while (totalInDeadLetter < sendMessages);
 
         assertEquals(totalInDeadLetter, sendMessages);
-        consumer.close();
-
-        // Every message was acknowledged once it was in the DLQ, so none can go there again
-        for (int i = 0; i < partitionCount; i++) {
-            waitForEmptyBacklog(topic + "-partition-" + i, "my-subscription");
+        try (consumer) {
+            // Keep the source consumer open until the DLQ send callbacks acknowledge each partition.
+            for (int i = 0; i < partitionCount; i++) {
+                waitForEmptyBacklog(topic + "-partition-" + i, "my-subscription");
+            }
         }
         assertNull(deadLetterConsumer.receive(200, TimeUnit.MILLISECONDS));
         deadLetterConsumer.close();
