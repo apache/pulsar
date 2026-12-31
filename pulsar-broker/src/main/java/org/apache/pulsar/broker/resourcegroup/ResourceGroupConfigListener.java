@@ -22,8 +22,10 @@ import static org.apache.pulsar.common.util.Runnables.catchingAndLoggingThrowabl
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.Sets;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
@@ -52,6 +54,8 @@ public class ResourceGroupConfigListener implements Consumer<Notification>, Auto
     private final ResourceGroupService rgService;
     private final PulsarService pulsarService;
     private final ResourceGroupResources rgResources;
+    // Guarded by this. Only the latest read for a group may update its limits.
+    private final Map<String, Object> pendingUpdates = new HashMap<>();
     private final Runnable cancelListener;
     // Guarded by this
     private ResourceGroupNamespaceConfigListener rgNamespaceConfigListener;
@@ -123,6 +127,7 @@ public class ResourceGroupConfigListener implements Consumer<Notification>, Auto
             if (rgService.resourceGroupGet(rgName) != null) {
                 log.info().attr("resourceGroup", rgName).log("Deleting resource group");
                 rgService.resourceGroupDelete(rgName);
+                pendingUpdates.remove(rgName);
             }
         } catch (PulsarAdminException e) {
             log.error().attr("resourceGroup", rgName).exceptionMessage(e)
@@ -131,7 +136,7 @@ public class ResourceGroupConfigListener implements Consumer<Notification>, Auto
     }
 
     public synchronized void createResourceGroup(String rgName, ResourceGroup rg) {
-        if (rgService.resourceGroupGet(rgName) == null) {
+        if (!closed && rgService.resourceGroupGet(rgName) == null) {
             log.info().attr("resourceGroup", rgName).attr("value", rg).log("Creating resource group");
             try {
                 rgService.resourceGroupCreate(rgName, rg);
@@ -141,21 +146,37 @@ public class ResourceGroupConfigListener implements Consumer<Notification>, Auto
         }
     }
 
-    private void updateResourceGroup(String rgName) {
-        rgResources.getResourceGroupAsync(rgName).whenComplete((optionalRg, ex) -> {
-            if (ex != null) {
-                log.error().attr("resourceGroup", rgName).exception(ex).log("Exception when getting resource group");
+    private void updateResourceGroup(String rgName, NotificationType type) {
+        Object request = new Object();
+        synchronized (this) {
+            if (closed) {
                 return;
             }
-            ResourceGroup rg = optionalRg.get();
-            try {
-                log.info().attr("resourceGroup", rgName).attr("value", rg).log("Updating resource group");
-                rgService.resourceGroupUpdate(rgName, rg);
-            } catch (PulsarAdminException ex1) {
-                log.error().attr("resourceGroup", rgName).exception(ex1)
-                        .log("Got an exception while creating resource group");
+            if (type == NotificationType.Created && rgService.getResourceGroupInternal(rgName) == null) {
+                // The list reload will create this group. Discard reads from its previous lifetime.
+                pendingUpdates.remove(rgName);
+                return;
             }
-        });
+            pendingUpdates.put(rgName, request);
+        }
+        FutureUtil.supplySafely(() -> rgResources.getResourceGroupAsync(rgName))
+                .whenComplete((rg, ex) -> applyUpdate(rgName, request, rg, ex));
+    }
+
+    private synchronized void applyUpdate(String rgName, Object request, Optional<ResourceGroup> rg, Throwable ex) {
+        if (!pendingUpdates.remove(rgName, request) || closed) {
+            return;
+        }
+        if (ex != null) {
+            log.error().attr("resourceGroup", rgName).exception(ex).log("Exception when getting resource group");
+        } else if (rg.isPresent()) {
+            try {
+                log.info().attr("resourceGroup", rgName).attr("value", rg.get()).log("Updating resource group");
+                rgService.resourceGroupUpdate(rgName, rg.get());
+            } catch (PulsarAdminException e) {
+                log.error().attr("resourceGroup", rgName).exception(e).log("Failed to update resource group");
+            }
+        }
     }
 
     @Override
@@ -171,6 +192,10 @@ public class ResourceGroupConfigListener implements Consumer<Notification>, Auto
                 .log("Metadata store notification: Path , Type");
 
         Optional<String> rgName = ResourceGroupResources.resourceGroupNameFromPath(notifyPath);
+        // A delete and a create can both happen between list reads, leaving the same name in both lists.
+        if (notification.getType() == NotificationType.Created && rgName.isPresent()) {
+            updateResourceGroup(rgName.get(), notification.getType());
+        }
         if ((notification.getType() == NotificationType.ChildrenChanged)
             || (notification.getType() == NotificationType.Created)) {
             loadAllResourceGroupsAsync().exceptionally((ex) -> {
@@ -180,7 +205,7 @@ public class ResourceGroupConfigListener implements Consumer<Notification>, Auto
         } else if (rgName.isPresent()) {
             switch (notification.getType()) {
             case Modified:
-                updateResourceGroup(rgName.get());
+                updateResourceGroup(rgName.get(), notification.getType());
                 break;
             default:
                 break;
