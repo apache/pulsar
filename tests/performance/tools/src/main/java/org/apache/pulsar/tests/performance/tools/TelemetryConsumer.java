@@ -49,6 +49,7 @@ import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.LongSupplier;
 import java.util.stream.IntStream;
 import org.apache.pulsar.client.api.Consumer;
 import org.apache.pulsar.client.api.ConsumerBuilder;
@@ -323,8 +324,9 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
         // resets its subscription
         private volatile long expectedMessages;
         private final HdrLatencyRecorder receiveLatency;
-        private final AtomicLong firstMeasurementReceiptEpochMs = new AtomicLong();
-        private final AtomicLong lastMeasurementReceiptEpochMs = new AtomicLong();
+        // By phase: the warmup's, which nothing reads, and the measurement's, which has the four trackers below
+        private final PhaseReceipts[] phases = new PhaseReceipts[2];
+        private final LongSupplier uniqueMessages;
         // For an application that joins later: when it joined and when it caught up
         private final CatchUpTracker catchUp;
         private final AtomicReference<Throwable> joinFailure = new AtomicReference<>();
@@ -429,6 +431,14 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
             segments = scenario.splits() != null ? new SegmentReceipts() : null;
             sourceGaps = scenario.behaviors().brokerRestarts() != null
                     ? new SourceGaps(scenario.catchUpSources(), scenario.measurementMessageCount()) : null;
+            phases[TelemetryMessage.MEASUREMENT] = new PhaseReceipts(catchUp, sourceGaps, gaps, segments);
+            phases[TelemetryMessage.WARMUP] = new PhaseReceipts(
+                    new CatchUpTracker(catchUp.topics(), catchUp.thresholdMillis()),
+                    sourceGaps != null
+                            ? new SourceGaps(scenario.catchUpSources(), scenario.warmupMessageCount()) : null,
+                    gaps != null ? new DeliveryGaps(deliveryGapMillis) : null,
+                    segments != null ? new SegmentReceipts() : null);
+            uniqueMessages = tracker::uniqueMessages;
             IotScenario.PodCrash crash = scenario.behaviors().podCrash();
             crashReceipts = crash != null && !crash.reconnect() ? new ReceiptGate() : null;
             restarts = new PodRestartLog(scenario.scheduledRestartRounds()
@@ -509,7 +519,9 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
                     }
                     // when it starts to open its pods, so the catch-up includes connecting them
                     long joinEpochMs = System.currentTimeMillis();
-                    catchUp.joined(joinEpochMs);
+                    for (PhaseReceipts phase : phases) {
+                        phase.joined(joinEpochMs);
+                    }
                     System.out.println("JOIN application=" + index + " epochMs=" + joinEpochMs);
                     openPods(clients, new AtomicLong());
                     if (stopping.get()) {
@@ -821,9 +833,9 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
                     + "  \"orderingViolations\": " + summary.orderingViolations() + ",\n"
                     + "  \"invalidMessages\": " + summary.invalidMessages() + ",\n"
                     + "  \"firstMeasurementMessageReceivedEpochMs\": "
-                    + firstMeasurementReceiptEpochMs.get() + ",\n"
+                    + phases[TelemetryMessage.MEASUREMENT].firstEpochMs() + ",\n"
                     + "  \"lastMeasurementMessageReceivedEpochMs\": "
-                    + lastMeasurementReceiptEpochMs.get() + ",\n"
+                    + phases[TelemetryMessage.MEASUREMENT].lastEpochMs() + ",\n"
                     + "  \"joinSeconds\": " + scenario.joinSeconds(index) + ",\n"
                     + "  \"joinEpochMs\": " + catchUp.joinEpochMs() + ",\n"
                     + "  \"openedEpochMs\": " + openedEpochMs + ",\n"
@@ -950,9 +962,9 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
                     + "  \"podStartUpMillis\": " + startUps + ",\n"
                     + "  \"podRestarts\": " + restarts.toJson() + ",\n"
                     + "  \"firstMeasurementMessageReceivedEpochMs\": "
-                    + firstMeasurementReceiptEpochMs.get() + ",\n"
+                    + phases[TelemetryMessage.MEASUREMENT].firstEpochMs() + ",\n"
                     + "  \"lastMeasurementMessageReceivedEpochMs\": "
-                    + lastMeasurementReceiptEpochMs.get() + ",\n"
+                    + phases[TelemetryMessage.MEASUREMENT].lastEpochMs() + ",\n"
                     + "  \"joinSeconds\": 0,\n"
                     + "  \"joinEpochMs\": 0,\n"
                     + "  \"caughtUpLatencyMillis\": " + catchUp.thresholdMillis() + ",\n"
@@ -1125,26 +1137,15 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
                     decoded.sentNanos(), message.getTopicName(), Thread.currentThread().getName(),
                     message.getRedeliveryCount(), receivedEpochMs);
             boolean first = receipt.first();
+            PhaseReceipts phase = phases[decoded.phase()];
             addDetails(receipt, message, decoded, podIndex, recent, receivedNanos);
             if (first) {
-                if (decoded.measurement()) {
-                    firstMeasurementReceiptEpochMs.accumulateAndGet(receivedEpochMs,
-                            (current, received) -> current == 0 ? received : Math.min(current, received));
-                    lastMeasurementReceiptEpochMs.accumulateAndGet(receivedEpochMs, Math::max);
-                }
-                receiveLatency.recordMillis(latencyMillis, decoded.measurement());
+                phase.received(receivedEpochMs);
+                receiveLatency.recordMillis(latencyMillis, decoded.phase());
             }
-            if (sourceGaps != null && first && decoded.measurement()) {
-                sourceGaps.received(message.getTopicName(), message.getPublishTime(), receivedEpochMs);
-            }
-            if (gaps != null && decoded.measurement()) {
-                gaps.received(message.getTopicName(), podIndex, receivedEpochMs);
-            }
-            if (decoded.measurement()) {
-                // after counting the message, which then counts for the catch-up
-                catchUp.received(message.getTopicName(), message.getPublishTime(), receivedEpochMs,
-                        tracker::uniqueMessages);
-            }
+            // after counting the message, which then counts for the catch-up
+            phase.receivedFrom(message.getTopicName(), podIndex, message.getPublishTime(), receivedEpochMs, first,
+                    uniqueMessages);
             return first;
         }
 
@@ -1169,8 +1170,8 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
                 if (transactionalDelivery == null || transactionalDelivery.received(decoded)) {
                     boolean first = recordReceipt(message, decoded, receivedEpochMs, podIndex, recent,
                             receivedNanos);
-                    if (segments != null && first && decoded.measurement()) {
-                        segments.received(message.getTopicName(), receivedEpochMs);
+                    if (first) {
+                        phases[decoded.phase()].receivedFromSegment(message.getTopicName(), receivedEpochMs);
                     }
                 }
                 return true;
@@ -1219,12 +1220,8 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
                 case REGRESSION -> stateRegressions.incrementAndGet();
                 case INVALID -> stateInvalid.incrementAndGet();
             }
-            if (decoded.measurement()) {
-                firstMeasurementReceiptEpochMs.accumulateAndGet(receivedEpochMs,
-                        (current, received) -> current == 0 ? received : Math.min(current, received));
-                lastMeasurementReceiptEpochMs.accumulateAndGet(receivedEpochMs, Math::max);
-            }
-            receiveLatency.recordMillis(receivedEpochMs - message.getPublishTime(), decoded.measurement());
+            phases[decoded.phase()].received(receivedEpochMs);
+            receiveLatency.recordMillis(receivedEpochMs - message.getPublishTime(), decoded.phase());
             consumer.acknowledgeAsync(message);
         }
 
@@ -1375,12 +1372,8 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
                     if (startedUp.compareAndSet(false, true)) {
                         podStartUpMillis.add(receivedEpochMs - podStartEpochMs);
                     }
-                    if (decoded.measurement()) {
-                        firstMeasurementReceiptEpochMs.accumulateAndGet(receivedEpochMs,
-                                (current, received) -> current == 0 ? received : Math.min(current, received));
-                        lastMeasurementReceiptEpochMs.accumulateAndGet(receivedEpochMs, Math::max);
-                    }
-                    receiveLatency.recordMillis(receivedEpochMs - message.getPublishTime(), decoded.measurement());
+                    phases[decoded.phase()].received(receivedEpochMs);
+                    receiveLatency.recordMillis(receivedEpochMs - message.getPublishTime(), decoded.phase());
                 }
             } catch (RuntimeException error) {
                 stateInvalid.incrementAndGet();
