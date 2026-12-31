@@ -4213,9 +4213,8 @@ public class PersistentTopicsBase extends AdminResource {
                 FutureUtil.waitForAll(futures).handle((result, exception) -> {
                     if (exception != null) {
                         Throwable t = FutureUtil.unwrapCompletionException(exception);
-                        if (t instanceof NotFoundException) {
-                            asyncResponse.resume(new RestException(Status.NOT_FOUND,
-                                    getTopicNotFoundErrorMessage(topicName.toString())));
+                        if (t instanceof NotFoundException notFound) {
+                            asyncResponse.resume(new RestException(notFound));
                         } else {
                             log.error("[{}] Failed to terminate topic {}", clientAppId(), topicName, t);
                             resumeAsyncResponseExceptionally(asyncResponse, t);
