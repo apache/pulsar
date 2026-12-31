@@ -270,9 +270,10 @@ function renderSummary({ pullRequestUrl, blockers, config }) {
       + `for review, when review feedback is resolved, when the \`${label}\` label is added or when `
       + `the pull request below this one in a stack is merged. Once the checks above are addressed, `
       + `start a new run by pushing to the branch, by adding a "/pulsarbot rerun" comment to the pull `
-      + `request, or by re-running the failed jobs in the GitHub Actions UI. GitHub doesn't allow re-running `
-      + `a workflow run that is older than 30 days. In that case, merge the latest changes of the base `
-      + `branch into the pull request branch and push it.`
+      + `request, or by re-running the failed jobs in the GitHub Actions UI. A re-run tests the same merge `
+      + `commit as this run, and GitHub doesn't allow re-running a workflow run that is older than 30 days. `
+      + `When the base branch has moved a lot or the run is too old, merge the latest changes of the base `
+      + `branch into the pull request branch and push it instead.`
   ];
   return `
 ## Pulsar CI didn't run for this pull request
