@@ -6807,17 +6807,25 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
             currentLedgerId = nextValidPosition.getLedgerId();
             currentEntryId = nextValidPosition.getEntryId();
         }
-        // A shadow handle can lag behind a termination notification or point to an unconfirmed
-        // replacement. Bound the walk by the LAC sampled before reading the ledger counts.
-        Position lac = lastConfirmedEntry;
-        while (entriesToSkip >= 0) {
-            if (currentLedgerId > lac.getLedgerId()) {
-                return lac;
+        // A shadow handle can lag behind the LAC. Sample the LAC before consulting the ledger list.
+        Position last = lastConfirmedEntry;
+        // Recovery can drop the terminal ledger but keep its termination position. Bound every skip
+        // by the last retained entry, even when the starting position is already past it.
+        if (last.getEntryId() < 0 || !ledgerExists(last.getLedgerId())) {
+            Position previous = getPreviousPosition(PositionFactory.create(last.getLedgerId(), -1));
+            if (previous.getEntryId() < 0) {
+                return last;
             }
-            boolean lastLedger = currentLedgerId == lac.getLedgerId();
+            last = previous;
+        }
+        while (entriesToSkip >= 0) {
+            if (currentLedgerId > last.getLedgerId()) {
+                return last;
+            }
+            boolean lastLedger = currentLedgerId == last.getLedgerId();
             long totalEntriesInCurrentLedger;
             if (lastLedger) {
-                totalEntriesInCurrentLedger = lac.getEntryId() + 1;
+                totalEntriesInCurrentLedger = last.getEntryId() + 1;
             } else {
                 LedgerInfo ledgerInfo = ledgers.get(currentLedgerId);
                 totalEntriesInCurrentLedger = ledgerInfo != null ? ledgerInfo.getEntries() : 0;
@@ -6833,17 +6841,11 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                 // skip remaining entry from the next ledger
                 entriesToSkip -= unreadEntriesInCurrentLedger;
                 if (lastLedger) {
-                    currentEntryId = totalEntriesInCurrentLedger;
-                    break;
+                    return last;
                 }
                 Long nextLedgerId = ledgers.higherKey(currentLedgerId);
                 if (nextLedgerId == null) {
-                    // Recovery may have dropped an empty terminal ledger. Do not count its predecessor twice.
-                    if (lac.getEntryId() >= 0 && ledgerExists(lac.getLedgerId())) {
-                        return lac;
-                    }
-                    Position previous = getPreviousPosition(PositionFactory.create(lac.getLedgerId(), -1));
-                    return previous.getEntryId() >= 0 ? previous : lac;
+                    return last;
                 }
                 currentLedgerId = nextLedgerId;
                 currentEntryId = 0;
@@ -6851,8 +6853,8 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
         }
 
         Position positionToReturn = getPreviousPosition(PositionFactory.create(currentLedgerId, currentEntryId));
-        if (positionToReturn.compareTo(lac) > 0) {
-            positionToReturn = lac;
+        if (positionToReturn.compareTo(last) > 0) {
+            positionToReturn = last;
         }
         log.debug().attr("startPosition", startPosition)
                 .attr("startIncluded", startRange)

@@ -291,6 +291,64 @@ public class ManagedLedgerTerminationTest extends MockedBookKeeperTestCase {
         assertThat(reopened.getPositionAfterN(first, 3, PositionBound.startExcluded)).isEqualTo(last);
     }
 
+    @DataProvider
+    public Object[][] terminalLedgerOpenFailures() {
+        return new Object[][] {
+                {BKException.Code.NoSuchLedgerExistsException, false},
+                {BKException.Code.LedgerRecoveryException, true}
+        };
+    }
+
+    @Test(dataProvider = "terminalLedgerOpenFailures", timeOut = 20000)
+    public void skipDoesNotAcknowledgeMissingTerminalLedger(int error, boolean forceRecovery) throws Exception {
+        String name = "skip-missing-terminal-ledger";
+        ManagedLedgerConfig config = initManagedLedgerConfig(defaultConfig()).setMaxEntriesPerLedger(3)
+                .setRetentionTime(-1, TimeUnit.HOURS).setRetentionSizeInMB(-1);
+        ManagedLedger writer = factory.open(name, config);
+        Position tail;
+        Position first;
+        Position last;
+        try {
+            writer.addEntry(new byte[1]);
+            writer.addEntry(new byte[1]);
+            tail = writer.addEntry(new byte[1]);
+            first = writer.addEntry(new byte[1]);
+            last = writer.addEntry(new byte[1]);
+            assertThat(first.getLedgerId()).isGreaterThan(tail.getLedgerId());
+            assertThat(writer.terminate()).isEqualTo(last);
+        } finally {
+            writer.close();
+        }
+
+        // Only this open fails. Recovery drops the ledger from the list but keeps the termination position.
+        config.setLedgerForceRecovery(forceRecovery);
+        bkc.failNow(error);
+        ManagedLedgerImpl recovered = (ManagedLedgerImpl) factory.open(name, config);
+        try {
+            assertThat(recovered.ledgerExists(last.getLedgerId())).isFalse();
+            assertThat(recovered.getLastConfirmedEntry()).isEqualTo(last);
+            ManagedCursor cursor = recovered.openCursor("cursor", InitialPosition.Earliest);
+            cursor.markDelete(tail);
+            assertThat(cursor.getNumberOfEntriesInBacklog(true)).isZero();
+            cursor.skipEntries(1, IndividualDeletedEntries.Exclude);
+            assertThat(cursor.getPersistentMarkDeletedPosition()).isEqualTo(tail);
+            assertThat(recovered.getPositionAfterN(tail, 0, PositionBound.startExcluded)).isEqualTo(tail);
+            assertThat(recovered.getPositionAfterN(PositionFactory.LATEST, 1, PositionBound.startIncluded))
+                    .isEqualTo(tail);
+        } finally {
+            recovered.close();
+        }
+
+        config.setLedgerForceRecovery(false);
+        @Cleanup ManagedLedger reopened = factory.open(name, config);
+        List<Entry> entries = reopened.openCursor("cursor").readEntries(5);
+        try {
+            assertThat(entries).extracting(Entry::getPosition).containsExactly(first, last);
+        } finally {
+            entries.forEach(Entry::release);
+        }
+    }
+
     @Test(timeOut = 20000)
     public void resetPastEndOfReopenedTerminatedLedgerDoesNotReplayLastLedger() throws Exception {
         String name = "terminated-reset-past-end";
