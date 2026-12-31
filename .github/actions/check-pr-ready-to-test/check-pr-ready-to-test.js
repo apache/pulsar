@@ -119,7 +119,7 @@ async function resolveReviews({ github, owner, repo, number, author, config }) {
     const threads = page.repository.pullRequest.reviewThreads;
     for (const thread of threads.nodes.filter(node => !node.isResolved)) {
       const comment = thread.comments.nodes.find(node =>
-        node.pullRequestReview?.authorCanPushToRepository && node.author?.login !== author);
+        node.pullRequestReview?.authorCanPushToRepository && normalizeLogin(node.author?.login) !== normalizeLogin(author));
       if (comment) {
         openComments.push(comment.url);
       }
