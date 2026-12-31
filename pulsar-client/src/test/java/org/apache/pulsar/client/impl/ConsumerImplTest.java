@@ -40,6 +40,7 @@ import static org.mockito.Mockito.when;
 import static org.mockito.Mockito.withSettings;
 import static org.testng.Assert.assertTrue;
 import com.google.common.util.concurrent.MoreExecutors;
+import com.scurrilous.circe.checksum.Crc32cIntChecksum;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
 import io.netty.channel.ChannelFuture;
@@ -126,6 +127,7 @@ import org.apache.pulsar.common.api.proto.MessageIdData;
 import org.apache.pulsar.common.api.proto.MessageMetadata;
 import org.apache.pulsar.common.api.proto.SingleMessageMetadata;
 import org.apache.pulsar.common.compression.CompressionCodecProvider;
+import org.apache.pulsar.common.intercept.AppendBrokerTimestampMetadataInterceptor;
 import org.apache.pulsar.common.protocol.Commands;
 import org.apache.pulsar.common.util.Backoff;
 import org.awaitility.Awaitility;
@@ -3445,6 +3447,38 @@ public class ConsumerImplTest {
         assertThat(msgId.getLedgerId()).isEqualTo(ledgerId);
         assertThat(msgId.getEntryId()).isEqualTo(entryId);
         assertThat(msgId.getAckSetsCount()).isZero();
+    }
+
+    @DataProvider
+    public static Object[][] messageChecksumCases() {
+        return new Object[][] {
+                {false, Commands.ChecksumType.Crc32c, 1},
+                {true, Commands.ChecksumType.Crc32c, 1},
+                {false, Commands.ChecksumType.None, 0},
+                {true, Commands.ChecksumType.None, 0}
+        };
+    }
+
+    @Test(dataProvider = "messageChecksumCases")
+    public void testVerifyChecksumWithAndWithoutBrokerTimestamp(
+            boolean withBrokerTimestamp, Commands.ChecksumType checksumType, int expectedChecksums) throws Exception {
+        setupReadySharedConsumer(PERSISTENT_TOPIC);
+        MessageMetadata metadata = new MessageMetadata().setProducerName("producer").setSequenceId(1).setPublishTime(1);
+        @Cleanup("release")
+        ByteBuf payload = Unpooled.copiedBuffer("payload", StandardCharsets.UTF_8);
+        ByteBuf message = Commands.serializeMetadataAndPayload(checksumType, metadata, payload);
+        @Cleanup("release")
+        ByteBuf frame = withBrokerTimestamp
+                ? Commands.addBrokerEntryMetadata(message, Set.of(new AppendBrokerTimestampMetadataInterceptor()))
+                : message;
+
+        try (MockedStatic<Crc32cIntChecksum> crc32c = mockStatic(Crc32cIntChecksum.class, CALLS_REAL_METHODS)) {
+            consumer.messageReceived(chunkCommand(1L), frame, consumer.getClientCnx());
+            @Cleanup("release")
+            Message<byte[]> received = receiveAndAssertPayload("payload", "withBrokerTimestamp=" + withBrokerTimestamp);
+            assertThat(received.hasBrokerPublishTime()).isEqualTo(withBrokerTimestamp);
+            crc32c.verify(() -> Crc32cIntChecksum.computeChecksum(frame), times(expectedChecksums));
+        }
     }
 
     @DataProvider

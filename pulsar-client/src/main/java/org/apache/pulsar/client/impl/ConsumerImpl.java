@@ -2012,18 +2012,17 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         log.debug().attr("messageId", messageId)
                 .log("Received message");
 
-        if (!verifyChecksum(headersAndPayload, messageId)) {
-            // discard message with checksum error
-            discardCorruptedMessage(messageId, cnx, ValidationError.ChecksumMismatch);
-            return;
-        }
-
-        BrokerEntryMetadata brokerEntryMetadata;
+        BrokerEntryMetadata brokerEntryMetadata = null;
         MessageMetadata msgMetadata;
         try {
+            // The checksum covers the original message, excluding any broker entry metadata.
             brokerEntryMetadata = Commands.parseBrokerEntryMetadataIfExist(headersAndPayload);
-            msgMetadata = Commands.parseMessageMetadata(headersAndPayload);
+            msgMetadata = verifyChecksum(headersAndPayload, messageId)
+                    ? Commands.parseMessageMetadata(headersAndPayload) : null;
         } catch (Throwable t) {
+            msgMetadata = null;
+        }
+        if (msgMetadata == null) {
             discardCorruptedMessage(messageId, cnx, ValidationError.ChecksumMismatch);
             return;
         }
