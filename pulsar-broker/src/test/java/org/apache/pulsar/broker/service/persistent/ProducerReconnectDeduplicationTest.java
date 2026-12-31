@@ -172,6 +172,7 @@ public class ProducerReconnectDeduplicationTest extends BrokerTestBase {
             return invocation.callRealMethod();
         }).when(topic).handleProducerRemoved(same(originalProducer));
 
+        // Producer registration can run concurrently with removal during a reconnect.
         Future<?> removal = executor.submit(() -> topic.removeProducer(originalProducer));
         assertThat(originalProducerRemovedLatch.await(10, TimeUnit.SECONDS))
                 .as("Original producer removal did not reach the pause point").isTrue();
