@@ -147,9 +147,11 @@ import org.apache.pulsar.client.impl.metrics.InstrumentProvider;
 import org.apache.pulsar.common.api.proto.CommandLookupTopicResponse;
 import org.apache.pulsar.common.api.proto.CommandPartitionedTopicMetadataResponse;
 import org.apache.pulsar.common.naming.NamespaceBundle;
+import org.apache.pulsar.common.naming.NamespaceBundleSplitAlgorithm;
 import org.apache.pulsar.common.naming.NamespaceName;
 import org.apache.pulsar.common.naming.SystemTopicNames;
 import org.apache.pulsar.common.naming.TopicName;
+import org.apache.pulsar.common.partition.PartitionedTopicMetadata;
 import org.apache.pulsar.common.policies.data.BundlesData;
 import org.apache.pulsar.common.policies.data.LocalPolicies;
 import org.apache.pulsar.common.policies.data.OffloadPolicies;
@@ -169,6 +171,7 @@ import org.awaitility.Awaitility;
 import org.glassfish.jersey.client.JerseyClient;
 import org.glassfish.jersey.client.JerseyClientBuilder;
 import org.mockito.Mockito;
+import org.mockito.stubbing.Answer;
 import org.testng.Assert;
 import org.testng.annotations.AfterClass;
 import org.testng.annotations.BeforeClass;
@@ -180,6 +183,8 @@ import org.testng.annotations.Test;
 public class BrokerServiceTest extends BrokerTestBase {
 
     private volatile PulsarResources migrationTestResources;
+    private final Map<TopicName, Answer<?>> bundleLookupAnswers = new ConcurrentHashMap<>();
+    private final Map<TopicName, Answer<?>> ownershipCheckerAnswers = new ConcurrentHashMap<>();
 
     @Test
     public void testTopicLoadTimeoutReason() {
@@ -305,9 +310,8 @@ public class BrokerServiceTest extends BrokerTestBase {
         TopicName topicName = TopicName.get("persistent://prop/ns-abc/ownership-after-insertion-" + UUID.randomUUID());
         BrokerService brokerService = pulsar.getBrokerService();
         admin.lookups().lookupTopic(topicName.toString());
-        NamespaceService namespaceService = pulsar.getNamespaceService();
         CompletableFuture<Void> ownershipCheckStarted = new CompletableFuture<>();
-        doAnswer(invocation -> {
+        ownershipCheckerAnswers.put(topicName, invocation -> {
             Supplier<CompletableFuture<Boolean>> captured =
                     (Supplier<CompletableFuture<Boolean>>) invocation.callRealMethod();
             return (Supplier<CompletableFuture<Boolean>>) () -> {
@@ -318,12 +322,12 @@ public class BrokerServiceTest extends BrokerTestBase {
                 ownershipCheckStarted.complete(null);
                 return captured.get();
             };
-        }).when(namespaceService).newTopicOwnershipChecker(topicName);
+        });
         try {
             assertThat(brokerService.getTopic(topicName, true, null).get(10, TimeUnit.SECONDS)).isPresent();
             ownershipCheckStarted.get(10, TimeUnit.SECONDS);
         } finally {
-            Mockito.doCallRealMethod().when(namespaceService).newTopicOwnershipChecker(topicName);
+            ownershipCheckerAnswers.remove(topicName);
             if (brokerService.getTopicReference(topicName.toString()).isPresent()) {
                 admin.topics().delete(topicName.toString(), true);
             }
@@ -639,6 +643,25 @@ public class BrokerServiceTest extends BrokerTestBase {
     @Override
     protected void beforePulsarStart(PulsarService pulsar) throws Exception {
         super.beforePulsarStart(pulsar);
+        // Install the stub before publishing the NamespaceService spy. The broker still calls getBundleAsync
+        // to update topic stats after getTopic completes.
+        var provider = pulsar.getNamespaceServiceProvider();
+        Supplier<NamespaceService> namespaceServiceProvider = () -> {
+            NamespaceService service = provider.get();
+            doAnswer(invocation -> {
+                TopicName topic = invocation.getArgument(0);
+                Answer<?> answer = ownershipCheckerAnswers.get(topic);
+                return answer != null ? answer.answer(invocation) : invocation.callRealMethod();
+            }).when(service).newTopicOwnershipChecker(any(TopicName.class));
+            doAnswer(invocation -> {
+                TopicName topic = invocation.getArgument(0);
+                Answer<?> answer = bundleLookupAnswers.get(topic);
+                return answer != null ? answer.answer(invocation) : invocation.callRealMethod();
+            }).when(service).getBundleAsync(any(TopicName.class));
+            return service;
+        };
+        doReturn(namespaceServiceProvider).when(pulsar).getNamespaceServiceProvider();
+
         // Install the stubs before broker threads can call the shared PulsarService spy.
         PolicyFailureTestServices overrides = policyFailureTestServices;
         if (overrides != null) {
@@ -3347,6 +3370,174 @@ public class BrokerServiceTest extends BrokerTestBase {
                 "cleanup should still remove a topic future that matches what was captured");
     }
 
+    @Test(dataProvider = "trueFalse")
+    public void testInlineNonPersistentTopicStatsUpdate(boolean delayLookupUntilCreated) throws Exception {
+        String name = "non-persistent://prop/ns-abc/inline-stats-" + UUID.randomUUID();
+        TopicName topicName = TopicName.get(name);
+        NamespaceBundle bundle = pulsar.getNamespaceService().getBundle(topicName);
+        BrokerService broker = spy(pulsar.getBrokerService());
+        NonPersistentTopic topic = spy(new NonPersistentTopic(name, broker));
+        // Finish the load inline so the stats update can run before getTopic returns.
+        doReturn(topic).when(broker).newTopic(name, null, broker, NonPersistentTopic.class);
+        doReturn(CompletableFuture.completedFuture(null)).when(broker).checkTopicNsOwnership(name);
+        doReturn(CompletableFuture.completedFuture(new PartitionedTopicMetadata()))
+                .when(broker).fetchPartitionedTopicMetadataAsync(topicName, false);
+        doReturn(CompletableFuture.completedFuture(null)).when(topic).initialize();
+        doReturn(CompletableFuture.completedFuture(null)).when(topic).checkReplication();
+
+        CompletableFuture<NamespaceBundle> lookup = new CompletableFuture<>();
+        if (!delayLookupUntilCreated) {
+            lookup.complete(bundle);
+        }
+        bundleLookupAnswers.put(topicName, invocation -> lookup);
+        TopicEventsListener listener = (topicString, event, stage, error) -> {
+            if (name.equals(topicString) && event == TopicEventsListener.TopicEvent.CREATE
+                    && stage == TopicEventsListener.EventStage.SUCCESS) {
+                // The creation future is already done, but the caller is still inside getTopic.
+                lookup.complete(bundle);
+            }
+        };
+        broker.addTopicEventListener(listener);
+        try {
+            assertThat(broker.getTopic(name, true).get(10, TimeUnit.SECONDS)).containsSame(topic);
+            assertThat(broker.getAllTopicsFromNamespaceBundle(topicName.getNamespace(), bundle.toString()))
+                    .contains(topic);
+        } finally {
+            broker.removeTopicEventListener(listener);
+            bundleLookupAnswers.remove(topicName);
+            topic.close(false).get(10, TimeUnit.SECONDS);
+        }
+    }
+
+    @Test
+    public void testDelayedTopicStatsUpdateAfterBundleSplit() throws Exception {
+        final String namespace = "prop/delayedStats" + UUID.randomUUID().toString().replace("-", "");
+        admin.namespaces().createNamespace(namespace, Sets.newHashSet("test"));
+        admin.namespaces().setNamespaceReplicationClusters(namespace, Sets.newHashSet("test"), false);
+        final String topicName = "persistent://" + namespace + "/topic";
+        final TopicName parsedTopic = TopicName.get(topicName);
+        final BrokerService brokerService = pulsar.getBrokerService();
+        final NamespaceService namespaceService = pulsar.getNamespaceService();
+        final CompletableFuture<NamespaceBundle> capturedLookup = new CompletableFuture<>();
+        final CompletableFuture<NamespaceBundle> delayedLookup = new CompletableFuture<>();
+        final AtomicBoolean intercepted = new AtomicBoolean();
+        bundleLookupAnswers.put(parsedTopic, invocation -> {
+            @SuppressWarnings("unchecked")
+            CompletableFuture<NamespaceBundle> real =
+                    (CompletableFuture<NamespaceBundle>) invocation.callRealMethod();
+            if (isAddTopicToStatsMapsCall() && intercepted.compareAndSet(false, true)) {
+                real.whenComplete((bundle, ex) -> {
+                    if (ex != null) {
+                        capturedLookup.completeExceptionally(ex);
+                        delayedLookup.completeExceptionally(ex);
+                    } else {
+                        capturedLookup.complete(bundle);
+                    }
+                });
+                return delayedLookup;
+            }
+            return real;
+        });
+
+        final AtomicReference<PersistentTopic> topicRef = new AtomicReference<>();
+        try {
+            try (Producer<byte[]> ignored = pulsarClient.newProducer().topic(topicName).create()) {
+                // Producer creation triggers the broker-side topic load and the delayed stats update.
+            }
+            PersistentTopic topic = (PersistentTopic) brokerService.getTopicReference(topicName).orElseThrow();
+            topicRef.set(topic);
+            NamespaceBundle parentBundle = capturedLookup.get(10, TimeUnit.SECONDS);
+            assertThat(namespaceService.getBundle(parsedTopic)).isEqualTo(parentBundle);
+
+            namespaceService.splitAndOwnBundle(parentBundle, false,
+                    NamespaceBundleSplitAlgorithm.RANGE_EQUALLY_DIVIDE_ALGO, null)
+                    .get(10, TimeUnit.SECONDS);
+            NamespaceBundle childBundle = namespaceService.getBundle(parsedTopic);
+            assertThat(childBundle).isNotEqualTo(parentBundle);
+
+            delayedLookup.complete(parentBundle);
+
+            Awaitility.await().atMost(10, TimeUnit.SECONDS).untilAsserted(() -> {
+                assertThat(brokerService.getAllTopicsFromNamespaceBundle(
+                        parentBundle.getNamespaceObject().toString(), parentBundle.toString())).isEmpty();
+                assertThat(brokerService.getAllTopicsFromNamespaceBundle(
+                        childBundle.getNamespaceObject().toString(), childBundle.toString()))
+                        .containsExactly(topic);
+            });
+
+            topic.close().get(10, TimeUnit.SECONDS);
+            assertThat(brokerService.getTopicReference(topicName)).isEmpty();
+            assertThat(brokerService.getAllTopicsFromNamespaceBundle(
+                    parentBundle.getNamespaceObject().toString(), parentBundle.toString())).isEmpty();
+            assertThat(brokerService.getAllTopicsFromNamespaceBundle(
+                    childBundle.getNamespaceObject().toString(), childBundle.toString())).isEmpty();
+        } finally {
+            PersistentTopic topic = topicRef.get();
+            if (topic != null && brokerService.getTopicReference(topicName).isPresent()) {
+                topic.close(true, true).get(10, TimeUnit.SECONDS);
+            }
+            bundleLookupAnswers.remove(parsedTopic);
+        }
+    }
+
+    @Test
+    public void testDelayedTopicStatsUpdateAfterTopicClose() throws Exception {
+        final String namespace = "prop/delayedStatsClose" + UUID.randomUUID().toString().replace("-", "");
+        admin.namespaces().createNamespace(namespace, Sets.newHashSet("test"));
+        admin.namespaces().setNamespaceReplicationClusters(namespace, Sets.newHashSet("test"), false);
+        final String topicName = "persistent://" + namespace + "/topic";
+        final TopicName parsedTopic = TopicName.get(topicName);
+        final BrokerService brokerService = pulsar.getBrokerService();
+        final CompletableFuture<NamespaceBundle> capturedLookup = new CompletableFuture<>();
+        final CompletableFuture<NamespaceBundle> delayedLookup = new CompletableFuture<>();
+        final AtomicBoolean intercepted = new AtomicBoolean();
+        bundleLookupAnswers.put(parsedTopic, invocation -> {
+            @SuppressWarnings("unchecked")
+            CompletableFuture<NamespaceBundle> real =
+                    (CompletableFuture<NamespaceBundle>) invocation.callRealMethod();
+            if (isAddTopicToStatsMapsCall() && intercepted.compareAndSet(false, true)) {
+                real.whenComplete((bundle, ex) -> {
+                    if (ex != null) {
+                        capturedLookup.completeExceptionally(ex);
+                    } else {
+                        capturedLookup.complete(bundle);
+                    }
+                });
+                return delayedLookup;
+            }
+            return real;
+        });
+
+        try {
+            try (Producer<byte[]> ignored = pulsarClient.newProducer().topic(topicName).create()) {
+                // Producer creation triggers the broker-side topic load and the delayed stats update.
+            }
+            PersistentTopic topic = (PersistentTopic) brokerService.getTopicReference(topicName).orElseThrow();
+            NamespaceBundle bundle = capturedLookup.get(10, TimeUnit.SECONDS);
+            topic.close().get(10, TimeUnit.SECONDS);
+            assertThat(brokerService.getTopicReference(topicName)).isEmpty();
+
+            delayedLookup.complete(bundle);
+            Awaitility.await().during(200, TimeUnit.MILLISECONDS).atMost(5, TimeUnit.SECONDS).untilAsserted(() -> {
+                assertThat(brokerService.getTopicReference(topicName)).isEmpty();
+                assertThat(brokerService.getAllTopicsFromNamespaceBundle(
+                        bundle.getNamespaceObject().toString(), bundle.toString())).isEmpty();
+            });
+        } finally {
+            bundleLookupAnswers.remove(parsedTopic);
+        }
+    }
+
+    private static boolean isAddTopicToStatsMapsCall() {
+        for (StackTraceElement element : Thread.currentThread().getStackTrace()) {
+            if (BrokerService.class.getName().equals(element.getClassName())
+                    && "addTopicToStatsMaps".equals(element.getMethodName())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     @Test
     public void testBundleUnloadRemovesTopicWhoseCloseFailed() throws Exception {
         final String namespace = "prop/failedCloseUnload" + UUID.randomUUID().toString().replace("-", "");
@@ -3387,6 +3578,55 @@ public class BrokerServiceTest extends BrokerTestBase {
         } finally {
             topic.getProducers().remove("failing-producer");
             topic.close(true, true).get(10, TimeUnit.SECONDS);
+        }
+    }
+
+    @Test
+    public void testCleanFencedTopicsFromCacheDisconnectsHalfClosedTopic() throws Exception {
+        String name = "persistent://prop/ns-abc/transfer-" + UUID.randomUUID();
+        BrokerService broker = pulsar.getBrokerService();
+        try (Producer<byte[]> producer = pulsarClient.newProducer().topic(name).create()) {
+            NamespaceBundle bundle = pulsar.getNamespaceService().getBundle(TopicName.get(name));
+            Topic topic = broker.getTopicReference(name).orElseThrow();
+            var snapshot = broker.getTopicFuturesInBundle(bundle);
+            CompletableFuture<Optional<Topic>> loading = new CompletableFuture<>();
+            snapshot.put(name + "-loading", loading);
+            var unload = broker.unloadServiceUnit(bundle, false, true, 10, TimeUnit.SECONDS, snapshot);
+            loading.completeExceptionally(new BrokerServiceException.PersistenceException("Failed to load"));
+            expectThrows(ExecutionException.class, () -> unload.get(10, TimeUnit.SECONDS));
+            assertTrue(topic.isTransferring());
+            assertThat(topic.getProducers()).containsKey(producer.getProducerName());
+
+            broker.cleanFencedTopicsFromCache(bundle, snapshot);
+
+            Awaitility.await().until(() -> topic.getProducers().isEmpty());
+            producer.send(new byte[1]);
+        }
+    }
+
+    @Test
+    public void testCleanFencedTopicsFromCacheRetriesFailedTransferClose() throws Exception {
+        String name = "persistent://prop/ns-abc/failed-transfer-" + UUID.randomUUID();
+        BrokerService broker = pulsar.getBrokerService();
+        try (Producer<byte[]> producer = pulsarClient.newProducer().topic(name).create()) {
+            NamespaceBundle bundle = pulsar.getNamespaceService().getBundle(TopicName.get(name));
+            PersistentTopic topic = (PersistentTopic) broker.getTopicReference(name).orElseThrow();
+            var snapshot = broker.getTopicFuturesInBundle(bundle);
+            PersistentSubscription sub = mock(PersistentSubscription.class);
+            doReturn(CompletableFuture.failedFuture(new RuntimeException("Failed to close subscription")))
+                    .when(sub).close(false, Optional.empty());
+            doReturn(CompletableFuture.completedFuture(null)).when(sub).disconnect(any());
+            topic.getSubscriptions().put("failing-sub", sub);
+            var unload = broker.unloadServiceUnit(bundle, false, true, 10, TimeUnit.SECONDS, snapshot);
+            expectThrows(ExecutionException.class, () -> unload.get(10, TimeUnit.SECONDS));
+            assertFalse(topic.isFenced());
+            assertTrue(topic.isTransferring());
+
+            broker.cleanFencedTopicsFromCache(bundle, snapshot);
+
+            assertThat(broker.getTopics().get(name)).isNotSameAs(snapshot.get(name));
+            producer.send(new byte[1]);
+            assertNotSame(broker.getTopicReference(name).orElseThrow(), topic);
         }
     }
 
