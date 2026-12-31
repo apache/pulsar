@@ -75,7 +75,7 @@ final class CatchUpTracker {
     }
 
     /**
-     * Records a received measured message.
+     * Records a received message of the phase that this tracks.
      *
      * @param messages the application's received messages, read when it has caught up
      */
