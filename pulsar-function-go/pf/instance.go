@@ -361,6 +361,35 @@ func resolveNackRedeliveryDelay(delayMs uint64) time.Duration {
 	return time.Duration(delayMs) * time.Millisecond
 }
 
+// resolveDLQPolicy builds the dead letter policy for an input topic, or returns nil when message retries are not
+// configured. RetryDetails is always present when the instance is configured without the serialized
+// FunctionDetails, so its presence alone doesn't mean that retries were requested.
+//
+// Unlike the Java and Python clients, the Go client doesn't derive a default dead letter topic, so an unset one
+// is filled in here as "<topic>-<subscription>-DLQ". The default subscription of a function is
+// "<tenant>/<namespace>/<name>", and '/' isn't allowed in the local name of a topic, so it is replaced with '-'.
+func resolveDLQPolicy(retryDetails *pb.RetryDetails, topicName *TopicName, isRegexPattern bool,
+	subscriptionName string) (*pulsar.DLQPolicy, error) {
+	if retryDetails.GetMaxMessageRetries() <= 0 {
+		return nil, nil
+	}
+
+	deadLetterTopic := retryDetails.GetDeadLetterTopic()
+	if deadLetterTopic == "" {
+		if isRegexPattern {
+			return nil, fmt.Errorf("a dead letter topic is required to use message retries with topic pattern %s",
+				topicName.Name)
+		}
+		deadLetterTopic = topicName.NameWithoutPartition() + "-" +
+			strings.ReplaceAll(subscriptionName, "/", "-") + pulsar.DlqTopicSuffix
+	}
+
+	return &pulsar.DLQPolicy{
+		MaxDeliveries:   uint32(retryDetails.GetMaxMessageRetries()),
+		DeadLetterTopic: deadLetterTopic,
+	}, nil
+}
+
 func (gi *goInstance) setupConsumer() (chan pulsar.ConsumerMessage, error) {
 	subscriptionType := resolveSubscriptionType(
 		gi.context.instanceConf.funcDetails.Source.SubscriptionType,
@@ -382,16 +411,28 @@ func (gi *goInstance) setupConsumer() (chan pulsar.ConsumerMessage, error) {
 
 	nackRedeliveryDelay := resolveNackRedeliveryDelay(funcDetails.Source.NegativeAckRedeliveryDelayMs)
 
+	if funcDetails.RetryDetails.GetMaxMessageRetries() > 0 && subscriptionType == pulsar.Failover {
+		log.Warn("Message retries have no effect with a Failover subscription, because the broker doesn't count " +
+			"redeliveries for it")
+	}
+
 	channel := make(chan pulsar.ConsumerMessage)
 
 	var (
 		consumer  pulsar.Consumer
+		dlqPolicy *pulsar.DLQPolicy
 		topicName *TopicName
 		err       error
 	)
 
 	for topic, consumerConf := range funcDetails.Source.InputSpecs {
 		topicName, err = ParseTopicName(topic)
+		if err != nil {
+			return nil, err
+		}
+
+		dlqPolicy, err = resolveDLQPolicy(funcDetails.RetryDetails, topicName, consumerConf.IsRegexPattern,
+			subscriptionName)
 		if err != nil {
 			return nil, err
 		}
@@ -408,6 +449,7 @@ func (gi *goInstance) setupConsumer() (chan pulsar.ConsumerMessage, error) {
 					MessageChannel:              channel,
 					SubscriptionInitialPosition: subscriptionPosition,
 					NackRedeliveryDelay:         nackRedeliveryDelay,
+					DLQ:                         dlqPolicy,
 				})
 			} else {
 				consumer, err = gi.client.Subscribe(pulsar.ConsumerOptions{
@@ -419,6 +461,7 @@ func (gi *goInstance) setupConsumer() (chan pulsar.ConsumerMessage, error) {
 					MessageChannel:              channel,
 					SubscriptionInitialPosition: subscriptionPosition,
 					NackRedeliveryDelay:         nackRedeliveryDelay,
+					DLQ:                         dlqPolicy,
 				})
 			}
 		} else {
@@ -431,6 +474,7 @@ func (gi *goInstance) setupConsumer() (chan pulsar.ConsumerMessage, error) {
 					MessageChannel:              channel,
 					SubscriptionInitialPosition: subscriptionPosition,
 					NackRedeliveryDelay:         nackRedeliveryDelay,
+					DLQ:                         dlqPolicy,
 				})
 			} else {
 				consumer, err = gi.client.Subscribe(pulsar.ConsumerOptions{
@@ -441,6 +485,7 @@ func (gi *goInstance) setupConsumer() (chan pulsar.ConsumerMessage, error) {
 					MessageChannel:              channel,
 					SubscriptionInitialPosition: subscriptionPosition,
 					NackRedeliveryDelay:         nackRedeliveryDelay,
+					DLQ:                         dlqPolicy,
 				})
 
 			}

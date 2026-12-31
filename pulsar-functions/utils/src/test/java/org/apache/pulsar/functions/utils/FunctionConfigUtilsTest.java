@@ -1288,21 +1288,23 @@ public class FunctionConfigUtilsTest {
         FunctionConfigUtils.validateNonJavaFunction(functionConfig);
     }
 
-    @Test(expectedExceptions = IllegalArgumentException.class,
-            expectedExceptionsMessageRegExp = "Message retries not yet supported in Go function")
-    public void testGoFunctionStillRejectsMessageRetries() {
-        // The Go runtime does not honour retryDetails yet, so its guard stays until it does.
+    @Test
+    public void testGoFunctionAcceptsMessageRetries() {
         FunctionConfig functionConfig = minimalGoFunctionConfig();
         functionConfig.setMaxMessageRetries(3);
+        functionConfig.setDeadLetterTopic("persistent://public/default/dlq");
 
         FunctionConfigUtils.validateNonJavaFunction(functionConfig);
+
+        // The settings have to survive conversion, otherwise the instance never sees them.
+        FunctionDetails functionDetails = FunctionConfigUtils.convert(functionConfig);
+        assertEquals(functionDetails.getRetryDetails().getMaxMessageRetries(), 3);
+        assertEquals(functionDetails.getRetryDetails().getDeadLetterTopic(), "persistent://public/default/dlq");
     }
 
     @Test(expectedExceptions = IllegalArgumentException.class,
-            expectedExceptionsMessageRegExp = "Message retries not yet supported in Go function")
+            expectedExceptionsMessageRegExp = "maxMessageRetries must be at least 1 in Go function.*")
     public void testGoFunctionRejectsZeroMessageRetries() {
-        // doGolangChecks refuses every count >= 0, not only a positive one -- unlike Python, which refuses
-        // only 0. Pinned so the two guards cannot be quietly aligned.
         FunctionConfig functionConfig = minimalGoFunctionConfig();
         functionConfig.setMaxMessageRetries(0);
 
