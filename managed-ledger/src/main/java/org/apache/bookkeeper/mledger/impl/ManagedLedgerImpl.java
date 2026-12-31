@@ -257,6 +257,9 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
     @VisibleForTesting
     @Getter
     protected volatile LedgerHandle currentLedger;
+    // Guarded by this. Rollover removes an empty current ledger from the list, but cannot delete it from
+    // BookKeeper until the replacement is stored. Keep its metadata in case deletion or termination takes over.
+    private LedgerInfo pendingEmptyLedger;
     protected volatile long currentLedgerEntries = 0;
     protected volatile long currentLedgerSize = 0;
     protected volatile long lastLedgerCreatedTimestamp = 0;
@@ -1869,6 +1872,9 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                         : new ManagedLedgerAlreadyClosedException("Managed ledger was closed while terminating");
             } else if (metadataMutex.tryLock()) {
                 terminatedInfo = getManagedLedgerInfo();
+                if (pendingEmptyLedger != null) {
+                    terminatedInfo.addLedgerInfo().copyFrom(pendingEmptyLedger);
+                }
                 version = ledgersStat;
             }
         }
@@ -1886,6 +1892,8 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
             @Override
             public void operationComplete(Void ignored, Stat stat) {
                 ledgersStat = stat;
+                // Publish the same list for subsequent metadata updates only after termination succeeds.
+                restorePendingEmptyLedger();
                 metadataMutex.unlock();
                 log.info("[{}] Terminated managed ledger at {}", name, lastConfirmedEntry);
                 result.complete(lastConfirmedEntry);
@@ -2429,6 +2437,7 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
         long opened = System.nanoTime();
         // Delete original "currentLedger" if it has been removed from "ledgers".
         if (originalCurrentLedger != null && !ledgers.containsKey(originalCurrentLedger.getId())){
+            pendingEmptyLedger = null;
             asyncDeleteLedgerWithConcurrencyLimit(originalCurrentLedger.getId(), (rc, ctx) -> {
                 mbean.endDataLedgerDeleteOp();
                 log.info("[{}] Delete complete for empty ledger {}. rc={}", name, originalCurrentLedger.getId(), rc);
@@ -2551,8 +2560,7 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                 return info.setEntries(entriesInLedger).setSize(lh.getLength()).setTimestamp(clock.millis());
             });
         } else {
-            // The last ledger was empty, so we can discard it
-            ledgers.remove(lh.getId());
+            pendingEmptyLedger = ledgers.remove(lh.getId());
             mbean.startDataLedgerDeleteOp();
         }
 
@@ -2561,6 +2569,14 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
         maybeOffloadInBackground(AUTOMATIC_OFFLOAD_TRIGGER);
 
         createLedgerAfterClosed();
+    }
+
+    private synchronized void restorePendingEmptyLedger() {
+        if (pendingEmptyLedger != null) {
+            ledgers.put(pendingEmptyLedger.getLedgerId(), pendingEmptyLedger);
+            pendingEmptyLedger = null;
+            mbean.endDataLedgerDeleteOp();
+        }
     }
 
     @Override
@@ -5509,6 +5525,7 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
     synchronized void setFencedForDeletion() {
         log.info("{} Moving to FencedForDeletion state", name);
         State prev = STATE_UPDATER.getAndSet(this, State.FencedForDeletion);
+        restorePendingEmptyLedger();
         if (prev != State.FencedForDeletion) {
             clearPendingAddEntries(new ManagedLedgerFencedException("ManagedLedger "
                 + name + " is fenced"));
