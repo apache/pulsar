@@ -78,6 +78,11 @@ public class PendingAckHandleDisabled implements PendingAckHandle {
     }
 
     @Override
+    public void rebuildIndividualAckPositionsAfterReset() {
+        //no-op
+    }
+
+    @Override
     public CompletableFuture<PendingAckHandle> pendingAckHandleFuture() {
         return pendingAckHandleCompletableFuture;
     }

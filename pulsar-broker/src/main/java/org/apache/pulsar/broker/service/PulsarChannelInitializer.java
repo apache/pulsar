@@ -20,6 +20,7 @@ package org.apache.pulsar.broker.service;
 
 import com.google.common.annotations.VisibleForTesting;
 import io.netty.channel.ChannelInitializer;
+import io.netty.channel.WriteBufferWaterMark;
 import io.netty.channel.socket.SocketChannel;
 import io.netty.handler.flush.FlushConsolidationHandler;
 import io.netty.handler.ssl.SslContext;
@@ -49,9 +50,11 @@ public class PulsarChannelInitializer extends ChannelInitializer<SocketChannel> 
 
     private final PulsarService pulsar;
     private final String listenerName;
+    private final boolean defaultBinding;
     private final boolean enableTls;
     private final RequestFrameMemoryController requestMemory;
     private final ServiceConfiguration brokerConf;
+    private final WriteBufferWaterMark writeBufferWaterMark;
     // PIP-478 TLS SPI factory (the only server TLS path since PIP-337 removal).
     private PulsarTlsFactory tlsFactory;
     private TlsHandle<SslContext> tlsSubscription;
@@ -67,12 +70,16 @@ public class PulsarChannelInitializer extends ChannelInitializer<SocketChannel> 
         super();
         this.pulsar = pulsar;
         this.listenerName = opts.getListenerName();
+        this.defaultBinding = opts.isDefaultBinding();
         this.enableTls = opts.isEnableTLS();
         ServiceConfiguration serviceConfig = pulsar.getConfiguration();
+        this.brokerConf = serviceConfig;
+        this.writeBufferWaterMark = new WriteBufferWaterMark(
+                serviceConfig.getPulsarChannelWriteBufferLowWaterMark(),
+                serviceConfig.getPulsarChannelWriteBufferHighWaterMark());
         if (this.enableTls) {
             initializeTlsFactory(serviceConfig);
         }
-        this.brokerConf = serviceConfig;
         this.requestMemory = enableTls ? null : pulsar.getBrokerService().getRequestFrameMemoryController();
     }
 
@@ -127,8 +134,7 @@ public class PulsarChannelInitializer extends ChannelInitializer<SocketChannel> 
         if (requestMemory != null) {
             ch.config().setAllocator(requestMemory.getPool().allocator());
         }
-        ch.config().setWriteBufferHighWaterMark(pulsar.getConfig().getPulsarChannelWriteBufferHighWaterMark());
-        ch.config().setWriteBufferLowWaterMark(pulsar.getConfig().getPulsarChannelWriteBufferLowWaterMark());
+        ch.config().setWriteBufferWaterMark(writeBufferWaterMark);
         ch.pipeline().addLast("consolidation", new FlushConsolidationHandler(1024, true));
         if (this.enableTls) {
             // PIP-478: build the handler from the current (possibly rotated) factory-owned SslContext, pinning
@@ -151,12 +157,20 @@ public class PulsarChannelInitializer extends ChannelInitializer<SocketChannel> 
         // PulsarFlowControlHandler is used instead of Netty's FlowControlHandler since Netty 4.2.15 changed the
         // behavior to ignore setAutoRead(false) made by a downstream handler while queued messages are being
         // delivered, which breaks throttling of already buffered messages. See PulsarFlowControlHandler javadoc.
-        ServerCnx cnx = newServerCnx(pulsar, listenerName);
+        ServerCnx cnx = newServerCnx(pulsar, listenerName, defaultBinding);
         var flowControl = requestMemory != null
                 && brokerConf.getInProgressRequestFrameMemoryLimitEnabled() == RequestFrameMemoryMode.ENABLED
                 ? cnx.configureRequestMemory(requestMemory) : new PulsarFlowControlHandler();
         ch.pipeline().addLast("flowController", flowControl);
         ch.pipeline().addLast("handler", cnx);
+    }
+
+    @VisibleForTesting
+    protected ServerCnx newServerCnx(PulsarService pulsar, String listenerName, boolean defaultBinding)
+            throws Exception {
+        ServerCnx cnx = newServerCnx(pulsar, listenerName);
+        cnx.setDefaultBinding(defaultBinding);
+        return cnx;
     }
 
     @VisibleForTesting
@@ -184,5 +198,10 @@ public class PulsarChannelInitializer extends ChannelInitializer<SocketChannel> 
          * The name of the listener to associate with the channel (optional).
          */
         private String listenerName;
+
+        /**
+         * Whether this channel was bound from the legacy brokerServicePort/brokerServicePortTls properties.
+         */
+        private boolean defaultBinding;
     }
 }

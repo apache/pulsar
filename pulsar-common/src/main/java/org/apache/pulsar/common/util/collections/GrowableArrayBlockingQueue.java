@@ -143,6 +143,7 @@ public class GrowableArrayBlockingQueue<T> extends AbstractQueue<T> implements B
 
     @Override
     public void put(T e) {
+        Objects.requireNonNull(e);
         long stamp = tailLock.writeLock();
 
         boolean wasEmpty = false;
@@ -288,6 +289,11 @@ public class GrowableArrayBlockingQueue<T> extends AbstractQueue<T> implements B
 
     @Override
     public int drainTo(Collection<? super T> c, int maxElements) {
+        Objects.requireNonNull(c);
+        if (c == this) {
+            throw new IllegalArgumentException("Cannot drain a queue to itself");
+        }
+
         int drainedItems = 0;
         headLock.lock();
 
@@ -331,6 +337,28 @@ public class GrowableArrayBlockingQueue<T> extends AbstractQueue<T> implements B
                 // There are still entries to consume
                 isNotEmpty.signal();
             }
+        } finally {
+            headLock.unlock();
+        }
+    }
+
+    @Override
+    public boolean contains(Object o) {
+        if (o == null) {
+            return false;
+        }
+        headLock.lock();
+        try {
+            // The head lock prevents removals and resizing. Producers can only append beyond this snapshot.
+            int count = SIZE_UPDATER.get(this);
+            int index = headIndex.value;
+            for (int i = 0; i < count; i++) {
+                if (o.equals(data[index])) {
+                    return true;
+                }
+                index = (index + 1) & (data.length - 1);
+            }
+            return false;
         } finally {
             headLock.unlock();
         }
