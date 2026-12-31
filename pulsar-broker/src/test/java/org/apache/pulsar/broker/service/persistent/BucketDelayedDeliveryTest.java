@@ -22,6 +22,7 @@ import static org.apache.bookkeeper.mledger.ManagedCursor.CURSOR_INTERNAL_PROPER
 import static org.apache.pulsar.broker.stats.prometheus.PrometheusMetricsClient.Metric;
 import static org.apache.pulsar.broker.stats.prometheus.PrometheusMetricsClient.parseMetrics;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.catchThrowable;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNotEquals;
@@ -53,6 +54,7 @@ import org.apache.pulsar.PrometheusMetricsTestUtil;
 import org.apache.pulsar.broker.BrokerTestUtil;
 import org.apache.pulsar.broker.delayed.BucketDelayedDeliveryTrackerFactory;
 import org.apache.pulsar.broker.delayed.bucket.BucketDelayedDeliveryTracker;
+import org.apache.pulsar.broker.service.BrokerServiceException.TopicFencedException;
 import org.apache.pulsar.broker.service.Dispatcher;
 import org.apache.pulsar.client.api.Consumer;
 import org.apache.pulsar.client.api.Message;
@@ -63,6 +65,7 @@ import org.apache.pulsar.client.api.SubscriptionMode;
 import org.apache.pulsar.client.api.SubscriptionType;
 import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.policies.data.DelayedDeliveryPolicies;
+import org.apache.pulsar.common.policies.data.RetentionPolicies;
 import org.awaitility.Awaitility;
 import org.testng.Assert;
 import org.testng.annotations.AfterClass;
@@ -99,7 +102,11 @@ public class BucketDelayedDeliveryTest extends DelayedDeliveryTest {
 
     @Test(dataProvider = "delayedSubscriptionTypes")
     public void testNonDurableDelayedSnapshots(SubscriptionType type) throws Exception {
-        String topic = BrokerTestUtil.newUniqueName("persistent://public/default/non-durable-delayed");
+        String namespace = BrokerTestUtil.newUniqueName("public/non-durable-delayed");
+        admin.namespaces().createNamespace(namespace);
+        // A non-durable subscription doesn't keep ledgers from being trimmed, even before it has read them.
+        admin.namespaces().setRetention(namespace, new RetentionPolicies(-1, -1));
+        String topic = "persistent://" + namespace + "/topic";
         List<Long> snapshots;
         PersistentTopic persistentTopic;
         try (Consumer<byte[]> consumer = pulsarClient.newConsumer().topic(topic).subscriptionName("sub")
@@ -1081,6 +1088,22 @@ public class BucketDelayedDeliveryTest extends DelayedDeliveryTest {
 
         assertThat(pulsarTestContext.getMockBookKeeper().getLedgers())
                 .as("ledgers after unsubscribing").doesNotContainAnyElementsOf(snapshotLedgers);
+    }
+
+    @Test(timeOut = 60_000)
+    public void testUnsubscribeOfUnloadedTopicKeepsSnapshots() throws Exception {
+        String topic = BrokerTestUtil.newUniqueName("persistent://public/default/testUnsubscribeUnloaded");
+        Set<Long> snapshotLedgers = createSnapshotsAndCloseConsumer(topic, "sub");
+        PersistentTopic unloaded = getPersistentTopic(topic);
+        admin.topics().unload(topic);
+        assertThat(getPersistentTopic(topic)).isNotSameAs(unloaded);
+
+        Throwable failure = catchThrowable(() -> unloaded.unsubscribe("sub").get(30, TimeUnit.SECONDS));
+
+        assertThat(pulsarTestContext.getMockBookKeeper().getLedgers())
+                .as("ledgers after unsubscribing").containsAll(snapshotLedgers);
+        assertThat(getSnapshotLedgers(topic, "sub")).isEqualTo(snapshotLedgers);
+        assertThat(failure).hasCauseInstanceOf(TopicFencedException.class);
     }
 
     /**

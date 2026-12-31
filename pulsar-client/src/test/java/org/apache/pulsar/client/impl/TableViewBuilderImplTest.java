@@ -158,6 +158,35 @@ public class TableViewBuilderImplTest {
     }
 
     @Test
+    public void testCreateAsyncWithInvalidTopic() {
+        TableViewBuilderImpl<byte[]> builder = new TableViewBuilderImpl<>(client, Schema.BYTES);
+        CompletableFuture<TableView<byte[]>> future = builder.topic("tenant/topic").createAsync();
+
+        assertThat(future).isCompletedExceptionally();
+        assertThatThrownBy(future::join).cause().isInstanceOf(IllegalArgumentException.class)
+            .hasMessageContaining("tenant/topic");
+    }
+
+    @Test
+    public void testCreateMappedAsyncWithInvalidTopic() {
+        TableViewBuilderImpl<byte[]> builder = new TableViewBuilderImpl<>(client, Schema.BYTES);
+        CompletableFuture<TableView<String>> future = builder.topic("tenant/topic").createMappedAsync(Message::getKey);
+
+        assertThat(future).isCompletedExceptionally();
+        assertThatThrownBy(future::join).cause().isInstanceOf(IllegalArgumentException.class)
+            .hasMessageContaining("tenant/topic");
+    }
+
+    @Test
+    public void testSynchronousCreationWithInvalidTopic() {
+        TableViewBuilderImpl<byte[]> builder = new TableViewBuilderImpl<>(client, Schema.BYTES);
+        builder.topic("tenant/topic");
+
+        assertThatThrownBy(builder::create).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> builder.createMapped(Message::getKey)).isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
     public void testCreateMapped() throws PulsarClientException {
         TableView<String> tableView = tableViewBuilderImpl.topic(TOPIC_NAME)
             .createMapped(Message::getKey);
