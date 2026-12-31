@@ -141,19 +141,13 @@ final class ScalableTopicLayouts {
      */
     void recordConsumers(PulsarAdmin admin, IotScenario scenario)
             throws PulsarAdminException, IOException, InterruptedException {
-        List<String> subscriptions = IntStream.range(0, scenario.applicationCount())
-                .filter(application -> scenario.joinSeconds(application) == 0)
-                .mapToObj(scenario::subscriptionName).toList();
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(CONSUMERS_TIMEOUT_SECONDS);
         List<Topic> recorded = new ArrayList<>();
         for (Topic topic : topics) {
             Map<String, Map<String, List<Long>>> consumers;
             while (true) {
                 consumers = consumers(admin.scalableTopics().getStats(topic.topic()));
-                Map<String, Map<String, List<Long>>> latest = consumers;
-                if (subscriptions.stream().allMatch(subscription ->
-                        latest.getOrDefault(subscription, Map.of()).size() == scenario.podsPerApplication())
-                        || System.nanoTime() - deadline > 0) {
+                if (hasEveryConsumer(topic, consumers, scenario) || System.nanoTime() - deadline > 0) {
                     break;
                 }
                 Thread.sleep(500);
@@ -162,6 +156,31 @@ final class ScalableTopicLayouts {
         }
         topics = recorded;
         write();
+    }
+
+    /**
+     * Fails unless {@link #recordConsumers} found every pod on every topic. A consumer of a namespace opens without the
+     * topics that it couldn't subscribe to, whose messages the application's other pods would receive.
+     */
+    void requireEveryConsumer(IotScenario scenario) {
+        List<String> incomplete = topics.stream().filter(topic -> topic.consumers() == null
+                || !hasEveryConsumer(topic, topic.consumers(), scenario)).map(Topic::topic).toList();
+        if (!incomplete.isEmpty()) {
+            throw new IllegalStateException("Not every pod was seen with a consumer on " + incomplete.size() + " of "
+                    + topics.size() + " topics, such as " + incomplete.get(0) + ", see " + FILE_NAME);
+        }
+    }
+
+    // A consumer of a namespace has to be on each segment of the topic too: it can be subscribing to them again
+    private static boolean hasEveryConsumer(Topic topic, Map<String, Map<String, List<Long>>> consumers,
+                                            IotScenario scenario) {
+        List<Long> segments = scenario.topics().scalable().byNamespace()
+                ? topic.before().segments().stream().map(Segment::segmentId).toList() : List.of();
+        return IntStream.range(0, scenario.applicationCount())
+                .filter(application -> scenario.joinSeconds(application) == 0)
+                .mapToObj(application -> consumers.getOrDefault(scenario.subscriptionName(application), Map.of()))
+                .allMatch(pods -> pods.size() == scenario.podsPerApplication()
+                        && pods.values().stream().allMatch(ids -> ids.containsAll(segments)));
     }
 
     static Map<String, Map<String, List<Long>>> consumers(ScalableTopicStats stats) {

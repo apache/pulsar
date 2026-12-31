@@ -152,6 +152,31 @@ public class ScalablePodTest {
         verify(lastAsync).close();
     }
 
+    @Test
+    public void subscribesToTheNamespaceWithASingleConsumer() throws Exception {
+        IotScenario byTopic = scenario(3, 1, "queue");
+        IotScenario byNamespace = new IotScenario(byTopic.serviceUrl(), byTopic.warmup(), byTopic.measurement(),
+                byTopic.rate(), byTopic.payload(), byTopic.devices(), byTopic.gateways(),
+                new IotScenario.Topics(3, "topic://public/sites/iot-", null, null,
+                        new IotScenario.Scalable(2, false, null, true), 16),
+                byTopic.applications(), null, 300);
+        QueueConsumer<byte[]> consumer = mock();
+        AsyncQueueConsumer<byte[]> async = mock();
+        when(consumer.async()).thenReturn(async);
+        when(async.close()).thenReturn(CompletableFuture.completedFuture(null));
+        QueueConsumerBuilder<byte[]> builder = mock(RETURNS_SELF);
+        when(builder.subscribeAsync()).thenReturn(CompletableFuture.completedFuture(consumer));
+        PulsarClient client = mock();
+        doReturn(builder).when(client).newQueueConsumer(any());
+        ScalablePod pod = ScalablePod.open(client, byNamespace, 0, 0, (message, recent, receivedNanos) -> true,
+                new ReceiptGate(), null, details, error -> { });
+        verify(client, times(1)).newQueueConsumer(any());
+        verify(builder).namespace("public/sites");
+        verify(builder, never()).topic(any());
+        pod.closeAsync().get(10, TimeUnit.SECONDS);
+        verify(async).close();
+    }
+
     // As the V5 client creates it, which has no public way to do so
     private static Message<byte[]> message() throws Exception {
         return message(1);

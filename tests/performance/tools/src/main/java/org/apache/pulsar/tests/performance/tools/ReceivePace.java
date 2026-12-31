@@ -41,7 +41,8 @@ final class ReceivePace {
     static ReceivePace of(IotScenario scenario, int applicationIndex) {
         Integer rate = scenario.applications().lateReceiveRate();
         // A pod has a consumer for all its partitioned topics, which one thread receives from
-        int threads = scenario.scalable() ? scenario.topicCount() * scenario.applications().receiveThreads() : 1;
+        int threads = scenario.scalable()
+                ? scenario.scalableConsumersPerPod() * scenario.applications().receiveThreads() : 1;
         return rate == null || scenario.joinSeconds(applicationIndex) == 0 ? null : new ReceivePace(
                 (double) rate / scenario.podsPerApplication() / threads, System.nanoTime());
     }

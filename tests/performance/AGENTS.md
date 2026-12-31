@@ -171,8 +171,9 @@ compare those as if they were the same measure.
   Report and investigate a change in duplicates rather than assuming the warning means a delivery failure.
 - Don't claim a performance change from a single run: compare revisions as
   [Comparing revisions](docs/comparing-revisions.md) describes.
-- A run that fails writes no report. Find the cause as [When a run fails](docs/run-reports.md#when-a-run-fails)
-  describes, and tell the user rather than using the run.
+- A run that fails writes no report, unless the failure is found after it's written, so check that the launcher ended
+  without an error too. Find the cause as [When a run fails](docs/run-reports.md#when-a-run-fails) describes, and tell
+  the user rather than using the run.
 - Don't use the measurement results of a run that wrote heap dumps: the dumps stop the JVM.
 - Don't use a profiled run's measurement results for latency and throughput improvement claims; use comparisons
   between matching profiled runs to investigate the cause instead.

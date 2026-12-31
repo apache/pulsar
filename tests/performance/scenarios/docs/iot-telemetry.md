@@ -271,6 +271,7 @@ workloads:
       # scalable:              # scalable topics instead, with a prefix that starts with topic://
       #   initialSegments: 16  # the segments that the launcher creates each topic with
       #   autoScale: false     # whether the broker may split and merge the segments
+      #   byNamespace: false   # whether each pod subscribes to the topics' namespace with one queue consumer
       #   splits:              # splits that the launcher makes, see Splitting segments with a backlog
       # patternDiscoverySeconds: 30  # subscribe by the pattern <prefix>\d+, discovering topics every 30 s
     applications:              # each a subscription of its own, consumed through its pods
@@ -315,6 +316,7 @@ workloads:
       #   startSeconds: 60     # the first one, this long after the measurement starts
       #   intervalSeconds: 60  # at least this long from one stop to the next
       #   stopTimeoutSeconds: 90  # a broker that takes longer to stop is killed, which fails the run
+      #   newTopics: false     # whether the launcher adds a topic at the start and after each restart
       #   kill: false          # whether each broker's process is killed instead of stopped, as in a crash
       # podStall:              # the first application's first pod processes nothing for a time, and then goes on
       #   startSeconds: 30     # this long after the measurement starts
@@ -341,12 +343,13 @@ pod's consumer subscribes to every partition. The launcher samples each partitio
 preparation (`skipMessages`, `unloadBeforeJoin` and `resetToMillis`), offloading and a remote cluster don't support
 partitioned topics.
 
-`topics.patternDiscoverySeconds` makes the applications subscribe to the topics by a pattern, the prefix followed by
-the index, instead of by their names, so they discover the topics as the gateways' first messages create them: through
-the broker's topic list watcher, and every `patternDiscoverySeconds` by a lookup. Each subscription is created at the
-earliest position when its topic is discovered, so no message is lost. The prefix mustn't have regular expression
-characters, since the client finds the namespace in the pattern, and the pattern doesn't go with partitioned topics,
-late applications, compacted readers or processing failures, since the client subscribes to the retry topic only
+`topics.patternDiscoverySeconds` makes the applications subscribe to the topics by a pattern, the prefix followed by the
+index, instead of by their names, so they discover the topics as the gateways' first messages create them: through the
+broker's topic list watcher, and every `patternDiscoverySeconds` by comparing their list with the broker's. Each
+subscription is created at the earliest position when its topic is discovered, so no message is lost. The launcher
+creates partitioned topics before the workloads start, so the applications find them all when they subscribe. The prefix
+mustn't have regular expression characters, since the client finds the namespace in the pattern, and the pattern doesn't
+go with late applications, compacted readers or processing failures, since the client subscribes to the retry topic only
 with the topics' names.
 
 `applications.mode` sets how each pod reads the topics. With `subscription`, the default, it has a consumer of its
@@ -437,8 +440,8 @@ completed too, since a gateway that lost the answer to one sends it again. The r
 longer. Without the setting, an application closes its pods with its last message, so a message that stays
 unacknowledged, or is delivered again later, goes unnoticed. The rates and latencies aren't affected: they end with the
 last measured message. A late duplicate counts among the duplicates. The brokers count a segment's backlog as in the
-stats, and a partition's precisely. It doesn't support a remote cluster or topics subscribed by pattern, and
-`applications.acknowledgmentBatch` has the same check of its own.
+stats, and a partition's precisely. It doesn't support a remote cluster or non-partitioned topics
+subscribed by a pattern, and `applications.acknowledgmentBatch` has the same check of its own.
 
 `behaviors.podCrash` takes one pod of each application down as a crash of its process does: its client's connections
 close, and the broker isn't told that its consumers do. It is the same pod in every run, at `startSeconds` after the
@@ -541,7 +544,10 @@ applications' consumers:
 - `stream`: stream consumers, which divide the segments between an application's pods and acknowledge cumulatively, as
   on a Failover subscription. The applications check each device's order too.
 
-A V5 consumer has one topic, so a pod has a consumer for each topic. The V5 client has string keys only and can't share
+A V5 consumer has one topic, so a pod has a consumer for each topic. With `byNamespace: true`, it has a single queue
+consumer for the topics' namespace instead, which finds new topics itself. That namespace may have no other topics, so
+it needs `topics.namespaceBundles`, with which the launcher creates it, and doesn't go with `processingFailures`, whose
+dead letter topics would be in it. The V5 client has string keys only and can't share
 its threads between clients, so a scenario with scalable topics needs `devices.keyType: string`,
 `gateways.clientCount` and `applications.clientCount`.
 
@@ -564,6 +570,7 @@ setting, so `receiverQueueSize` is for queue consumers only.
 | `iot-scalable-telemetry-catch-up.yaml` | `iot-scalable-telemetry-catch-up-control.yaml` | Queue consumers and Shared subscriptions at 30,000 msg/s, 5 applications of 10 pods, of which 4 join later and catch up on their backlog |
 | `iot-scalable-telemetry-broker-restarts.yaml` | `iot-scalable-telemetry-broker-restarts-control.yaml` | Queue consumers and Shared subscriptions at 10,000 msg/s, 192 segments or partitions on two brokers, while each broker is stopped once and started again |
 | `iot-scalable-telemetry-broker-restarts-backlog.yaml` | `iot-scalable-telemetry-broker-restarts-backlog-control.yaml` | The same at 5,000 msg/s, while a third application reads a backlog |
+| `iot-scalable-telemetry-namespace-consumers.yaml` | `iot-scalable-telemetry-namespace-consumers-control.yaml` | A queue consumer for the namespace and a Shared subscription by a pattern at 5,000 msg/s, 200 topics of one segment or partition, during the same restarts, with new topics |
 | `iot-scalable-telemetry-stream-broker-restarts.yaml` | `iot-scalable-telemetry-stream-broker-restarts-control.yaml` | Stream consumers and Failover subscriptions at 5,000 msg/s, one application of 16 pods, during the same restarts |
 | `iot-scalable-telemetry-broker-crashes.yaml` | `iot-scalable-telemetry-broker-crashes-control.yaml` | Queue consumers and Shared subscriptions at 5,000 msg/s, 192 segments or partitions on two brokers, while each broker's process is killed once |
 | `iot-scalable-telemetry-stream-broker-crashes.yaml` | `iot-scalable-telemetry-stream-broker-crashes-control.yaml` | Stream consumers and Failover subscriptions, one application of 16 pods, during the same crashes |
@@ -777,13 +784,21 @@ repeat.
   a higher `maxOutstanding`: the broker that is killed second can have every topic. With the V5 client, that also
   needs a higher `gateways.producer.memoryLimitMb`. The scenarios with `broker-crashes` in their names take all of it
   from [`broker-crashes.yaml`](../configs/broker-crashes.yaml), at 5,000 msg/s.
+- `newTopics: true` has the launcher create an empty topic when the measurement starts, and one 10 s after each restart
+  is over. It asks the brokers for the topic's stats until every pod of every application has a consumer on it, at most
+  70 s and not beyond the measurement's planned end, and writes to `new-topics.json` how long after the creation the
+  last one connected, by the brokers' stats, which needs the same clock for the launcher and the brokers. The report's
+  New topics section has it too. A topic that wasn't seen with them all fails the run once its report is written. It
+  needs applications that subscribe by a pattern or `byNamespace`, all from the start, and topics of one segment or
+  partition. The pods of an application share its subscription, so messages wouldn't tell whether each of them found the
+  topic. Leave time for it before the first stop, between the stops and after the last one.
 - The report's Broker restarts section has the times of each restart, and the longest time that an application received
   nothing new from a partition or segment, next to that of an undisturbed window. That is as long a time right before
-  the first restart, so it's missing when the restart and the 10 s after it took longer than `startSeconds`.
-  `source-gaps.csv` of each application has every one of each source. For that, an application keeps the times of every
-  message in memory, the warmup's too, 8 bytes a message with room for a quarter more, allocated before the
-  measurement: 26 MB for each application at 10,000 msg/s, 20 s of warmup and 240 s, 104 MB for the scenario's four, of
-  the 1.5 GB heap that they share.
+  the first restart, so it's missing when the restart and the 10 s after it took longer than `startSeconds`, less the
+  time until the first new topic had its consumers with `newTopics`. `source-gaps.csv` of each application has every one
+  of each source. For that, an application keeps the times of every message in memory, the warmup's too, 8 bytes a
+  message with room for a quarter more, allocated before the measurement: 26 MB for each application at 10,000 msg/s, 20
+  s of warmup and 240 s, 104 MB for the scenario's four, of the 1.5 GB heap that they share.
 - A time without a message that goes on at a window's end counts only up to it, and the report marks a longest one with
   "≥" then. The window doesn't wait for an application that reads a backlog, so this shows when its reading stalls;
   `source-gaps.csv` has the whole time, if another message came.
@@ -1091,7 +1106,7 @@ acknowledgment grouping and each client's 64 MB memory limit. These differences 
 - A stream consumer's cumulative acknowledgment covers its position in every segment, and a v4 one only the message's
   partition.
 - A pod has a V5 consumer per topic, but one v4 multi-topics consumer for all topics. With 3 topics, a pod has 3
-  receiving threads and queues.
+  receiving threads and queues. With `byNamespace`, a pod has one queue and `receiveThreads` threads for all of them.
 - At 5,000 msg/s, the V5 applications have 600 receiving threads, one for each pod's consumer of a topic, and the
   control's 40 listener threads, 4 for each of 10 clients. With pod restarts, the stream pair has 120 receiving
   threads for its 40 pods, and its control the same 40 listener threads. Most of them wait, but the threads' memory and context

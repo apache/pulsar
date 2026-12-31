@@ -300,9 +300,12 @@ public class IotScenarioTest {
         assertThatThrownBy(() -> withTopics(new IotScenario.Topics(2, "persistent://public/default/iot.site-", null,
                 30), new IotScenario.Applications(2, 2, "app-", new IotScenario.Client(2, 2), null)))
                 .hasMessageContaining("needs a topics.prefix without regular expression characters");
-        assertThatThrownBy(() -> withTopics(new IotScenario.Topics(2, "persistent://public/default/iot-site-", 2, 30),
-                new IotScenario.Applications(2, 2, "app-", new IotScenario.Client(2, 2), null)))
-                .hasMessageContaining("doesn't support topics.partitions");
+        assertThatThrownBy(() -> withTopics(new IotScenario.Topics(2, "non-persistent://public/default/iot-site-", 2,
+                30), new IotScenario.Applications(2, 2, "app-", new IotScenario.Client(2, 2), null)))
+                .hasMessageContaining("topics.patternDiscoverySeconds needs persistent topics");
+        assertThat(withTopics(new IotScenario.Topics(2, "persistent://public/default/iot-site-", 2, 30),
+                new IotScenario.Applications(2, 2, "app-", new IotScenario.Client(2, 2), null)).topics()
+                .subscribedByPattern()).isTrue();
         assertThat(new IotScenario.Topics(2, "persistent://public/default/iot-").subscribedByPattern()).isFalse();
     }
 
@@ -924,6 +927,47 @@ public class IotScenarioTest {
                 .hasMessageContaining("behaviors.brokerRestarts needs topics.partitions with Shared or Failover");
         assertThatThrownBy(() -> scalable(with(valid, "topics.namespaceBundles", 0)))
                 .hasMessageContaining("topics.namespaceBundles must be at least 1");
+    }
+
+    @Test
+    public void createsNewTopicsOnlyForApplicationsThatDiscoverThem() {
+        Object[] valid = {"applications.drainCheckSeconds", 60, "measurement", Map.of("seconds", 240, "messages", 0),
+                "timeoutSeconds", 600, "behaviors.brokerRestarts",
+                Map.of("startSeconds", 60, "intervalSeconds", 60, "newTopics", true),
+                "topics.scalable.initialSegments", 1};
+        String message = "newTopics needs topics.patternDiscoverySeconds or topics.scalable.byNamespace";
+        assertThatThrownBy(() -> scalable(valid)).hasMessageContaining(message);
+        Object[] shared = {"applications.drainCheckSeconds", 60, "measurement", Map.of("seconds", 240, "messages", 0),
+                "timeoutSeconds", 600, "behaviors.brokerRestarts",
+                Map.of("startSeconds", 60, "intervalSeconds", 60, "newTopics", true),
+                "topics.partitions", 1, "applications.subscriptionType", "Shared"};
+        assertThatThrownBy(() -> partitioned(shared)).hasMessageContaining(message);
+        assertThatThrownBy(() -> partitioned(with(with(shared, "topics.patternDiscoverySeconds", 60),
+                "topics.partitions", 2))).hasMessageContaining("needs topics of one segment or partition");
+        assertThat(partitioned(with(shared, "topics.patternDiscoverySeconds", 60)).behaviors().brokerRestarts()
+                .newTopics()).isTrue();
+        Object[] byNamespace = with(with(valid, "topics.scalable.byNamespace", true), "topics.namespaceBundles", 16);
+        IotScenario scenario = scalable(byNamespace);
+        assertThat(scenario.behaviors().brokerRestarts().newTopics()).isTrue();
+        assertThat(scenario.scalableConsumersPerPod()).isEqualTo(1);
+        assertThatThrownBy(() -> scalable(with(byNamespace, "topics.scalable.initialSegments", 2)))
+                .hasMessageContaining("needs topics of one segment or partition");
+        assertThatThrownBy(() -> scalable(with(byNamespace, "applications.joinSeconds", List.of(0, 30))))
+                .hasMessageContaining("newTopics needs").hasMessageContaining("applications.joinSeconds");
+        assertThat(scalable().scalableConsumersPerPod()).isEqualTo(scenario.topicCount());
+    }
+
+    @Test
+    public void subscribesByNamespaceOnlyWithQueueConsumersInANamespaceOfTheScenario() {
+        Object[] valid = {"topics.scalable.byNamespace", true, "topics.namespaceBundles", 16};
+        assertThat(scalable(valid).topics().scalable().byNamespace()).isTrue();
+        String message = "topics.scalable.byNamespace needs applications.scalableConsumer queue and"
+                + " topics.namespaceBundles";
+        for (Object[] invalid : List.of(with(valid, "applications.scalableConsumer", "stream"),
+                with(valid, "topics.namespaceBundles", null),
+                with(valid, "behaviors.processingFailures", Map.of("fraction", 0.1, "retry", "negativeAck")))) {
+            assertThatThrownBy(() -> scalable(invalid)).hasMessageContaining(message);
+        }
     }
 
     @Test

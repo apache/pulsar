@@ -107,6 +107,8 @@ public final class RunReport {
     public static final String JOIN_PREPARATION_FILE = "join-preparation.csv";
     /** With {@code behaviors.brokerRestarts}, each restart and the sources' longest times without a message. */
     public static final String BROKER_RESTARTS_FILE = "broker-restarts.json";
+    /** With {@code behaviors.brokerRestarts.newTopics}, each new topic and when the pods had a consumer on it. */
+    public static final String NEW_TOPICS_FILE = "new-topics.json";
     public static final String JOIN_PREPARATION_HEADER =
             "startEpochMillis,endEpochMillis,action,subscription,topic,argument,durationMillis";
     /**
@@ -471,6 +473,10 @@ public final class RunReport {
         Path brokerRestarts = runDirectory.resolve(BROKER_RESTARTS_FILE);
         if (Files.isRegularFile(brokerRestarts)) {
             appendBrokerRestarts(report, mapper.readTree(brokerRestarts.toFile()), measurementStart);
+        }
+        Path newTopics = runDirectory.resolve(NEW_TOPICS_FILE);
+        if (Files.isRegularFile(newTopics)) {
+            appendNewTopics(report, mapper.readTree(newTopics.toFile()), measurementStart);
         }
         appendDeliveryGaps(report, run.workload(), consumers);
         appendSlowMessages(report, "Slow messages", run.workload(), consumers);
@@ -1060,6 +1066,32 @@ public final class RunReport {
                 appendGaps(report, restart.path("broker").asText(), "Undisturbed, applications that read a backlog",
                         restart.path("lateUndisturbed"));
             }
+        }
+    }
+
+    /** With {@code behaviors.brokerRestarts.newTopics}: how long it took until every pod found each new topic. */
+    static void appendNewTopics(StringBuilder report, JsonNode topics, long measurementStart) {
+        report.append("\n## New topics\n\nThe launcher created these empty topics, which the applications had to find."
+                + " The time goes from just before the request to create one until the last pod's consumer connected,"
+                + " by the brokers' stats.\n\n"
+                + "| Topic | Created at | Brokers restarted before | Every pod had a consumer after |\n"
+                + "|---|---:|---:|---:|\n");
+        boolean failed = false;
+        for (JsonNode topic : topics) {
+            boolean attached = topic.path("attachedMillis").isNumber();
+            failed |= !attached;
+            report.append(String.format(Locale.ROOT, "| %s | %.1f s | %d | %s |%n",
+                    code(topic.path("topic").asText()),
+                    (topic.path("createdEpochMs").asLong() - measurementStart) / 1000.0,
+                    topic.path("restarts").asInt(), attached
+                            ? String.format(Locale.ROOT, "%,d ms", topic.path("attachedMillis").asLong())
+                            : topic.path("error").isTextual() ? "unknown, "
+                            + code(topic.path("error").asText().lines().findFirst().orElse("").replace("|", "\\|"))
+                            : "not seen, " + topic.path("missing").size() + " missing"));
+        }
+        if (failed) {
+            report.append("\n**The run failed**: not every pod was seen with a consumer on each new topic in time."
+                    + " `" + NEW_TOPICS_FILE + "` has those that the last usable stats didn't show.\n");
         }
     }
 

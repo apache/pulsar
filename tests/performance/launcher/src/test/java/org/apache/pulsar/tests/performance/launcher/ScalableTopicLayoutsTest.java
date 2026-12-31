@@ -226,7 +226,11 @@ public class ScalableTopicLayoutsTest {
         IotScenario scenario = scenario(false, consumer, List.of(0, 30));
 
         ScalableTopicLayouts layouts = ScalableTopicLayouts.create(admin, scenario, run);
+        assertThatThrownBy(() -> layouts.requireEveryConsumer(scenario)).hasMessageContaining("on 1 of 1 topics");
         layouts.recordConsumers(admin, scenario);
+        assertThatCode(() -> layouts.requireEveryConsumer(scenario)).doesNotThrowAnyException();
+        IotScenario withoutLate = scenario(false, consumer, List.of(0, 0));
+        assertThatThrownBy(() -> layouts.requireEveryConsumer(withoutLate)).hasMessageContaining("such as " + TOPIC);
 
         InOrder order = inOrder(scalableTopics);
         order.verify(scalableTopics).createScalableTopic(TOPIC, 2);
@@ -235,6 +239,32 @@ public class ScalableTopicLayoutsTest {
         // Asked once: the late application's missing pods are nothing to wait for
         verify(scalableTopics).getStats(TOPIC);
         assertThat(recorded().at("/topics/0/consumers/app-0/pod-0").toString()).isEqualTo("[0,1]");
+    }
+
+    @Test
+    public void aNamespaceConsumerHasToBeOnEverySegment() throws Exception {
+        when(scalableTopics.getMetadata(TOPIC)).thenReturn(TWO_SEGMENTS);
+        ScalableTopicStats.ConsumerStats pod = new ScalableTopicStats.ConsumerStats();
+        pod.setConsumerName("pod-0");
+        pod.setConnected(true);
+        pod.setSegmentIds(List.of(0L));
+        ScalableTopicStats.SubscriptionStats subscription = new ScalableTopicStats.SubscriptionStats();
+        subscription.setConsumers(List.of(pod));
+        ScalableTopicStats stats = new ScalableTopicStats();
+        stats.setSubscriptions(Map.of("app-0", subscription));
+        when(scalableTopics.getStats(TOPIC)).thenReturn(stats);
+        IotScenario byTopic = scenario(false);
+        IotScenario byNamespace = new IotScenario(byTopic.serviceUrl(), byTopic.warmup(), byTopic.measurement(),
+                byTopic.rate(), byTopic.payload(), byTopic.devices(), byTopic.gateways(),
+                new IotScenario.Topics(1, "topic://public/default/iot-", null, null,
+                        new IotScenario.Scalable(2, false, null, true), 16), byTopic.applications(), null, 300);
+
+        ScalableTopicLayouts layouts = ScalableTopicLayouts.create(admin, byTopic, run);
+        layouts.recordConsumers(admin, byTopic);
+        assertThatThrownBy(() -> layouts.requireEveryConsumer(byNamespace)).hasMessageContaining("on 1 of 1 topics");
+        pod.setSegmentIds(List.of(0L, 1L));
+        layouts.recordConsumers(admin, byNamespace);
+        assertThatCode(() -> layouts.requireEveryConsumer(byNamespace)).doesNotThrowAnyException();
     }
 
     @Test

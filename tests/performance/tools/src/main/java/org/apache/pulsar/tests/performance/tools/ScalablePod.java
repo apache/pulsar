@@ -45,8 +45,9 @@ import org.apache.pulsar.client.api.v5.schema.Schema;
 import org.apache.pulsar.client.impl.v5.V5Interop;
 
 /**
- * A pod that consumes scalable topics through the V5 client, with a consumer per topic, since a V5 consumer has one
- * topic: queue consumers, which acknowledge each message, or stream consumers, which acknowledge cumulatively.
+ * A pod that consumes scalable topics through the V5 client, with a consumer per topic, or with
+ * {@code topics.scalable.byNamespace} one for the topics' namespace: queue consumers, which acknowledge each message,
+ * or stream consumers, which acknowledge cumulatively.
  *
  * <p>The V5 consumers have no message listener, so the pod has threads of its own that receive and process the
  * messages: {@code applications.receiveThreads} for each queue consumer, and one for each stream consumer, since only a
@@ -91,7 +92,7 @@ final class ScalablePod implements Pod {
                         long receivedNanos);
     }
 
-    /** One topic's consumer, of either type. */
+    /** The consumer of one topic, of either type, or of the namespace. */
     private interface Receiver {
         /** Waits for a message up to the timeout, and returns null without one. */
         Message<byte[]> receive(Duration timeout) throws PulsarClientException;
@@ -126,11 +127,15 @@ final class ScalablePod implements Pod {
                             DeliveryDetails details, Consumer<Throwable> failed)
             throws PulsarClientException {
         ScalablePod pod = new ScalablePod();
-        String name = "iot-application-" + applicationIndex + "-pod-" + podIndex;
+        String name = IotScenario.podName(applicationIndex, podIndex);
         List<CompletableFuture<Receiver>> opening = new ArrayList<>();
         try {
             // All at once, as the v4 client's consumer of several topics subscribes
-            for (String topic : scenario.topicNames()) {
+            List<String> topics = scenario.topics().scalable().byNamespace() ? List.of() : scenario.topicNames();
+            if (topics.isEmpty()) {
+                opening.add(queueReceiver(client, scenario, null, applicationIndex, name));
+            }
+            for (String topic : topics) {
                 opening.add(scenario.streamConsumers()
                         ? streamReceiver(client, scenario, topic, scenario.subscriptionName(applicationIndex), name)
                         : queueReceiver(client, scenario, topic, applicationIndex, name));
@@ -211,14 +216,19 @@ final class ScalablePod implements Pod {
         return pod;
     }
 
+    // Of the topic, or of the topics' namespace when it's null
     private static CompletableFuture<Receiver> queueReceiver(PulsarClient client, IotScenario scenario, String topic,
                                                              int applicationIndex, String consumerName) {
         IotScenario.Client settings = scenario.applications().client();
         QueueConsumerBuilder<byte[]> builder = client.newQueueConsumer(Schema.bytes())
-                .topic(topic)
                 .subscriptionName(scenario.subscriptionName(applicationIndex))
                 .consumerName(consumerName)
                 .subscriptionInitialPosition(SubscriptionInitialPosition.EARLIEST);
+        if (topic != null) {
+            builder.topic(topic);
+        } else {
+            builder.namespace(scenario.topicNamespace());
+        }
         Integer receiverQueueSize = scenario.receiverQueueSize(applicationIndex);
         if (receiverQueueSize != null) {
             builder.receiverQueueSize(receiverQueueSize);
