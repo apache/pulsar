@@ -127,6 +127,10 @@ async function resolveReviews({ github, owner, repo, number, author, config }) {
     if (!threads.pageInfo.hasNextPage) {
       break;
     }
+    // Fail instead of requesting the same page forever if the API doesn't return a new cursor
+    if (!threads.pageInfo.endCursor || threads.pageInfo.endCursor === cursor) {
+      throw new Error(`Couldn't read all review threads of #${number}: the next page has no new cursor.`);
+    }
     cursor = threads.pageInfo.endCursor;
   }
   return {
