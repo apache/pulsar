@@ -173,6 +173,28 @@ public class RunReportTest {
     }
 
     @Test
+    public void showsWhatThePodBeforeDidWithADuplicate() throws Exception {
+        JsonNode workload = mapper.readTree("{\"applications\": {\"subscriptionPrefix\": \"app-\"}}");
+        List<JsonNode> consumers = List.of(mapper.readTree("{\"applicationIndex\": 0}"));
+        Path run = Files.createTempDirectory("delivery-details");
+        StringBuilder without = new StringBuilder();
+        RunReport.appendDeliveryDetails(without, run, workload, consumers);
+        assertThat(without).isEmpty();
+        Path application = Files.createDirectories(run.resolve("applications/app-0"));
+        String topic = ",\"t,1\",7,0,";
+        Files.write(application.resolve("delivery-details.csv"), List.of("kind,outcome,topic",
+                "DUPLICATE,WENT_ON" + topic, "DUPLICATE,WENT_ON" + topic, "DUPLICATE,CLOSED_LATER" + topic,
+                "DUPLICATE,CLOSING" + topic, "DUPLICATE,CLOSING" + topic, "DUPLICATE,CLOSING" + topic,
+                "DUPLICATE,ACKNOWLEDGING" + topic, "DUPLICATE,ACKNOWLEDGED_LATER" + topic,
+                "DUPLICATE,NEVER" + topic, "DUPLICATE,UNKNOWN" + topic,
+                "OUT_OF_ORDER,NEVER" + topic));
+        StringBuilder report = new StringBuilder();
+        RunReport.appendDeliveryDetails(report, run, workload, consumers);
+        assertThat(report.toString()).contains("| app-0 | Duplicates | 10 | 2 | 1 | 3 | 1 | 1 | 1 | 1 |",
+                "| app-0 | Out of order | 1 | 0 | 0 | 0 | 0 | 0 | 1 | 0 |");
+    }
+
+    @Test
     public void showsTheCrashesAndTheDeliveryGaps() throws Exception {
         JsonNode workload = mapper.readTree("{\"applications\": {\"subscriptionPrefix\": \"app-\"}}");
         List<JsonNode> consumers = List.of(
