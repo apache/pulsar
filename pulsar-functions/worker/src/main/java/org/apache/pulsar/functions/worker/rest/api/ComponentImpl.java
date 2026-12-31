@@ -63,12 +63,14 @@ import org.apache.pulsar.client.admin.PulsarAdminException;
 import org.apache.pulsar.client.admin.internal.FunctionsImpl;
 import org.apache.pulsar.client.api.Message;
 import org.apache.pulsar.client.api.MessageId;
+import org.apache.pulsar.client.api.MessageIdAdv;
 import org.apache.pulsar.client.api.Producer;
 import org.apache.pulsar.client.api.Reader;
 import org.apache.pulsar.client.api.Schema;
 import org.apache.pulsar.client.api.SchemaSerializationException;
 import org.apache.pulsar.common.functions.FunctionConfig;
 import org.apache.pulsar.common.functions.FunctionState;
+import org.apache.pulsar.common.functions.ProducerConfig;
 import org.apache.pulsar.common.functions.Utils;
 import org.apache.pulsar.common.functions.WorkerInfo;
 import org.apache.pulsar.common.io.ConnectorDefinition;
@@ -121,6 +123,54 @@ public abstract class ComponentImpl implements Component<PulsarWorkerService> {
                          FunctionDetails.ComponentType componentType) {
         this.workerServiceSupplier = workerServiceSupplier;
         this.componentType = componentType;
+    }
+
+    // LightProto merges non-default fields. Clear only the settings supplied by the update, since
+    // converting stored details back to a config does not recover every field.
+    static void prepareProducerUpdate(FunctionDetails details, FunctionDetails incoming, ProducerConfig update) {
+        var producer = details.getSink().getProducerSpec();
+        // Repeated encryption keys would otherwise be appended on each copy.
+        if (incoming.getSink().getProducerSpec().hasCryptoSpec()) {
+            producer.clearCryptoSpec();
+        }
+        if (update == null) {
+            return;
+        }
+        if (update.getCompressionType() != null) {
+            producer.clearCompressionType();
+        }
+        if (update.getUseThreadLocalProducers() != null) {
+            producer.clearUseThreadLocalProducers();
+        }
+        if (update.getMaxPendingMessages() != null) {
+            producer.clearMaxPendingMessages();
+        }
+        if (update.getMaxPendingMessagesAcrossPartitions() != null) {
+            producer.clearMaxPendingMessagesAcrossPartitions();
+        }
+        if (update.getBatchBuilder() != null) {
+            producer.clearBatchBuilder();
+        }
+        var batching = update.getBatchingConfig();
+        if (batching != null) {
+            var spec = producer.getBatchingSpec();
+            spec.clearEnabled();
+            if (batching.getBatchingMaxMessages() != null) {
+                spec.clearBatchingMaxMessages();
+            }
+            if (batching.getBatchingMaxBytes() != null) {
+                spec.clearBatchingMaxBytes();
+            }
+            if (batching.getBatchingMaxPublishDelayMs() != null) {
+                spec.clearBatchingMaxPublishDelayMs();
+            }
+            if (batching.getRoundRobinRouterBatchingPartitionSwitchFrequency() != null) {
+                spec.clearRoundRobinRouterBatchingPartitionSwitchFrequency();
+            }
+            if (batching.getBatchBuilder() != null) {
+                spec.clearBatchBuilder();
+            }
+        }
     }
 
     protected abstract class GetStatus<X, T> {
@@ -1215,6 +1265,7 @@ public abstract class ComponentImpl implements Component<PulsarWorkerService> {
             if (reader == null) {
                 return null;
             }
+            TopicName inputTopic = TopicName.get(inputTopicToWrite);
             long curTime = System.currentTimeMillis();
             long maxTime = curTime + 1000;
             while (curTime < maxTime) {
@@ -1224,12 +1275,10 @@ public abstract class ComponentImpl implements Component<PulsarWorkerService> {
                 }
                 if (msg.getProperties().containsKey("__pfn_input_msg_id__")
                         && msg.getProperties().containsKey("__pfn_input_topic__")) {
-                    MessageId newMsgId = MessageId.fromByteArray(
-                            Base64.getDecoder().decode((String) msg.getProperties().get("__pfn_input_msg_id__")));
-
-                    if (msgId.equals(newMsgId)
-                            && msg.getProperties().get("__pfn_input_topic__")
-                            .equals(TopicName.get(inputTopicToWrite).toString())) {
+                    MessageId sourceId = MessageId.fromByteArray(
+                            Base64.getDecoder().decode(msg.getProperties().get("__pfn_input_msg_id__")));
+                    String sourceTopic = msg.getProperties().get("__pfn_input_topic__");
+                    if (matchesTriggerInput(inputTopic, msgId, sourceTopic, sourceId)) {
                         return new String(msg.getData());
                     }
                 }
@@ -1251,6 +1300,24 @@ public abstract class ComponentImpl implements Component<PulsarWorkerService> {
                 producer.closeAsync();
             }
         }
+    }
+
+    private static boolean matchesTriggerInput(TopicName inputTopic, MessageId sentId,
+                                               String sourceTopic, MessageId sourceId) {
+        if (sentId.equals(sourceId) && inputTopic.toString().equals(sourceTopic)) {
+            return true;
+        }
+        if (!(sentId instanceof MessageIdAdv sent) || !(sourceId instanceof MessageIdAdv source)) {
+            return false;
+        }
+        // The sink records the physical partition. A partitioned producer reports its index in the ID,
+        // while a producer opened directly on a partition reports -1 and the topic already names it.
+        TopicName partition = inputTopic.getPartition(sent.getPartitionIndex());
+        return partition.toString().equals(sourceTopic)
+                && partition.getPartitionIndex() == source.getPartitionIndex()
+                && sent.getLedgerId() == source.getLedgerId()
+                && sent.getEntryId() == source.getEntryId()
+                && sent.getBatchIndex() == source.getBatchIndex();
     }
 
     @Override

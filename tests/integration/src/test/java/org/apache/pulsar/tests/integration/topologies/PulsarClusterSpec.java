@@ -211,6 +211,11 @@ public class PulsarClusterSpec {
     @Default
     boolean enableOxia = false;
 
+    /**
+     * With {@link #enableOxia}, the image of Oxia. Unset means {@link org.apache.pulsar.tests.OxiaTestImage#NAME}.
+     */
+    String oxiaImage;
+
     // Which components async-profiler is attached to. A test that drives profiling itself, such as
     // PulsarProfilingTest, sets these on the builder. Any other test can be profiled without being
     // modified by naming the components on the command line instead — see

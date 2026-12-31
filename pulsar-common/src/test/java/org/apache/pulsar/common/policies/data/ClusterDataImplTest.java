@@ -18,9 +18,11 @@
  */
 package org.apache.pulsar.common.policies.data;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertNotSame;
 import java.util.LinkedHashSet;
+import java.util.List;
 import org.apache.pulsar.client.api.ProxyProtocol;
 import org.testng.annotations.Test;
 
@@ -57,5 +59,24 @@ public class ClusterDataImplTest {
 
         assertEquals(clone, originalData, "Clones should have object equality.");
         assertNotSame(clone, originalData, "Clones should not be the same reference.");
+    }
+
+    @Test
+    public void testCloneCopiesPeerClusterNamesInOrder() {
+        ClusterDataImpl original = ClusterDataImpl.builder()
+                .peerClusterNames(new LinkedHashSet<>(List.of("west", "east")))
+                .build();
+
+        ClusterDataImpl copy = original.clone().build();
+        copy.getPeerClusterNames().add("north");
+
+        assertThat(copy.getPeerClusterNames()).containsExactly("west", "east", "north");
+        assertThat(original.getPeerClusterNames()).containsExactly("west", "east");
+    }
+
+    @Test
+    public void testClonePreservesUnsetPeerClusterNames() {
+        ClusterDataImpl original = ClusterDataImpl.builder().build();
+        assertThat(original.clone().build().getPeerClusterNames()).isNull();
     }
 }
