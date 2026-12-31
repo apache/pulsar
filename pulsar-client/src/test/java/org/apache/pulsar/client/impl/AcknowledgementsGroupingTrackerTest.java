@@ -25,7 +25,6 @@ import static org.mockito.ArgumentMatchers.same;
 import static org.mockito.Mockito.atLeast;
 import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.doAnswer;
-import static org.mockito.Mockito.doCallRealMethod;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -78,6 +77,7 @@ import org.mockito.stubbing.Answer;
 import org.testng.annotations.AfterClass;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeClass;
+import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
@@ -86,13 +86,19 @@ public class AcknowledgementsGroupingTrackerTest {
     private ClientCnx cnx;
     private ConsumerImpl<?> consumer;
     private EventLoopGroup eventLoopGroup;
-    private AtomicBoolean returnCnx = new AtomicBoolean(true);
+    private AtomicBoolean returnCnx;
     private ChannelHandlerContext successCtx;
-    private AtomicBoolean failAckCommandSend = new AtomicBoolean(false);
+    private AtomicBoolean failAckCommandSend;
 
     @BeforeClass
-    public void setup() throws NoSuchFieldException, IllegalAccessException {
+    public void setup() {
         eventLoopGroup = new MultiThreadIoEventLoopGroup(1, NioIoHandler.newFactory());
+    }
+
+    @BeforeMethod
+    public void setupMocks() {
+        returnCnx = new AtomicBoolean(true);
+        failAckCommandSend = new AtomicBoolean(false);
         consumer = mock(ConsumerImpl.class);
         consumer.unAckedChunkedMessageIdSequenceMap = new ConcurrentHashMap<>();
         cnx = spy(new ClientCnxTest(new ClientConfigurationData(), eventLoopGroup));
@@ -113,13 +119,14 @@ public class AcknowledgementsGroupingTrackerTest {
         return new Object[][] { { Boolean.TRUE }, { Boolean.FALSE } };
     }
 
-    // The tests share the consumer and the connection
     @AfterMethod(alwaysRun = true)
-    public void resetSharedMocks() {
-        doReturn(false).when(consumer).isAckReceiptEnabled();
-        doCallRealMethod().when(cnx).getRemoteEndpointProtocolVersion();
-        returnCnx.set(true);
-        failAckCommandSend.set(false);
+    public void drainEventLoopAfterTest() throws Exception {
+        // Ensure tasks scheduled during close() (such as failUnsentAckReceipts) finish before the next test starts.
+        drainEventLoop();
+    }
+
+    private void drainEventLoop() throws Exception {
+        eventLoopGroup.submit(() -> { }).get(10, TimeUnit.SECONDS);
     }
 
     @AfterClass(alwaysRun = true)
@@ -218,7 +225,6 @@ public class AcknowledgementsGroupingTrackerTest {
      */
     @Test(dataProvider = "isNeedReceipt", timeOut = 30000)
     public void testCumulativeAcksDuringFlush(boolean connected) throws Exception {
-        var chunks = consumer.unAckedChunkedMessageIdSequenceMap;
         List<Long> sent = Collections.synchronizedList(new ArrayList<>());
         AtomicReference<CompletableFuture<Void>> receiptOfFirst = new AtomicReference<>();
         doAnswer(invocation -> {
@@ -265,9 +271,6 @@ public class AcknowledgementsGroupingTrackerTest {
             } else {
                 assertThat(lowerReceipt).isCompleted();
             }
-        } finally {
-            consumer.unAckedChunkedMessageIdSequenceMap = chunks;
-            doCallRealMethod().when(cnx).newAckForReceiptWithFuture(any(), anyLong(), any());
         }
     }
 
@@ -444,57 +447,54 @@ public class AcknowledgementsGroupingTrackerTest {
         ConsumerConfigurationData<?> conf = new ConsumerConfigurationData<>();
         conf.setAcknowledgementsGroupTimeMicros(TimeUnit.SECONDS.toMicros(10));
         conf.setAckReceiptEnabled(isNeedReceipt);
-        AcknowledgmentsGroupingTracker tracker;
-        tracker = new PersistentAcknowledgmentsGroupingTracker(consumer, conf, eventLoopGroup);
+        try (var tracker = new PersistentAcknowledgmentsGroupingTracker(consumer, conf, eventLoopGroup)) {
+            MessageIdImpl msg1 = new MessageIdImpl(5, 1, 0);
+            MessageIdImpl msg2 = new MessageIdImpl(5, 2, 0);
+            MessageIdImpl msg3 = new MessageIdImpl(5, 3, 0);
+            MessageIdImpl msg4 = new MessageIdImpl(5, 4, 0);
+            MessageIdImpl msg5 = new MessageIdImpl(5, 5, 0);
+            MessageIdImpl msg6 = new MessageIdImpl(5, 6, 0);
 
-        MessageIdImpl msg1 = new MessageIdImpl(5, 1, 0);
-        MessageIdImpl msg2 = new MessageIdImpl(5, 2, 0);
-        MessageIdImpl msg3 = new MessageIdImpl(5, 3, 0);
-        MessageIdImpl msg4 = new MessageIdImpl(5, 4, 0);
-        MessageIdImpl msg5 = new MessageIdImpl(5, 5, 0);
-        MessageIdImpl msg6 = new MessageIdImpl(5, 6, 0);
+            assertFalse(tracker.isDuplicate(msg1));
 
-        assertFalse(tracker.isDuplicate(msg1));
+            tracker.addAcknowledgment(msg1, AckType.Individual, Collections.emptyMap());
+            assertTrue(tracker.isDuplicate(msg1));
 
-        tracker.addAcknowledgment(msg1, AckType.Individual, Collections.emptyMap());
-        assertTrue(tracker.isDuplicate(msg1));
+            assertFalse(tracker.isDuplicate(msg2));
 
-        assertFalse(tracker.isDuplicate(msg2));
+            tracker.addAcknowledgment(msg5, AckType.Cumulative, Collections.emptyMap());
+            assertTrue(tracker.isDuplicate(msg1));
+            assertTrue(tracker.isDuplicate(msg2));
+            assertTrue(tracker.isDuplicate(msg3));
 
-        tracker.addAcknowledgment(msg5, AckType.Cumulative, Collections.emptyMap());
-        assertTrue(tracker.isDuplicate(msg1));
-        assertTrue(tracker.isDuplicate(msg2));
-        assertTrue(tracker.isDuplicate(msg3));
+            assertTrue(tracker.isDuplicate(msg4));
+            assertTrue(tracker.isDuplicate(msg5));
+            assertFalse(tracker.isDuplicate(msg6));
 
-        assertTrue(tracker.isDuplicate(msg4));
-        assertTrue(tracker.isDuplicate(msg5));
-        assertFalse(tracker.isDuplicate(msg6));
+            // Flush while disconnected. the internal tracking will not change
+            tracker.flush();
 
-        // Flush while disconnected. the internal tracking will not change
-        tracker.flush();
+            assertTrue(tracker.isDuplicate(msg1));
+            assertTrue(tracker.isDuplicate(msg2));
+            assertTrue(tracker.isDuplicate(msg3));
 
-        assertTrue(tracker.isDuplicate(msg1));
-        assertTrue(tracker.isDuplicate(msg2));
-        assertTrue(tracker.isDuplicate(msg3));
+            assertTrue(tracker.isDuplicate(msg4));
+            assertTrue(tracker.isDuplicate(msg5));
+            assertFalse(tracker.isDuplicate(msg6));
 
-        assertTrue(tracker.isDuplicate(msg4));
-        assertTrue(tracker.isDuplicate(msg5));
-        assertFalse(tracker.isDuplicate(msg6));
+            tracker.addAcknowledgment(msg6, AckType.Individual, Collections.emptyMap());
+            assertTrue(tracker.isDuplicate(msg6));
 
-        tracker.addAcknowledgment(msg6, AckType.Individual, Collections.emptyMap());
-        assertTrue(tracker.isDuplicate(msg6));
+            tracker.flush();
 
-        tracker.flush();
+            assertTrue(tracker.isDuplicate(msg1));
+            assertTrue(tracker.isDuplicate(msg2));
+            assertTrue(tracker.isDuplicate(msg3));
 
-        assertTrue(tracker.isDuplicate(msg1));
-        assertTrue(tracker.isDuplicate(msg2));
-        assertTrue(tracker.isDuplicate(msg3));
-
-        assertTrue(tracker.isDuplicate(msg4));
-        assertTrue(tracker.isDuplicate(msg5));
-        assertFalse(tracker.isDuplicate(msg6));
-
-        tracker.close();
+            assertTrue(tracker.isDuplicate(msg4));
+            assertTrue(tracker.isDuplicate(msg5));
+            assertFalse(tracker.isDuplicate(msg6));
+        }
     }
 
     // Mockito.clearInvocations(T...) is not @SafeVarargs.
@@ -510,40 +510,37 @@ public class AcknowledgementsGroupingTrackerTest {
         doAnswer(invocation -> connected.get() ? cnx : null).when(periodicConsumer).getClientCnx();
         ConsumerConfigurationData<?> conf = new ConsumerConfigurationData<>();
         conf.setAcknowledgementsGroupTimeMicros(TimeUnit.MILLISECONDS.toMicros(10));
-        PersistentAcknowledgmentsGroupingTracker tracker =
-                new PersistentAcknowledgmentsGroupingTracker(periodicConsumer, conf, eventLoopGroup);
-        // runs in the tracker's shared periodic flush task (the group has one event loop), requesting itself again,
-        // to count its runs
-        AtomicInteger periodicRuns = new AtomicInteger();
-        AtomicReference<AcknowledgmentsGroupingFlushes.Registration> probeRef = new AtomicReference<>();
-        AcknowledgmentsGroupingFlushes.Registration probe = AcknowledgmentsGroupingFlushes.register(
-                eventLoopGroup.next(), conf.getAcknowledgementsGroupTimeMicros(), () -> {
-                    periodicRuns.incrementAndGet();
-                    probeRef.get().requestFlush();
-                });
-        probeRef.set(probe);
-        probe.requestFlush();
-        try {
-            // without acks, the periodic flushes don't look up the connection
-            waitForPeriodicRuns(periodicRuns, 3);
-            verify(periodicConsumer, never()).getClientCnx();
+        try (var tracker = new PersistentAcknowledgmentsGroupingTracker(periodicConsumer, conf, eventLoopGroup)) {
+            // runs in the tracker's shared periodic flush task (the group has one event loop), requesting itself again,
+            // to count its runs
+            AtomicInteger periodicRuns = new AtomicInteger();
+            AtomicReference<AcknowledgmentsGroupingFlushes.Registration> probeRef = new AtomicReference<>();
+            try (AcknowledgmentsGroupingFlushes.Registration probe = AcknowledgmentsGroupingFlushes.register(
+                    eventLoopGroup.next(), conf.getAcknowledgementsGroupTimeMicros(), () -> {
+                        periodicRuns.incrementAndGet();
+                        probeRef.get().requestFlush();
+                    })) {
+                probeRef.set(probe);
+                probe.requestFlush();
 
-            // an ack added while disconnected stays pending, and the periodic flushes retry it
-            connected.set(false);
-            tracker.addAcknowledgment(new MessageIdImpl(5, 1, 0), AckType.Individual, Collections.emptyMap());
-            Awaitility.await().untilAsserted(() -> verify(periodicConsumer, atLeast(2)).getClientCnx());
-            assertEquals(tracker.getPendingIndividualAcksSize(), 1);
-            // until the connection is back
-            connected.set(true);
-            Awaitility.await().until(() -> tracker.getPendingIndividualAcksSize() == 0);
+                // without acks, the periodic flushes don't look up the connection
+                waitForPeriodicRuns(periodicRuns, 3);
+                verify(periodicConsumer, never()).getClientCnx();
 
-            // once flushed, the tracker is skipped again
-            clearInvocations(periodicConsumer);
-            waitForPeriodicRuns(periodicRuns, 3);
-            verify(periodicConsumer, never()).getClientCnx();
-        } finally {
-            probe.close();
-            tracker.close();
+                // an ack added while disconnected stays pending, and the periodic flushes retry it
+                connected.set(false);
+                tracker.addAcknowledgment(new MessageIdImpl(5, 1, 0), AckType.Individual, Collections.emptyMap());
+                Awaitility.await().untilAsserted(() -> verify(periodicConsumer, atLeast(2)).getClientCnx());
+                assertEquals(tracker.getPendingIndividualAcksSize(), 1);
+                // until the connection is back
+                connected.set(true);
+                Awaitility.await().until(() -> tracker.getPendingIndividualAcksSize() == 0);
+
+                // once flushed, the tracker is skipped again
+                clearInvocations(periodicConsumer);
+                waitForPeriodicRuns(periodicRuns, 3);
+                verify(periodicConsumer, never()).getClientCnx();
+            }
         }
     }
 
@@ -568,15 +565,11 @@ public class AcknowledgementsGroupingTrackerTest {
         }).when(failingConsumer).getClientCnx();
         ConsumerConfigurationData<?> conf = new ConsumerConfigurationData<>();
         conf.setAcknowledgementsGroupTimeMicros(TimeUnit.MILLISECONDS.toMicros(10));
-        PersistentAcknowledgmentsGroupingTracker tracker =
-                new PersistentAcknowledgmentsGroupingTracker(failingConsumer, conf, eventLoopGroup);
-        try {
+        try (var tracker = new PersistentAcknowledgmentsGroupingTracker(failingConsumer, conf, eventLoopGroup)) {
             // the first periodic flush fails, and a later one sends the ack without another ack being added
             tracker.addAcknowledgment(new MessageIdImpl(5, 1, 0), AckType.Individual, Collections.emptyMap());
             Awaitility.await().until(() -> tracker.getPendingIndividualAcksSize() == 0);
             assertTrue(lookups.get() >= 2);
-        } finally {
-            tracker.close();
         }
     }
 
@@ -585,9 +578,7 @@ public class AcknowledgementsGroupingTrackerTest {
         ConsumerConfigurationData<?> conf = new ConsumerConfigurationData<>();
         conf.setAcknowledgementsGroupTimeMicros(TimeUnit.SECONDS.toMicros(10));
         conf.setAckReceiptEnabled(isNeedReceipt);
-        PersistentAcknowledgmentsGroupingTracker tracker =
-                new PersistentAcknowledgmentsGroupingTracker(consumer, conf, eventLoopGroup);
-        try {
+        try (var tracker = new PersistentAcknowledgmentsGroupingTracker(consumer, conf, eventLoopGroup)) {
             clearInvocations(successCtx);
             tracker.flush();
             verify(successCtx, never()).write(any(), any());
@@ -611,8 +602,6 @@ public class AcknowledgementsGroupingTrackerTest {
             tracker.flush();
             verify(successCtx, times(1)).flush();
             assertFalse(tracker.isDuplicate(msg2));
-        } finally {
-            tracker.close();
         }
     }
 
@@ -621,57 +610,54 @@ public class AcknowledgementsGroupingTrackerTest {
         ConsumerConfigurationData<?> conf = new ConsumerConfigurationData<>();
         conf.setAcknowledgementsGroupTimeMicros(TimeUnit.SECONDS.toMicros(10));
         conf.setAckReceiptEnabled(isNeedReceipt);
-        AcknowledgmentsGroupingTracker tracker;
-        tracker = new PersistentAcknowledgmentsGroupingTracker(consumer, conf, eventLoopGroup);
+        try (var tracker = new PersistentAcknowledgmentsGroupingTracker(consumer, conf, eventLoopGroup)) {
+            MessageIdImpl msg1 = new MessageIdImpl(5, 1, 0);
+            MessageIdImpl msg2 = new MessageIdImpl(5, 2, 0);
+            MessageIdImpl msg3 = new MessageIdImpl(5, 3, 0);
+            MessageIdImpl msg4 = new MessageIdImpl(5, 4, 0);
+            MessageIdImpl msg5 = new MessageIdImpl(5, 5, 0);
+            MessageIdImpl msg6 = new MessageIdImpl(5, 6, 0);
 
-        MessageIdImpl msg1 = new MessageIdImpl(5, 1, 0);
-        MessageIdImpl msg2 = new MessageIdImpl(5, 2, 0);
-        MessageIdImpl msg3 = new MessageIdImpl(5, 3, 0);
-        MessageIdImpl msg4 = new MessageIdImpl(5, 4, 0);
-        MessageIdImpl msg5 = new MessageIdImpl(5, 5, 0);
-        MessageIdImpl msg6 = new MessageIdImpl(5, 6, 0);
+            assertFalse(tracker.isDuplicate(msg1));
 
-        assertFalse(tracker.isDuplicate(msg1));
+            tracker.addListAcknowledgment(Collections.singletonList(msg1), AckType.Individual, Collections.emptyMap());
+            assertTrue(tracker.isDuplicate(msg1));
 
-        tracker.addListAcknowledgment(Collections.singletonList(msg1), AckType.Individual, Collections.emptyMap());
-        assertTrue(tracker.isDuplicate(msg1));
+            assertFalse(tracker.isDuplicate(msg2));
 
-        assertFalse(tracker.isDuplicate(msg2));
+            tracker.addListAcknowledgment(Collections.singletonList(msg5), AckType.Cumulative, Collections.emptyMap());
+            assertTrue(tracker.isDuplicate(msg1));
+            assertTrue(tracker.isDuplicate(msg2));
+            assertTrue(tracker.isDuplicate(msg3));
 
-        tracker.addListAcknowledgment(Collections.singletonList(msg5), AckType.Cumulative, Collections.emptyMap());
-        assertTrue(tracker.isDuplicate(msg1));
-        assertTrue(tracker.isDuplicate(msg2));
-        assertTrue(tracker.isDuplicate(msg3));
+            assertTrue(tracker.isDuplicate(msg4));
+            assertTrue(tracker.isDuplicate(msg5));
+            assertFalse(tracker.isDuplicate(msg6));
 
-        assertTrue(tracker.isDuplicate(msg4));
-        assertTrue(tracker.isDuplicate(msg5));
-        assertFalse(tracker.isDuplicate(msg6));
+            // Flush while disconnected. the internal tracking will not change
+            tracker.flush();
 
-        // Flush while disconnected. the internal tracking will not change
-        tracker.flush();
+            assertTrue(tracker.isDuplicate(msg1));
+            assertTrue(tracker.isDuplicate(msg2));
+            assertTrue(tracker.isDuplicate(msg3));
 
-        assertTrue(tracker.isDuplicate(msg1));
-        assertTrue(tracker.isDuplicate(msg2));
-        assertTrue(tracker.isDuplicate(msg3));
+            assertTrue(tracker.isDuplicate(msg4));
+            assertTrue(tracker.isDuplicate(msg5));
+            assertFalse(tracker.isDuplicate(msg6));
 
-        assertTrue(tracker.isDuplicate(msg4));
-        assertTrue(tracker.isDuplicate(msg5));
-        assertFalse(tracker.isDuplicate(msg6));
+            tracker.addListAcknowledgment(Collections.singletonList(msg6), AckType.Individual, Collections.emptyMap());
+            assertTrue(tracker.isDuplicate(msg6));
 
-        tracker.addListAcknowledgment(Collections.singletonList(msg6), AckType.Individual, Collections.emptyMap());
-        assertTrue(tracker.isDuplicate(msg6));
+            tracker.flush();
 
-        tracker.flush();
+            assertTrue(tracker.isDuplicate(msg1));
+            assertTrue(tracker.isDuplicate(msg2));
+            assertTrue(tracker.isDuplicate(msg3));
 
-        assertTrue(tracker.isDuplicate(msg1));
-        assertTrue(tracker.isDuplicate(msg2));
-        assertTrue(tracker.isDuplicate(msg3));
-
-        assertTrue(tracker.isDuplicate(msg4));
-        assertTrue(tracker.isDuplicate(msg5));
-        assertFalse(tracker.isDuplicate(msg6));
-
-        tracker.close();
+            assertTrue(tracker.isDuplicate(msg4));
+            assertTrue(tracker.isDuplicate(msg5));
+            assertFalse(tracker.isDuplicate(msg6));
+        }
     }
 
     @Test(dataProvider = "isNeedReceipt")
@@ -679,32 +665,30 @@ public class AcknowledgementsGroupingTrackerTest {
         ConsumerConfigurationData<?> conf = new ConsumerConfigurationData<>();
         conf.setAcknowledgementsGroupTimeMicros(0);
         conf.setAckReceiptEnabled(isNeedReceipt);
-        AcknowledgmentsGroupingTracker tracker;
-        tracker = new PersistentAcknowledgmentsGroupingTracker(consumer, conf, eventLoopGroup);
+        try (var tracker = new PersistentAcknowledgmentsGroupingTracker(consumer, conf, eventLoopGroup)) {
+            MessageIdImpl msg1 = new MessageIdImpl(5, 1, 0);
+            MessageIdImpl msg2 = new MessageIdImpl(5, 2, 0);
 
-        MessageIdImpl msg1 = new MessageIdImpl(5, 1, 0);
-        MessageIdImpl msg2 = new MessageIdImpl(5, 2, 0);
+            assertFalse(tracker.isDuplicate(msg1));
 
-        assertFalse(tracker.isDuplicate(msg1));
+            returnCnx.set(false);
+            try {
+                CompletableFuture<Void> ackFuture =
+                        tracker.addAcknowledgment(msg1, AckType.Individual, Collections.emptyMap());
+                // Without a connection, the ack waits for the next flush instead of failing
+                assertFalse(ackFuture.isCompletedExceptionally());
+                assertTrue(tracker.isDuplicate(msg1));
+            } finally {
+                returnCnx.set(true);
+            }
 
-        returnCnx.set(false);
-        try {
-            CompletableFuture<Void> ackFuture =
-                    tracker.addAcknowledgment(msg1, AckType.Individual, Collections.emptyMap());
-            // Without a connection, the ack waits for the next flush instead of failing
-            assertFalse(ackFuture.isCompletedExceptionally());
-            assertTrue(tracker.isDuplicate(msg1));
-        } finally {
-            returnCnx.set(true);
+            tracker.flush();
+            assertFalse(tracker.isDuplicate(msg1));
+
+            tracker.addAcknowledgment(msg2, AckType.Individual, Collections.emptyMap());
+            // Since we were connected, the ack went out immediately
+            assertFalse(tracker.isDuplicate(msg2));
         }
-
-        tracker.flush();
-        assertFalse(tracker.isDuplicate(msg1));
-
-        tracker.addAcknowledgment(msg2, AckType.Individual, Collections.emptyMap());
-        // Since we were connected, the ack went out immediately
-        assertFalse(tracker.isDuplicate(msg2));
-        tracker.close();
     }
 
     @Test(dataProvider = "isNeedReceipt")
@@ -712,36 +696,34 @@ public class AcknowledgementsGroupingTrackerTest {
         ConsumerConfigurationData<?> conf = new ConsumerConfigurationData<>();
         conf.setAcknowledgementsGroupTimeMicros(0);
         conf.setAckReceiptEnabled(isNeedReceipt);
-        PersistentAcknowledgmentsGroupingTracker tracker =
-                new PersistentAcknowledgmentsGroupingTracker(consumer, conf, eventLoopGroup);
+        try (var tracker = new PersistentAcknowledgmentsGroupingTracker(consumer, conf, eventLoopGroup)) {
+            MessageIdImpl msg1 = new MessageIdImpl(5, 1, 0);
+            MessageIdImpl msg2 = new MessageIdImpl(5, 2, 0);
+            MessageIdImpl msg3 = new MessageIdImpl(5, 3, 0);
+            MessageIdImpl msg4 = new MessageIdImpl(5, 4, 0);
 
-        MessageIdImpl msg1 = new MessageIdImpl(5, 1, 0);
-        MessageIdImpl msg2 = new MessageIdImpl(5, 2, 0);
-        MessageIdImpl msg3 = new MessageIdImpl(5, 3, 0);
-        MessageIdImpl msg4 = new MessageIdImpl(5, 4, 0);
+            // Reconnected but not subscribed yet: the broker would drop the acks sent on the new connection
+            doReturn(HandlerState.State.Connecting).when(consumer).getState();
+            clearInvocations(cnx);
+            try {
+                assertFalse(tracker.addAcknowledgment(msg2, AckType.Cumulative, Collections.emptyMap())
+                        .isCompletedExceptionally());
+                assertFalse(tracker.addAcknowledgment(msg4, AckType.Individual, Collections.emptyMap())
+                        .isCompletedExceptionally());
+                assertTrue(tracker.isDuplicate(msg1));
+                assertFalse(tracker.isDuplicate(msg3));
+                assertTrue(tracker.isDuplicate(msg4));
+                assertEquals(tracker.getPendingIndividualAcksSize(), 1);
+                verifyNoInteractions(cnx);
+            } finally {
+                doReturn(HandlerState.State.Ready).when(consumer).getState();
+            }
 
-        // Reconnected but not subscribed yet: the broker would drop the acks sent on the new connection
-        doReturn(HandlerState.State.Connecting).when(consumer).getState();
-        clearInvocations(cnx);
-        try {
-            assertFalse(tracker.addAcknowledgment(msg2, AckType.Cumulative, Collections.emptyMap())
-                    .isCompletedExceptionally());
-            assertFalse(tracker.addAcknowledgment(msg4, AckType.Individual, Collections.emptyMap())
-                    .isCompletedExceptionally());
-            assertTrue(tracker.isDuplicate(msg1));
-            assertFalse(tracker.isDuplicate(msg3));
-            assertTrue(tracker.isDuplicate(msg4));
-            assertEquals(tracker.getPendingIndividualAcksSize(), 1);
-            verifyNoInteractions(cnx);
-        } finally {
-            doReturn(HandlerState.State.Ready).when(consumer).getState();
+            // The flush that follows the subscription sends them
+            tracker.flush();
+            assertFalse(tracker.isDuplicate(msg4));
+            assertEquals(tracker.getPendingIndividualAcksSize(), 0);
         }
-
-        // The flush that follows the subscription sends them
-        tracker.flush();
-        assertFalse(tracker.isDuplicate(msg4));
-        assertEquals(tracker.getPendingIndividualAcksSize(), 0);
-        tracker.close();
     }
 
     @Test
@@ -752,22 +734,18 @@ public class AcknowledgementsGroupingTrackerTest {
                 .when(disconnectedConsumer).getUnAckedMessageTracker();
         ConsumerConfigurationData<?> conf = new ConsumerConfigurationData<>();
         conf.setAcknowledgementsGroupTimeMicros(TimeUnit.HOURS.toMicros(1));
-        PersistentAcknowledgmentsGroupingTracker tracker =
-                new PersistentAcknowledgmentsGroupingTracker(disconnectedConsumer, conf, eventLoopGroup);
-        MessageIdImpl messageId = new MessageIdImpl(5, 1, 0);
-        Map<String, Long> properties = new HashMap<>();
-        doAnswer(invocation -> {
-            properties.put("interceptor-property", 1L);
-            return null;
-        }).when(disconnectedConsumer).onAcknowledge(messageId, null);
-        try {
+        try (var tracker = new PersistentAcknowledgmentsGroupingTracker(disconnectedConsumer, conf, eventLoopGroup)) {
+            MessageIdImpl messageId = new MessageIdImpl(5, 1, 0);
+            Map<String, Long> properties = new HashMap<>();
+            doAnswer(invocation -> {
+                properties.put("interceptor-property", 1L);
+                return null;
+            }).when(disconnectedConsumer).onAcknowledge(messageId, null);
             // Adding properties in the interceptor must force the immediate path. With no connection it fails,
             // whereas incorrectly checking the initially empty map would queue a successful grouped ACK.
             CompletableFuture<Void> result = tracker.addAcknowledgment(messageId, AckType.Individual, properties);
             assertTrue(result.isCompletedExceptionally());
             assertEquals(tracker.getPendingIndividualAcksSize(), 0);
-        } finally {
-            tracker.close();
         }
     }
 
@@ -776,31 +754,30 @@ public class AcknowledgementsGroupingTrackerTest {
         ConsumerConfigurationData<?> conf = new ConsumerConfigurationData<>();
         conf.setAcknowledgementsGroupTimeMicros(0);
         conf.setAckReceiptEnabled(isNeedReceipt);
-        AcknowledgmentsGroupingTracker tracker;
-        tracker = new PersistentAcknowledgmentsGroupingTracker(consumer, conf, eventLoopGroup);
+        try (var tracker = new PersistentAcknowledgmentsGroupingTracker(consumer, conf, eventLoopGroup)) {
+            MessageIdImpl msg1 = new MessageIdImpl(5, 1, 0);
+            MessageIdImpl msg2 = new MessageIdImpl(5, 2, 0);
 
-        MessageIdImpl msg1 = new MessageIdImpl(5, 1, 0);
-        MessageIdImpl msg2 = new MessageIdImpl(5, 2, 0);
+            assertFalse(tracker.isDuplicate(msg1));
 
-        assertFalse(tracker.isDuplicate(msg1));
+            returnCnx.set(false);
+            try {
+                tracker.addListAcknowledgment(
+                        Collections.singletonList(msg1), AckType.Individual, Collections.emptyMap());
+                assertTrue(tracker.isDuplicate(msg1));
+            } finally {
+                returnCnx.set(true);
+            }
 
-        returnCnx.set(false);
-        try {
-            tracker.addListAcknowledgment(Collections.singletonList(msg1), AckType.Individual, Collections.emptyMap());
-            assertTrue(tracker.isDuplicate(msg1));
-        } finally {
-            returnCnx.set(true);
+            tracker.flush();
+            assertFalse(tracker.isDuplicate(msg1));
+
+            tracker.addListAcknowledgment(Collections.singletonList(msg2), AckType.Individual, Collections.emptyMap());
+
+            tracker.flush();
+            // Since we were connected, the ack went out immediately
+            assertFalse(tracker.isDuplicate(msg2));
         }
-
-        tracker.flush();
-        assertFalse(tracker.isDuplicate(msg1));
-
-        tracker.addListAcknowledgment(Collections.singletonList(msg2), AckType.Individual, Collections.emptyMap());
-
-        tracker.flush();
-        // Since we were connected, the ack went out immediately
-        assertFalse(tracker.isDuplicate(msg2));
-        tracker.close();
     }
 
     @Test(dataProvider = "isNeedReceipt")
@@ -808,59 +785,56 @@ public class AcknowledgementsGroupingTrackerTest {
         ConsumerConfigurationData<?> conf = new ConsumerConfigurationData<>();
         conf.setAcknowledgementsGroupTimeMicros(TimeUnit.SECONDS.toMicros(10));
         conf.setAckReceiptEnabled(isNeedReceipt);
-        AcknowledgmentsGroupingTracker tracker;
-        tracker = new PersistentAcknowledgmentsGroupingTracker(consumer, conf, eventLoopGroup);
+        try (var tracker = new PersistentAcknowledgmentsGroupingTracker(consumer, conf, eventLoopGroup)) {
+            when(cnx.getRemoteEndpointProtocolVersion()).thenReturn(ProtocolVersion.v12_VALUE);
 
-        when(cnx.getRemoteEndpointProtocolVersion()).thenReturn(ProtocolVersion.v12_VALUE);
+            MessageIdImpl msg1 = new MessageIdImpl(5, 1, 0);
+            MessageIdImpl msg2 = new MessageIdImpl(5, 2, 0);
+            MessageIdImpl msg3 = new MessageIdImpl(5, 3, 0);
+            MessageIdImpl msg4 = new MessageIdImpl(5, 4, 0);
+            MessageIdImpl msg5 = new MessageIdImpl(5, 5, 0);
+            MessageIdImpl msg6 = new MessageIdImpl(5, 6, 0);
 
-        MessageIdImpl msg1 = new MessageIdImpl(5, 1, 0);
-        MessageIdImpl msg2 = new MessageIdImpl(5, 2, 0);
-        MessageIdImpl msg3 = new MessageIdImpl(5, 3, 0);
-        MessageIdImpl msg4 = new MessageIdImpl(5, 4, 0);
-        MessageIdImpl msg5 = new MessageIdImpl(5, 5, 0);
-        MessageIdImpl msg6 = new MessageIdImpl(5, 6, 0);
+            assertFalse(tracker.isDuplicate(msg1));
 
-        assertFalse(tracker.isDuplicate(msg1));
+            tracker.addAcknowledgment(msg1, AckType.Individual, Collections.emptyMap());
+            assertTrue(tracker.isDuplicate(msg1));
 
-        tracker.addAcknowledgment(msg1, AckType.Individual, Collections.emptyMap());
-        assertTrue(tracker.isDuplicate(msg1));
+            assertFalse(tracker.isDuplicate(msg2));
 
-        assertFalse(tracker.isDuplicate(msg2));
+            tracker.addAcknowledgment(msg5, AckType.Cumulative, Collections.emptyMap());
+            assertTrue(tracker.isDuplicate(msg1));
+            assertTrue(tracker.isDuplicate(msg2));
+            assertTrue(tracker.isDuplicate(msg3));
 
-        tracker.addAcknowledgment(msg5, AckType.Cumulative, Collections.emptyMap());
-        assertTrue(tracker.isDuplicate(msg1));
-        assertTrue(tracker.isDuplicate(msg2));
-        assertTrue(tracker.isDuplicate(msg3));
+            assertTrue(tracker.isDuplicate(msg4));
+            assertTrue(tracker.isDuplicate(msg5));
+            assertFalse(tracker.isDuplicate(msg6));
 
-        assertTrue(tracker.isDuplicate(msg4));
-        assertTrue(tracker.isDuplicate(msg5));
-        assertFalse(tracker.isDuplicate(msg6));
+            // Flush while disconnected. the internal tracking will not change
+            tracker.flush();
 
-        // Flush while disconnected. the internal tracking will not change
-        tracker.flush();
+            assertTrue(tracker.isDuplicate(msg1));
+            assertTrue(tracker.isDuplicate(msg2));
+            assertTrue(tracker.isDuplicate(msg3));
 
-        assertTrue(tracker.isDuplicate(msg1));
-        assertTrue(tracker.isDuplicate(msg2));
-        assertTrue(tracker.isDuplicate(msg3));
+            assertTrue(tracker.isDuplicate(msg4));
+            assertTrue(tracker.isDuplicate(msg5));
+            assertFalse(tracker.isDuplicate(msg6));
 
-        assertTrue(tracker.isDuplicate(msg4));
-        assertTrue(tracker.isDuplicate(msg5));
-        assertFalse(tracker.isDuplicate(msg6));
+            tracker.addAcknowledgment(msg6, AckType.Individual, Collections.emptyMap());
+            assertTrue(tracker.isDuplicate(msg6));
 
-        tracker.addAcknowledgment(msg6, AckType.Individual, Collections.emptyMap());
-        assertTrue(tracker.isDuplicate(msg6));
+            tracker.flush();
 
-        tracker.flush();
+            assertTrue(tracker.isDuplicate(msg1));
+            assertTrue(tracker.isDuplicate(msg2));
+            assertTrue(tracker.isDuplicate(msg3));
 
-        assertTrue(tracker.isDuplicate(msg1));
-        assertTrue(tracker.isDuplicate(msg2));
-        assertTrue(tracker.isDuplicate(msg3));
-
-        assertTrue(tracker.isDuplicate(msg4));
-        assertTrue(tracker.isDuplicate(msg5));
-        assertFalse(tracker.isDuplicate(msg6));
-
-        tracker.close();
+            assertTrue(tracker.isDuplicate(msg4));
+            assertTrue(tracker.isDuplicate(msg5));
+            assertFalse(tracker.isDuplicate(msg6));
+        }
     }
 
     @Test
@@ -869,57 +843,50 @@ public class AcknowledgementsGroupingTrackerTest {
         conf.setAcknowledgementsGroupTimeMicros(TimeUnit.SECONDS.toMicros(10));
         conf.setAckReceiptEnabled(false);
         doReturn(false).when(consumer).isAckReceiptEnabled();
-        PersistentAcknowledgmentsGroupingTracker tracker =
-                new PersistentAcknowledgmentsGroupingTracker(consumer, conf, eventLoopGroup);
+        try (var tracker = new PersistentAcknowledgmentsGroupingTracker(consumer, conf, eventLoopGroup)) {
+            MessageIdImpl msg1 = new MessageIdImpl(5, 1, 0);
+            tracker.addAcknowledgment(msg1, AckType.Individual, Collections.emptyMap());
+            assertEquals(tracker.getPendingIndividualAcksSize(), 1);
 
-        MessageIdImpl msg1 = new MessageIdImpl(5, 1, 0);
-        tracker.addAcknowledgment(msg1, AckType.Individual, Collections.emptyMap());
-        assertEquals(tracker.getPendingIndividualAcksSize(), 1);
+            doReturn(createFailedChannelHandlerContext()).when(cnx).ctx();
 
-        doReturn(createFailedChannelHandlerContext()).when(cnx).ctx();
+            tracker.flush();
 
-        tracker.flush();
+            assertTrue(tracker.isDuplicate(msg1));
+            assertEquals(tracker.getPendingIndividualAcksSize(), 1);
 
-        assertTrue(tracker.isDuplicate(msg1));
-        assertEquals(tracker.getPendingIndividualAcksSize(), 1);
+            doReturn(successCtx).when(cnx).ctx();
 
-        doReturn(successCtx).when(cnx).ctx();
+            tracker.flush();
 
-        tracker.flush();
-
-        assertFalse(tracker.isDuplicate(msg1));
-        assertEquals(tracker.getPendingIndividualAcksSize(), 0);
-        tracker.close();
+            assertFalse(tracker.isDuplicate(msg1));
+            assertEquals(tracker.getPendingIndividualAcksSize(), 0);
+        }
     }
 
     /** A failed flush of the connection completes the futures of its other writes, whose callbacks are user code. */
     @Test(timeOut = 30000)
     public void testFlushesConnectionWithoutLock() {
-        PersistentAcknowledgmentsGroupingTracker tracker = newTracker(false);
         ChannelHandlerContext ctx = ClientTestFixtures.mockChannelHandlerContext();
         AtomicBoolean flushed = new AtomicBoolean();
-        doAnswer(invocation -> {
-            CompletableFuture.runAsync(tracker::flush).get(10, TimeUnit.SECONDS);
-            flushed.set(true);
-            return ctx;
-        }).when(ctx).flush();
-        doReturn(ctx).when(cnx).ctx();
-        try {
+        try (var tracker = newTracker(false)) {
+            doAnswer(invocation -> {
+                CompletableFuture.runAsync(tracker::flush).get(10, TimeUnit.SECONDS);
+                flushed.set(true);
+                return ctx;
+            }).when(ctx).flush();
+            doReturn(ctx).when(cnx).ctx();
             tracker.addAcknowledgment(new MessageIdImpl(5, 1, 0), AckType.Individual, Collections.emptyMap());
             tracker.flush();
             assertTrue(flushed.get());
-        } finally {
-            doReturn(successCtx).when(cnx).ctx();
-            tracker.close();
         }
     }
 
     /** The flush completes the receipts itself when the connection no longer supports them. */
     @Test(timeOut = 30000)
     public void testCompletesReceiptsWithoutLock() throws Exception {
-        PersistentAcknowledgmentsGroupingTracker tracker = newTracker(true);
-        doReturn(true).when(consumer).isAckReceiptEnabled();
-        try {
+        try (var tracker = newTracker(true)) {
+            doReturn(true).when(consumer).isAckReceiptEnabled();
             CompletableFuture<Void> receipt =
                     tracker.addAcknowledgment(new MessageIdImpl(5, 1, 0), AckType.Individual, Collections.emptyMap());
             CompletableFuture<Void> callback = receipt.thenRun(() ->
@@ -929,48 +896,38 @@ public class AcknowledgementsGroupingTrackerTest {
             tracker.flush();
             assertTrue(callback.isDone());
             callback.get();
-        } finally {
-            doReturn(false).when(consumer).isAckReceiptEnabled();
-            tracker.close();
         }
     }
 
     /** The consumer closes before the event loop has written the acks of its last flush. */
     @Test(dataProvider = "isNeedReceipt", timeOut = 30000)
     public void testCloseKeepsReceiptsOfQueuedAcks(boolean supportsReceipts) throws Exception {
-        PersistentAcknowledgmentsGroupingTracker tracker = newTracker(true);
-        doReturn(true).when(consumer).isAckReceiptEnabled();
-        int protocolVersion = cnx.getRemoteEndpointProtocolVersion();
-        doReturn(supportsReceipts ? Commands.getCurrentProtocolVersion() : ProtocolVersion.v12_VALUE)
-                .when(cnx).getRemoteEndpointProtocolVersion();
-        ChannelHandlerContext ctx = ClientTestFixtures.mockChannelHandlerContext();
-        EventExecutor connectionEventLoop = mock(EventExecutor.class);
-        doReturn(connectionEventLoop).when(ctx).executor();
-        AtomicReference<Runnable> queued = new AtomicReference<>();
-        doAnswer(invocation -> {
-            queued.set(invocation.getArgument(0));
-            return null;
-        }).when(connectionEventLoop).execute(any());
-        doAnswer(invocation -> {
-            ReferenceCountUtil.release(invocation.getArgument(0));
-            invocation.getArgument(2, TimedCompletableFuture.class).complete(null);
-            return null;
-        }).when(cnx).newAckForReceiptWithFuture(any(), anyLong(), any());
-        doReturn(ctx).when(cnx).ctx();
-        try {
+        try (var tracker = newTracker(true)) {
+            doReturn(true).when(consumer).isAckReceiptEnabled();
+            doReturn(supportsReceipts ? Commands.getCurrentProtocolVersion() : ProtocolVersion.v12_VALUE)
+                    .when(cnx).getRemoteEndpointProtocolVersion();
+            ChannelHandlerContext ctx = ClientTestFixtures.mockChannelHandlerContext();
+            EventExecutor connectionEventLoop = mock(EventExecutor.class);
+            doReturn(connectionEventLoop).when(ctx).executor();
+            AtomicReference<Runnable> queued = new AtomicReference<>();
+            doAnswer(invocation -> {
+                queued.set(invocation.getArgument(0));
+                return null;
+            }).when(connectionEventLoop).execute(any());
+            doAnswer(invocation -> {
+                ReferenceCountUtil.release(invocation.getArgument(0));
+                invocation.getArgument(2, TimedCompletableFuture.class).complete(null);
+                return null;
+            }).when(cnx).newAckForReceiptWithFuture(any(), anyLong(), any());
+            doReturn(ctx).when(cnx).ctx();
             CompletableFuture<Void> receipt =
                     tracker.addAcknowledgment(new MessageIdImpl(5, 1, 0), AckType.Individual, Collections.emptyMap());
             tracker.close();
             // The close fails the receipts of unsent acks on this event loop, which has a single thread
-            eventLoopGroup.submit(() -> { }).get();
+            drainEventLoop();
             assertFalse(receipt.isDone());
             queued.get().run();
             receipt.get(10, TimeUnit.SECONDS);
-        } finally {
-            doReturn(false).when(consumer).isAckReceiptEnabled();
-            doReturn(successCtx).when(cnx).ctx();
-            doCallRealMethod().when(cnx).newAckForReceiptWithFuture(any(), anyLong(), any());
-            doReturn(protocolVersion).when(cnx).getRemoteEndpointProtocolVersion();
         }
     }
 
@@ -982,32 +939,30 @@ public class AcknowledgementsGroupingTrackerTest {
     /** The event loop rejects the commands, or the first write throws. */
     @Test(dataProvider = "receiptsAndRejected")
     public void testFlushFailsToSend(boolean receipts, boolean rejected) {
-        PersistentAcknowledgmentsGroupingTracker tracker = newTracker(receipts);
-        doReturn(receipts).when(consumer).isAckReceiptEnabled();
-        int protocolVersion = cnx.getRemoteEndpointProtocolVersion();
-        doReturn(Commands.getCurrentProtocolVersion()).when(cnx).getRemoteEndpointProtocolVersion();
-        ChannelHandlerContext ctx = mock(ChannelHandlerContext.class);
-        EventExecutor eventLoop = mock(EventExecutor.class);
-        doReturn(eventLoop).when(ctx).executor();
-        List<ByteBuf> buffers = new ArrayList<>();
-        doAnswer(invocation -> {
-            ((PersistentAcknowledgmentsGroupingTracker.AckWrites) invocation.getArgument(0)).commands
-                    .forEach(command -> buffers.add(command.buffer()));
-            if (rejected) {
-                throw new RejectedExecutionException("shut down");
-            }
-            invocation.getArgument(0, Runnable.class).run();
-            return null;
-        }).when(eventLoop).execute(any());
-        Answer<Object> failingWrite = invocation -> {
-            ReferenceCountUtil.release(invocation.getArgument(0));
-            throw new IllegalStateException("failed write");
-        };
-        doAnswer(failingWrite).when(ctx).write(any());
-        doAnswer(failingWrite).when(ctx).write(any(), any());
-        doAnswer(failingWrite).when(cnx).newAckForReceiptWithFuture(any(), anyLong(), any());
-        doReturn(ctx).when(cnx).ctx();
-        try {
+        try (var tracker = newTracker(receipts)) {
+            doReturn(receipts).when(consumer).isAckReceiptEnabled();
+            doReturn(Commands.getCurrentProtocolVersion()).when(cnx).getRemoteEndpointProtocolVersion();
+            ChannelHandlerContext ctx = mock(ChannelHandlerContext.class);
+            EventExecutor eventLoop = mock(EventExecutor.class);
+            doReturn(eventLoop).when(ctx).executor();
+            List<ByteBuf> buffers = new ArrayList<>();
+            doAnswer(invocation -> {
+                ((PersistentAcknowledgmentsGroupingTracker.AckWrites) invocation.getArgument(0)).commands
+                        .forEach(command -> buffers.add(command.buffer()));
+                if (rejected) {
+                    throw new RejectedExecutionException("shut down");
+                }
+                invocation.getArgument(0, Runnable.class).run();
+                return null;
+            }).when(eventLoop).execute(any());
+            Answer<Object> failingWrite = invocation -> {
+                ReferenceCountUtil.release(invocation.getArgument(0));
+                throw new IllegalStateException("failed write");
+            };
+            doAnswer(failingWrite).when(ctx).write(any());
+            doAnswer(failingWrite).when(ctx).write(any(), any());
+            doAnswer(failingWrite).when(cnx).newAckForReceiptWithFuture(any(), anyLong(), any());
+            doReturn(ctx).when(cnx).ctx();
             tracker.addAcknowledgment(new MessageIdImpl(5, 1, 0), AckType.Cumulative, Collections.emptyMap());
             CompletableFuture<Void> individual =
                     tracker.addAcknowledgment(new MessageIdImpl(5, 3, 0), AckType.Individual, Collections.emptyMap());
@@ -1017,12 +972,6 @@ public class AcknowledgementsGroupingTrackerTest {
             // With a receipt, the application learns that the ack failed
             assertEquals(tracker.getPendingIndividualAcksSize(), receipts ? 0 : 1);
             verify(ctx, never()).flush();
-        } finally {
-            doReturn(false).when(consumer).isAckReceiptEnabled();
-            doReturn(successCtx).when(cnx).ctx();
-            doCallRealMethod().when(cnx).newAckForReceiptWithFuture(any(), anyLong(), any());
-            doReturn(protocolVersion).when(cnx).getRemoteEndpointProtocolVersion();
-            tracker.close();
         }
     }
 
@@ -1038,13 +987,8 @@ public class AcknowledgementsGroupingTrackerTest {
     public void testMixedChunkAndBatchAcksRestoreAfterWriteFailure() {
         ConsumerConfigurationData<?> conf = new ConsumerConfigurationData<>();
         conf.setAcknowledgementsGroupTimeMicros(TimeUnit.SECONDS.toMicros(10));
-        boolean wasConnected = returnCnx.getAndSet(true);
-        boolean receiptEnabled = consumer.isAckReceiptEnabled();
-        int protocolVersion = cnx.getRemoteEndpointProtocolVersion();
         doReturn(false).when(consumer).isAckReceiptEnabled();
         doReturn(ProtocolVersion.v12_VALUE).when(cnx).getRemoteEndpointProtocolVersion();
-        PersistentAcknowledgmentsGroupingTracker tracker =
-                new PersistentAcknowledgmentsGroupingTracker(consumer, conf, eventLoopGroup);
         MessageIdImpl individual = new MessageIdImpl(5, 1, 0);
         MessageIdImpl firstChunk = new MessageIdImpl(5, 2, 0);
         MessageIdImpl lastChunk = new MessageIdImpl(5, 3, 0);
@@ -1066,7 +1010,7 @@ public class AcknowledgementsGroupingTrackerTest {
             written.add(parsed);
             return failed.write(command);
         }).when(capturing).write(any());
-        try {
+        try (var tracker = new PersistentAcknowledgmentsGroupingTracker(consumer, conf, eventLoopGroup)) {
             consumer.unAckedChunkedMessageIdSequenceMap.put(chunked, chunks);
             tracker.addAcknowledgment(individual, AckType.Individual, Collections.emptyMap());
             tracker.addAcknowledgment(chunked, AckType.Individual, Collections.emptyMap());
@@ -1091,18 +1035,11 @@ public class AcknowledgementsGroupingTrackerTest {
             assertEquals(tracker.getPendingIndividualAcksSize(), 0);
             assertFalse(consumer.unAckedChunkedMessageIdSequenceMap.containsKey(chunked));
             assertTrue(tracker.pendingIndividualBatchIndexAcks.isEmpty());
-        } finally {
-            doReturn(successCtx).when(cnx).ctx();
-            tracker.close();
-            consumer.unAckedChunkedMessageIdSequenceMap.remove(chunked);
-            returnCnx.set(wasConnected);
-            doReturn(receiptEnabled).when(consumer).isAckReceiptEnabled();
-            doReturn(protocolVersion).when(cnx).getRemoteEndpointProtocolVersion();
         }
     }
 
     @Test
-    public void testCloseWhileDisconnectedFailsAckReceipts() {
+    public void testCloseWhileDisconnectedFailsAckReceipts() throws Exception {
         ConsumerImpl<?> closingConsumer = mock(ConsumerImpl.class);
         doReturn(new ConsumerStatsRecorderImpl()).when(closingConsumer).getStats();
         doReturn(UnAckedMessageTracker.UNACKED_MESSAGE_TRACKER_DISABLED)
@@ -1113,35 +1050,38 @@ public class AcknowledgementsGroupingTrackerTest {
         ConsumerConfigurationData<?> conf = new ConsumerConfigurationData<>();
         conf.setAcknowledgementsGroupTimeMicros(TimeUnit.HOURS.toMicros(1));
         conf.setAckReceiptEnabled(true);
-        PersistentAcknowledgmentsGroupingTracker tracker =
-                new PersistentAcknowledgmentsGroupingTracker(closingConsumer, conf, eventLoopGroup);
+        try (var tracker = new PersistentAcknowledgmentsGroupingTracker(closingConsumer, conf, eventLoopGroup)) {
+            CompletableFuture<Void> individual =
+                    tracker.addAcknowledgment(new MessageIdImpl(5, 9, 0), AckType.Individual, Collections.emptyMap());
+            tracker.addAcknowledgment(new MessageIdImpl(5, 2, 0), AckType.Cumulative, Collections.emptyMap());
+            CompletableFuture<Void> cumulative =
+                    tracker.addAcknowledgment(new MessageIdImpl(5, 1, 0), AckType.Cumulative, Collections.emptyMap());
+            assertThat(individual).isNotDone();
+            assertThat(cumulative).isNotDone();
+            CompletableFuture<Thread> callbackThread = individual.handle((ignore, ex) -> Thread.currentThread());
 
-        CompletableFuture<Void> individual =
-                tracker.addAcknowledgment(new MessageIdImpl(5, 9, 0), AckType.Individual, Collections.emptyMap());
-        tracker.addAcknowledgment(new MessageIdImpl(5, 2, 0), AckType.Cumulative, Collections.emptyMap());
-        CompletableFuture<Void> cumulative =
-                tracker.addAcknowledgment(new MessageIdImpl(5, 1, 0), AckType.Cumulative, Collections.emptyMap());
-        assertThat(individual).isNotDone();
-        assertThat(cumulative).isNotDone();
-        CompletableFuture<Thread> callbackThread = individual.handle((ignore, ex) -> Thread.currentThread());
+            // The connection is lost before the acks are flushed, and the consumer closes before it reconnects
+            doReturn(null).when(closingConsumer).getClientCnx();
+            doReturn(false).when(closingConsumer).isAckReceiptEnabled();
+            tracker.close();
 
-        // The connection is lost before the acks are flushed, and the consumer closes before it reconnects
-        doReturn(null).when(closingConsumer).getClientCnx();
-        doReturn(false).when(closingConsumer).isAckReceiptEnabled();
-        tracker.close();
+            // The consumer closes the tracker under its lock. Waiting for the receipt itself could run the callback
+            // here
+            assertThat(callbackThread).succeedsWithin(10, TimeUnit.SECONDS)
+                    .as("callbacks must not run on the closing thread")
+                    .isNotSameAs(Thread.currentThread());
+            assertFailsWithAlreadyClosed(individual);
+            assertFailsWithAlreadyClosed(cumulative);
 
-        // The consumer closes the tracker under its lock. Waiting for the receipt itself could run the callback here
-        assertThat(callbackThread).succeedsWithin(10, TimeUnit.SECONDS)
-                .as("callbacks must not run on the closing thread")
-                .isNotSameAs(Thread.currentThread());
-        assertFailsWithAlreadyClosed(individual);
-        assertFailsWithAlreadyClosed(cumulative);
+            // Drain failUnsentAckReceipts() before re-stubbing closingConsumer on the test thread.
+            drainEventLoop();
 
-        // An ack that passed the consumer's state check before the close
-        doReturn(cnx).when(closingConsumer).getClientCnx();
-        doReturn(true).when(closingConsumer).isAckReceiptEnabled();
-        assertFailsWithAlreadyClosed(
-                tracker.addAcknowledgment(new MessageIdImpl(5, 10, 0), AckType.Individual, Collections.emptyMap()));
+            // An ack that passed the consumer's state check before the close
+            doReturn(cnx).when(closingConsumer).getClientCnx();
+            doReturn(true).when(closingConsumer).isAckReceiptEnabled();
+            assertFailsWithAlreadyClosed(
+                    tracker.addAcknowledgment(new MessageIdImpl(5, 10, 0), AckType.Individual, Collections.emptyMap()));
+        }
     }
 
     private static void assertFailsWithAlreadyClosed(CompletableFuture<Void> receipt) {
@@ -1155,26 +1095,20 @@ public class AcknowledgementsGroupingTrackerTest {
         conf.setAcknowledgementsGroupTimeMicros(TimeUnit.SECONDS.toMicros(10));
         conf.setAckReceiptEnabled(true);
         doReturn(true).when(consumer).isAckReceiptEnabled();
-        int protocolVersion = cnx.getRemoteEndpointProtocolVersion();
         doReturn(Commands.getCurrentProtocolVersion()).when(cnx).getRemoteEndpointProtocolVersion();
-        PersistentAcknowledgmentsGroupingTracker tracker =
-                new PersistentAcknowledgmentsGroupingTracker(consumer, conf, eventLoopGroup);
+        try (var tracker = new PersistentAcknowledgmentsGroupingTracker(consumer, conf, eventLoopGroup)) {
+            MessageIdImpl msg1 = new MessageIdImpl(5, 1, 0);
+            CompletableFuture<Void> ackFuture =
+                    tracker.addAcknowledgment(msg1, AckType.Individual, Collections.emptyMap());
+            assertEquals(tracker.getPendingIndividualAcksSize(), 1);
 
-        MessageIdImpl msg1 = new MessageIdImpl(5, 1, 0);
-        CompletableFuture<Void> ackFuture =
-                tracker.addAcknowledgment(msg1, AckType.Individual, Collections.emptyMap());
-        assertEquals(tracker.getPendingIndividualAcksSize(), 1);
+            failAckCommandSend.set(true);
+            tracker.flush();
 
-        failAckCommandSend.set(true);
-        tracker.flush();
-
-        assertTrue(ackFuture.isCompletedExceptionally());
-        assertFalse(tracker.isDuplicate(msg1));
-        assertEquals(tracker.getPendingIndividualAcksSize(), 0);
-
-        failAckCommandSend.set(false);
-        doReturn(protocolVersion).when(cnx).getRemoteEndpointProtocolVersion();
-        tracker.close();
+            assertTrue(ackFuture.isCompletedExceptionally());
+            assertFalse(tracker.isDuplicate(msg1));
+            assertEquals(tracker.getPendingIndividualAcksSize(), 0);
+        }
     }
 
     @Test(dataProvider = "isNeedReceipt")
@@ -1182,131 +1116,127 @@ public class AcknowledgementsGroupingTrackerTest {
         ConsumerConfigurationData<?> conf = new ConsumerConfigurationData<>();
         conf.setAcknowledgementsGroupTimeMicros(TimeUnit.SECONDS.toMicros(10));
         conf.setAckReceiptEnabled(isNeedReceipt);
-        AcknowledgmentsGroupingTracker tracker;
-        tracker = new PersistentAcknowledgmentsGroupingTracker(consumer, conf, eventLoopGroup);
+        try (var tracker = new PersistentAcknowledgmentsGroupingTracker(consumer, conf, eventLoopGroup)) {
+            when(cnx.getRemoteEndpointProtocolVersion()).thenReturn(ProtocolVersion.v12_VALUE);
 
-        when(cnx.getRemoteEndpointProtocolVersion()).thenReturn(ProtocolVersion.v12_VALUE);
+            MessageIdImpl msg1 = new MessageIdImpl(5, 1, 0);
+            MessageIdImpl msg2 = new MessageIdImpl(5, 2, 0);
+            MessageIdImpl msg3 = new MessageIdImpl(5, 3, 0);
+            MessageIdImpl msg4 = new MessageIdImpl(5, 4, 0);
+            MessageIdImpl msg5 = new MessageIdImpl(5, 5, 0);
+            MessageIdImpl msg6 = new MessageIdImpl(5, 6, 0);
 
-        MessageIdImpl msg1 = new MessageIdImpl(5, 1, 0);
-        MessageIdImpl msg2 = new MessageIdImpl(5, 2, 0);
-        MessageIdImpl msg3 = new MessageIdImpl(5, 3, 0);
-        MessageIdImpl msg4 = new MessageIdImpl(5, 4, 0);
-        MessageIdImpl msg5 = new MessageIdImpl(5, 5, 0);
-        MessageIdImpl msg6 = new MessageIdImpl(5, 6, 0);
+            assertFalse(tracker.isDuplicate(msg1));
 
-        assertFalse(tracker.isDuplicate(msg1));
+            tracker.addListAcknowledgment(Collections.singletonList(msg1), AckType.Individual, Collections.emptyMap());
+            assertTrue(tracker.isDuplicate(msg1));
 
-        tracker.addListAcknowledgment(Collections.singletonList(msg1), AckType.Individual, Collections.emptyMap());
-        assertTrue(tracker.isDuplicate(msg1));
+            assertFalse(tracker.isDuplicate(msg2));
 
-        assertFalse(tracker.isDuplicate(msg2));
+            tracker.addListAcknowledgment(Collections.singletonList(msg5), AckType.Cumulative, Collections.emptyMap());
+            assertTrue(tracker.isDuplicate(msg1));
+            assertTrue(tracker.isDuplicate(msg2));
+            assertTrue(tracker.isDuplicate(msg3));
 
-        tracker.addListAcknowledgment(Collections.singletonList(msg5), AckType.Cumulative, Collections.emptyMap());
-        assertTrue(tracker.isDuplicate(msg1));
-        assertTrue(tracker.isDuplicate(msg2));
-        assertTrue(tracker.isDuplicate(msg3));
+            assertTrue(tracker.isDuplicate(msg4));
+            assertTrue(tracker.isDuplicate(msg5));
+            assertFalse(tracker.isDuplicate(msg6));
 
-        assertTrue(tracker.isDuplicate(msg4));
-        assertTrue(tracker.isDuplicate(msg5));
-        assertFalse(tracker.isDuplicate(msg6));
+            // Flush while disconnected. the internal tracking will not change
+            tracker.flush();
 
-        // Flush while disconnected. the internal tracking will not change
-        tracker.flush();
+            assertTrue(tracker.isDuplicate(msg1));
+            assertTrue(tracker.isDuplicate(msg2));
+            assertTrue(tracker.isDuplicate(msg3));
 
-        assertTrue(tracker.isDuplicate(msg1));
-        assertTrue(tracker.isDuplicate(msg2));
-        assertTrue(tracker.isDuplicate(msg3));
+            assertTrue(tracker.isDuplicate(msg4));
+            assertTrue(tracker.isDuplicate(msg5));
+            assertFalse(tracker.isDuplicate(msg6));
 
-        assertTrue(tracker.isDuplicate(msg4));
-        assertTrue(tracker.isDuplicate(msg5));
-        assertFalse(tracker.isDuplicate(msg6));
+            tracker.addListAcknowledgment(Collections.singletonList(msg6), AckType.Individual, Collections.emptyMap());
+            assertTrue(tracker.isDuplicate(msg6));
 
-        tracker.addListAcknowledgment(Collections.singletonList(msg6), AckType.Individual, Collections.emptyMap());
-        assertTrue(tracker.isDuplicate(msg6));
+            tracker.flush();
 
-        tracker.flush();
+            assertTrue(tracker.isDuplicate(msg1));
+            assertTrue(tracker.isDuplicate(msg2));
+            assertTrue(tracker.isDuplicate(msg3));
 
-        assertTrue(tracker.isDuplicate(msg1));
-        assertTrue(tracker.isDuplicate(msg2));
-        assertTrue(tracker.isDuplicate(msg3));
-
-        assertTrue(tracker.isDuplicate(msg4));
-        assertTrue(tracker.isDuplicate(msg5));
-        assertFalse(tracker.isDuplicate(msg6));
-
-        tracker.close();
+            assertTrue(tracker.isDuplicate(msg4));
+            assertTrue(tracker.isDuplicate(msg5));
+            assertFalse(tracker.isDuplicate(msg6));
+        }
     }
 
     @Test
     public void testDoIndividualBatchAckAsync() {
         ConsumerConfigurationData<?> conf = new ConsumerConfigurationData<>();
-        var tracker = new PersistentAcknowledgmentsGroupingTracker(consumer, conf, eventLoopGroup);
-        var messageId1 = new BatchMessageIdImpl(5, 1, 0, 3, 10, null);
-        BitSet bitSet = new BitSet(20);
-        for (int i = 0; i < 20; i++) {
-            bitSet.set(i, true);
+        try (var tracker = new PersistentAcknowledgmentsGroupingTracker(consumer, conf, eventLoopGroup)) {
+            var messageId1 = new BatchMessageIdImpl(5, 1, 0, 3, 10, null);
+            BitSet bitSet = new BitSet(20);
+            for (int i = 0; i < 20; i++) {
+                bitSet.set(i, true);
+            }
+            var messageId2 = new BatchMessageIdImpl(3, 2, 0, 5, 20, bitSet);
+            tracker.doIndividualBatchAckAsync(messageId1);
+            tracker.doIndividualBatchAckAsync(messageId2);
+            var batchIndexAcks = tracker.pendingIndividualBatchIndexAcks;
+            MessageIdImpl position1 = new MessageIdImpl(5, 1, 0);
+            MessageIdImpl position2 = new MessageIdImpl(3, 2, 0);
+            assertTrue(batchIndexAcks.containsKey(position1));
+            assertNotNull(batchIndexAcks.get(position1));
+            assertEquals(batchIndexAcks.get(position1).cardinality(), 9);
+            assertTrue(batchIndexAcks.containsKey(position2));
+            assertNotNull(batchIndexAcks.get(position2));
+            assertEquals(batchIndexAcks.get(position2).cardinality(), 19);
         }
-        var messageId2 = new BatchMessageIdImpl(3, 2, 0, 5, 20, bitSet);
-        tracker.doIndividualBatchAckAsync(messageId1);
-        tracker.doIndividualBatchAckAsync(messageId2);
-        var batchIndexAcks = tracker.pendingIndividualBatchIndexAcks;
-        MessageIdImpl position1 = new MessageIdImpl(5, 1, 0);
-        MessageIdImpl position2 = new MessageIdImpl(3, 2, 0);
-        assertTrue(batchIndexAcks.containsKey(position1));
-        assertNotNull(batchIndexAcks.get(position1));
-        assertEquals(batchIndexAcks.get(position1).cardinality(), 9);
-        assertTrue(batchIndexAcks.containsKey(position2));
-        assertNotNull(batchIndexAcks.get(position2));
-        assertEquals(batchIndexAcks.get(position2).cardinality(), 19);
-        tracker.close();
     }
 
     @Test
     public void testDoIndividualBatchAckNeverAffectIsDuplicate() throws Exception {
         ConsumerConfigurationData<?> conf = new ConsumerConfigurationData<>();
         conf.setMaxAcknowledgmentGroupSize(1);
-        PersistentAcknowledgmentsGroupingTracker tracker =
-                new PersistentAcknowledgmentsGroupingTracker(consumer, conf, eventLoopGroup);
+        try (var tracker = new PersistentAcknowledgmentsGroupingTracker(consumer, conf, eventLoopGroup)) {
+            BatchMessageIdImpl batchMessageId0 = new BatchMessageIdImpl(5, 1, 0, 0, 10, null);
+            BatchMessageIdImpl batchMessageId1 = new BatchMessageIdImpl(5, 1, 0, 1, 10, null);
 
-        BatchMessageIdImpl batchMessageId0 = new BatchMessageIdImpl(5, 1, 0, 0, 10, null);
-        BatchMessageIdImpl batchMessageId1 = new BatchMessageIdImpl(5, 1, 0, 1, 10, null);
+            int loops = 10000;
+            int addAcknowledgmentThreadCount = 10;
+            List<Thread> addAcknowledgmentThreads = new ArrayList<>(addAcknowledgmentThreadCount);
+            for (int i = 0; i < addAcknowledgmentThreadCount; i++) {
+                Thread addAcknowledgmentThread = new Thread(() -> {
+                    for (int j = 0; j < loops; j++) {
+                        tracker.addAcknowledgment(batchMessageId0, AckType.Individual, Collections.emptyMap());
+                    }
+                }, "doIndividualBatchAck-thread-" + i);
+                addAcknowledgmentThread.start();
+                addAcknowledgmentThreads.add(addAcknowledgmentThread);
+            }
 
-        int loops = 10000;
-        int addAcknowledgmentThreadCount = 10;
-        List<Thread> addAcknowledgmentThreads = new ArrayList<>(addAcknowledgmentThreadCount);
-        for (int i = 0; i < addAcknowledgmentThreadCount; i++) {
-            Thread addAcknowledgmentThread = new Thread(() -> {
-                for (int j = 0; j < loops; j++) {
-                    tracker.addAcknowledgment(batchMessageId0, AckType.Individual, Collections.emptyMap());
-                }
-            }, "doIndividualBatchAck-thread-" + i);
-            addAcknowledgmentThread.start();
-            addAcknowledgmentThreads.add(addAcknowledgmentThread);
+            int isDuplicateThreadCount = 10;
+            AtomicBoolean assertResult = new AtomicBoolean();
+            List<Thread> isDuplicateThreads = new ArrayList<>(isDuplicateThreadCount);
+            for (int i = 0; i < isDuplicateThreadCount; i++) {
+                Thread isDuplicateThread = new Thread(() -> {
+                    for (int j = 0; j < loops; j++) {
+                        boolean duplicate = tracker.isDuplicate(batchMessageId1);
+                        assertResult.compareAndSet(false, duplicate);
+                    }
+                }, "isDuplicate-thread-" + i);
+                isDuplicateThread.start();
+                isDuplicateThreads.add(isDuplicateThread);
+            }
+
+            for (Thread addAcknowledgmentThread : addAcknowledgmentThreads) {
+                addAcknowledgmentThread.join();
+            }
+
+            for (Thread isDuplicateThread : isDuplicateThreads) {
+                isDuplicateThread.join();
+            }
+
+            assertFalse(assertResult.get());
         }
-
-        int isDuplicateThreadCount = 10;
-        AtomicBoolean assertResult = new AtomicBoolean();
-        List<Thread> isDuplicateThreads = new ArrayList<>(isDuplicateThreadCount);
-        for (int i = 0; i < isDuplicateThreadCount; i++) {
-            Thread isDuplicateThread = new Thread(() -> {
-                for (int j = 0; j < loops; j++) {
-                    boolean duplicate = tracker.isDuplicate(batchMessageId1);
-                    assertResult.compareAndSet(false, duplicate);
-                }
-            }, "isDuplicate-thread-" + i);
-            isDuplicateThread.start();
-            isDuplicateThreads.add(isDuplicateThread);
-        }
-
-        for (Thread addAcknowledgmentThread : addAcknowledgmentThreads) {
-            addAcknowledgmentThread.join();
-        }
-
-        for (Thread isDuplicateThread : isDuplicateThreads) {
-            isDuplicateThread.join();
-        }
-
-        assertFalse(assertResult.get());
     }
 
     public class ClientCnxTest extends ClientCnx {
