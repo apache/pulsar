@@ -370,8 +370,10 @@ ready when either
 
 Until a PR is ready, test the change with **Personal CI** (above) and link the PR in your fork in the PR
 description. The workflows don't restart on their own when the PR is approved, review threads are resolved
-or the label is added: comment `/pulsarbot rerun` on the PR to start them. Documentation-only changes aren't
-subject to this check. The number of approvals and the other rules are configured with the inputs of the
+or the label is added: comment `/pulsarbot rerun` on the PR to start them. GitHub doesn't allow re-running a
+workflow run that is older than 30 days, so in that case merge the latest `master` into the PR branch and
+push it instead. Review threads that only have comments from the PR author don't count as unresolved, and
+documentation-only changes aren't subject to this check. The number of approvals and the other rules are configured with the inputs of the
 [`check-pr-ready-to-test`](.github/actions/check-pr-ready-to-test/action.yml) action.
 
 **Use the `ready-to-test` label only when you are sure that the PR needs a CI run in `apache/pulsar` before

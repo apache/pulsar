@@ -242,7 +242,9 @@ draft pull requests, and the pull requests of a stack above the bottom one, are 
   }
   const approvals = requiredApprovals > 0 ? `at least ${requiredApprovals} committer approval(s) and ` : '';
   return `CI in apache/pulsar is reserved for pull requests that have the \`${label}\`
-label, or ${approvals}no unaddressed committer feedback. Until then, pull requests are expected to be tested`;
+label, or ${approvals}no unaddressed committer feedback. Without the label, the
+pull request also can't be a draft or stacked on top of another open pull request. Until then, pull requests
+are expected to be tested`;
 }
 
 function renderSummary({ pullRequestUrl, blockers, config }) {
@@ -264,7 +266,9 @@ function renderSummary({ pullRequestUrl, blockers, config }) {
       + `for review, when review feedback is resolved, when the \`${label}\` label is added or when `
       + `the pull request below this one in a stack is merged. Once the checks above are addressed, `
       + `start a new run by pushing to the branch, by adding a "/pulsarbot rerun" comment to the pull `
-      + `request, or by re-running the failed jobs in the GitHub Actions UI.`
+      + `request, or by re-running the failed jobs in the GitHub Actions UI. GitHub doesn't allow re-running `
+      + `a workflow run that is older than 30 days. In that case, merge the latest changes of the base `
+      + `branch into the pull request branch and push it.`
   ];
   return `
 ## Pulsar CI didn't run for this pull request
