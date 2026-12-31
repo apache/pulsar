@@ -175,6 +175,25 @@ public class ScalableCheckpointConsumerTest {
     }
 
     @Test
+    public void testCancelledReceiveNeitherTakesAMessageNorAdvancesTheCheckpoint() throws Exception {
+        try (var member = new GroupMember(CheckpointV5.EARLIEST)) {
+            member.assign(SEGMENT);
+            var cancelled = member.consumer.async().receive();
+            assertThat(cancelled.cancel(false)).isTrue();
+            Message<String> message = message(1);
+            assertThat(member.reads.get(0).complete(message)).isTrue();
+            assertThat(member.positions()).as("the cancelled receive returned no message")
+                    .containsOnly(Map.entry(SEGMENT.segmentId(), MessageId.earliest));
+
+            var received = member.consumer.receive(Duration.ZERO);
+            assertThat(received).as("the message is left for the next receive").isNotNull();
+            assertThat(received.id()).isEqualTo(new MessageIdV5(message.getMessageId(), SEGMENT.segmentId()));
+            assertThat(member.positions())
+                    .containsOnly(Map.entry(SEGMENT.segmentId(), message.getMessageId()));
+        }
+    }
+
+    @Test
     public void testReceivingBufferedMessageDoesNotRestoreRevokedSegment() throws Exception {
         try (var member = new GroupMember(CheckpointV5.EARLIEST)) {
             member.assign(SEGMENT);

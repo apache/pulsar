@@ -343,6 +343,28 @@ public class GrowableArrayBlockingQueue<T> extends AbstractQueue<T> implements B
     }
 
     @Override
+    public boolean contains(Object o) {
+        if (o == null) {
+            return false;
+        }
+        headLock.lock();
+        try {
+            // The head lock prevents removals and resizing. Producers can only append beyond this snapshot.
+            int count = SIZE_UPDATER.get(this);
+            int index = headIndex.value;
+            for (int i = 0; i < count; i++) {
+                if (o.equals(data[index])) {
+                    return true;
+                }
+                index = (index + 1) & (data.length - 1);
+            }
+            return false;
+        } finally {
+            headLock.unlock();
+        }
+    }
+
+    @Override
     public boolean remove(Object o) {
         long stamp = tailLock.writeLock();
         headLock.lock();
