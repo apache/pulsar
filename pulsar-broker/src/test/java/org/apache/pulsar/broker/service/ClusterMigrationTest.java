@@ -47,6 +47,7 @@ import org.apache.pulsar.broker.loadbalance.impl.ModularLoadManagerImpl;
 import org.apache.pulsar.broker.service.BrokerServiceException.TopicMigratedException;
 import org.apache.pulsar.broker.service.persistent.PersistentTopic;
 import org.apache.pulsar.client.admin.PulsarAdmin;
+import org.apache.pulsar.client.admin.PulsarAdminException;
 import org.apache.pulsar.client.api.ClientBuilder;
 import org.apache.pulsar.client.api.Consumer;
 import org.apache.pulsar.client.api.Message;
@@ -54,12 +55,14 @@ import org.apache.pulsar.client.api.MessageId;
 import org.apache.pulsar.client.api.MessageRoutingMode;
 import org.apache.pulsar.client.api.Producer;
 import org.apache.pulsar.client.api.PulsarClient;
+import org.apache.pulsar.client.api.PulsarClientException;
 import org.apache.pulsar.client.api.PulsarClientSharedResources;
 import org.apache.pulsar.client.api.Reader;
 import org.apache.pulsar.client.api.SubscriptionType;
 import org.apache.pulsar.client.impl.ClientCnx;
 import org.apache.pulsar.client.impl.ConsumerImpl;
 import org.apache.pulsar.client.impl.ProducerImpl;
+import org.apache.pulsar.common.policies.data.AutoTopicCreationOverride;
 import org.apache.pulsar.common.policies.data.ClusterData;
 import org.apache.pulsar.common.policies.data.ClusterPolicies.ClusterUrl;
 import org.apache.pulsar.common.policies.data.TenantInfoImpl;
@@ -289,6 +292,94 @@ public class ClusterMigrationTest extends TestRetrySupport {
     @BeforeMethod(alwaysRun = true)
     public void beforeMethod(Method m) throws Exception {
         methodName = m.getName();
+    }
+
+    @Test
+    public void testClusterMigrationWithOnlyNonDurableSubscriptions() throws Exception {
+        pulsar1.getConfig().setClusterMigrationAutoResourceCreation(true);
+        String namespaceName = createReaderMigrationNamespace();
+        String topicName = "persistent://" + namespaceName + "/reader-only";
+        String subscriptionName = "reader-sub";
+        admin1.topics().createNonPartitionedTopic(topicName);
+        assertThat(admin2.topics().getList(namespaceName)).doesNotContain(topicName);
+        assertThat(pulsar2.getBrokerService().isAllowAutoTopicCreationAsync(topicName)
+                .get(10, TimeUnit.SECONDS)).isTrue();
+
+        @Cleanup
+        PulsarClient sourceClient = PulsarClient.builder().serviceUrl(url1.toString())
+                .sharedResources(clientResources).build();
+        @Cleanup
+        Reader<byte[]> reader = sourceClient.newReader().topic(topicName).subscriptionName(subscriptionName)
+                .startMessageId(MessageId.earliest).create();
+        var sourceSubscriptions = admin1.topics().getStats(topicName).getSubscriptions();
+        assertThat(sourceSubscriptions).containsOnlyKeys(subscriptionName);
+        assertThat(sourceSubscriptions.get(subscriptionName).isDurable()).isFalse();
+
+        PersistentTopic sourceTopic = (PersistentTopic) pulsar1.getBrokerService()
+                .getTopicReference(topicName).orElseThrow();
+        ClusterUrl destination = new ClusterUrl(url2.toString(), null, pulsar2.getBrokerServiceUrl(), null);
+        admin1.clusters().updateClusterMigration("r1", true, destination);
+        awaitProducerMigration(sourceTopic);
+
+        // Wait for the Reader before creating a producer, so only the Reader can create the topic.
+        var subscriptions = Awaitility.await().atMost(15, TimeUnit.SECONDS)
+                .ignoreException(PulsarAdminException.NotFoundException.class)
+                .until(() -> admin2.topics().getStats(topicName).getSubscriptions(),
+                        current -> current.containsKey(subscriptionName));
+        assertThat(subscriptions).containsOnlyKeys(subscriptionName);
+        assertThat(subscriptions.get(subscriptionName).isDurable())
+                .as("The Reader must retain its non-durable subscription on the destination").isFalse();
+        Awaitility.await().atMost(10, TimeUnit.SECONDS).untilAsserted(() ->
+                assertThat(admin2.topics().getStats(topicName).getSubscriptions()
+                        .get(subscriptionName).getConsumers()).hasSize(1));
+
+        @Cleanup
+        PulsarClient destinationClient = PulsarClient.builder().serviceUrl(url2.toString())
+                .sharedResources(clientResources).build();
+        @Cleanup
+        Producer<byte[]> producer = destinationClient.newProducer().topic(topicName).create();
+        producer.send("after migration".getBytes());
+        Message<byte[]> received = reader.readNext(5, TimeUnit.SECONDS);
+        assertThat(received).isNotNull();
+        assertThat(received.getData()).isEqualTo("after migration".getBytes());
+    }
+
+    @Test
+    public void testReaderMigrationWhenDestinationTopicAutoCreationIsDisabled() throws Exception {
+        pulsar1.getConfig().setClusterMigrationAutoResourceCreation(true);
+        String namespaceName = createReaderMigrationNamespace();
+        String topicName = "persistent://" + namespaceName + "/reader-only";
+        admin1.topics().createNonPartitionedTopic(topicName);
+        admin2.namespaces().setAutoTopicCreation(namespaceName,
+                AutoTopicCreationOverride.builder().allowAutoTopicCreation(false).build());
+        assertThat(pulsar2.getBrokerService().isAllowAutoTopicCreationAsync(topicName)
+                .get(10, TimeUnit.SECONDS)).isFalse();
+        assertThat(admin2.topics().getList(namespaceName)).doesNotContain(topicName);
+
+        @Cleanup
+        PulsarClient client = PulsarClient.builder().serviceUrl(url1.toString())
+                .sharedResources(clientResources).build();
+        @Cleanup
+        Reader<byte[]> reader = client.newReader().topic(topicName).subscriptionName("reader-sub")
+                .startMessageId(MessageId.earliest).create();
+        assertThat(reader.isConnected()).isTrue();
+        var pendingRead = reader.readNextAsync();
+        assertThat(pendingRead).isNotDone();
+
+        PersistentTopic sourceTopic = (PersistentTopic) pulsar1.getBrokerService()
+                .getTopicReference(topicName).orElseThrow();
+        ClusterUrl destination = new ClusterUrl(url2.toString(), null, pulsar2.getBrokerServiceUrl(), null);
+        admin1.clusters().updateClusterMigration("r1", true, destination);
+        Awaitility.await().atMost(10, TimeUnit.SECONDS)
+                .until(() -> sourceTopic.getMigratedClusterUrlAsync().get(5, TimeUnit.SECONDS).isPresent());
+        sourceTopic.checkClusterMigration().get(10, TimeUnit.SECONDS);
+        assertThat(sourceTopic.isMigrated()).as("The source topic should complete migration").isTrue();
+
+        // A missing destination topic prevents the same Reader from resubscribing.
+        assertThatThrownBy(() -> pendingRead.get(10, TimeUnit.SECONDS))
+                .hasCauseInstanceOf(PulsarClientException.AlreadyClosedException.class);
+        assertThat(reader.isConnected()).isFalse();
+        assertThat(admin2.topics().getList(namespaceName)).doesNotContain(topicName);
     }
 
     @Test
@@ -690,15 +781,7 @@ public class ClusterMigrationTest extends TestRetrySupport {
         String tenant = "pulsar2";
         String namespace = tenant + "/migration";
         String greenClusterName = pulsar2.getConfig().getClusterName();
-        String blueClusterName = pulsar1.getConfig().getClusterName();
-        admin1.clusters().createCluster(greenClusterName,
-                ClusterData.builder().serviceUrl(url2.toString()).serviceUrlTls(urlTls2.toString())
-                        .brokerServiceUrl(pulsar2.getBrokerServiceUrl())
-                        .brokerServiceUrlTls(pulsar2.getBrokerServiceUrlTls()).build());
-        admin2.clusters().createCluster(blueClusterName,
-                ClusterData.builder().serviceUrl(url1.toString()).serviceUrlTls(urlTls1.toString())
-                        .brokerServiceUrl(pulsar1.getBrokerServiceUrl())
-                        .brokerServiceUrlTls(pulsar1.getBrokerServiceUrlTls()).build());
+        ensureMigrationClusters();
 
         admin1.tenants().createTenant(tenant, new TenantInfoImpl(Sets.newHashSet("appid1", "appid2", "appid3"),
                 Sets.newHashSet("r1", greenClusterName)));
@@ -1371,6 +1454,34 @@ public class ClusterMigrationTest extends TestRetrySupport {
         client1.close();
         client2.close();
         client3.close();
+    }
+
+    private void ensureMigrationClusters() throws Exception {
+        if (!admin1.clusters().getClusters().contains("r2")) {
+            admin1.clusters().createCluster("r2",
+                    ClusterData.builder().serviceUrl(url2.toString()).serviceUrlTls(urlTls2.toString())
+                            .brokerServiceUrl(pulsar2.getBrokerServiceUrl())
+                            .brokerServiceUrlTls(pulsar2.getBrokerServiceUrlTls()).build());
+        }
+        if (!admin2.clusters().getClusters().contains("r1")) {
+            admin2.clusters().createCluster("r1",
+                    ClusterData.builder().serviceUrl(url1.toString()).serviceUrlTls(urlTls1.toString())
+                            .brokerServiceUrl(pulsar1.getBrokerServiceUrl())
+                            .brokerServiceUrlTls(pulsar1.getBrokerServiceUrlTls()).build());
+        }
+    }
+
+    private String createReaderMigrationNamespace() throws Exception {
+        ensureMigrationClusters();
+        String tenant = BrokerTestUtil.newUniqueName("reader-migration");
+        String namespaceName = tenant + "/migration";
+        TenantInfoImpl tenantInfo = new TenantInfoImpl(Set.of("appid1"), Set.of("r1", "r2"));
+        admin1.tenants().createTenant(tenant, tenantInfo);
+        admin2.tenants().createTenant(tenant, tenantInfo);
+        // Keep replication out of the test so it cannot create the destination topic.
+        admin1.namespaces().createNamespace(namespaceName, Set.of("r1"));
+        admin2.namespaces().createNamespace(namespaceName, Set.of("r2"));
+        return namespaceName;
     }
 
     static class TestBroker extends MockedPulsarServiceBaseTest {
