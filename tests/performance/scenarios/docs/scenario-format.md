@@ -35,10 +35,14 @@ into the workload containers.
   cluster that the workload's topics replicate to, with applications that consume there, see
   [Geo-replication](../../docs/network-conditions.md#geo-replication). `tls.enabled: true` connects the workloads to
   the brokers with TLS, see [TLS](../README.md#tls), and `jwt.enabled: true` makes the brokers authenticate the
-  clients with tokens, see [JWT authentication](../README.md#jwt-authentication); either works without the other. The IoT telemetry scenarios get it from a
+  clients with tokens, see [JWT authentication](../README.md#jwt-authentication); either works without the other.
+  `metadataStore` is `zookeeper`, the default, or `oxia`, one Oxia server of the image `oxiaImage`, `oxia/oxia:0.16.13`
+  by default, with one shard and without syncing its write-ahead log to the disk. The run report shows its version,
+  these settings and its disk use. Oxia doesn't work with `remote` or `network`. The IoT telemetry scenarios get it from a
   [memory configuration](../README.md#memory-configurations), which also sets the workload containers' `PULSAR_MEM`.
   A scenario with `offload`, or whose late applications skip messages, reset their subscriptions or unload their
-  topics before they join, also starts one Pulsar proxy, through which the launcher sends its admin requests, such as
+  topics before they join, or with several brokers and `applications.acknowledgmentBatch`,
+  `applications.drainCheckSeconds`, `topics.scalable.splits` or late applications on scalable topics, also starts one Pulsar proxy, through which the launcher sends its admin requests, such as
   setting the offload policies and skipping or resetting subscriptions: the proxy forwards a topic's request to the
   broker that owns the topic, whose name in the cluster's network the launcher's host can't resolve. The workloads
   connect to the brokers directly, and the remote cluster has no proxy.
@@ -56,6 +60,10 @@ into the workload containers.
   the page's "Launch as agent" column names them, `offCpuOptions`, `jfrConfigurations`, `jfrEventConfig` and
   `nettyAllocationsReport`, see
   [Profiling](../../docs/profiling.md#configuring-profiling).
+- `topicStats`: optional sampling of the topics' backlogs and message counters during the run. `source` is `admin`, the
+  default, for the admin API's stats of each topic; `metrics`, the default with scalable topics, for each broker's
+  Prometheus metrics every `intervalSeconds`, 5 by default; or `none`. Compare only runs with the same sampling, which
+  costs the brokers CPU. `cluster.remote` and `applications.mode: latestState` need `admin`.
 - `heapDumps`: optional heap dumps of the broker, the gateways and the applications, when they run out of memory, at
   the highest heap usage and at given times, see [Heap dumps](../../docs/heap-dumps.md).
 - `network`: optional network conditions and faults between the containers, delay, jitter, loss, a rate,
@@ -66,7 +74,7 @@ into the workload containers.
   section makes the launcher seek a subscription of its own to random publish times after the workloads and read the
   message at each position, see [Random seeks](../../docs/offloading.md#random-seeks).
 - `metrics`: optional; `metrics.intervalSeconds`, 5 by default, is how often VictoriaMetrics scrapes the metrics of
-  the brokers, the bookies and ZooKeeper, and the period of the broker's stats, see [Metrics](../../docs/metrics.md).
+  the brokers, the bookies and the metadata store, and the period of the broker's stats, see [Metrics](../../docs/metrics.md).
 - `output`: optional; `output.name` names the scenario's runs in the reports hierarchy instead of the file name, see
   [Where runs are written](../../docs/running-scenarios.md#where-runs-are-written).
 

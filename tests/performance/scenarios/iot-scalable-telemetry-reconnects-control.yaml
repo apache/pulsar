@@ -1,0 +1,49 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# The control of iot-scalable-telemetry-reconnects.yaml: iot-scalable-telemetry-control.yaml's telemetry on partitioned
+# topics with Shared subscriptions, while every connection between the clients and the broker is reset at once.
+# iot-scalable-telemetry-reconnects.yaml extends it and changes only the topics' type and the client.
+extends: iot-scalable-telemetry-control.yaml
+network:
+  impairments:
+    # Once during the warmup, so that the measured reset meets a broker and clients that have reconnected before
+    reset-clients-warmup:
+      from: clients
+      to: brokers
+      reset: true
+      anchor: run
+      start: 12s
+    reset-clients:
+      from: clients
+      to: brokers
+      reset: true
+      start: 60s
+workloads:
+  iotTelemetry:
+    applications:
+      # Fewer than iot-scalable-telemetry-control.yaml's 10 of 20, so that a 16-core host keeps cores free when they all
+      # connect again
+      count: 4
+      podsPerApplication: 10
+      # Records each time of at least this long without a message from a partition or segment, such as after the reset
+      deliveryGapMillis: 100
+      # The pods stay open until every subscription is without a backlog, so that a message that is delivered again
+      # late counts, and one that is never acknowledged fails the run
+      drainCheckSeconds: 60
+      # The gateways send again what the broker hadn't confirmed. It deduplicates, so nothing may be stored twice
+      failOnRepublishedDuplicates: true
