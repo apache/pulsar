@@ -56,6 +56,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
@@ -1236,6 +1237,37 @@ public class AcknowledgementsGroupingTrackerTest {
             }
 
             assertFalse(assertResult.get());
+        }
+    }
+
+    @Test(timeOut = 30000)
+    public void testCloseWithAckReceiptsDrainsEventLoopBeforeMockStubbing() throws Exception {
+        doReturn("persistent://public/default/topic").when(consumer).getTopic();
+        doReturn("sub").when(consumer).getSubscription();
+        try (var tracker = newTrackerWithReceipts(true)) {
+            CountDownLatch eventLoopBlocked = new CountDownLatch(1);
+            CountDownLatch releaseEventLoop = new CountDownLatch(1);
+            CompletableFuture<Void> blocker = CompletableFuture.runAsync(() -> {
+                eventLoopBlocked.countDown();
+                try {
+                    assertTrue(releaseEventLoop.await(10, TimeUnit.SECONDS));
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }, eventLoopGroup.next());
+            assertTrue(eventLoopBlocked.await(10, TimeUnit.SECONDS));
+
+            // close() queues failUnsentAckReceipts() onto eventLoop behind the blocker task.
+            tracker.close();
+            releaseEventLoop.countDown();
+            blocker.get(10, TimeUnit.SECONDS);
+
+            // Draining ensures failUnsentAckReceipts() finishes reading getTopic()/getSubscription() before stubbing.
+            drainEventLoop();
+            verify(consumer).getTopic();
+            verify(consumer).getSubscription();
+            doReturn(false).when(consumer).isAckReceiptEnabled();
+            assertFalse(consumer.isAckReceiptEnabled());
         }
     }
 
