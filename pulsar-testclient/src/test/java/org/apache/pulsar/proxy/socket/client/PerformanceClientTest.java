@@ -18,12 +18,22 @@
  */
 package org.apache.pulsar.proxy.socket.client;
 
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.testng.Assert.assertEquals;
 import java.util.ArrayList;
 import java.util.List;
 import org.testng.annotations.Test;
 
 public class PerformanceClientTest {
+    @Test
+    public void testMissingMessageFormatter() {
+        String formatterClass = "org.apache.pulsar.testclient.NonExistentFormatter";
+        assertThatThrownBy(() -> PerformanceClient.getMessageFormatter(formatterClass))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining(formatterClass)
+                .hasCauseInstanceOf(ClassNotFoundException.class);
+    }
+
     @Test(timeOut = 5000)
     public void testLoadArguments() throws Exception {
         PerformanceClient client = new PerformanceClient();
