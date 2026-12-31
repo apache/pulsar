@@ -18,7 +18,6 @@
  */
 package org.apache.pulsar.functions.source.batch;
 
-import com.google.gson.Gson;
 import io.netty.util.concurrent.DefaultThreadFactory;
 import java.util.HashMap;
 import java.util.Map;
@@ -121,7 +120,7 @@ public class BatchSourceExecutor<T> implements Source<T> {
     }
 
     String batchSourceConfigJson = (String) config.get(BatchSourceConfig.BATCHSOURCE_CONFIG_KEY);
-    this.batchSourceConfig = new Gson().fromJson(batchSourceConfigJson, BatchSourceConfig.class);
+    this.batchSourceConfig = InstanceUtils.parseBatchSourceConfig(batchSourceConfigJson);
     this.batchSourceClassName = (String) config.get(BatchSourceConfig.BATCHSOURCE_CLASSNAME_KEY);
   }
 

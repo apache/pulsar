@@ -34,6 +34,7 @@ import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertTrue;
+import java.math.BigInteger;
 import java.nio.ByteBuffer;
 import java.util.HashMap;
 import java.util.List;
@@ -71,7 +72,9 @@ import org.apache.pulsar.functions.instance.stats.ComponentStatsManager;
 import org.apache.pulsar.functions.instance.stats.FunctionCollectorRegistry;
 import org.apache.pulsar.functions.instance.v5.LazyPulsarClientV5;
 import org.apache.pulsar.functions.proto.FunctionDetails;
+import org.apache.pulsar.functions.secretsprovider.ClearTextSecretsProvider;
 import org.apache.pulsar.functions.secretsprovider.EnvironmentBasedSecretsProvider;
+import org.apache.pulsar.functions.secretsprovider.SecretsProvider;
 import org.apache.pulsar.functions.source.PulsarFunctionRecord;
 import org.apache.pulsar.io.core.SinkContext;
 import org.apache.pulsar.io.core.SourceContext;
@@ -135,20 +138,71 @@ public class ContextImplTest {
         when(producer.newMessage()).thenReturn(messageBuilder);
         doReturn(CompletableFuture.completedFuture(null)).when(producer).flushAsync();
         producerCache = new ProducerCache();
-        context = new ContextImpl(
-            config,
-            logger,
-            client,
-            new EnvironmentBasedSecretsProvider(), FunctionCollectorRegistry.getDefaultImplementation(), new String[0],
-                FunctionDetails.ComponentType.FUNCTION, null, new InstanceStateManager(),
-                pulsarAdmin, clientBuilder, t -> {}, producerCache);
+        context = createContext(new EnvironmentBasedSecretsProvider());
         context.setCurrentMessageContext((Record<String>) () -> null);
+    }
+
+    private ContextImpl createContext(SecretsProvider provider) {
+        return new ContextImpl(config, logger, client, provider, FunctionCollectorRegistry.getDefaultImplementation(),
+                new String[0], FunctionDetails.ComponentType.FUNCTION, null, new InstanceStateManager(),
+                pulsarAdmin, clientBuilder, t -> {}, producerCache);
     }
 
     @AfterMethod(alwaysRun = true)
     public void tearDown() {
         producerCache.close();
         producerCache = null;
+    }
+
+    @Test
+    public void testUserConfigPreservesIntegerPrecision() {
+        config.getFunctionDetails().setUserConfig("""
+                {"id":1234567890123456789, "values":[5, 1.25, 1e20, "005"],
+                 "boundary":[9007199254740992, 9007199254740993, 9007199254740994, -9007199254740993],
+                 "nested":{"min":-9223372036854775808, "max":9223372036854775807, "larger":9223372036854775809}}
+                """);
+        try (ContextImpl ctx = createContext(new ClearTextSecretsProvider())) {
+            assertThat(ctx.getUserConfigValue("id")).contains(1234567890123456789L);
+            assertThat(ctx.getUserConfigMap())
+                    .containsEntry("values", List.of(5.0, 1.25, 1e20, "005"))
+                    .containsEntry("boundary", List.of(9007199254740992d, 9007199254740993L,
+                            9007199254740994d, -9007199254740993L))
+                    .containsEntry("nested", Map.of("min", (double) Long.MIN_VALUE, "max", Long.MAX_VALUE,
+                            "larger", new BigInteger("9223372036854775809")));
+        }
+    }
+
+    @Test
+    public void testClearTextSecretsPreserveNumberText() {
+        config.getFunctionDetails().setSecretsMap("""
+                {"pin":5, "code":12345678, "id":1234567890123456789, "decimal":1.2300, "text":"005", "empty":null}
+                """);
+        try (ContextImpl ctx = createContext(new ClearTextSecretsProvider())) {
+            assertThat(ctx.getSecret("pin")).isEqualTo("5");
+            assertThat(ctx.getSecret("code")).isEqualTo("12345678");
+            assertThat(ctx.getSecret("id")).isEqualTo("1234567890123456789");
+            assertThat(ctx.getSecret("decimal")).isEqualTo("1.2300");
+            assertThat(ctx.getSecret("text")).isEqualTo("005");
+            assertThat(ctx.getSecret("empty")).isNull();
+            assertThat(ctx.getSecret("missing")).isNull();
+        }
+    }
+
+    @Test
+    public void testCustomSecretsProviderReceivesOriginalTypes() {
+        config.getFunctionDetails().setSecretsMap("""
+                {"key":{"path":"005","version":5}}
+                """);
+        SecretsProvider provider = new ClearTextSecretsProvider() {
+            @Override
+            public String provideSecret(String name, Object path) {
+                assertThat(path).isEqualTo(Map.of("path", "005", "version", 5.0));
+                return "resolved";
+            }
+        };
+        try (ContextImpl ctx = createContext(provider)) {
+            assertThat(ctx.getSecret("key")).isEqualTo("resolved");
+        }
     }
 
     @Test(expectedExceptions = IllegalStateException.class)

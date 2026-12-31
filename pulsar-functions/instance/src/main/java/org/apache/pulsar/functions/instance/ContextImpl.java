@@ -22,6 +22,8 @@ import static com.google.common.base.Preconditions.checkState;
 import static org.apache.pulsar.functions.instance.stats.FunctionStatsManager.USER_METRIC_PREFIX;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.gson.Gson;
+import com.google.gson.GsonBuilder;
+import com.google.gson.ToNumberPolicy;
 import com.google.gson.reflect.TypeToken;
 import io.prometheus.metrics.core.metrics.Summary;
 import io.prometheus.metrics.model.snapshots.Labels;
@@ -78,6 +80,7 @@ import org.apache.pulsar.functions.proto.FunctionDetails;
 import org.apache.pulsar.functions.proto.ProducerSpec;
 import org.apache.pulsar.functions.proto.SinkSpec;
 import org.apache.pulsar.functions.proto.SourceSpec;
+import org.apache.pulsar.functions.secretsprovider.ClearTextSecretsProvider;
 import org.apache.pulsar.functions.secretsprovider.SecretsProvider;
 import org.apache.pulsar.functions.source.PulsarFunctionRecord;
 import org.apache.pulsar.functions.source.TopicSchema;
@@ -221,13 +224,18 @@ class ContextImpl implements Context, SinkContext, SourceContext, AutoCloseable 
         if (config.getFunctionDetails().getUserConfig().isEmpty()) {
             userConfigs = new HashMap<>();
         } else {
-            userConfigs = new Gson().fromJson(config.getFunctionDetails().getUserConfig(),
+            userConfigs = InstanceUtils.CONFIG_GSON.fromJson(config.getFunctionDetails().getUserConfig(),
                     new TypeToken<Map<String, Object>>() {
                     }.getType());
         }
         this.secretsProvider = secretsProvider;
         if (!StringUtils.isEmpty(config.getFunctionDetails().getSecretsMap())) {
-            secretsMap = new Gson().fromJson(config.getFunctionDetails().getSecretsMap(),
+            // Preserve the number text for the built-in provider. Custom providers, including subclasses,
+            // may depend on receiving Double values in their secret paths.
+            Gson gson = secretsProvider != null && secretsProvider.getClass() == ClearTextSecretsProvider.class
+                    ? new GsonBuilder().setObjectToNumberStrategy(ToNumberPolicy.LAZILY_PARSED_NUMBER).create()
+                    : new Gson();
+            secretsMap = gson.fromJson(config.getFunctionDetails().getSecretsMap(),
                     new TypeToken<Map<String, Object>>() {
                     }.getType());
         } else {
