@@ -418,7 +418,7 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
             applicationState = IotScenario.Applications.LATEST_STATE_MODE.equals(scenario.applications().mode())
                     ? new LatestValueTracker(scenario.deviceCount()) : null;
             tracker = new DeviceSequenceTracker(scenario.deviceCount(), scenario.startsAtFirstSequence(index),
-                    scenario.keepsDeviceOrder());
+                    scenario.keepsDeviceOrder(), scenario.splits() != null);
             details = new DeliveryDetails(scenario.podsPerApplication() * scenario.topicNames().size()
                     * scenario.applications().receiveThreads());
             // Unknown until the launcher has reset the subscription, which it tells with the prepared join
@@ -814,6 +814,7 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
             restarts.write(output.resolve(PodRestartLog.FILE_NAME));
             if (segments != null) {
                 segments.write(output.resolve(SegmentReceipts.FILE_NAME));
+                tracker.writeRepublishedSegments(output.resolve("republished-segments.csv"));
             }
             if (sourceGaps != null) {
                 sourceGaps.write(output.resolve(SourceGaps.FILE_NAME));

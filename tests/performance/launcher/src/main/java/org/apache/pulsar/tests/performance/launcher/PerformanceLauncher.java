@@ -874,6 +874,8 @@ public class PerformanceLauncher implements Callable<Integer> {
                         "measurementEndEpochMs"), TimeUnit.MINUTES.toMillis(1));
                 SegmentSplits.verifyReceipts(splits, iotScenario, runOutput.resolve(APPLICATIONS_DIRECTORY),
                         PerformanceLauncher::status);
+                SegmentSplits.verifyRepublished(splits, iotScenario, runOutput.resolve(APPLICATIONS_DIRECTORY),
+                        PerformanceLauncher::status);
             }
             if (brokerRestarts != null) {
                 JsonNode gatewaysSummary = loader.mapper().readTree(

@@ -329,6 +329,21 @@ public class ScenarioFilesTest {
     }
 
     @Test
+    public void theSplitScenarioMergesTheSegmentsAgain() throws IOException {
+        IotScenario workload = workload(resolve(SCENARIOS.resolve("iot-scalable-telemetry-splits.yaml"), List.of()));
+        assertThat(workload.splits()).isEqualTo(new IotScenario.Splits(40, 1, 1, 0, 40));
+        assertThat(workload.streamConsumers()).isFalse();
+        assertThat(workload.backlogCheckSeconds()).isEqualTo(60);
+        // Deduplication works within a segment, so the launcher tells which ones the splits and merges explain
+        assertThat(workload.applications().failOnRepublishedDuplicates()).isFalse();
+        ObjectNode control = resolve(SCENARIOS.resolve("iot-scalable-telemetry-splits.yaml"), List.of());
+        loader.set(control, "workloads.iotTelemetry.topics.scalable.splits=null");
+        loader.set(control, "workloads.iotTelemetry.applications.failOnRepublishedDuplicates=true");
+        assertThat(workload(control).splits()).isNull();
+        assertThat(workload(control).applications().failOnRepublishedDuplicates()).isTrue();
+    }
+
+    @Test
     public void theReconnectScenariosResetEveryClientOnceWithinTheMeasurement() throws IOException {
         for (String scenario : List.of("iot-scalable-telemetry-reconnects",
                 "iot-scalable-telemetry-reconnects-control")) {
