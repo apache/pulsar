@@ -24,7 +24,6 @@ import io.prometheus.client.Counter;
 import io.prometheus.client.Gauge;
 import java.util.Arrays;
 import java.util.concurrent.ScheduledExecutorService;
-import lombok.Getter;
 import org.apache.pulsar.functions.proto.InstanceCommunication;
 
 public class SinkStatsManager extends ComponentStatsManager {
@@ -82,12 +81,8 @@ public class SinkStatsManager extends ComponentStatsManager {
     private Counter.Child statTotalSinkExceptionsChild1min;
     private Counter.Child statTotalWrittenChild1min;
 
-    @Getter
-    private EvictingQueue<InstanceCommunication.FunctionStatus.ExceptionInformation> latestSystemExceptions =
-            EvictingQueue.create(10);
-    @Getter
-    private EvictingQueue<InstanceCommunication.FunctionStatus.ExceptionInformation> latestSinkExceptions =
-            EvictingQueue.create(10);
+    private final ExceptionHistory latestSystemExceptions = new ExceptionHistory();
+    private final ExceptionHistory latestSinkExceptions = new ExceptionHistory();
 
     private final RateLimiter sysExceptionRateLimiter;
 
@@ -351,7 +346,7 @@ public class SinkStatsManager extends ComponentStatsManager {
 
     @Override
     public EvictingQueue<InstanceCommunication.FunctionStatus.ExceptionInformation> getLatestSystemExceptions() {
-        return latestSystemExceptions;
+        return latestSystemExceptions.snapshot();
     }
 
     @Override
@@ -361,6 +356,6 @@ public class SinkStatsManager extends ComponentStatsManager {
 
     @Override
     public EvictingQueue<InstanceCommunication.FunctionStatus.ExceptionInformation> getLatestSinkExceptions() {
-        return latestSinkExceptions;
+        return latestSinkExceptions.snapshot();
     }
 }
