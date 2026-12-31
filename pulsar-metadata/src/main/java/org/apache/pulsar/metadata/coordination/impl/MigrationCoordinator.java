@@ -29,6 +29,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
@@ -46,6 +47,8 @@ import org.apache.pulsar.metadata.api.MetadataStore;
 import org.apache.pulsar.metadata.api.MetadataStoreException;
 import org.apache.pulsar.metadata.api.extended.CreateOption;
 import org.apache.pulsar.metadata.impl.DualMetadataStore;
+import org.apache.pulsar.metadata.impl.ZKMetadataStore;
+import org.apache.pulsar.metadata.impl.ZKMetadataStore.SequencedNode;
 import org.apache.pulsar.metadata.impl.oxia.OxiaMetadataStoreProvider;
 
 /**
@@ -218,7 +221,7 @@ public class MigrationCoordinator implements AutoCloseable {
         log.info("Starting persistent data copy...");
 
         AtomicLong copiedCount = new AtomicLong(0);
-        Semaphore semaphore = new Semaphore(MAX_PENDING_OPS);
+        Semaphore semaphore = createPendingOpsSemaphore(MAX_PENDING_OPS);
         AtomicReference<Throwable> exception = new AtomicReference<>();
 
         // Bootstrap first level
@@ -227,8 +230,10 @@ public class MigrationCoordinator implements AutoCloseable {
         while (true) {
             String path = workQueue.poll(1, TimeUnit.SECONDS);
             if (path == null) {
-                // Wait until all pending ops are done
-                if (semaphore.availablePermits() != MAX_PENDING_OPS) {
+                // Wait until all pending ops are done. An op adds the children it found and records its failure before
+                // it releases its permit, so check the queue after the permits: the last op can have added to it since
+                // the poll.
+                if (semaphore.availablePermits() != MAX_PENDING_OPS || !workQueue.isEmpty()) {
                     continue;
                 } else {
                     break;
@@ -244,12 +249,13 @@ public class MigrationCoordinator implements AutoCloseable {
 
             semaphore.acquire();
             copy(path).whenComplete((res, e) -> {
-                semaphore.release();
                 if (e != null) {
                     exception.compareAndSet(null, e);
+                } else {
+                    copiedCount.incrementAndGet();
                 }
 
-                copiedCount.incrementAndGet();
+                semaphore.release();
             });
 
             semaphore.acquire();
@@ -275,8 +281,14 @@ public class MigrationCoordinator implements AutoCloseable {
         log.info().attr("totalRecords", copiedCount.get()).log("All data copied");
     }
 
+    @VisibleForTesting
+    Semaphore createPendingOpsSemaphore(int permits) {
+        return new Semaphore(permits);
+    }
+
     private CompletableFuture<List<String>> getChildren(String parent) {
-        return sourceStore.getChildren(parent)
+        // The copy has to be complete, so don't use the cached children, which can miss a node
+        return sourceStore.getChildrenFromStore(parent)
                 .thenApply(list -> list.stream().map(x -> {
                     if ("/".equals(parent)) {
                         return "/" + x;
@@ -287,23 +299,37 @@ public class MigrationCoordinator implements AutoCloseable {
     }
 
     private CompletableFuture<Void> copy(String path) {
-        return sourceStore.get(path)
-                .thenCompose(ogr -> {
-                    if (ogr.isPresent()) {
-                        var gr = ogr.get();
-                        if (gr.getStat().isEphemeral()) {
-                            // Ignore ephemeral at this point
-                            return CompletableFuture.completedFuture(null);
-                        } else {
-                            return oxiaClient.put(path, gr.getValue(),
-                                    Set.of(new OptionOverrideVersionId(gr.getStat().getVersion()),
-                                            new OptionOverrideModificationsCount(gr.getStat().getVersion())
-                                    )
-                            ).thenRun(() -> log.debug().attr("path", path).log("--- Copied"));
-                        }
-                    } else {
+        return readNode(path)
+                .thenCompose(optionalNode -> {
+                    // Ignore ephemeral at this point
+                    if (optionalNode.isEmpty() || optionalNode.get().node().getStat().isEphemeral()) {
                         return CompletableFuture.completedFuture(null);
                     }
-                }).thenApply(x -> null);
+                    var node = optionalNode.get();
+                    long version = node.node().getStat().getVersion();
+                    // Oxia numbers a sequential node from the modification count of its parent
+                    long modificationsCount = Math.max(version, node.nextSequenceNumber());
+                    return oxiaClient.put(path, node.node().getValue(),
+                            Set.of(new OptionOverrideVersionId(version),
+                                    new OptionOverrideModificationsCount(modificationsCount))
+                    ).thenAccept(result -> {
+                        var stored = result.version();
+                        if (stored.versionId() != version || stored.modificationsCount() != modificationsCount) {
+                            throw new CompletionException(new MetadataStoreException("Oxia didn't keep the version of "
+                                    + path + ": version ID " + stored.versionId() + " instead of " + version
+                                    + ", modification count " + stored.modificationsCount() + " instead of "
+                                    + modificationsCount + " (Oxia 0.15.3 or later is required)"));
+                        }
+                        log.debug().attr("path", path).log("--- Copied");
+                    });
+                });
+    }
+
+    private CompletableFuture<Optional<SequencedNode>> readNode(String path) {
+        // ZooKeeper is the only store that a migration starts from, and the only one with sequence numbers to keep here
+        if (sourceStore instanceof ZKMetadataStore zkStore) {
+            return zkStore.getSequencedNode(path);
+        }
+        return sourceStore.get(path).thenApply(result -> result.map(node -> new SequencedNode(node, 0)));
     }
 }

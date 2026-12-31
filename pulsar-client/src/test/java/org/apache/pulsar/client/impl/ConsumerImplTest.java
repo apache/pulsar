@@ -33,6 +33,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.timeout;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -44,16 +45,22 @@ import io.netty.buffer.Unpooled;
 import io.netty.channel.ChannelFuture;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelPromise;
+import io.netty.util.ReferenceCountUtil;
 import io.netty.util.Timeout;
 import io.netty.util.Timer;
+import io.netty.util.concurrent.EventExecutor;
+import io.netty.util.concurrent.ImmediateEventExecutor;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.BitSet;
 import java.util.Collections;
+import java.util.EnumSet;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Optional;
+import java.util.Queue;
 import java.util.Random;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
@@ -623,6 +630,107 @@ public class ConsumerImplTest {
                 .hasCauseInstanceOf(PulsarClientException.AlreadyClosedException.class);
     }
 
+    @DataProvider
+    public static Object[][] unsubscribeAccepted() {
+        return new Object[][]{{true}, {false}};
+    }
+
+    @Test(dataProvider = "unsubscribeAccepted", timeOut = 30000)
+    public void testCloseWaitsForUnsubscribeInFlight(boolean accepted) throws Exception {
+        ClientCnx cnx = ClientTestFixtures.mockClientCnx();
+        consumer.setClientCnx(cnx);
+        // Hold the broker's answer to the unsubscribe, and record the requests
+        CompletableFuture<ProducerResponse> unsubscribeResponse = new CompletableFuture<>();
+        List<BaseCommand.Type> requests = new CopyOnWriteArrayList<>();
+        doAnswer(invocation -> {
+            ByteBuf request = invocation.getArgument(0);
+            BaseCommand.Type type = commandType(request);
+            request.release();
+            requests.add(type);
+            return type == BaseCommand.Type.UNSUBSCRIBE
+                    ? unsubscribeResponse : CompletableFuture.completedFuture(null);
+        }).when(cnx).sendRequestWithId(any(), anyLong());
+        // A failed unsubscribe returns this permit to the broker if the consumer stays open
+        consumer.increaseAvailablePermits(1);
+
+        CompletableFuture<Void> unsubscribe = consumer.unsubscribeAsync(false);
+        CompletableFuture<Void> close = consumer.closeAsync();
+        CompletableFuture<Void> secondClose = consumer.closeAsync();
+        consumer.internalPinnedExecutor.submit(() -> { }).get();
+        assertThat(close).as("close before the broker's answer").isNotDone();
+        assertThat(secondClose).as("second close before the broker's answer").isNotDone();
+
+        if (accepted) {
+            unsubscribeResponse.complete(null);
+            unsubscribe.get(5, TimeUnit.SECONDS);
+        } else {
+            unsubscribeResponse.completeExceptionally(
+                    new PulsarClientException.BrokerMetadataException("Unsubscribe rejected"));
+            assertThatThrownBy(() -> unsubscribe.get(5, TimeUnit.SECONDS))
+                    .hasCauseInstanceOf(PulsarClientException.BrokerMetadataException.class);
+        }
+
+        close.get(5, TimeUnit.SECONDS);
+        secondClose.get(5, TimeUnit.SECONDS);
+        assertThat(consumer.getState()).isEqualTo(HandlerState.State.Closed);
+        if (accepted) {
+            assertThat(requests).containsExactly(BaseCommand.Type.UNSUBSCRIBE);
+        } else {
+            assertThat(requests).containsExactly(BaseCommand.Type.UNSUBSCRIBE, BaseCommand.Type.CLOSE_CONSUMER);
+        }
+        // No permits for a consumer that is being closed
+        verify(cnx.ctx(), never()).writeAndFlush(any(), any());
+    }
+
+    @Test(timeOut = 30000)
+    public void testCloseRunsBeforeCallbackThatRetriesFailedUnsubscribe() throws Exception {
+        ClientCnx cnx = ClientTestFixtures.mockClientCnx();
+        consumer.setClientCnx(cnx);
+        CompletableFuture<ProducerResponse> unsubscribeResponse = new CompletableFuture<>();
+        List<BaseCommand.Type> requests = new CopyOnWriteArrayList<>();
+        doAnswer(invocation -> {
+            ByteBuf request = invocation.getArgument(0);
+            BaseCommand.Type type = commandType(request);
+            request.release();
+            requests.add(type);
+            return requests.size() == 1 ? unsubscribeResponse
+                    // The broker doesn't answer a second unsubscribe
+                    : type == BaseCommand.Type.UNSUBSCRIBE ? new CompletableFuture<>()
+                    : CompletableFuture.completedFuture(null);
+        }).when(cnx).sendRequestWithId(any(), anyLong());
+
+        CompletableFuture<Void> retry = consumer.unsubscribeAsync(false)
+                .exceptionallyCompose(ex -> consumer.unsubscribeAsync(false));
+        CompletableFuture<Void> close = consumer.closeAsync();
+        unsubscribeResponse.completeExceptionally(
+                new PulsarClientException.BrokerMetadataException("Unsubscribe rejected"));
+
+        close.get(5, TimeUnit.SECONDS);
+        assertThat(requests).containsExactly(BaseCommand.Type.UNSUBSCRIBE, BaseCommand.Type.CLOSE_CONSUMER);
+        assertThatThrownBy(() -> retry.get(5, TimeUnit.SECONDS))
+                .hasCauseInstanceOf(PulsarClientException.AlreadyClosedException.class);
+    }
+
+    @Test(timeOut = 30000)
+    public void testBlockingCloseInCallbackOfUnsubscribe() throws Exception {
+        ClientCnx cnx = ClientTestFixtures.mockClientCnx();
+        consumer.setClientCnx(cnx);
+        CompletableFuture<ProducerResponse> unsubscribeResponse = new CompletableFuture<>();
+        doAnswer(invocation -> {
+            invocation.<ByteBuf>getArgument(0).release();
+            return unsubscribeResponse;
+        }).when(cnx).sendRequestWithId(any(), anyLong());
+        // Without this executor, the callback always runs on the thread that handles the broker's answer
+        internalExecutor.shutdown();
+
+        CompletableFuture<Void> closed = consumer.unsubscribeAsync(false)
+                .thenRun(() -> consumer.closeAsync().join());
+        runInDaemonThread("answer", () -> unsubscribeResponse.complete(null)).get(5, TimeUnit.SECONDS);
+
+        closed.get(5, TimeUnit.SECONDS);
+        assertThat(consumer.getState()).isEqualTo(HandlerState.State.Closed);
+    }
+
     @Test
     public void testClose() {
         Exception checkException = null;
@@ -700,6 +808,58 @@ public class ConsumerImplTest {
         consumer.connectionOpened(clientCnx).join();
 
         verify(connectionPool).releaseConnection(clientCnx);
+    }
+
+    /**
+     * Acks that another thread has handed to the connection's event loop can still wait in its queue when the consumer
+     * subscribes again after a seek, or closes, on that event loop.
+     */
+    @Test
+    public void testSubscribeAndCloseOnEventLoopFollowQueuedAcks() {
+        ConsumerImpl<byte[]> subscriber = ConsumerImpl.newConsumerImpl(consumer.client,
+                "persistent://tenant/ns1/my-topic", consumerConf, executorProvider, -1, false,
+                new CompletableFuture<>(), null, Schema.BYTES, null, true);
+        ClientCnx cnx = ClientTestFixtures.mockClientCnx();
+        ChannelHandlerContext ctx = cnx.ctx();
+        EventExecutor eventLoop = mock(EventExecutor.class);
+        Queue<Runnable> queue = new ArrayDeque<>();
+        List<String> written = new ArrayList<>();
+        doReturn(eventLoop).when(ctx).executor();
+        doReturn(true).when(eventLoop).inEventLoop();
+        doAnswer(invocation -> queue.add(invocation.getArgument(0))).when(eventLoop).execute(any());
+        doAnswer(invocation -> {
+            invocation.<ByteBuf>getArgument(0).release();
+            written.add("request");
+            return CompletableFuture.completedFuture(null);
+        }).when(cnx).sendRequestWithId(any(), anyLong());
+
+        for (Supplier<CompletableFuture<Void>> action : List.<Supplier<CompletableFuture<Void>>>of(
+                () -> subscriber.connectionOpened(cnx), subscriber::closeAsync)) {
+            queue.add(() -> written.add("acks"));
+            CompletableFuture<Void> result = action.get();
+            while (!queue.isEmpty()) {
+                queue.remove().run();
+            }
+            assertThat(written).containsExactly("acks", "request");
+            assertThat(result).succeedsWithin(10, TimeUnit.SECONDS);
+            written.clear();
+        }
+    }
+
+    @Test
+    public void testCloseCompletesWhenItsRequestThrowsOnEventLoop() {
+        ConsumerImpl<byte[]> subscriber = ConsumerImpl.newConsumerImpl(consumer.client,
+                "persistent://tenant/ns1/my-topic", consumerConf, executorProvider, -1, false,
+                new CompletableFuture<>(), null, Schema.BYTES, null, true);
+        ClientCnx cnx = ClientTestFixtures.mockClientCnx();
+        subscriber.connectionOpened(cnx).join();
+        doAnswer(invocation -> {
+            invocation.<ByteBuf>getArgument(0).release();
+            throw new IllegalStateException("can't be sent");
+        }).when(cnx).sendRequestWithId(any(), anyLong());
+
+        assertThat(subscriber.closeAsync()).succeedsWithin(10, TimeUnit.SECONDS);
+        assertThat(subscriber.getState()).isEqualTo(HandlerState.State.Closed);
     }
 
     /**
@@ -863,6 +1023,54 @@ public class ConsumerImplTest {
         assertThat(acknowledged).succeedsWithin(10, TimeUnit.SECONDS);
     }
 
+    @DataProvider
+    public static Object[][] receipts() {
+        return new Object[][]{{false}, {true}};
+    }
+
+    /** Writing the acks can run callbacks of the application, for example those of other writes that fail with it. */
+    @Test(dataProvider = "receipts", timeOut = 60000)
+    public void testCallbackInWriteOfAcksDuringClose(boolean receipts) {
+        consumerConf = new ConsumerConfigurationData<>();
+        consumerConf.setAcknowledgementsGroupTimeMicros(TimeUnit.HOURS.toMicros(1));
+        consumerConf.setAckReceiptEnabled(receipts);
+        createConsumer(consumerConf, PERSISTENT_TOPIC);
+        ClientCnx cnx = ClientTestFixtures.mockClientCnx();
+        doReturn(Commands.getCurrentProtocolVersion()).when(cnx).getRemoteEndpointProtocolVersion();
+        consumer.setClientCnx(cnx);
+        consumer.acknowledgeAsync(new MessageIdImpl(1, 1, -1));
+
+        AtomicReference<CompletableFuture<Void>> closed = new AtomicReference<>();
+        AtomicReference<Thread> closeThread = new AtomicReference<>();
+        Runnable callback = () -> {
+            closed.set(runInDaemonThread("close", () -> {
+                closeThread.set(Thread.currentThread());
+                consumer.closeAsync();
+            }));
+            // The close has got as far as it can during the write
+            Awaitility.await().until(() -> closed.get().isDone() || (closeThread.get() != null
+                    && EnumSet.of(Thread.State.WAITING, Thread.State.BLOCKED).contains(closeThread.get().getState())));
+            // Takes the lock of the consumer
+            consumer.resume();
+        };
+        ChannelHandlerContext ctx = cnx.ctx();
+        ChannelFuture written = mock(ChannelFuture.class);
+        doAnswer(invocation -> {
+            ReferenceCountUtil.release(invocation.getArgument(0));
+            callback.run();
+            return written;
+        }).when(ctx).write(any());
+        doAnswer(invocation -> {
+            ReferenceCountUtil.release(invocation.getArgument(0));
+            callback.run();
+            return null;
+        }).when(cnx).newAckForReceiptWithFuture(any(), anyLong(), any());
+
+        assertThat(runInDaemonThread("flush", () -> consumer.getAcknowledgmentsGroupingTracker().flush()))
+                .succeedsWithin(20, TimeUnit.SECONDS);
+        assertThat(closed.get()).succeedsWithin(20, TimeUnit.SECONDS);
+    }
+
     // Acks a message with the grouping delay pending, then reconnects the consumer on a mocked connection and
     // returns the types of the commands it writes there.
     private List<BaseCommand.Type> reconnectWithPendingAck() {
@@ -873,6 +1081,11 @@ public class ConsumerImplTest {
         ChannelHandlerContext ctx = cnx.ctx();
         List<BaseCommand.Type> written = new ArrayList<>();
         ChannelHandlerContext recordingCtx = mock(ChannelHandlerContext.class);
+        doReturn(ImmediateEventExecutor.INSTANCE).when(recordingCtx).executor();
+        doAnswer(invocation -> {
+            written.add(commandType(invocation.getArgument(0)));
+            return ctx.write(invocation.getArgument(0));
+        }).when(recordingCtx).write(any());
         doAnswer(invocation -> {
             written.add(commandType(invocation.getArgument(0)));
             return ctx.writeAndFlush(invocation.getArgument(0));
@@ -1413,6 +1626,35 @@ public class ConsumerImplTest {
     }
 
     @Test
+    public void testCompactedReaderKeepsRollbackAfterFailedSeek() {
+        consumerConf.setSubscriptionMode(SubscriptionMode.NonDurable);
+        consumerConf.setReadCompacted(true);
+        ConsumerImpl<byte[]> reader = ConsumerImpl.newConsumerImpl(consumer.getClient(), PERSISTENT_TOPIC,
+                consumerConf, executorProvider, -1, false, false, new CompletableFuture<>(), MessageId.earliest,
+                Schema.BYTES, null, true, 7200);
+        List<String> startPositions = new ArrayList<>();
+        ClientCnx initial = mockSeekConnection(startPositions,
+                CompletableFuture.failedFuture(new PulsarClientException("seek rejected")));
+        reader.connectionOpened(initial).join();
+        assertThat(reader.seekAsync(1L)).isCompletedExceptionally();
+        reader.connectionClosed(initial, Optional.of(0L), Optional.empty());
+
+        CompletableFuture<ProducerResponse> response = new CompletableFuture<>();
+        ClientCnx reconnected = mockSeekConnection(startPositions, response);
+        reader.connectionOpened(reconnected).join();
+        assertThat(startPositions).containsExactly("rollback:7200", "rollback:7200");
+
+        // Once another seek is sent, reconnect at its position even before the broker responds.
+        CompletableFuture<Void> seek = reader.seekAsync(MessageId.earliest);
+        reader.connectionClosed(reconnected, Optional.of(0L), Optional.empty());
+        reader.connectionOpened(mockSeekConnection(startPositions, new CompletableFuture<>())).join();
+        assertThat(seek).isNotDone();
+        response.complete(null);
+        assertThat(seek).isCompleted();
+        assertThat(startPositions).endsWith("-1:-1");
+    }
+
+    @Test
     public void testFailedSeekWhileDisconnectedKeepsStartPosition() {
         ScheduledExecutorService scheduler = mock(ScheduledExecutorService.class);
         ConsumerImpl<byte[]> reader = createNonDurableConsumer(scheduler, new MessageIdImpl(5, 7, -1));
@@ -1484,6 +1726,10 @@ public class ConsumerImplTest {
                     return seekResponse;
                 }
                 CommandSubscribe subscribe = command.getSubscribe();
+                if (subscribe.hasStartMessageRollbackDurationSec()) {
+                    startPositions.add("rollback:" + subscribe.getStartMessageRollbackDurationSec());
+                    return CompletableFuture.completedFuture(null);
+                }
                 startPositions.add(subscribe.hasStartMessageId()
                         ? subscribe.getStartMessageId().getLedgerId() + ":" + subscribe.getStartMessageId().getEntryId()
                         : "none");
@@ -1623,6 +1869,147 @@ public class ConsumerImplTest {
         assertThat(consumer.seekAsync(1L)).isCompleted();
 
         assertThat(consumer.unAckedChunkedMessageIdSequenceMap).containsOnlyKeys(deliveredId);
+    }
+
+    private ConsumerInterceptor<byte[]> blockingArrivalInterceptor(CountDownLatch arrivalStarted,
+                                                                  CountDownLatch arrivalRelease) {
+        ConsumerInterceptor<byte[]> interceptor = mock();
+        doAnswer(invocation -> {
+            Message<byte[]> message = invocation.getArgument(1);
+            arrivalStarted.countDown();
+            if (!arrivalRelease.await(5, TimeUnit.SECONDS)) {
+                throw new AssertionError("timed out waiting to release onArrival");
+            }
+            return message;
+        }).when(interceptor).onArrival(any(), any());
+        when(interceptor.beforeConsume(any(), any())).thenAnswer(invocation -> invocation.getArgument(1));
+        return interceptor;
+    }
+
+    @Test(timeOut = 30000)
+    public void testSeekDropsMessageBlockedInOnArrival() throws Exception {
+        consumerConf.setReceiverQueueSize(10);
+        CountDownLatch arrivalStarted = new CountDownLatch(1);
+        CountDownLatch arrivalRelease = new CountDownLatch(1);
+        createConsumer(consumerConf, PERSISTENT_TOPIC, blockingArrivalInterceptor(arrivalStarted, arrivalRelease),
+                Schema.BYTES);
+        ClientCnx cnx = ClientTestFixtures.mockClientCnx();
+        doReturn(Commands.getCurrentProtocolVersion()).when(cnx).getRemoteEndpointProtocolVersion();
+        consumer.setClientCnx(cnx);
+        consumer.setState(HandlerState.State.Ready);
+        int initialPermits = consumer.getAvailablePermits();
+
+        // m0 is held in onArrival while the seek completes. It must not be queued afterwards.
+        deliverSingleMessage(cnx, 0L);
+        assertThat(arrivalStarted.await(5, TimeUnit.SECONDS)).isTrue();
+        assertThat(consumer.seekAsync(new MessageIdImpl(1, 1, -1))).isCompleted();
+        arrivalRelease.countDown();
+        consumer.internalPinnedExecutor.submit(() -> { }).get(5, TimeUnit.SECONDS);
+
+        deliverSingleMessage(cnx, 2L);
+        Message<byte[]> received = consumer.receive(5, TimeUnit.SECONDS);
+        assertThat(received).isNotNull();
+        try {
+            assertThat(((MessageIdImpl) received.getMessageId()).getEntryId()).isEqualTo(2L);
+        } finally {
+            received.release();
+        }
+        assertThat(consumer.getAvailablePermits()).isEqualTo(initialPermits + 2);
+    }
+
+    @Test(timeOut = 30000)
+    public void testRedeliverDropsMessageBlockedInOnArrival() throws Exception {
+        consumerConf.setReceiverQueueSize(10);
+        CountDownLatch arrivalStarted = new CountDownLatch(1);
+        CountDownLatch arrivalRelease = new CountDownLatch(1);
+        createConsumer(consumerConf, PERSISTENT_TOPIC, blockingArrivalInterceptor(arrivalStarted, arrivalRelease),
+                Schema.BYTES);
+        ClientCnx cnx = ClientTestFixtures.mockClientCnx();
+        doReturn(Commands.getCurrentProtocolVersion()).when(cnx).getRemoteEndpointProtocolVersion();
+        consumer.setClientCnx(cnx);
+        consumer.setState(HandlerState.State.Ready);
+        consumer.setConsumerEpoch(0L);
+        int initialPermits = consumer.getAvailablePermits();
+
+        // m0 belongs to the old epoch and is held in onArrival while redelivery bumps the consumer epoch.
+        deliverSingleMessage(cnx, 0L, 0L);
+        assertThat(arrivalStarted.await(5, TimeUnit.SECONDS)).isTrue();
+        consumer.redeliverUnacknowledgedMessages();
+        arrivalRelease.countDown();
+        consumer.internalPinnedExecutor.submit(() -> { }).get(5, TimeUnit.SECONDS);
+
+        deliverSingleMessage(cnx, 1L, 1L);
+        Message<byte[]> received = consumer.receive(5, TimeUnit.SECONDS);
+        assertThat(received).isNotNull();
+        try {
+            assertThat(((MessageIdImpl) received.getMessageId()).getEntryId()).isEqualTo(1L);
+        } finally {
+            received.release();
+        }
+        assertThat(consumer.getAvailablePermits()).isEqualTo(initialPermits + 2);
+    }
+
+    @Test(timeOut = 30000)
+    @SuppressWarnings("unchecked")
+    public void testStaleQueuedMessageIsDiscardedOnReceive() throws Exception {
+        consumerConf.setReceiverQueueSize(10);
+        createConsumer(consumerConf, PERSISTENT_TOPIC, null, Schema.BYTES);
+        ClientCnx cnx = ClientTestFixtures.mockClientCnx();
+        doReturn(Commands.getCurrentProtocolVersion()).when(cnx).getRemoteEndpointProtocolVersion();
+        consumer.setClientCnx(cnx);
+        consumer.setState(HandlerState.State.Ready);
+        int initialPermits = consumer.getAvailablePermits();
+
+        // Advance the seek count, then queue a message stamped with the previous count, as a racy enqueue would.
+        assertThat(consumer.seekAsync(new MessageIdImpl(1, 1, -1))).isCompleted();
+        MessageImpl<byte[]> stale = mock(MessageImpl.class);
+        when(stale.getMessageId()).thenReturn(new MessageIdImpl(1, 0, -1));
+        when(stale.size()).thenReturn(100);
+        when(stale.getCnx()).thenReturn(cnx);
+        when(stale.getConsumerSeekCount()).thenReturn(0L);
+        when(stale.getConsumerEpoch()).thenReturn(DEFAULT_CONSUMER_EPOCH);
+        consumer.enqueueMessageAndCheckBatchReceive(stale);
+
+        assertThat(consumer.receive(100, TimeUnit.MILLISECONDS)).isNull();
+        verify(stale).release();
+        assertThat(consumer.getTotalIncomingMessages()).isZero();
+        assertThat(consumer.getIncomingMessageSize()).isZero();
+        assertThat(consumer.getAvailablePermits()).isEqualTo(initialPermits + 1);
+    }
+
+    @Test(timeOut = 30000)
+    @SuppressWarnings("unchecked")
+    public void testStaleQueuedMessageIsDiscardedOnReceiveAsync() throws Exception {
+        consumerConf.setReceiverQueueSize(10);
+        createConsumer(consumerConf, PERSISTENT_TOPIC, null, Schema.BYTES);
+        ClientCnx cnx = ClientTestFixtures.mockClientCnx();
+        doReturn(Commands.getCurrentProtocolVersion()).when(cnx).getRemoteEndpointProtocolVersion();
+        consumer.setClientCnx(cnx);
+        consumer.setState(HandlerState.State.Ready);
+        int initialPermits = consumer.getAvailablePermits();
+
+        assertThat(consumer.seekAsync(new MessageIdImpl(1, 1, -1))).isCompleted();
+        MessageImpl<byte[]> stale = mock(MessageImpl.class);
+        when(stale.getMessageId()).thenReturn(new MessageIdImpl(1, 0, -1));
+        when(stale.size()).thenReturn(100);
+        when(stale.getCnx()).thenReturn(cnx);
+        when(stale.getConsumerSeekCount()).thenReturn(0L);
+        when(stale.getConsumerEpoch()).thenReturn(DEFAULT_CONSUMER_EPOCH);
+        consumer.enqueueMessageAndCheckBatchReceive(stale);
+
+        CompletableFuture<Message<byte[]>> future = consumer.receiveAsync();
+        Awaitility.await().untilAsserted(() -> assertThat(consumer.hasNextPendingReceive()).isTrue());
+
+        deliverSingleMessage(cnx, 2L);
+        Message<byte[]> received = future.get(5, TimeUnit.SECONDS);
+        assertThat(received).isNotNull();
+        try {
+            assertThat(((MessageIdImpl) received.getMessageId()).getEntryId()).isEqualTo(2L);
+        } finally {
+            received.release();
+        }
+        verify(stale).release();
+        assertThat(consumer.getAvailablePermits()).isEqualTo(initialPermits + 2);
     }
 
     @Test(invocationTimeOut = 1000)
@@ -2364,6 +2751,85 @@ public class ConsumerImplTest {
                 .isZero();
     }
 
+    @DataProvider(name = "payloadProcessorFailure")
+    public Object[][] payloadProcessorFailure() {
+        return new Object[][] {{false}, {true}};
+    }
+
+    @Test(timeOut = 30000, dataProvider = "payloadProcessorFailure")
+    public void testZeroQueueConsumerRejectsMessagesEmittedForOneEntry(boolean processorFails) {
+        consumerConf.setReceiverQueueSize(0);
+        consumerConf.setPoolMessages(true);
+        consumerConf.setPayloadProcessor(new MessagePayloadProcessor() {
+            @Override
+            public <T> void process(MessagePayload payload, MessagePayloadContext context, Schema<T> schema,
+                                    java.util.function.Consumer<Message<T>> messageConsumer) {
+                messageConsumer.accept(context.getMessageAt(0, 2, payload, false, schema));
+                messageConsumer.accept(context.getMessageAt(1, 2, payload, false, schema));
+                if (processorFails) {
+                    throw new IllegalStateException("failed after emitting two messages");
+                }
+            }
+        });
+        createConsumer(consumerConf, PERSISTENT_TOPIC);
+        ClientCnx cnx = ClientTestFixtures.mockClientCnx();
+        consumer.setClientCnx(cnx);
+        CompletableFuture<Message<byte[]>> receive = consumer.receiveAsync();
+
+        MessageMetadata md = new MessageMetadata()
+                .setProducerName("p").setSequenceId(0).setPublishTime(System.currentTimeMillis());
+        ByteBuf content = Unpooled.wrappedBuffer(new byte[] {1});
+        ByteBuf headersAndPayload = Commands.serializeMetadataAndPayload(Commands.ChecksumType.Crc32c, md, content);
+        content.release();
+        try {
+            consumer.messageReceived(chunkCommand(1L), headersAndPayload, cnx);
+        } finally {
+            // The connection handler releases the frame after messageReceived returns.
+            headersAndPayload.release();
+        }
+
+        assertThatThrownBy(() -> receive.get(10, TimeUnit.SECONDS))
+                .hasCauseInstanceOf(PulsarClientException.InvalidMessageException.class)
+                .hasMessageContaining("Unsupported multi-message entry");
+        assertThat(headersAndPayload.refCnt())
+                .as("the zero queue consumer should release the messages it rejects")
+                .isZero();
+        // The permit of the pending receive, but no acknowledgment of the entry
+        verify(cnx.ctx(), times(1)).writeAndFlush(any(), any());
+    }
+
+    @Test(timeOut = 30000)
+    public void testZeroQueueConsumerReturnsPermitOfSkippedMessage() {
+        consumerConf.setReceiverQueueSize(0);
+        consumerConf.setPayloadProcessor(new MessagePayloadProcessor() {
+            @Override
+            public <T> void process(MessagePayload payload, MessagePayloadContext context, Schema<T> schema,
+                                    java.util.function.Consumer<Message<T>> messageConsumer) {
+                messageConsumer.accept(null);
+            }
+        });
+        createConsumer(consumerConf, PERSISTENT_TOPIC);
+        ClientCnx cnx = ClientTestFixtures.mockClientCnx();
+        consumer.setClientCnx(cnx);
+        CompletableFuture<Message<byte[]>> receive = consumer.receiveAsync();
+        verify(cnx.ctx(), timeout(10_000).times(1)).writeAndFlush(any(), any());
+
+        MessageMetadata md = new MessageMetadata()
+                .setProducerName("p").setSequenceId(0).setPublishTime(System.currentTimeMillis());
+        ByteBuf headersAndPayload = Commands.serializeMetadataAndPayload(Commands.ChecksumType.Crc32c, md,
+                Unpooled.EMPTY_BUFFER);
+        try {
+            consumer.messageReceived(chunkCommand(1L), headersAndPayload, cnx);
+        } finally {
+            // The connection handler releases the frame after messageReceived returns.
+            headersAndPayload.release();
+        }
+
+        // The receive is still pending, so the broker needs another permit to send the next entry
+        verify(cnx.ctx(), timeout(10_000).times(2)).writeAndFlush(any(), any());
+        assertThat(receive).isNotDone();
+    }
+
 
     @Test
     public void testResolveMaxMessageUncompressedSize() {
@@ -2679,6 +3145,7 @@ public class ConsumerImplTest {
         };
         doAnswer(capture).when(ctx).writeAndFlush(any(ByteBuf.class), any());
         doAnswer(capture).when(ctx).writeAndFlush(any(ByteBuf.class));
+        doAnswer(capture).when(ctx).write(any(ByteBuf.class));
         return writtenCommands;
     }
 
@@ -2724,12 +3191,20 @@ public class ConsumerImplTest {
     }
 
     private void deliverSingleMessage(ClientCnx cnx, long entryId) {
+        deliverSingleMessage(cnx, entryId, null);
+    }
+
+    private void deliverSingleMessage(ClientCnx cnx, long entryId, Long consumerEpoch) {
         MessageMetadata md = new MessageMetadata()
                 .setProducerName("p").setSequenceId(entryId).setPublishTime(System.currentTimeMillis());
         ByteBuf headersAndPayload = Commands.serializeMetadataAndPayload(Commands.ChecksumType.Crc32c, md,
                 Unpooled.EMPTY_BUFFER);
+        CommandMessage cmd = chunkCommand(entryId);
+        if (consumerEpoch != null) {
+            cmd.setConsumerEpoch(consumerEpoch);
+        }
         try {
-            consumer.messageReceived(chunkCommand(entryId), headersAndPayload, cnx);
+            consumer.messageReceived(cmd, headersAndPayload, cnx);
         } finally {
             headersAndPayload.release();
         }
@@ -3095,6 +3570,44 @@ public class ConsumerImplTest {
         };
     }
 
+    @Test(dataProvider = "payloadProcessorModes", timeOut = 10000)
+    public void testSkipRedeliveredBatchWithPendingAcknowledgments(
+            String description, MessagePayloadProcessor payloadProcessor) throws Exception {
+        ConsumerConfigurationData<byte[]> conf = new ConsumerConfigurationData<>();
+        conf.setPayloadProcessor(payloadProcessor);
+        conf.setAcknowledgementsGroupTimeMicros(TimeUnit.MINUTES.toMicros(1));
+        setupDirectSharedConsumer(PERSISTENT_TOPIC, conf);
+        ClientCnx cnx = consumer.getClientCnx();
+        byte[] batch = concatByteArrays(serializeSingleBatchEntry("first"), serializeSingleBatchEntry("second"));
+        deliverBatchFrameAndAssertReleased(cnx, 12L, 30L, 2, batch, description);
+        @Cleanup("release")
+        Message<byte[]> first = receiveAndAssertPayload("first", description);
+        consumer.acknowledge(first);
+        receiveAndAssertPayload("second", description).release();
+
+        int permits = consumer.getAvailablePermits();
+        deliverBatchFrameAndAssertReleased(cnx, 12L, 30L, 2, batch, 1, description);
+        assertThat(consumer.getAvailablePermits() - permits)
+                .as("permit returned for acknowledged duplicate").isEqualTo(1);
+        receiveAndAssertPayload("second", description).release();
+        assertThat(consumer.numMessagesInQueue()).as("unacknowledged message redelivered").isZero();
+    }
+
+    @DataProvider
+    public Object[][] sparseRedeliveryProcessorModes() {
+        return new Object[][] {
+                {"standard batch path", null},
+                {"default payload processor", MessagePayloadProcessor.DEFAULT},
+                {"delegating payload processor", new MessagePayloadProcessor() {
+                    @Override
+                    public <T> void process(MessagePayload payload, MessagePayloadContext context, Schema<T> schema,
+                                            java.util.function.Consumer<Message<T>> messageConsumer) throws Exception {
+                        MessagePayloadProcessor.DEFAULT.process(payload, context, schema, messageConsumer);
+                    }
+                }}
+        };
+    }
+
     @DataProvider
     public Object[][] truncatedBatchModes() {
         return new Object[][] {
@@ -3163,6 +3676,30 @@ public class ConsumerImplTest {
 
         deliverValidMessage(cnx, 12L, 31L, "after-truncated-batch");
         assertReceivesPayload("after-truncated-batch", description);
+    }
+
+    @Test(dataProvider = "sparseRedeliveryProcessorModes", timeOut = 10000)
+    public void testSparseRedeliveryReturnsOnlyChargedPermits(
+            String description, MessagePayloadProcessor payloadProcessor) throws Exception {
+        ConsumerConfigurationData<byte[]> conf = new ConsumerConfigurationData<>();
+        conf.setReceiverQueueSize(100);
+        conf.setPayloadProcessor(payloadProcessor);
+        setupReadySharedConsumer(PERSISTENT_TOPIC, conf);
+        int initialPermits = consumer.getAvailablePermits();
+
+        byte[] payload = concatByteArrays(
+                serializeSingleBatchEntry("m0"),
+                serializeSingleBatchEntry("m1"),
+                serializeSingleBatchEntry("m2"),
+                serializeSingleBatchEntry("m3"),
+                serializeSingleBatchEntry("m4"));
+        // The broker charges one permit because only index 4 is still unacknowledged.
+        deliverBatchFrameAndAssertReleased(consumer.getClientCnx(), 13L, 40L, 5, payload, 1, description, 0x10L);
+
+        assertReceivesPayload("m4", description);
+        assertThat(consumer.getAvailablePermits() - initialPermits)
+                .as("permits returned after receiving the only unacknowledged index (%s)", description)
+                .isEqualTo(1);
     }
 
     @Test(dataProvider = "payloadProcessorModes", timeOut = 10000)

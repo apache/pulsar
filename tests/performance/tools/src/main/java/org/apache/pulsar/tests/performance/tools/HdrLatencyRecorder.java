@@ -46,6 +46,8 @@ final class HdrLatencyRecorder implements AutoCloseable {
     private static final long INTERVAL_MILLIS = 1000;
     private final long maxLatencyMicros;
     private final Recorder recorder;
+    // By phase. The warmup's latencies go into a recorder that nothing reads, so that they run the measured ones' code
+    private final Recorder[] recorders = new Recorder[2];
     private final List<Recorder> progressRecorders = new CopyOnWriteArrayList<>();
     private final PrintStream output;
     private final HistogramLogWriter writer;
@@ -61,6 +63,8 @@ final class HdrLatencyRecorder implements AutoCloseable {
     HdrLatencyRecorder(Path path, long maxLatencyMicros) throws IOException {
         this.maxLatencyMicros = maxLatencyMicros;
         recorder = new Recorder(maxLatencyMicros, SIGNIFICANT_DIGITS);
+        recorders[TelemetryMessage.WARMUP] = new Recorder(maxLatencyMicros, SIGNIFICANT_DIGITS);
+        recorders[TelemetryMessage.MEASUREMENT] = recorder;
         output = new PrintStream(Files.newOutputStream(path));
         writer = new HistogramLogWriter(output);
         writer.outputLogFormatVersion();
@@ -78,24 +82,23 @@ final class HdrLatencyRecorder implements AutoCloseable {
     }
 
     void recordMillis(long latencyMillis) {
-        recordMillis(latencyMillis, true);
+        recordMillis(latencyMillis, TelemetryMessage.MEASUREMENT);
     }
 
     /** Records a latency, into the log only when it was {@code measured} rather than a warmup message's. */
     void recordNanos(long latencyNanos, boolean measured) {
-        recordMicros(TimeUnit.NANOSECONDS.toMicros(Math.max(0, latencyNanos)), measured);
+        recordMicros(TimeUnit.NANOSECONDS.toMicros(Math.max(0, latencyNanos)),
+                measured ? TelemetryMessage.MEASUREMENT : TelemetryMessage.WARMUP);
     }
 
-    /** Records a latency, into the log only when it was {@code measured} rather than a warmup message's. */
-    void recordMillis(long latencyMillis, boolean measured) {
-        recordMicros(TimeUnit.MILLISECONDS.toMicros(Math.max(0, latencyMillis)), measured);
+    /** Records a latency of a message of the {@code phase}, into the log only when that is the measurement. */
+    void recordMillis(long latencyMillis, int phase) {
+        recordMicros(TimeUnit.MILLISECONDS.toMicros(Math.max(0, latencyMillis)), phase);
     }
 
-    private void recordMicros(long latencyMicros, boolean measured) {
+    private void recordMicros(long latencyMicros, int phase) {
         long value = Math.min(latencyMicros, maxLatencyMicros);
-        if (measured) {
-            recorder.recordValue(value);
-        }
+        recorders[phase].recordValue(value);
         for (Recorder progressRecorder : progressRecorders) {
             progressRecorder.recordValue(value);
         }

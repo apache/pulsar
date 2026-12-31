@@ -155,7 +155,8 @@ public class DualMetadataCache<T> implements MetadataCache<T> {
     }
 
     // Read under the lock of the switch, so that once it's true, metadataCache is the target store's cache
-    synchronized boolean isOnTargetStore() {
+    /** Returns whether this cache reads from the target store. It switches after the migration phase has changed. */
+    public synchronized boolean isOnTargetStore() {
         return onTargetStore;
     }
 
