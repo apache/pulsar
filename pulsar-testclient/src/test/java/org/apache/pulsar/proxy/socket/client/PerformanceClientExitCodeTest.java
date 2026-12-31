@@ -40,6 +40,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import org.apache.pulsar.testclient.PerfClientUtils;
 import org.apache.pulsar.testclient.PulsarPerfTestTool;
@@ -75,8 +76,12 @@ public class PerformanceClientExitCodeTest {
     @Test(timeOut = 30000)
     public void exitsNonZeroWhenConnectFails() throws Exception {
         int unusedPort = unusedPort();
+        long start = System.nanoTime();
         assertExitCode(1, "websocket-producer", "-u", "ws://127.0.0.1:" + unusedPort + "/",
                 "persistent://public/default/t");
+        assertThat(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start))
+                .as("a refused connection should fail before the old 15-second wait")
+                .isLessThan(10000);
     }
 
     @Test(timeOut = 30000)

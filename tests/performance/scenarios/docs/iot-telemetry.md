@@ -99,7 +99,7 @@ application-visible order across Key_Shared hash-range reassignment.
   60 s. Each late application has its subscription from the start, so its backlog builds up until it joins, and it
   then reads the backlog while the gateways keep publishing. The report's Catch-up section shows each application's
   backlog when it joined and how long it took to catch up. An application that is still behind when the gateways
-  finish can't catch up, since no newer message comes; the report then shows when it received its last message.
+  finish can catch up only with their last messages, since no newer message comes; the report then shows when it received its last message.
   - **The broker's entry cache:** a subscription without consumers isn't an active cursor, so nothing keeps the
     entries for a late application before it joins. Once the 3 that join 2 s apart are reading, the entries that the
     first of them reads from storage are expected to be read by the others behind it, so they stay in the cache for
@@ -156,12 +156,14 @@ The Gradle task builds the server test image and the workload distribution befor
 resolves YAML inheritance and `PULSAR_PERFORMANCE_` environment overrides, writes `resolved-config.yaml`
 to the run directory, and mounts that resolved file and the application distribution into each container.
 The `iot-produce` and `iot-consume` commands accept `--config-path` when a different subtree is desired.
-Without warmup, late applications, `behaviors.podRestarts.startSeconds`, `behaviors.podCrash`, `applications.drainCheckSeconds` and
+Without warmup, late applications, `behaviors.podRestarts.startSeconds`, `behaviors.podCrash`, `behaviors.brokerRestarts`,
+`topics.scalable.splits`, `applications.drainCheckSeconds` and
 `applications.acknowledgmentBatch`, direct tool invocations need only `--config`
 and `--output`. `iot-consume` runs every application, each writing into a directory named after its subscription in
 `--output`. With any of them, pass the same fresh `--run-id` to the `iot-produce` and the `iot-consume`
 process. With the last two, `iot-consume` also waits at its end for the launcher's answer to the
-check of the backlog, so run such a scenario with the launcher. The launcher generates
+check of the backlog, so run such a scenario with the launcher. The launcher also makes the splits: without it, a
+scenario with `topics.scalable.splits` runs without any. It generates
 this correlation ID automatically and saves it in `run-id.txt`. Barrier markers include the ID so markers left
 by an earlier run cannot release a new run's barrier.
 
@@ -267,6 +269,7 @@ workloads:
       # scalable:              # scalable topics instead, with a prefix that starts with topic://
       #   initialSegments: 16  # the segments that the launcher creates each topic with
       #   autoScale: false     # whether the broker may split and merge the segments
+      #   splits:              # splits that the launcher makes, see Splitting segments with a backlog
       # patternDiscoverySeconds: 30  # subscribe by the pattern <prefix>\d+, discovering topics every 30 s
     applications:              # each a subscription of its own, consumed through its pods
       count: 20
@@ -287,6 +290,7 @@ workloads:
         # memoryLimitMb: 64    # with clientCount, each client's memory limit; 64 is the client's default
       env:                     # the applications' container, which runs every application; from the memory configuration
         PULSAR_MEM: -Xms1536m -Xmx1536m -XX:MaxDirectMemorySize=256m -XX:+UseTransparentHugePages -XX:+AlwaysPreTouch
+      # lateReceiveRate: 6500  # with scalable topics, the most msg/s that each application that joins later receives
       joinSeconds: []          # not set in the base file: each application's join after the measurement starts, in s
       caughtUpLatencyMillis: 1000  # not set in the base file: a late application has caught up within this latency
       skipMessages: []         # not set in the base file: the messages of each topic each late application skips
@@ -303,6 +307,10 @@ workloads:
       # podCrash:              # one pod of each application loses its connections without closing its consumers
       #   startSeconds: 60     # this long after the measurement starts
       #   reconnect: false     # true: its client stays and connects again; false: the pod is gone until the end
+      # brokerRestarts:        # the launcher stops each broker once, one after the other, and starts it again
+      #   startSeconds: 60     # the first one, this long after the measurement starts
+      #   intervalSeconds: 60  # at least this long from one stop to the next
+      #   stopTimeoutSeconds: 90  # a broker that takes longer to stop is killed, which fails the run
       podPauses:               # not set in the base file: each application pauses this fraction of its pods
         intervalSeconds: 0     # every intervalSeconds, for pauseMillis
         fraction: 0.0
@@ -401,11 +409,15 @@ Pod restarts section has their number, how long after its round's time the lates
 closing and opening a pod took, and `pod-restarts.csv` in each
 application's directory every restart.
 
-A message is delivered again after a restart when its acknowledgment hadn't reached the broker, so duplicates are normal
-then and don't fail a run. A lost message does: an application waits for every message of every device. A message that the
-broker persisted twice is only reported, unless `applications.failOnRepublishedDuplicates` is true: then it fails the run.
-The two kinds of duplicates are told apart only for a repeat of the device's message with the highest sequence so far,
-so an older message that was persisted twice isn't noticed.
+A restarted pod closes as an application that shuts down cleanly: it takes no more messages, finishes and acknowledges
+those that it works on, and then closes its consumers. The time to close has the wait for its threads or listeners, up
+to 100 ms for a V5 pod without messages. Runs from before this change closed the consumers at once, so that a message in
+work could be delivered again; their duplicates and latencies don't compare. A message is still delivered again when its
+acknowledgment hadn't reached the broker, so duplicates are normal after a restart and don't fail a run. A lost message
+does: an application waits for every message of every device. A message that the broker persisted twice is only
+reported, unless `applications.failOnRepublishedDuplicates` is true: then it fails the run. The two kinds of duplicates
+are told apart only for a repeat of the device's message with the highest sequence so far, so an older message that was
+persisted twice isn't noticed.
 
 `applications.drainCheckSeconds` keeps the pods open after every application has received every message, until the
 launcher has seen no backlog of any subscription on any topic, partition or segment, and on Shared and Key_Shared
@@ -448,8 +460,9 @@ dispatches the other keys' messages around them, until the replay queue reaches 
 `applications.joinSeconds` has each application join after the measurement starts: a list with a value for each
 application, in seconds, where 0 joins at the start, as every application does without the setting. An application
 that joins later creates its subscription at the earliest position when the applications start, before the gateways
-publish, so that the subscription keeps the backlog until the application opens its pods; it doesn't take part in
-the warmup. It has caught up when each of its topics has delivered a measured message within
+publish, so that the subscription keeps the backlog until the application opens its pods; the gateways don't wait for it
+in the warmup, whose messages it receives with its backlog. It has caught up when each of its topics, or each partition
+or segment of them, has delivered a measured message within
 `applications.caughtUpLatencyMillis` of its publishing; the time includes opening its pods, and with Key_Shared
 redeliveries a few older messages may still arrive after it. The report's Catch-up section shows when each late
 application joined, its subscription's backlog then, and how long it took to catch up. The warmup and the latest join
@@ -512,7 +525,7 @@ its threads between clients, so a scenario with scalable topics needs `devices.k
 
 The launcher rejects a scenario that combines scalable topics with what they or the workload don't support:
 `topics.partitions` and `patternDiscoverySeconds`, `subscriptionType` and `acknowledgment`, which the consumer's type
-decides, `joinSeconds` and the join preparation, `mode` other than `subscription`, `podPauses`, `processingFailures`,
+decides, the join preparation, `joinSeconds` with `autoScale`, `mode` other than `subscription`, `podPauses`, `processingFailures`,
 `scheduledDelivery`, chunked messages, `offload` and `cluster.remote`. A stream consumer has no receiver queue
 setting, so `receiverQueueSize` is for queue consumers only.
 
@@ -526,6 +539,8 @@ setting, so `receiverQueueSize` is for queue consumers only.
 | `iot-scalable-telemetry-restarts.yaml` | `iot-scalable-telemetry-restarts-control.yaml` | The first pair, while each application restarts 2 of its 20 pods every 30 s |
 | `iot-scalable-telemetry-stream-restarts.yaml` | `iot-scalable-telemetry-stream-restarts-control.yaml` | Stream consumers and Failover subscriptions at 5,000 msg/s, while each application restarts one of its 4 pods every 30 s |
 | `iot-scalable-telemetry-stream-crash.yaml` | `iot-scalable-telemetry-stream-crash-control.yaml` | The same consumers, 4 applications of 4 pods, of which one pod each crashes and doesn't come back |
+| `iot-scalable-telemetry-catch-up.yaml` | `iot-scalable-telemetry-catch-up-control.yaml` | Queue consumers and Shared subscriptions at 30,000 msg/s, 5 applications of 10 pods, of which 4 join later and catch up on their backlog |
+| `iot-scalable-telemetry-broker-restarts.yaml` | `iot-scalable-telemetry-broker-restarts-control.yaml` | Queue consumers and Shared subscriptions at 10,000 msg/s, 192 segments or partitions on two brokers, while each broker is stopped once and started again |
 
 `iot-scalable-telemetry-transactions.yaml` has its control in its settings, see
 [Acknowledging in transactions](#acknowledging-in-transactions).
@@ -579,8 +594,9 @@ match the two:
 
 ### Restarting pods
 
-The restarts close a pod's consumers and open them again on the same client, since the pods share clients. They are clean
-closes: the broker hears of them at once, and the connection stays. They don't show what a crash does.
+The restarts close a pod's consumers and open them again on the same client, since the pods share clients. They are
+clean closes, after the pod has acknowledged what it worked on: the broker hears of them at once, and the connection
+stays. They don't show what a crash does.
 
 - **Stream consumers and Failover subscriptions wait differently.** When the active consumer of a partition closes, the
   broker waits `activeConsumerFailoverDelayTimeMillis`, 1 second by default, before the next one gets messages. A stream
@@ -608,6 +624,118 @@ closes: the broker hears of them at once, and the connection stays. They don't s
 - Each V5 pod has three threads that wait for messages, one for each topic, and each pod of the control has one listener
   thread. On both sides, more partitions or segments can move than those of the crashed pod.
 
+### Catching up
+
+`iot-scalable-telemetry-catch-up.yaml` and its control have 4 of 5 applications join 20 to 60 s after the measurement
+starts, as [`iot-telemetry-catch-up.yaml`](../iot-telemetry-catch-up.yaml) does. An application has caught up when the
+last of the 16 segments or partitions has delivered a recent message. When one stays behind, the report's Catch-up section
+says how many caught up, such as "not caught up (15 of 16)"; that doesn't fail the run. `application-summary.json` also
+has when the first one did, `firstCaughtUpEpochMs`. One that falls behind again afterwards still counts, and the
+application may catch up before its last pod is open, which `openedEpochMs` tells. A late application's backlog includes
+the 1,000,000 warmup messages.
+
+The two sides process messages with a different number of threads: each V5 pod has one that receives, 50 once every
+application has joined, while the control's pods share the 4 listener threads of each of their 10 clients, 40 at most.
+The gateways send from one thread. Check in the report that both runs reached 30,000 msg/s before comparing them.
+
+### Restarting brokers
+
+`behaviors.brokerRestarts` stops each broker once and starts it again, as a rolling upgrade does, with the partitioned or
+scalable topics' layout fixed. It needs at least two brokers with `cluster.brokers.bootstrap: all` and
+`applications.drainCheckSeconds`, and doesn't go with profiling the brokers, TLS, JWT or other behaviors.
+
+- The next broker stops when the last one is ready, another broker lists all of them, and every application has received
+  a message published after its stop from every partition or segment, but not before `intervalSeconds`. The run fails
+  when that takes more than about 90 s after the start (the last requests may take longer), when the
+  measurement ends less than 10 s after the last restart, or when a broker was killed or it isn't known how it stopped.
+  A broker that ran out of its own time to stop doesn't fail it, but the report says so. The test image's supervisor
+  kills a broker after 15 s, so the launcher replaces its settings in these runs.
+- The report's Broker restarts section has the times of each restart, and the longest time that an application received
+  nothing new from a partition or segment, next to that of an undisturbed window. `source-gaps.csv` of each application has
+  every one of each source. For that, an application keeps the times of every measured message in memory, 8 bytes a
+  message with room for a quarter more, allocated before the measurement: 24 MB for each application at 10,000 msg/s and
+  240 s, 96 MB for the scenario's four, of the 1.5 GB heap that they share.
+- Messages are delivered again after a restart when their acknowledgments weren't stored, so duplicates are normal, and
+  their number has no limit. One that the broker stored twice fails the run when the application can tell, which is when it
+  is its device's latest message. Lost messages always fail it.
+- The gateways stop sending to every topic when `maxOutstanding` messages, 20,000, aren't acknowledged, 2 s of the
+  scenario's rate. So a stop can hold up the topics of the other brokers too.
+- The brokers' counters begin anew with a restart, and those of a partition or segment when it moves. The rates have holes
+  there, and there are no messages per partition.
+- The names of segments and partitions are in different bundles, so the number of bundles that a broker unloads isn't quite
+  the same in the two scenarios. The table has it. `topics.namespaceBundles` sets how many the namespace has.
+- `loadBalancerSheddingEnabled` is off, so that the load balancer doesn't move bundles during the run. A
+  broker that is back can still get some that nobody has at the time.
+
+With scalable topics, the launcher creates the late applications' subscriptions together with the topics, and
+`joinSeconds` needs `autoScale: false`, so that the number of segments is known. The join preparation (`skipMessages`,
+`resetToMillis`, `unloadBeforeJoin`) supports neither scalable nor partitioned topics.
+
+### Joining with a backlog
+
+[`iot-scalable-telemetry-stream-late-join.yaml`](../iot-scalable-telemetry-stream-late-join.yaml) has one of two
+applications with stream consumers join 60 s into the measurement and receive slowly (`applications.lateReceiveRate`)
+while its 4 pods open one after the other. A pod gets a segment only once the pod that had it has released it.
+`openedEpochMs` minus `joinEpochMs` in the application's `application-summary.json` is how long opening them all took,
+and `source-receipts.csv` has when each segment's first message arrived. It has no control: a listener of the v4 client
+has no such rate.
+
+### Splitting segments with a backlog
+
+`topics.scalable.splits` has the launcher split segments during the measurement, with `autoScale: false`:
+
+```yaml
+topics:
+  scalable:
+    splits:
+      startSeconds: 90         # the first round, after the measurement starts
+      segmentsPerTopic: 1      # the active segments of each topic that a round splits; every one by default
+      rounds: 1                # 1 by default
+      intervalSeconds: 0       # from a round's start to the next one's, needed with several rounds
+```
+
+A split seals a segment and creates two new ones for its keys. Its messages stay to be read. A stream consumer gets the
+new segments only once every message of the old one is acknowledged and the topic's controller has noticed that, so that
+each key keeps its order. The controller looks for it at growing intervals, 2 s at first
+(`scalableTopicDrainPollIntervalSeconds`).
+
+[`iot-scalable-telemetry-stream-splits.yaml`](../iot-scalable-telemetry-stream-splits.yaml) has two applications with
+stream consumers. One keeps up. The other one joins late (`applications.joinSeconds`) and still has a backlog when a
+segment of each topic is split. `applications.lateReceiveRate` limits what an application that joins later receives per
+second, over all its pods. It has the old segments read once it has received every message published until the split,
+those of the warmup included: with 5,000 msg/s, 20 s of warmup, the split at 90 s and a `lateReceiveRate` of 8,200, that
+is 550,000 messages, about 67 s after joining and 37 s after the split. Opening the pods adds to it. Each receiving
+thread has its own share of the rate, so uneven segments take longer.
+
+- The run fails when an application that joins before a round hasn't opened all of its pods by then. Opening takes longer
+  with a backlog, since a pod gets a segment only once the pod that had it has released it. Start the splits later then.
+- `segment-splits.json` has each split: the topic, the segment, its new segments, and when the launcher sent the request
+  and had the answer.
+- `segment-receipts.csv` of each application has the number of measured messages of each segment, and when the first and
+  the last one arrived, redeliveries aside. The time from an old segment's last message to its new segments' first ones
+  is how long the application waited. It includes the acknowledgment, the controller's interval, moving segments between
+  the pods, and the messages that were queued before.
+- The run fails when a stream application received a message of a new segment before the last one of the old one, or
+  no measured message of one of them. The receipts are compared in milliseconds. It warns when a late application had read the old segment before the split.
+- The run also fails when a split fails or is late, when one completes after the measurement's end, or when the topics
+  have other segments or states at the end than the splits made. The scenario sets the namespaces' retention, since the
+  broker removes a sealed segment that every subscription has read when the retention ends.
+- With splits, the report doesn't tell when a late application has caught up, since the segments that have to deliver
+  a recent message change.
+- With `gateways.producer.transactions` or `applications.acknowledgmentBatch`, splits aren't supported.
+
+For many old segments that aren't read yet, over many subscriptions, split every segment and have more applications join
+late and read slowly:
+
+```bash
+S=tests/performance/scenarios/iot-scalable-telemetry-stream-splits.yaml
+W=workloads.iotTelemetry
+./gradlew :tests:performance:launcher:run --args="--scenario $S --set $W.topics.scalable.splits.segmentsPerTopic=16 \
+  --set $W.applications.count=10 --set $W.applications.clientCount=40 \
+  --set $W.applications.joinSeconds=[0,60,60,60,60,60,60,60,60,60] --set $W.applications.lateReceiveRate=2000 \
+  --set $W.topics.scalable.splits.startSeconds=130 --set $W.measurement.seconds=290 --set $W.timeoutSeconds=1200"
+```
+
 ### Acknowledging in transactions
 
 `applications.acknowledgmentBatch` makes each pod of a `stream` consumer acknowledge once for a number of messages,
@@ -625,12 +753,13 @@ applications:
     transactionClient: true    # the clients connect to the transaction coordinators, in both modes; true by default
 ```
 
-The pod's thread receives and processes the messages, acknowledges the last one cumulatively, commits, and waits for the
-commit before it receives more. It creates the transaction when the batch is complete, so that none is open while it
-waits for messages. The clients connect to the transaction coordinators in both modes, which needs the broker setting
-`transactionCoordinatorEnabled: "true"`. The scenario also sets `client.acknowledgmentGroupMillis: 0`: the client
-never groups acknowledgments in a transaction, but by default it groups the others for 100 ms, and would send fewer of
-them. So only the transaction differs from the `plain` control:
+The pod's thread receives and processes the messages, acknowledges the last one cumulatively, commits, and waits for
+the commit before it receives more. It creates the transaction when the batch is complete, so that none is open while
+it waits for messages. An application with `joinSeconds` needs a scenario without warmup, or its first batches could
+have messages of both the warmup and the measurement. The clients connect to the transaction coordinators in both
+modes, which needs the broker setting `transactionCoordinatorEnabled: "true"`. The scenario also sets
+`client.acknowledgmentGroupMillis: 0`: the client never groups acknowledgments in a transaction, but by default it
+groups the others for 100 ms, and would send fewer of them. So only the transaction differs from the `plain` control:
 
 ```bash
 S=tests/performance/scenarios/iot-scalable-telemetry-transactions.yaml
@@ -839,7 +968,7 @@ These limits are the workload's, for both clients:
 With `topicStats.source: metrics`, `topic-stats.csv` has a row for each partition or segment, sealed ones included, and
 subscription, from one request of each broker's Prometheus metrics per sample. The admin API, which other scenarios use,
 doesn't have a segment's message counters. A value that couldn't be read is empty, and the report and its charts leave out
-a sum that lacks one, rather than count it as 0. With `autoScale`, a sample in which a topic's layout changed, or couldn't
+a sum that lacks one, rather than count it as 0. With `autoScale` or `splits`, a sample in which a topic's layout changed, or couldn't
 be read, has nothing of the topic. The broker that answers can have an older layout in its cache for a while after a
 split, so the samples just after one can lack the new segments without showing it.
 
@@ -859,7 +988,7 @@ charts over time; the metrics collection's own scrapes, every 5 seconds too, are
 `scalable-topics.json` has each topic's layout before and after the workloads, its epoch and segments with their entry
 buckets, and the segments that each consumer had when the gateways started, which the report's Scalable topics section
 shows. The launcher waits up to 20 seconds for the consumers to have their segments, so that the list can be incomplete
-when they take longer. A run without `autoScale` whose layout changed fails, as does one whose topics exist already.
+when they take longer. A run without `autoScale` whose layout changed otherwise than by its `splits` fails, as does one whose topics exist already.
 
 ## Profiling with jonoffcpu
 
