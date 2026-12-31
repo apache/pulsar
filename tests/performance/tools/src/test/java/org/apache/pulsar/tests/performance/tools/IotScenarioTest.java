@@ -796,9 +796,20 @@ public class IotScenarioTest {
         assertThat(new IotScenario.Splits(10, 4, 1, 0).segments(2)).isEqualTo(2);
 
         assertThatThrownBy(() -> scalable(with(valid, "topics.scalable.splits", Map.of("startSeconds", 120))))
-                .hasMessageContaining("a last round before the measurement's end, 120 s");
+                .hasMessageContaining("a last round, with its merges, before the measurement's end, 120 s");
         assertThatThrownBy(() -> scalable(with(valid, "topics.scalable.splits",
                 Map.of("startSeconds", 10, "rounds", 2)))).hasMessageContaining("with several rounds");
+
+        IotScenario merges = scalable(with(valid, "topics.scalable.splits",
+                Map.of("startSeconds", 70, "mergeAfterSeconds", 49)));
+        assertThat(merges.splits().mergeAfterSeconds()).isEqualTo(49);
+        assertThat(merges.splits().lastSeconds()).isEqualTo(119);
+        for (Map<String, Integer> invalid : List.of(Map.of("startSeconds", 70, "mergeAfterSeconds", 50),
+                Map.of("startSeconds", 70, "mergeAfterSeconds", 0),
+                Map.of("startSeconds", 70, "rounds", 2, "intervalSeconds", 10, "mergeAfterSeconds", 10))) {
+            assertThatThrownBy(() -> scalable(with(valid, "topics.scalable.splits", invalid))).as("%s", invalid)
+                    .hasMessageContaining("a mergeAfterSeconds, if set, of at least 1 and below intervalSeconds");
+        }
         assertThatThrownBy(() -> scalable("applications.lateReceiveRate", 100))
                 .hasMessageContaining("applications.lateReceiveRate must be at least 1, needs");
         assertThatThrownBy(() -> scalable("topics.scalable.autoScale", true, "applications.joinSeconds",

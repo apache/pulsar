@@ -209,6 +209,24 @@ public class ScalableTopicLayoutsTest {
                 .hasMessageContaining("aren't those that the splits");
     }
 
+    @Test
+    public void acceptsAMergeOfTheNewSegments() throws Exception {
+        when(scalableTopics.getMetadata(TOPIC)).thenReturn(TWO_SEGMENTS, metadata(2,
+                segment(0, 0, 0x7fff, "SEALED"), segment(1, 0x8000, 0xffff, "ACTIVE"),
+                segment(2, 0, 0x3fff, "SEALED"), segment(3, 0x4000, 0x7fff, "SEALED"),
+                segment(4, 0, 0x7fff, "ACTIVE")));
+        ScalableTopicLayouts layouts = ScalableTopicLayouts.create(admin, scenario(false), run);
+        layouts.recordAfter(admin);
+
+        SegmentSplits.Split split = new SegmentSplits.Split(TOPIC, 0, List.of(2L, 3L), 1, 2);
+        List<SegmentSplits.Split> withMerge = List.of(split, new SegmentSplits.Split(TOPIC, 2, List.of(4L), 3, 4),
+                new SegmentSplits.Split(TOPIC, 3, List.of(4L), 3, 4));
+        assertThat(layouts.hasSplits(withMerge)).isTrue();
+        assertThatCode(() -> layouts.verifySplits(withMerge)).doesNotThrowAnyException();
+        assertThatThrownBy(() -> layouts.verifySplits(List.of(split)))
+                .hasMessageContaining("aren't those that the splits");
+    }
+
     private JsonNode recorded() throws IOException {
         return new ObjectMapper().readTree(run.resolve(ScalableTopicLayouts.FILE_NAME).toFile());
     }

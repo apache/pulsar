@@ -99,12 +99,11 @@ public class ProducerBuilderImpl<T> implements ProducerBuilder<T> {
     public CompletableFuture<Producer<T>> createAsync() {
         // config validation
         if (conf.isBatchingEnabled() && conf.isChunkingEnabled()) {
-            return FutureUtil.failedFuture(
+            return failedCreation(
                     new IllegalArgumentException("Batching and chunking of messages can't be enabled together"));
         }
         if (conf.getTopicName() == null) {
-            return FutureUtil
-                    .failedFuture(new IllegalArgumentException("Topic name must be set on the producer builder"));
+            return failedCreation(new IllegalArgumentException("Topic name must be set on the producer builder"));
         }
 
         // The producer reads its configuration while it runs, and creating it goes on after this method has returned.
@@ -115,7 +114,7 @@ public class ProducerBuilderImpl<T> implements ProducerBuilder<T> {
         try {
             setMessageRoutingMode(producerConf);
         } catch (PulsarClientException pce) {
-            return FutureUtil.failedFuture(pce);
+            return failedCreation(pce);
         }
 
         // Automatically add tracing interceptor if tracing is enabled
@@ -131,6 +130,13 @@ public class ProducerBuilderImpl<T> implements ProducerBuilder<T> {
         return effectiveInterceptors.isEmpty()
                 ? client.createProducerAsync(producerConf, schema, null)
                 : client.createProducerAsync(producerConf, schema, new ProducerInterceptors(effectiveInterceptors));
+    }
+
+    private CompletableFuture<Producer<T>> failedCreation(Throwable error) {
+        if (interceptorList != null) {
+            new ProducerInterceptors(new ArrayList<>(interceptorList)).close();
+        }
+        return FutureUtil.failedFuture(error);
     }
 
     @Override

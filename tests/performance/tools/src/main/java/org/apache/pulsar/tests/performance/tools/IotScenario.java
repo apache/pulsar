@@ -302,12 +302,24 @@ public record IotScenario(String serviceUrl, Warmup warmup, Measurement measurem
      *                         for all of them
      * @param rounds how many rounds there are, 1 by default
      * @param intervalSeconds the time from a round's start to the next one's; needed with more than one round
+     * @param mergeAfterSeconds how long after a round's start the two new segments of each of its splits are merged
+     *                          into one; null for not at all
      */
-    public record Splits(int startSeconds, Integer segmentsPerTopic, Integer rounds, int intervalSeconds) {
+    public record Splits(int startSeconds, Integer segmentsPerTopic, Integer rounds, int intervalSeconds,
+                         Integer mergeAfterSeconds) {
         public Splits {
             if (rounds == null) {
                 rounds = 1;
             }
+        }
+
+        public Splits(int startSeconds, Integer segmentsPerTopic, Integer rounds, int intervalSeconds) {
+            this(startSeconds, segmentsPerTopic, rounds, intervalSeconds, null);
+        }
+
+        /** When the last round starts, or its merges, in seconds after the measurement starts. */
+        public long lastSeconds() {
+            return roundSeconds(rounds - 1) + (mergeAfterSeconds != null ? mergeAfterSeconds : 0);
         }
 
         /** When a round starts, in seconds after the measurement starts. */
@@ -1138,10 +1150,13 @@ public record IotScenario(String serviceUrl, Warmup warmup, Measurement measurem
         require(splits == null || !topics.scalable().autoScale() && splits.startSeconds() >= 0 && splits.rounds() >= 1
                         && (splits.segmentsPerTopic() == null || splits.segmentsPerTopic() >= 1)
                         && (splits.rounds() == 1 || splits.intervalSeconds() >= 1)
-                        && splits.roundSeconds(splits.rounds() - 1) < plannedSeconds(measurement, rate)
+                        && (splits.mergeAfterSeconds() == null || splits.mergeAfterSeconds() >= 1
+                        && (splits.rounds() == 1 || splits.mergeAfterSeconds() < splits.intervalSeconds()))
+                        && splits.lastSeconds() < plannedSeconds(measurement, rate)
                         && producer.transactions() == null && batch == null,
                 "topics.scalable.splits needs autoScale false, a rate, segmentsPerTopic and rounds of at least 1, an"
-                        + " intervalSeconds of at least 1 with several rounds, and a last round before the"
+                        + " intervalSeconds of at least 1 with several rounds, a mergeAfterSeconds, if set, of at"
+                        + " least 1 and below intervalSeconds, and a last round, with its merges, before the"
                         + " measurement's end, " + plannedSeconds(measurement, rate) + " s. It doesn't support"
                         + " applications.acknowledgmentBatch or gateways.producer.transactions");
         require(crash == null || crash.startSeconds() >= latestJoinSeconds
