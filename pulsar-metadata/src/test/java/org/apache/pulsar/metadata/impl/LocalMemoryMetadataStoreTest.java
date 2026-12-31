@@ -41,6 +41,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 import lombok.Cleanup;
 import org.apache.pulsar.metadata.api.GetResult;
@@ -291,6 +292,7 @@ public class LocalMemoryMetadataStoreTest {
     @Test
     public void testSyncListenerIgnoresWrappedVersionConflict() throws Exception {
         var synchronizer = new TestMetadataEventSynchronizer();
+        var capturedWriteFailure = new AtomicReference<Throwable>();
         @Cleanup
         MetadataStore metadataStore = new LocalMemoryMetadataStore("memory:local",
                 MetadataStoreConfig.builder().synchronizer(synchronizer).build()) {
@@ -299,8 +301,10 @@ public class LocalMemoryMetadataStoreTest {
                                                     Set<Option> options) {
                 // The extra wrapper puts BadVersionException two levels deep in handleMetadataEvent.
                 return super.storePut(nodePath, nodeValue, expectedVersion, options)
-                        .exceptionallyCompose(writeFailure ->
-                                CompletableFuture.failedFuture(new ExecutionException(writeFailure)));
+                        .exceptionallyCompose(writeFailure -> {
+                            capturedWriteFailure.set(writeFailure);
+                            return CompletableFuture.failedFuture(new ExecutionException(writeFailure));
+                        });
             }
         };
 
@@ -314,6 +318,7 @@ public class LocalMemoryMetadataStoreTest {
         MetadataEvent staleEvent = new MetadataEvent(path, originalValue, emptySet, originalEntry.getVersion(),
                 currentEntry.getModificationTimestamp() + 1, "remote-cluster", NotificationType.Modified);
         synchronizer.listener.apply(staleEvent).get(5, TimeUnit.SECONDS);
+        assertThat(capturedWriteFailure.get()).isInstanceOf(MetadataStoreException.BadVersionException.class);
         assertThat(metadataStore.get(path).get(5, TimeUnit.SECONDS).orElseThrow().getValue()).isEqualTo(currentValue);
     }
 

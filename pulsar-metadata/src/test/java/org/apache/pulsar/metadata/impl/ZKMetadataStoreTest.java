@@ -124,24 +124,6 @@ public class ZKMetadataStoreTest {
                 .cause().isSameAs(backendFailure);
     }
 
-    private static Throwable unversionedPutFailure(Throwable createFailure) throws Exception {
-        try (var zooKeeper = MockZooKeeper.newInstance();
-             var metadataStore = new ZKMetadataStore(zooKeeper, false) {
-                 @Override
-                 protected CompletableFuture<Stat> storePut(String nodePath, byte[] nodeValue,
-                                                             Optional<Long> expectedVersion, Set<Option> options) {
-                     // Let the unversioned write discover the missing node. Fail only the subsequent create.
-                     if (expectedVersion.equals(Optional.of(-1L))) {
-                         return CompletableFuture.failedFuture(createFailure);
-                     }
-                     return super.storePut(nodePath, nodeValue, expectedVersion, options);
-                 }
-             }) {
-            return metadataStore.put("/missing", new byte[0], Optional.empty())
-                    .handle((ignored, error) -> error).get(5, TimeUnit.SECONDS);
-        }
-    }
-
     @Test(timeOut = 30_000)
     public void confirmOnlyMatchingPublicationsAtTheExpectedNextVersion() throws Exception {
         try (MockZooKeeper server = MockZooKeeper.newInstance()) {
@@ -330,5 +312,23 @@ public class ZKMetadataStoreTest {
                 .filteredOn(Thread::isAlive)
                 .extracting(Thread::getName)
                 .noneMatch(name -> name.startsWith(metadataStoreName));
+    }
+
+    private static Throwable unversionedPutFailure(Throwable createFailure) throws Exception {
+        try (var zooKeeper = MockZooKeeper.newInstance();
+             var metadataStore = new ZKMetadataStore(zooKeeper, false) {
+                 @Override
+                 protected CompletableFuture<Stat> storePut(String nodePath, byte[] nodeValue,
+                                                             Optional<Long> expectedVersion, Set<Option> options) {
+                     // Let the unversioned write discover the missing node. Fail only the subsequent create.
+                     if (expectedVersion.equals(Optional.of(-1L))) {
+                         return CompletableFuture.failedFuture(createFailure);
+                     }
+                     return super.storePut(nodePath, nodeValue, expectedVersion, options);
+                 }
+             }) {
+            return metadataStore.put("/missing", new byte[0], Optional.empty())
+                    .handle((ignored, error) -> error).get(5, TimeUnit.SECONDS);
+        }
     }
 }
