@@ -18,6 +18,7 @@
  */
 package org.apache.pulsar.broker.service.scalable;
 
+import static org.apache.pulsar.broker.service.scalable.TransportCnxMocks.openCnx;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
@@ -206,7 +207,7 @@ public class SubscriptionCoordinatorMetricsTest {
         CompletableFuture<Void> registration = new CompletableFuture<>();
         when(resources.registerConsumerAsync(any(), anyString(), anyString())).thenReturn(registration);
         CompletableFuture<Map<ConsumerSession, ConsumerAssignment>> registering =
-                coordinator.registerConsumer("c1", 1, mock(TransportCnx.class));
+                coordinator.registerConsumer("c1", 1, openCnx());
         assertThat(registering).isNotDone();
         assertStats(coordinator, 0, 0, 0, 0);
         assertThat(rebalances).isEmpty();
@@ -251,7 +252,7 @@ public class SubscriptionCoordinatorMetricsTest {
     public void testEvictionSnapshotFollowsPublishedAssignments() {
         SubscriptionCoordinator coordinator = coordinator(initialLayout(1), false);
         register(coordinator, "c1", 1);
-        TransportCnx remaining = mock(TransportCnx.class);
+        TransportCnx remaining = openCnx();
         coordinator.registerConsumer("c2", 2, remaining).join();
         clearInvocations(remaining);
         CompletableFuture<Void> deletion = new CompletableFuture<>();
@@ -282,8 +283,8 @@ public class SubscriptionCoordinatorMetricsTest {
             coordinator.markCheckpointGroup();
         }
         register(coordinator, "c1", 1);
-        TransportCnx c2 = mock(TransportCnx.class);
-        TransportCnx c3 = mock(TransportCnx.class);
+        TransportCnx c2 = openCnx();
+        TransportCnx c3 = openCnx();
         coordinator.registerConsumer("c2", 2, c2).join();
         coordinator.registerConsumer("c3", 3, c3).join();
         clearInvocations(c2, c3);
@@ -338,7 +339,7 @@ public class SubscriptionCoordinatorMetricsTest {
         SubscriptionCoordinator coordinator = coordinator(initialLayout(1), false);
         when(resources.registerConsumerAsync(any(), anyString(), anyString()))
                 .thenReturn(CompletableFuture.failedFuture(new IllegalStateException("register failed")));
-        assertThat(coordinator.registerConsumer("c1", 1, mock(TransportCnx.class)))
+        assertThat(coordinator.registerConsumer("c1", 1, openCnx()))
                 .isCompletedExceptionally();
         assertStats(coordinator, 0, 0, 0, 0);
         assertThat(rebalances).isEmpty();
@@ -360,7 +361,7 @@ public class SubscriptionCoordinatorMetricsTest {
         CompletableFuture<Void> persistence = new CompletableFuture<>();
         when(resources.registerConsumerAsync(any(), anyString(), anyString())).thenReturn(persistence);
         CompletableFuture<Map<ConsumerSession, ConsumerAssignment>> registering =
-                coordinator.registerConsumer("c2", 2, mock(TransportCnx.class));
+                coordinator.registerConsumer("c2", 2, openCnx());
         assertStats(coordinator, 1, 0, 0, 0);
         coordinator.close();
         persistence.complete(null);
@@ -400,7 +401,7 @@ public class SubscriptionCoordinatorMetricsTest {
     public void testConcurrentDuplicateLeavePreservesAssignmentNotifications() {
         SubscriptionCoordinator coordinator = coordinator(initialLayout(1), false);
         register(coordinator, "c1", 1);
-        TransportCnx remaining = mock(TransportCnx.class);
+        TransportCnx remaining = openCnx();
         coordinator.registerConsumer("c2", 2, remaining).join();
         clearInvocations(remaining);
         CompletableFuture<Void> firstDelete = new CompletableFuture<>();
@@ -435,7 +436,7 @@ public class SubscriptionCoordinatorMetricsTest {
     }
 
     private static void register(SubscriptionCoordinator coordinator, String consumerName, long consumerId) {
-        coordinator.registerConsumer(consumerName, consumerId, mock(TransportCnx.class)).join();
+        coordinator.registerConsumer(consumerName, consumerId, openCnx()).join();
     }
 
     /** Reports the close of the connection that {@code consumerName} is attached to. */

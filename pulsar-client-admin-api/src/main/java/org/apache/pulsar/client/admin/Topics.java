@@ -1599,7 +1599,7 @@ public interface Topics {
             long expireTimeInSeconds);
 
     /**
-     * Expire all messages older than given N (expireTimeInSeconds) seconds for a given subscription.
+     * Expire messages up to the given message ID for a subscription.
      *
      * @param topic
      *            topic name
@@ -1608,7 +1608,7 @@ public interface Topics {
      * @param messageId
      *            Position before which all messages will be expired.
      * @param isExcluded
-     *            Will message at passed in position also be expired.
+     *            {@code true} to keep the given message, {@code false} to expire it too.
      * @throws PulsarAdminException
      *             Unexpected error
      */
@@ -1616,7 +1616,7 @@ public interface Topics {
             throws PulsarAdminException;
 
     /**
-     * Expire all messages older than given N (expireTimeInSeconds) seconds for a given subscription asynchronously.
+     * Expire messages up to the given message ID for a subscription asynchronously.
      *
      * @param topic
      *            topic name
@@ -1625,7 +1625,7 @@ public interface Topics {
      * @param messageId
      *            Position before which all messages will be expired.
      * @param isExcluded
-     *            Will message at passed in position also be expired.
+     *            {@code true} to keep the given message, {@code false} to expire it too.
      * @return
      *            A {@link CompletableFuture} that'll be completed when expire message is done.
      */

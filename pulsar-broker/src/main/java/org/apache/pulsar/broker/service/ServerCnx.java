@@ -114,6 +114,7 @@ import org.apache.pulsar.broker.service.persistent.PersistentTopic;
 import org.apache.pulsar.broker.service.scalable.ConsumerAssignment;
 import org.apache.pulsar.broker.service.scalable.ConsumerSession;
 import org.apache.pulsar.broker.service.scalable.DagWatchSession;
+import org.apache.pulsar.broker.service.scalable.NotControllerLeaderException;
 import org.apache.pulsar.broker.service.scalable.ScalableTopicMetrics;
 import org.apache.pulsar.broker.service.scalable.ScalableTopicMetrics.RequestType;
 import org.apache.pulsar.broker.service.scalable.ScalableTopicService;
@@ -245,6 +246,7 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
     private final ServiceConfiguration conf;
     private final SchemaRegistryService schemaService;
     private final String listenerName;
+    private boolean defaultBinding;
     private final Map<Long, Long> recentlyClosedProducers;
     private final ConcurrentLongHashMap<CompletableFuture<Producer>> producers;
     /** Producers under creation (including WaitForExclusive while not yet completed on this connection). */
@@ -837,6 +839,10 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
                 : service.getTopic(topicName.toString(), false);
     }
 
+    void setDefaultBinding(boolean defaultBinding) {
+        this.defaultBinding = defaultBinding;
+    }
+
     @Override
     protected void handleLookup(CommandLookupTopic lookup) {
         checkArgument(state == State.Connected);
@@ -844,10 +850,16 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
         final long requestId = lookup.getRequestId();
         final boolean authoritative = lookup.isAuthoritative();
 
-        // use the connection-specific listener name by default.
-        final String advertisedListenerName =
-                lookup.hasAdvertisedListenerName() && StringUtils.isNotBlank(lookup.getAdvertisedListenerName())
-                        ? lookup.getAdvertisedListenerName() : this.listenerName;
+        final String advertisedListenerName;
+        if (lookup.hasAdvertisedListenerName() && StringUtils.isNotBlank(lookup.getAdvertisedListenerName())) {
+            advertisedListenerName = lookup.getAdvertisedListenerName();
+        } else if (defaultBinding) {
+            // Connections accepted on the legacy port bindings must look up older brokers that publish only
+            // their default URLs; explicit bindAddresses sockets stay strict.
+            advertisedListenerName = null;
+        } else {
+            advertisedListenerName = listenerName;
+        }
         log.debug()
                 .attr("topic", lookup.getTopic())
                 .attr("requestId", requestId)
@@ -1521,7 +1533,7 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
                         // the coordinator makes while registering it.
                         boolean unanswered = ref.answered().compareAndSet(false, true);
                         if (ex != null) {
-                            Throwable cause = ex.getCause() != null ? ex.getCause() : ex;
+                            Throwable cause = FutureUtil.unwrapCompletionException(ex);
                             log.warn().attr("topic", topicName).attr("subscription", subscription)
                                     .attr("consumerName", consumerName).attr("answered", !unanswered)
                                     .exception(cause).log("ScalableTopicSubscribe failed");
@@ -1529,8 +1541,12 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
                                 // Nothing was registered: drop the ref so unsubscribes and the
                                 // disconnect sweep have nothing to report for it.
                                 scalableConsumerRegistrations.remove(consumerId, ref);
+                                // ServiceNotReady says that another attempt can succeed: the leader moved, or
+                                // isn't serving yet.
                                 getCommandSender().sendScalableTopicSubscribeError(requestId,
-                                        ServerError.UnknownError, cause.getMessage());
+                                        cause instanceof NotControllerLeaderException
+                                                ? ServerError.ServiceNotReady : ServerError.UnknownError,
+                                        cause.getMessage());
                             }
                             // Otherwise the coordinator registered the consumer and answered the
                             // subscribe before the failure: keep the ref, so the consumer's
@@ -1632,7 +1648,7 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
         // has nothing to unregister and the idempotent unregister below tolerates that.
         ref.registration().handle((__, ___) -> (Void) null)
                 .thenCompose(__ -> scalableTopicService.unregisterConsumer(
-                        ref.topicName(), ref.subscription(), ref.consumerName(), consumerId))
+                        ref.topicName(), ref.subscription(), ref.consumerName(), consumerId, this))
                 .whenCompleteAsync((__, ex) -> {
                     if (ex != null) {
                         // Keep the ref: the channelInactive sweep can still report the
