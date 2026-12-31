@@ -20,10 +20,12 @@ package org.apache.pulsar.client.cli;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.util.concurrent.RateLimiter;
+import com.google.gson.JsonObject;
 import java.io.IOException;
 import java.net.URI;
 import java.util.Base64;
 import java.util.Map;
+import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
@@ -36,6 +38,7 @@ import org.apache.pulsar.client.api.ClientBuilder;
 import org.apache.pulsar.client.api.ConsumerCryptoFailureAction;
 import org.apache.pulsar.client.api.v5.PulsarClientBuilder;
 import org.apache.pulsar.common.naming.TopicName;
+import org.apache.pulsar.common.util.collections.GrowableArrayBlockingQueue;
 import org.eclipse.jetty.client.HttpClient;
 import org.eclipse.jetty.util.ssl.SslContextFactory;
 import org.eclipse.jetty.websocket.client.ClientUpgradeRequest;
@@ -261,7 +264,8 @@ public class CmdRead extends AbstractCmdConsume {
                 return -1;
             }
             CompletableFuture<Void> connected = new CompletableFuture<>();
-            ConsumerSocket readerSocket = new ConsumerSocket(connected);
+            BlockingQueue<JsonObject> messages = new GrowableArrayBlockingQueue<>();
+            ConsumerSocket readerSocket = new ConsumerSocket(connected, messages);
             try {
                 readClient.start();
             } catch (Exception e) {
@@ -288,17 +292,12 @@ public class CmdRead extends AbstractCmdConsume {
                     if (limiter != null) {
                         limiter.acquire();
                     }
-                    String msg = readerSocket.receive(5, TimeUnit.SECONDS);
+                    JsonObject msg = messages.poll(5, TimeUnit.SECONDS);
                     if (msg == null) {
                         LOG.debug("No message to read after waiting for 5 seconds.");
                     } else {
-                        try {
-                            String output = interpretByteArray(displayHex, Base64.getDecoder().decode(msg));
-                            System.out.println(output); // print decode
-                        } catch (Exception e) {
-                            System.out.println(msg);
-                        }
                         numMessagesRead += 1;
+                        printWebSocketMessage(msg, numMessagesRead, hideContent, displayHex, printMetadata);
                     }
                 }
                 readerSocket.awaitClose(2, TimeUnit.SECONDS);

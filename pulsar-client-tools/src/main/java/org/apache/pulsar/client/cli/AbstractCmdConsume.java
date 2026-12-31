@@ -19,14 +19,17 @@
 package org.apache.pulsar.client.cli;
 
 import com.google.gson.Gson;
+import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonPrimitive;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.util.Base64;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.stream.Collectors;
 import lombok.CustomLog;
 import org.apache.commons.io.HexDump;
 import org.apache.pulsar.client.api.Authentication;
@@ -74,6 +77,61 @@ public abstract class AbstractCmdConsume extends AbstractCmd {
         }
     }
 
+    static void printWebSocketMessage(JsonObject message, int count, boolean hideContent,
+                                      boolean displayHex, boolean printMetadata) throws IOException {
+        if (hideContent) {
+            if (count % 1000 == 0) {
+                System.out.println("Received " + count + " messages");
+            }
+            return;
+        }
+
+        StringBuilder output = new StringBuilder();
+        output.append("publishTime:[").append(stringValue(message.get("publishTime"))).append("], ");
+        output.append("eventTime:[").append(stringValue(message.get("eventTime"))).append("], ");
+        output.append("key:[").append(stringValue(message.get("key"))).append("], ");
+        JsonElement properties = message.get("properties");
+        if (properties != null && properties.isJsonObject()) {
+            output.append("properties:").append(properties.getAsJsonObject().entrySet().stream()
+                    .map(entry -> entry.getKey() + "=" + stringValue(entry.getValue()))
+                    .collect(Collectors.joining(", ", "[", "]"))).append(", ");
+        }
+        output.append("content:").append(interpretWebSocketPayload(message.get("payload"), displayHex));
+        if (printMetadata) {
+            output.append(", message-id:").append(message.get("messageId").getAsString());
+            if (message.has("redeliveryCount")) {
+                output.append(", redelivery-count:").append(message.get("redeliveryCount"));
+            }
+            if (message.has("encryptionContext")) {
+                output.append(", encryption-context:").append(message.get("encryptionContext"));
+            }
+        }
+        System.out.println(MESSAGE_BOUNDARY);
+        System.out.println(output);
+    }
+
+    private static String stringValue(JsonElement value) {
+        return value != null && value.isJsonPrimitive() ? value.getAsString() : null;
+    }
+
+    private static String interpretWebSocketPayload(JsonElement payload, boolean displayHex) throws IOException {
+        if (payload == null || payload.isJsonNull()) {
+            return "null";
+        }
+        if (!payload.isJsonPrimitive() || !payload.getAsJsonPrimitive().isString()) {
+            return "<invalid Base64>";
+        }
+        String encoded = payload.getAsString();
+        if (encoded.isEmpty()) {
+            return "";
+        }
+        try {
+            return interpretByteArray(displayHex, Base64.getDecoder().decode(encoded));
+        } catch (IllegalArgumentException e) {
+            return "<invalid Base64>";
+        }
+    }
+
     /** WebSocket client socket used by the {@code ws://} consume and read paths. */
     @WebSocket
     @CustomLog
@@ -83,11 +141,17 @@ public abstract class AbstractCmdConsume extends AbstractCmd {
         private Session session;
         private CompletableFuture<Void> connected;
         final BlockingQueue<String> incomingMessages;
+        private final BlockingQueue<JsonObject> parsedMessages;
 
         public ConsumerSocket(CompletableFuture<Void> connected) {
+            this(connected, null);
+        }
+
+        ConsumerSocket(CompletableFuture<Void> connected, BlockingQueue<JsonObject> parsedMessages) {
             this.closeLatch = new CountDownLatch(1);
             this.connected = connected;
             this.incomingMessages = new GrowableArrayBlockingQueue<>();
+            this.parsedMessages = parsedMessages;
         }
 
         public boolean awaitClose(int duration, TimeUnit unit) throws InterruptedException {
@@ -117,7 +181,12 @@ public abstract class AbstractCmdConsume extends AbstractCmd {
             ack.add("messageId", new JsonPrimitive(messageId));
             // Acking the proxy
             this.getSession().sendText(ack.toString(), Callback.NOOP);
-            this.incomingMessages.put(msg);
+            // Queue only one representation, preserving the original frame for callers of receive().
+            if (parsedMessages != null) {
+                parsedMessages.put(message);
+            } else {
+                incomingMessages.put(msg);
+            }
         }
 
         public String receive(long timeout, TimeUnit unit) throws Exception {
