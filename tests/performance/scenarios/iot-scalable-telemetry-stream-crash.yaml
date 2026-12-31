@@ -1,0 +1,42 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# A stream processor on scalable topics that crashes: 4 applications of 4 pods read 5,000 msg/s from three topics of 16
+# segments with stream consumers. 60 s into the measurement, one pod of each application goes down without closing its
+# consumers, and doesn't come back. The topic's controller keeps the pod's segments for it for a grace period,
+# scalableTopicConsumerSessionGracePeriodSeconds, 60 s by default, before it gives them to the others. The report's Pod
+# crash section shows how long the segments delivered nothing. conf/broker.conf doesn't have the setting, which
+# --set cluster.brokers.env.PULSAR_PREFIX_scalableTopicConsumerSessionGracePeriodSeconds=<n> adds.
+extends: iot-scalable-telemetry-stream-crash-control.yaml
+workloads:
+  iotTelemetry:
+    topics:
+      partitions: null
+      prefix: topic://public/default/iot-fleet-telemetry-
+      scalable:
+        initialSegments: 16
+    gateways:
+      producer:
+        # The V5 client's own routing
+        keyRouting: null
+    applications:
+      # The type of the consumer decides what these do for the v4 client
+      subscriptionType: null
+      acknowledgment: null
+      scalableConsumer: stream
+      client:
+        maxTotalReceiverQueueSize: null

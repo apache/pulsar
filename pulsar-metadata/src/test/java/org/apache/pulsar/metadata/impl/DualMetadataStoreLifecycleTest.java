@@ -19,7 +19,9 @@
 package org.apache.pulsar.metadata.impl;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
@@ -31,6 +33,7 @@ import org.apache.pulsar.common.util.ObjectMapperFactory;
 import org.apache.pulsar.metadata.api.MetadataStoreConfig;
 import org.apache.pulsar.metadata.api.MetadataStoreException;
 import org.apache.pulsar.metadata.api.Notification;
+import org.apache.pulsar.metadata.api.Option;
 import org.apache.pulsar.metadata.api.extended.SessionEvent;
 import org.apache.pulsar.metadata.tableview.impl.MetadataStoreTableViewImpl;
 import org.awaitility.Awaitility;
@@ -145,6 +148,79 @@ public class DualMetadataStoreLifecycleTest {
             cancel.run();
             assertThat(sessionListener ? target.getSessionListenerCount() : target.getListenerCount())
                     .isEqualTo(registeredCount - 1);
+        }
+    }
+
+    @Test
+    public void testSequenceSubscriptionFollowsMigration() throws Exception {
+        var config = MetadataStoreConfig.builder().build();
+        var source = new LocalMemoryMetadataStore("memory:local", config);
+        try (var dual = new DualMetadataStore(source, config)) {
+            var migrationComplete = new CountDownLatch(1);
+            dual.registerCancellableSessionListener(event -> {
+                if (event == SessionEvent.SessionReestablished) {
+                    migrationComplete.countDown();
+                }
+            });
+            String prefix = "/segment/events";
+            var partition = new Option.PartitionKey("segment");
+            var events = new LinkedBlockingQueue<String>();
+            int sourceBaseline = source.getListenerCount();
+            LocalMemoryMetadataStore target;
+            int registeredCount;
+            try (var subscription = dual.subscribeSequence(prefix, events::add, Set.of(partition))) {
+                var first = dual.put(prefix, new byte[0], Optional.empty(),
+                        Set.of(partition, new Option.SequenceKeysDeltas(List.of(1L)))).get(10, TimeUnit.SECONDS);
+                assertThat(events.poll(10, TimeUnit.SECONDS)).isEqualTo(first.getPath());
+
+                completeMigration(source);
+                assertThat(migrationComplete.await(10, TimeUnit.SECONDS)).isTrue();
+                target = (LocalMemoryMetadataStore) dual.targetStore;
+                var next = dual.put(prefix, new byte[0], Optional.empty(),
+                        Set.of(partition, new Option.SequenceKeysDeltas(List.of(2L)))).get(10, TimeUnit.SECONDS);
+                // Drain the target's notification queue before checking the original subscription.
+                target.getEventExecutor().submit(() -> { }).get(10, TimeUnit.SECONDS);
+                assertThat(events).containsExactly(next.getPath());
+                assertThat(source.getListenerCount()).isEqualTo(sourceBaseline);
+                registeredCount = target.getListenerCount();
+            }
+            assertThat(target.getListenerCount()).isEqualTo(registeredCount - 1);
+        }
+    }
+
+    @Test
+    public void testSequenceSubscriptionsBeforeTargetInitialization() throws Exception {
+        var config = MetadataStoreConfig.builder().build();
+        var source = new LocalMemoryMetadataStore("memory:local", config);
+        try (var dual = new DualMetadataStore(source, config)) {
+            var migrationComplete = new CountDownLatch(1);
+            dual.registerCancellableSessionListener(event -> {
+                if (event == SessionEvent.SessionReestablished) {
+                    migrationComplete.countDown();
+                }
+            });
+            var cancelledEvents = new LinkedBlockingQueue<String>();
+            var events = new LinkedBlockingQueue<String>();
+            var cancelled = dual.subscribeSequence("/events", cancelledEvents::add);
+            AutoCloseable subscription;
+            // Hold off target initialization while one subscription closes and another starts.
+            synchronized (dual) {
+                completeMigration(source);
+                Awaitility.await().atMost(10, TimeUnit.SECONDS)
+                        .until(() -> dual.getMigrationPhase() == MigrationPhase.COMPLETED);
+                assertThat(dual.targetStore).isNull();
+                cancelled.close();
+                subscription = dual.subscribeSequence("/events", events::add);
+            }
+            try (subscription) {
+                assertThat(migrationComplete.await(10, TimeUnit.SECONDS)).isTrue();
+                var next = dual.put("/events", new byte[0], Optional.empty(),
+                        Set.of(new Option.SequenceKeysDeltas(List.of(1L)))).get(10, TimeUnit.SECONDS);
+                var target = (LocalMemoryMetadataStore) dual.targetStore;
+                target.getEventExecutor().submit(() -> { }).get(10, TimeUnit.SECONDS);
+                assertThat(events).containsExactly(next.getPath());
+                assertThat(cancelledEvents).isEmpty();
+            }
         }
     }
 
