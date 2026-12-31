@@ -866,19 +866,23 @@ public class IotScenarioTest {
         IotScenario restarts = scalable(with(valid, "applications.scalableConsumer", "queue"));
         assertThat(restarts.behaviors().brokerRestarts()).isEqualTo(new IotScenario.BrokerRestarts(60, 60, 90));
         assertThat(restarts.awaitsMeasurementStart()).isTrue();
-        assertThat(partitioned(with(valid, "applications.subscriptionType", "Shared")).topicNamespace())
-                .isEqualTo("public/default");
-        for (String unsupported : List.of("Failover", "Key_Shared")) {
-            assertThatThrownBy(() -> partitioned(with(valid, "applications.subscriptionType", unsupported)))
-                    .hasMessageContaining("queue consumers or Shared subscriptions");
+        assertThat(scalable(with(valid, "applications.scalableConsumer", "stream")).streamConsumers()).isTrue();
+        for (String type : List.of("Shared", "Failover")) {
+            assertThat(partitioned(with(valid, "applications.subscriptionType", type)).topicNamespace())
+                    .isEqualTo("public/default");
         }
-        assertThatThrownBy(() -> scalable(with(valid, "applications.scalableConsumer", "stream")))
-                .hasMessageContaining("queue consumers or Shared subscriptions");
+        assertThatThrownBy(() -> partitioned(with(valid, "applications.subscriptionType", "Key_Shared")))
+                .hasMessageContaining("topics.partitions with Shared or Failover subscriptions");
+        assertThatThrownBy(() -> scalable(with(valid, "topics.scalable.autoScale", true)))
+                .hasMessageContaining("topics.scalable without autoScale and splits");
+        assertThatThrownBy(() -> scalable(with(valid, "topics.scalable.splits",
+                Map.of("startSeconds", 70, "segmentsPerTopic", 1))))
+                .hasMessageContaining("topics.scalable without autoScale and splits");
         assertThatThrownBy(() -> scalable(with(valid, "behaviors.brokerRestarts",
                 Map.of("startSeconds", 240, "intervalSeconds", 60))))
                 .hasMessageContaining("startSeconds from 1 to before the measurement's end, 240 s");
         assertThatThrownBy(() -> scalable(with(valid, "applications.drainCheckSeconds", null)))
-                .hasMessageContaining("behaviors.brokerRestarts needs topics.partitions, or topics.scalable without");
+                .hasMessageContaining("behaviors.brokerRestarts needs topics.partitions with Shared or Failover");
         assertThatThrownBy(() -> scalable(with(valid, "topics.namespaceBundles", 0)))
                 .hasMessageContaining("topics.namespaceBundles must be at least 1");
     }

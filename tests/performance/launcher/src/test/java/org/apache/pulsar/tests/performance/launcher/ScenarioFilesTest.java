@@ -277,6 +277,7 @@ public class ScenarioFilesTest {
                 {"iot-scalable-telemetry-restarts", "queue"}, {"iot-scalable-telemetry-stream-restarts", "stream"},
                 {"iot-scalable-telemetry-stream-crash", "stream"}, {"iot-scalable-telemetry-catch-up", "queue"},
                 {"iot-scalable-telemetry-broker-restarts", "queue"},
+                {"iot-scalable-telemetry-stream-broker-restarts", "stream"},
                 {"iot-scalable-telemetry-reconnects", "queue"},
                 {"iot-scalable-telemetry-stuck-pod", "queue"}, {"iot-scalable-telemetry-failures", "queue"}};
     }
@@ -397,15 +398,21 @@ public class ScenarioFilesTest {
     @Test
     public void theBrokerRestartScenariosRestartBothBrokersWithinTheMeasurement() throws IOException {
         for (String scenario : List.of("iot-scalable-telemetry-broker-restarts",
-                "iot-scalable-telemetry-broker-restarts-control")) {
+                "iot-scalable-telemetry-broker-restarts-control", "iot-scalable-telemetry-stream-broker-restarts",
+                "iot-scalable-telemetry-stream-broker-restarts-control")) {
             ObjectNode resolved = resolve(SCENARIOS.resolve(scenario + ".yaml"), List.of());
             IotScenario workload = workload(resolved);
             IotScenario.BrokerRestarts restarts = workload.behaviors().brokerRestarts();
             assertThat(restarts).as(scenario).isEqualTo(new IotScenario.BrokerRestarts(60, 60, 90));
             BrokerRestarts.requireSupported(restarts,
                     ClusterSettings.read(loader.mapper(), resolved.path("cluster")), false);
+            assertThat(resolved.at("/cluster/brokers/replicas").asInt()).as(scenario).isEqualTo(2);
+            // The second broker stops 120 s into the measurement at the earliest, and has up to 90 s to stop
+            assertThat(workload.measurement().seconds()).as(scenario).isGreaterThanOrEqualTo(120 + 90 + 10);
             assertThat(workload.topicNamespace()).as(scenario).isEqualTo("public/broker-restarts");
-            assertThat(workload.podsPerApplication()).as(scenario).isEqualTo(4);
+            // Several applications of stream consumers that start together on new topics can fail at their start
+            assertThat(workload.applicationCount()).as(scenario).isEqualTo(workload.keepsDeviceOrder() ? 1 : 4);
+            assertThat(workload.applicationCount() * workload.podsPerApplication()).as(scenario).isEqualTo(16);
             assertThat(workload.topics().namespaceBundles()).as(scenario).isEqualTo(128);
             assertThat(workload.backlogCheckSeconds()).as(scenario).isEqualTo(60);
         }

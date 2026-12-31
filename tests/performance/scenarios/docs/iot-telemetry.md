@@ -542,6 +542,7 @@ setting, so `receiverQueueSize` is for queue consumers only.
 | `iot-scalable-telemetry-stream-crash.yaml` | `iot-scalable-telemetry-stream-crash-control.yaml` | The same consumers, 4 applications of 4 pods, of which one pod each crashes and doesn't come back |
 | `iot-scalable-telemetry-catch-up.yaml` | `iot-scalable-telemetry-catch-up-control.yaml` | Queue consumers and Shared subscriptions at 30,000 msg/s, 5 applications of 10 pods, of which 4 join later and catch up on their backlog |
 | `iot-scalable-telemetry-broker-restarts.yaml` | `iot-scalable-telemetry-broker-restarts-control.yaml` | Queue consumers and Shared subscriptions at 10,000 msg/s, 192 segments or partitions on two brokers, while each broker is stopped once and started again |
+| `iot-scalable-telemetry-stream-broker-restarts.yaml` | `iot-scalable-telemetry-stream-broker-restarts-control.yaml` | Stream consumers and Failover subscriptions at 5,000 msg/s, one application of 16 pods, during the same restarts |
 | `iot-scalable-telemetry-reconnects.yaml` | `iot-scalable-telemetry-reconnects-control.yaml` | Queue consumers and Shared subscriptions, 4 applications of 10 pods, while every connection of the clients is reset at once |
 | `iot-scalable-telemetry-stuck-pod.yaml` | `iot-scalable-telemetry-stuck-pod-control.yaml` | Queue consumers and Shared subscriptions, 4 applications of 10 pods, of which one pod processes nothing for 30 s |
 | `iot-scalable-telemetry-failures.yaml` | `iot-scalable-telemetry-failures-control.yaml` | Queue consumers and Shared subscriptions, 4 applications of 10 pods, of whose messages 5 % fail twice and 0.1 % every time |
@@ -712,7 +713,8 @@ The gateways send from one thread. Check in the report that both runs reached 30
 
 `behaviors.brokerRestarts` stops each broker once and starts it again, as a rolling upgrade does, with the partitioned or
 scalable topics' layout fixed. It needs at least two brokers with `cluster.brokers.bootstrap: all` and
-`applications.drainCheckSeconds`, and doesn't go with profiling the brokers, TLS, JWT or other behaviors.
+`applications.drainCheckSeconds`, and doesn't go with Key_Shared subscriptions, profiling the brokers, TLS, JWT or
+other behaviors.
 
 - The next broker stops when the last one is ready, another broker lists all of them, and every application has received
   a message published after its stop from every partition or segment, but not before `intervalSeconds`. The run fails
@@ -721,15 +723,17 @@ scalable topics' layout fixed. It needs at least two brokers with `cluster.broke
   A broker that ran out of its own time to stop doesn't fail it, but the report says so. The test image's supervisor
   kills a broker after 15 s, so the launcher replaces its settings in these runs.
 - The report's Broker restarts section has the times of each restart, and the longest time that an application received
-  nothing new from a partition or segment, next to that of an undisturbed window. `source-gaps.csv` of each application has
-  every one of each source. For that, an application keeps the times of every measured message in memory, 8 bytes a
-  message with room for a quarter more, allocated before the measurement: 24 MB for each application at 10,000 msg/s and
-  240 s, 96 MB for the scenario's four, of the 1.5 GB heap that they share.
+  nothing new from a partition or segment, next to that of an undisturbed window. That is as long a time right before
+  the first restart, so it's missing when the restart and the 10 s after it took longer than `startSeconds`.
+  `source-gaps.csv` of each application has every one of each source. For that, an application keeps the times of every
+  measured message in memory, 8 bytes a message with room for a quarter more, allocated before the measurement: 24 MB
+  for each application at 10,000 msg/s and 240 s, 96 MB for the scenario's four, of the 1.5 GB heap that they share.
 - Messages are delivered again after a restart when their acknowledgments weren't stored, so duplicates are normal, and
   their number has no limit. One that the broker stored twice fails the run when the application can tell, which is when it
   is its device's latest message. Lost messages always fail it.
-- The gateways stop sending to every topic when `maxOutstanding` messages, 20,000, aren't acknowledged, 2 s of the
-  scenario's rate. So a stop can hold up the topics of the other brokers too.
+- The gateways stop sending to every topic when `maxOutstanding` messages, 20,000, aren't acknowledged, 2 s of the rate
+  with queue consumers or Shared subscriptions, and 4 s with stream consumers or Failover. So a stop can hold up the
+  topics of the other brokers too.
 - The brokers' counters begin anew with a restart, and those of a partition or segment when it moves. The rates have holes
   there, and there are no messages per partition.
 - The names of segments and partitions are in different bundles, so the number of bundles that a broker unloads isn't quite
