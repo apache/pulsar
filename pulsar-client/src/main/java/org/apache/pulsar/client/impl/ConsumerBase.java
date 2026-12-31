@@ -1288,6 +1288,10 @@ public abstract class ConsumerBase<T> extends HandlerState implements Consumer<T
     }
 
     private void drainListener() {
+        // Leave new arrivals in the receiver queue until callbacks from before the unsubscribe have resumed.
+        if (this instanceof ConsumerImpl<T> consumer && consumer.hasDeferredListenerMessages()) {
+            return;
+        }
         try {
             Message<T> msg;
             do {
@@ -1325,9 +1329,12 @@ public abstract class ConsumerBase<T> extends HandlerState implements Consumer<T
     }
 
     protected void callMessageListener(Message<T> msg) {
+        State state = getState();
+        if (this instanceof ConsumerImpl<T> consumer && consumer.deferListenerUntilUnsubscribeAnswered(msg, state)) {
+            return;
+        }
         try {
-            State state = getState();
-            if (state == State.Closing || state == State.Closed) {
+            if (state == State.Closing || state == State.Closed || incomingMessages.isTerminated()) {
                     log.debug().attr("messageId", msg.getMessageId())
                             .log("Consumer has been closed. Skipping message.");
                 msg.release();

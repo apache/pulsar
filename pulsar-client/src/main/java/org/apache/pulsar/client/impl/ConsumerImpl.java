@@ -299,6 +299,10 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
     // time, but unlike in a close, the consumer goes back to Ready if the broker rejects the unsubscribe.
     private CompletableFuture<Void> unsubscribeAnswered = CompletableFuture.completedFuture(null);
 
+    // Guarded by this, volatile for the fast path. Keep the head until its listener task actually runs,
+    // so callbacks already in the executor when the broker replies cannot overtake it.
+    private volatile Deque<Message<T>> deferredListenerMessages;
+
     private final AtomicReference<ClientCnx> clientCnxUsedForConsumerRegistration = new AtomicReference<>();
     private final AtomicInteger previousExceptionCount = new AtomicInteger();
     private volatile boolean hasSoughtByTimestamp = false;
@@ -633,6 +637,69 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             return null;
         }).whenComplete((ignore, ex) -> answered.complete(null));
         return unsubscribeFuture;
+    }
+
+    boolean hasDeferredListenerMessages() {
+        return deferredListenerMessages != null;
+    }
+
+    // Only a single-topic listener can return to Ready after Closing. Keep its queue count and permit
+    // outstanding until the callback runs or the consumer closes.
+    boolean deferListenerUntilUnsubscribeAnswered(Message<T> msg, State state) {
+        if (state != State.Closing && deferredListenerMessages == null) {
+            return false;
+        }
+        CompletableFuture<Void> answer;
+        synchronized (this) {
+            if (deferredListenerMessages == null) {
+                if (state != State.Closing || incomingMessages.isTerminated()) {
+                    return false;
+                }
+                deferredListenerMessages = new ArrayDeque<>();
+                deferredListenerMessages.add(msg);
+            } else if (deferredListenerMessages.element() != msg) {
+                deferredListenerMessages.add(msg);
+                return true;
+            } else if (state != State.Closing) {
+                // A retry can put the consumer back in Closing before the resubmitted task runs.
+                deferredListenerMessages.remove();
+                if (deferredListenerMessages.isEmpty()) {
+                    deferredListenerMessages = null;
+                }
+            }
+            answer = deferredListenerMessages == null ? null : unsubscribeAnswered;
+        }
+        if (answer == null) {
+            if (!incomingMessages.isEmpty()) {
+                tryTriggerListener();
+            }
+            return false;
+        }
+        // A custom listener executor may run inline. Submit from the same executor as the normal listener drain.
+        answer.thenRunAsync(this::resumeDeferredListener, internalPinnedExecutor).exceptionally(error -> {
+            log.warn().exception(error).log("Failed to resubmit deferred listener messages");
+            discardDeferredListenerMessages();
+            return null;
+        });
+        return state == State.Closing;
+    }
+
+    private void resumeDeferredListener() {
+        Message<T> msg;
+        synchronized (this) {
+            if (incomingMessages.isTerminated()) {
+                discardDeferredListenerMessages();
+                return;
+            }
+            msg = deferredListenerMessages.element();
+        }
+        messageListenerExecutor.execute(msg, () -> callMessageListener(msg));
+    }
+
+    private synchronized void discardDeferredListenerMessages() {
+        deferredListenerMessages.forEach(Message::release);
+        MESSAGE_LISTENER_QUEUE_SIZE_UPDATER.addAndGet(this, -deferredListenerMessages.size());
+        deferredListenerMessages = null;
     }
 
     @Override
