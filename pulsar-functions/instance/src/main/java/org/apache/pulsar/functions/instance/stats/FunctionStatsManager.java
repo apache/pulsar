@@ -107,12 +107,8 @@ public class FunctionStatsManager extends ComponentStatsManager {
     private Summary.Child statProcessLatency1minChild;
     private Counter.Child statTotalRecordsReceivedChild1min;
 
-    @Getter
-    private EvictingQueue<FunctionStatus.ExceptionInformation> latestUserExceptions =
-            EvictingQueue.create(10);
-    @Getter
-    private EvictingQueue<FunctionStatus.ExceptionInformation> latestSystemExceptions =
-            EvictingQueue.create(10);
+    private final ExceptionHistory latestUserExceptions = new ExceptionHistory();
+    private final ExceptionHistory latestSystemExceptions = new ExceptionHistory();
 
     private final RateLimiter userExceptionRateLimiter;
 
@@ -415,6 +411,16 @@ public class FunctionStatsManager extends ComponentStatsManager {
     public double getAvgProcessLatency1min() {
         return statProcessLatency1minChild.get().count <= 0.0
                 ? 0 : statProcessLatency1minChild.get().sum / statProcessLatency1minChild.get().count;
+    }
+
+    @Override
+    public EvictingQueue<FunctionStatus.ExceptionInformation> getLatestUserExceptions() {
+        return latestUserExceptions.snapshot();
+    }
+
+    @Override
+    public EvictingQueue<FunctionStatus.ExceptionInformation> getLatestSystemExceptions() {
+        return latestSystemExceptions.snapshot();
     }
 
     @Override
