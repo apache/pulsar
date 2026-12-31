@@ -2811,6 +2811,19 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             // replaces the old available permits after flushing pending ACKs under this same lock.
             if (isConnected()) {
                 flushAvailablePermitsToBroker(cnx());
+                // A shrink while paused can fill the queue and use up all held permits. No new message
+                // will arrive to refresh the growth hint or wake a pending batch receive.
+                if (conf.isAutoScaledReceiverQueueSizeEnabled()
+                        && incomingMessages.size() >= getCurrentReceiverQueueSize()) {
+                    scaleReceiverQueueHint.set(true);
+                    if (hasPendingBatchReceive()) {
+                        internalPinnedExecutor.execute(() -> {
+                            if (!paused && isConnected() && hasPendingBatchReceive()) {
+                                expectMoreIncomingMessages();
+                            }
+                        });
+                    }
+                }
             }
         }
     }

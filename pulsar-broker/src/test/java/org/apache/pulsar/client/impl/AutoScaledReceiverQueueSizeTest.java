@@ -313,6 +313,66 @@ public class AutoScaledReceiverQueueSizeTest extends SharedPulsarBaseTest {
         Assert.assertNotNull(consumer.receive(5, TimeUnit.SECONDS), "Held permits: " + consumer.getAvailablePermits());
     }
 
+    @DataProvider
+    public Object[][] resumeBeforeBatchReceive() {
+        return new Object[][] {{false}, {true}};
+    }
+
+    @Test(dataProvider = "resumeBeforeBatchReceive", timeOut = 30000)
+    public void testBatchReceiveAfterQueueShrinksWhilePaused(boolean resumeFirst) throws Exception {
+        String topic = newTopicName();
+        @Cleanup
+        Producer<byte[]> producer = pulsarClient.newProducer().topic(topic).enableBatching(false).create();
+        @Cleanup
+        PulsarClient client = newPulsarClient();
+        @Cleanup
+        ConsumerImpl<byte[]> consumer = (ConsumerImpl<byte[]>) client.newConsumer()
+                .topic(topic).subscriptionName("my-sub")
+                .autoScaledReceiverQueueSizeEnabled(true)
+                .batchReceivePolicy(BatchReceivePolicy.builder().maxNumMessages(-1).maxNumBytes(3200).build())
+                .subscribe();
+
+        // Grow the queue to 32 and return all 32 permits to the broker.
+        var first = consumer.batchReceiveAsync();
+        for (int i = 0; i < 32; i++) {
+            producer.send(new byte[100]);
+        }
+        Assert.assertEquals(first.get(5, TimeUnit.SECONDS).size(), 32);
+        Assert.assertEquals(consumer.getCurrentReceiverQueueSize(), 32);
+
+        // Consume eight messages while paused, then let the remaining broker permits fill 24 slots.
+        consumer.pause();
+        for (int i = 0; i < 8; i++) {
+            producer.send(new byte[100]);
+        }
+        Awaitility.await().until(() -> consumer.numMessagesInQueue() == 8);
+        for (int i = 0; i < 8; i++) {
+            Assert.assertNotNull(consumer.receive(5, TimeUnit.SECONDS));
+        }
+        for (int i = 0; i < 32; i++) {
+            producer.send(new byte[100]);
+        }
+        Awaitility.await().until(() -> consumer.numMessagesInQueue() == 24);
+        Assert.assertEquals(consumer.getAvailablePermits(), 8);
+
+        // Cross the client's shrink threshold, then release the memory before resuming.
+        MemoryLimitController memory = consumer.getMemoryLimitController().orElseThrow();
+        memory.forceReserveMemory(memory.memoryLimit());
+        memory.releaseMemory(memory.memoryLimit());
+        Assert.assertEquals(consumer.getCurrentReceiverQueueSize(), 16);
+        Assert.assertEquals(consumer.getAvailablePermits(), -8);
+
+        if (resumeFirst) {
+            consumer.resume();
+        }
+        var batch = consumer.batchReceiveAsync();
+        if (!resumeFirst) {
+            Awaitility.await().until(consumer::hasPendingBatchReceive);
+            consumer.resume();
+        }
+        Assert.assertEquals(batch.get(5, TimeUnit.SECONDS).size(), 32);
+    }
+
     @DataProvider(name = "multiTopicsConsumerType")
     public Object[][] multiTopicsConsumerType() {
         return new Object[][] {{"topics"}, {"partitioned"}, {"pattern"}};
