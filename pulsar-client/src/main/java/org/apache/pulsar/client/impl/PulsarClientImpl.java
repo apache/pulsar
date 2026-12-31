@@ -385,6 +385,28 @@ public class PulsarClientImpl implements PulsarClient {
     @SuppressWarnings("rawtypes")
     public <T> CompletableFuture<Producer<T>> createProducerAsync(ProducerConfigurationData conf, Schema<T> schema,
                                                                   ProducerInterceptors interceptors) {
+        if (interceptors == null) {
+            return doCreateProducerAsync(conf, schema, null);
+        }
+
+        // Close the interceptors before reporting a failure, even if no producer was constructed. Cancelling
+        // the caller's future does not stop creation, so cleanup must follow the actual creation result.
+        CompletableFuture<Producer<T>> result = new CompletableFuture<>();
+        FutureUtil.supplySafely(() -> doCreateProducerAsync(conf, schema, interceptors))
+                .whenComplete((producer, error) -> {
+                    if (error != null) {
+                        interceptors.close();
+                        result.completeExceptionally(error);
+                    } else {
+                        result.complete(producer);
+                    }
+                });
+        return result;
+    }
+
+    @SuppressWarnings({"rawtypes", "unchecked"})
+    private <T> CompletableFuture<Producer<T>> doCreateProducerAsync(ProducerConfigurationData conf, Schema<T> schema,
+                                                                     ProducerInterceptors interceptors) {
         if (conf == null) {
             return FutureUtil.failedFuture(
                 new PulsarClientException.InvalidConfigurationException("Producer configuration undefined"));
