@@ -50,6 +50,13 @@ that goes into them has changed, or when the image has been removed, so the test
   only when it is `apachepulsar/java-test-image:<tag>`.
 - `-Pinttest.skipDockerBuild` skips building the image when it has been built or loaded otherwise, as in CI.
 
+To run the upgrade and downgrade tests locally, use the CI script. It builds the old test image for
+`PulsarUpgradeDowngradeTest` unless you set `PULSAR_LAST_RELEASE_IMAGE_NAME`.
+
+```shell
+PULSAR_TEST_IMAGE_NAME=apachepulsar/java-test-image:latest ./pulsar-build/run_integration_group_gradle.sh UPGRADE
+```
+
 To run the whole suite, use
 [Personal CI](../CONTRIBUTING.md#running-the-full-ci-pipeline-personal-ci).
 

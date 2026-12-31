@@ -133,6 +133,13 @@ dockerBuild.configure {
     description = "Build the java-test-image Docker image"
 }
 
+// The released image needs the same cluster startup scripts and supervisor configuration as the checkout.
+val upgradeBaseline = libs.versions.pulsar.upgrade.baseline.get()
+registerDockerBuild("dockerBuildOldImage", "docker-image:java-test-image-old", "old-$upgradeBaseline",
+    dockerInstallAsyncProfiler, "apachepulsar/pulsar:$upgradeBaseline", null).configure {
+    description = "Build the test image for the upgrade and downgrade baseline"
+}
+
 // A separate image so that a profiling run never replaces the image the other integration tests use,
 // and so that the async-profiler download stays out of the ordinary (and CI) test image build.
 // :tests:integration:profilingIntegrationTest builds and uses this one.

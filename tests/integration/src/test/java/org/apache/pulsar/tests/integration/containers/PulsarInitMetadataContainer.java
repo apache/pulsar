@@ -37,17 +37,17 @@ public class PulsarInitMetadataContainer extends GenericContainer<PulsarInitMeta
     private final String configurationMetadataStoreUrl;
     private final String brokerHostname;
 
-    @SuppressWarnings("deprecation")
     public PulsarInitMetadataContainer(Network network,
                                        String clusterName,
                                        String metadataStoreUrl,
                                        String configurationMetadataStoreUrl,
-                                       String brokerHostname) {
+                                       String brokerHostname,
+                                       String imageName) {
+        super(imageName);
         this.clusterName = clusterName;
         this.metadataStoreUrl = metadataStoreUrl;
         this.configurationMetadataStoreUrl = configurationMetadataStoreUrl;
         this.brokerHostname = brokerHostname;
-        setDockerImageName(PulsarContainer.DEFAULT_IMAGE_NAME);
         withNetwork(network);
 
         setCommand("sleep 1000000");

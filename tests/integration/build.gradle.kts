@@ -144,6 +144,15 @@ fun Test.configureIntegrationTestDefaults(defaultProfiledComponents: String = ""
     testClassesDirs = sourceSets.test.get().output.classesDirs
     classpath = sourceSets.test.get().runtimeClasspath
 
+    // The upgrade group builds the baseline separately. Keep image overrides visible to the configuration cache.
+    val upgradeImages = mapOf(
+        "PULSAR_LAST_RELEASE_IMAGE_NAME" to providers.environmentVariable("PULSAR_LAST_RELEASE_IMAGE_NAME")
+            .getOrElse("$dockerOrganization/java-test-image:old-${libs.versions.pulsar.upgrade.baseline.get()}"),
+        "PULSAR_UPGRADE_TEST_IMAGE_NAME" to providers.environmentVariable("PULSAR_UPGRADE_TEST_IMAGE_NAME").orNull,
+    ).filterValues { it != null }
+    environment(upgradeImages)
+    inputs.properties(upgradeImages)
+
     systemProperty("currentVersion", project.version.toString())
     systemProperty("buildDirectory", layout.buildDirectory.get().asFile.absolutePath)
     systemProperty("inttest.asyncprofiler.dir", integrationTestAsyncProfilerDir)
