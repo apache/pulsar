@@ -385,7 +385,9 @@ func resolveDLQPolicy(retryDetails *pb.RetryDetails, topicName *TopicName, isReg
 	}
 
 	return &pulsar.DLQPolicy{
-		MaxDeliveries:   uint32(retryDetails.GetMaxMessageRetries()),
+		// The Go client counts all deliveries, including the first one, while maxMessageRetries and the policies of
+		// the Java and Python clients count only the redeliveries.
+		MaxDeliveries:   uint32(retryDetails.GetMaxMessageRetries()) + 1,
 		DeadLetterTopic: deadLetterTopic,
 	}, nil
 }

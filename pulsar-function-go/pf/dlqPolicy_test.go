@@ -52,28 +52,28 @@ func TestResolveDLQPolicy(t *testing.T) {
 			retryDetails: &pb.RetryDetails{MaxMessageRetries: 3, DeadLetterTopic: "persistent://public/default/dlq"},
 			topic:        topic,
 			subscription: "sub",
-			expected:     &pulsar.DLQPolicy{MaxDeliveries: 3, DeadLetterTopic: "persistent://public/default/dlq"},
+			expected:     &pulsar.DLQPolicy{MaxDeliveries: 4, DeadLetterTopic: "persistent://public/default/dlq"},
 		},
 		{
 			name:         "default dead letter topic",
 			retryDetails: &pb.RetryDetails{MaxMessageRetries: 3},
 			topic:        topic,
 			subscription: "sub",
-			expected:     &pulsar.DLQPolicy{MaxDeliveries: 3, DeadLetterTopic: topic + "-sub-DLQ"},
+			expected:     &pulsar.DLQPolicy{MaxDeliveries: 4, DeadLetterTopic: topic + "-sub-DLQ"},
 		},
 		{
 			name:         "default dead letter topic with the default subscription is a valid topic name",
 			retryDetails: &pb.RetryDetails{MaxMessageRetries: 1},
 			topic:        topic,
 			subscription: getDefaultSubscriptionName("tenant", "ns", "fn"),
-			expected:     &pulsar.DLQPolicy{MaxDeliveries: 1, DeadLetterTopic: topic + "-tenant-ns-fn-DLQ"},
+			expected:     &pulsar.DLQPolicy{MaxDeliveries: 2, DeadLetterTopic: topic + "-tenant-ns-fn-DLQ"},
 		},
 		{
 			name:         "partitions share the default dead letter topic",
 			retryDetails: &pb.RetryDetails{MaxMessageRetries: 1},
 			topic:        topic + "-partition-2",
 			subscription: "sub",
-			expected:     &pulsar.DLQPolicy{MaxDeliveries: 1, DeadLetterTopic: topic + "-sub-DLQ"},
+			expected:     &pulsar.DLQPolicy{MaxDeliveries: 2, DeadLetterTopic: topic + "-sub-DLQ"},
 		},
 	}
 
@@ -98,7 +98,7 @@ func TestResolveDLQPolicyWithTopicPattern(t *testing.T) {
 	policy, err := resolveDLQPolicy(
 		&pb.RetryDetails{MaxMessageRetries: 3, DeadLetterTopic: "dlq"}, topicName, true, "sub")
 	assert.NoError(t, err)
-	assert.Equal(t, &pulsar.DLQPolicy{MaxDeliveries: 3, DeadLetterTopic: "dlq"}, policy)
+	assert.Equal(t, &pulsar.DLQPolicy{MaxDeliveries: 4, DeadLetterTopic: "dlq"}, policy)
 }
 
 // capturingClient records the options that the instance subscribes with.
@@ -138,7 +138,7 @@ func TestSetupConsumerAppliesDLQPolicy(t *testing.T) {
 
 			assert.NoError(t, err)
 			assert.Len(t, client.options, 1)
-			assert.Equal(t, &pulsar.DLQPolicy{MaxDeliveries: 3, DeadLetterTopic: "persistent://public/default/dlq"},
+			assert.Equal(t, &pulsar.DLQPolicy{MaxDeliveries: 4, DeadLetterTopic: "persistent://public/default/dlq"},
 				client.options[0].DLQ)
 		})
 	}
