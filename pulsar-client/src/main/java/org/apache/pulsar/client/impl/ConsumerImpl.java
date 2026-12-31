@@ -4002,6 +4002,21 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         }
     }
 
+    CompletableFuture<Boolean> hasMessageAvailableForCompactionAsync() {
+        if (lastDequeuedMessageId != MessageId.earliest) {
+            return hasMessageAvailableAsync();
+        }
+        // Even prefetched entries can belong to the previous compacted ledger. The compactor can
+        // rewrite it at the same position, but cannot acknowledge an entry before its mark-delete.
+        return internalGetLastMessageIdAsync().thenApplyAsync(response -> {
+            if (response.markDeletePosition == null) {
+                // Older brokers omit the cursor position. Keep checking from the earliest message.
+                return hasMoreMessages(response.lastMessageId, MessageId.earliest, false);
+            }
+            return hasMoreMessagesThanMarkDeletePosition(response, true, false);
+        }, internalPinnedExecutor);
+    }
+
     public CompletableFuture<Boolean> hasMessageAvailableAsync() {
         final CompletableFuture<Boolean> booleanFuture = new CompletableFuture<>();
 

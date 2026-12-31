@@ -70,6 +70,11 @@ public class CompactionReaderImpl<T> extends ReaderImpl<T> {
     }
 
     @Override
+    public CompletableFuture<Boolean> hasMessageAvailableAsync() {
+        return getConsumer().hasMessageAvailableForCompactionAsync();
+    }
+
+    @Override
     public Message<T> readNext() throws PulsarClientException {
         return consumer.receive();
     }

@@ -147,7 +147,7 @@ public abstract class AbstractTwoPhaseCompactor<T> extends Compactor {
                 (r) -> phaseTwo(reader, r.from, r.to, r.lastReadId, toLatestMessageIdForKey(r.latestForKey),
                     chunks, r.tombstones, bk));
           } else {
-            log.info().attr("topic", reader.getTopic()).log("Skip compaction of the empty topic");
+            log.info().attr("topic", reader.getTopic()).log("No entries to compact");
             return CompletableFuture.completedFuture(-1L);
           }
         });
