@@ -138,6 +138,7 @@ import org.apache.pulsar.common.policies.data.ReplicatorStats;
 import org.apache.pulsar.common.policies.data.RetentionPolicies;
 import org.apache.pulsar.common.policies.data.SchemaCompatibilityStrategy;
 import org.apache.pulsar.common.policies.data.TenantInfo;
+import org.apache.pulsar.common.policies.data.TopicPolicies;
 import org.apache.pulsar.common.policies.data.TopicStats;
 import org.apache.pulsar.common.policies.data.TopicType;
 import org.apache.pulsar.common.policies.data.impl.AutoTopicCreationOverrideImpl;
@@ -1004,6 +1005,66 @@ public class OneWayReplicatorTest extends OneWayReplicatorTestBase {
         waitReplicatorStopped(topicName, false);
         admin1.topics().delete(topicName);
         admin2.topics().delete(topicName);
+    }
+
+    @Test
+    public void testNonPersistentTopicReplicationClusters() throws Exception {
+        String topicName = BrokerTestUtil.newUniqueName("non-persistent://" + replicatedNamespace + "/tp_");
+        @Cleanup
+        Producer<byte[]> producer = client1.newProducer().topic(topicName).create();
+        @Cleanup
+        Consumer<byte[]> consumer = client2.newConsumer().topic(topicName).subscriptionName("sub").subscribe();
+        String loadedTopic = config1.isDefaultTopicTypePartitioned()
+                ? TopicName.get(topicName).getPartition(0).toString() : topicName;
+        waitReplicatorStarted(loadedTopic);
+        Topic topic = broker1.getTopicReference(loadedTopic).orElseThrow();
+
+        admin1.topicPolicies(true).setReplicationClusters(topicName, List.of(cluster1));
+        Awaitility.await().untilAsserted(() -> assertThat(topic.getReplicators()).isEmpty());
+        producer.send(new byte[]{0});
+
+        admin1.topicPolicies().setReplicationClusters(topicName, List.of(cluster1, cluster2));
+        Awaitility.await().untilAsserted(() -> assertThat(topic.getReplicators().get(cluster2))
+                .isNotNull().matches(Replicator::isConnected));
+        producer.send(new byte[]{1});
+        Message<byte[]> message = consumer.receive(5, TimeUnit.SECONDS);
+        assertThat(message).isNotNull();
+        assertThat(message.getData()).containsExactly(1);
+
+        // Removing the local override restores the global policy, then the namespace policy takes over.
+        admin1.topicPolicies().removeReplicationClusters(topicName);
+        Awaitility.await().untilAsserted(() -> assertThat(topic.getReplicators()).isEmpty());
+        admin1.topicPolicies(true).removeReplicationClusters(topicName);
+        Awaitility.await().untilAsserted(() -> assertThat(topic.getReplicators().get(cluster2))
+                .isNotNull().matches(Replicator::isConnected));
+    }
+
+    @Test
+    public void testNonPersistentTopicDropsPendingReplicatorStartAfterRemoval() throws Exception {
+        String topicName = BrokerTestUtil.newUniqueName("non-persistent://" + nonReplicatedNamespace + "/tp_");
+        admin1.lookups().lookupTopic(topicName);
+        CompletableFuture<Void> resume = new CompletableFuture<>();
+        var topic = new NonPersistentTopic(topicName, broker1) {
+            private CompletableFuture<Void> pendingStart;
+
+            @Override
+            protected CompletableFuture<Void> addReplicationCluster(String remote, NonPersistentTopic topic,
+                                                                    String local) {
+                pendingStart = resume.thenCompose(__ -> super.addReplicationCluster(remote, topic, local));
+                return pendingStart;
+            }
+        };
+        try {
+            topic.initialize().get(10, TimeUnit.SECONDS);
+            topic.onUpdate(TopicPolicies.builder().replicationClusters(List.of(cluster1, cluster2)).build());
+            assertThat(topic.pendingStart).isNotNull();
+            topic.onUpdate(TopicPolicies.builder().replicationClusters(List.of(cluster1)).build());
+            resume.complete(null);
+            topic.pendingStart.get(10, TimeUnit.SECONDS);
+            assertThat(topic.getReplicators()).isEmpty();
+        } finally {
+            topic.close(false).get(10, TimeUnit.SECONDS);
+        }
     }
 
     @Test
