@@ -35,6 +35,7 @@ import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.fail;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.UnpooledByteBufAllocator;
+import java.time.Duration;
 import java.util.Map;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
@@ -55,6 +56,7 @@ import org.apache.pulsar.client.util.ExecutorProvider;
 import org.apache.pulsar.common.api.proto.MarkerType;
 import org.apache.pulsar.common.api.proto.MessageMetadata;
 import org.apache.pulsar.common.policies.data.HierarchyTopicPolicies;
+import org.awaitility.Awaitility;
 import org.mockito.ArgumentCaptor;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
@@ -84,7 +86,7 @@ public class BrokerMessageDeduplicationTest {
 
     @AfterMethod
     public void tearDown() {
-        executor.shutdown();
+        executor.shutdownNow();
     }
 
     @Test
@@ -392,5 +394,97 @@ public class BrokerMessageDeduplicationTest {
         assertEquals(deduplication.getLastPublishedSequenceId("from-snapshot"), 10L);
         verify(cursor, times(2)).rewind();
         verify(managedLedger, times(2)).asyncOpenCursor(any(), any(), any());
+    }
+
+    @Test
+    public void checkStatusRetriesFailedEnableAutomatically() throws Exception {
+        final var cursor = mock(ManagedCursor.class);
+        final var openAttempts = new AtomicInteger();
+        doAnswer(invocation -> {
+            final var callback = (AsyncCallbacks.OpenCursorCallback) invocation.getArgument(1);
+            if (openAttempts.getAndIncrement() == 0) {
+                callback.openCursorFailed(new ManagedLedgerException("open failed"), null);
+            } else {
+                callback.openCursorComplete(cursor, null);
+            }
+            return null;
+        }).when(managedLedger).asyncOpenCursor(any(), any(), any());
+        doReturn(Map.of()).when(cursor).getProperties();
+        doReturn(false).when(cursor).hasMoreEntries();
+
+        try {
+            deduplication.checkStatus().get(3, TimeUnit.SECONDS);
+            fail();
+        } catch (ExecutionException e) {
+            assertTrue(e.getCause() instanceof ManagedLedgerException);
+            assertTrue(e.getMessage().contains("open failed"));
+        }
+        assertEquals(String.valueOf(deduplication.getStatus()), "Failed");
+
+        Awaitility.await().atMost(Duration.ofSeconds(5)).untilAsserted(() ->
+                assertEquals(String.valueOf(deduplication.getStatus()), "Enabled"));
+        verify(managedLedger, times(2)).asyncOpenCursor(any(), any(), any());
+    }
+
+    @Test
+    public void checkStatusRetriesFailedDisableAutomatically() throws Exception {
+        final var cursor = mock(ManagedCursor.class);
+        doAnswer(invocation -> {
+            ((AsyncCallbacks.OpenCursorCallback) invocation.getArgument(1)).openCursorComplete(cursor, null);
+            return null;
+        }).when(managedLedger).asyncOpenCursor(any(), any(), any());
+        doReturn(Map.of()).when(cursor).getProperties();
+        doReturn(false).when(cursor).hasMoreEntries();
+        deduplication.checkStatus().get(3, TimeUnit.SECONDS);
+        assertEquals(String.valueOf(deduplication.getStatus()), "Enabled");
+
+        doReturn(false).when(topic).isDeduplicationEnabled();
+        final var deleteAttempts = new AtomicInteger();
+        doAnswer(invocation -> {
+            final var callback = (AsyncCallbacks.DeleteCursorCallback) invocation.getArgument(1);
+            if (deleteAttempts.getAndIncrement() == 0) {
+                callback.deleteCursorFailed(new ManagedLedgerException("delete failed"), null);
+            } else {
+                callback.deleteCursorComplete(null);
+            }
+            return null;
+        }).when(managedLedger).asyncDeleteCursor(any(), any(), any());
+
+        try {
+            deduplication.checkStatus().get(3, TimeUnit.SECONDS);
+            fail();
+        } catch (ExecutionException e) {
+            assertTrue(e.getCause() instanceof ManagedLedgerException);
+            assertTrue(e.getMessage().contains("delete failed"));
+        }
+        assertEquals(String.valueOf(deduplication.getStatus()), "Failed");
+
+        Awaitility.await().atMost(Duration.ofSeconds(5)).untilAsserted(() ->
+                assertEquals(String.valueOf(deduplication.getStatus()), "Disabled"));
+        verify(managedLedger, times(2)).asyncDeleteCursor(any(), any(), any());
+    }
+
+    @Test
+    public void checkStatusRetriesFailedInitialDisableAutomatically() throws Exception {
+        doReturn(false).when(topic).isDeduplicationEnabled();
+        final var deleteCallback = new AtomicReference<AsyncCallbacks.DeleteCursorCallback>();
+        final var deleteAttempts = new AtomicInteger();
+        doAnswer(invocation -> {
+            final var callback = (AsyncCallbacks.DeleteCursorCallback) invocation.getArgument(1);
+            deleteCallback.set(callback);
+            if (deleteAttempts.getAndIncrement() > 0) {
+                callback.deleteCursorComplete(null);
+            }
+            return null;
+        }).when(managedLedger).asyncDeleteCursor(any(), any(), any());
+
+        deduplication.checkStatus().get(3, TimeUnit.SECONDS);
+        assertEquals(String.valueOf(deduplication.getStatus()), "Removing");
+        deleteCallback.get().deleteCursorFailed(new ManagedLedgerException("delete failed"), null);
+        assertEquals(String.valueOf(deduplication.getStatus()), "Failed");
+
+        Awaitility.await().atMost(Duration.ofSeconds(5)).untilAsserted(() ->
+                assertEquals(String.valueOf(deduplication.getStatus()), "Disabled"));
+        verify(managedLedger, times(2)).asyncDeleteCursor(any(), any(), any());
     }
 }

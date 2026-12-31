@@ -217,6 +217,18 @@ public class MessageImplTest {
     }
 
     @Test
+    public void testGetDataOfReadOnlyHeapBuffer() {
+        ByteBuffer payload = ByteBuffer.wrap(new byte[]{0, 1, 2, 3, 4}, 1, 3).asReadOnlyBuffer();
+        MessageImpl<byte[]> message = MessageImpl.create(new MessageMetadata(), payload, Schema.BYTES, "test-topic");
+        try {
+            assertRepeatedGetData(message, new byte[]{1, 2, 3});
+        } finally {
+            message.getDataBuffer().release();
+            message.recycle();
+        }
+    }
+
+    @Test
     public void testGetDataReusesCompleteHeapArray() {
         byte[] expected = {1, 2, 3};
         MessageImpl<byte[]> message = MessageImpl.create(new MessageMetadata(), ByteBuffer.wrap(expected),
