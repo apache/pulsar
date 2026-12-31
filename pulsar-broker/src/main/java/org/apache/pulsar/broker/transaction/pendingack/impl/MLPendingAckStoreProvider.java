@@ -166,6 +166,10 @@ public class MLPendingAckStoreProvider implements TransactionPendingAckStoreProv
         config.setCreateIfMissing(true);
         // the pending ack store keeps PendingAckMetadataEntry records, not Pulsar messages
         config.setPulsarMessageEntries(false);
+        if (config.isLedgerForceRecovery()) {
+            // Pending ack replay must persist its skip before crossing a missing ledger.
+            config.setAutoSkipNonRecoverableData(false);
+        }
         config.setLoggerContext(log.with()
                 .attr("topic", topicName.toString())
                 .attr("subscription", subscription.getName())

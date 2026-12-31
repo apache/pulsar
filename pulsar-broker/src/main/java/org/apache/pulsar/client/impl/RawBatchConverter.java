@@ -213,8 +213,7 @@ public class RawBatchConverter {
                             Commands.serializeSingleMessageInBatchWithPayload(emptyMetadata,
                                     Unpooled.EMPTY_BUFFER, batchBuffer);
                         }
-                    } else if (filter.test(singleMessageMetadata.getPartitionKey(), id)
-                               && singleMessagePayload.readableBytes() > 0) {
+                    } else if (filter.test(singleMessageMetadata.getPartitionKey(), id)) {
                         retainedBatchIndexes.add(i);
                         Commands.serializeSingleMessageInBatchWithPayload(singleMessageMetadata,
                                                                           singleMessagePayload, batchBuffer);
