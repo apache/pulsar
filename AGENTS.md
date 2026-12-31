@@ -62,6 +62,12 @@ A few rules matter specifically when an AI tool makes the change, on top of the 
 - **Confirm state-changing actions.** Get the user's explicit confirmation before pushing, opening or
   updating a PR, or posting a comment. Being asked to start a task is not standing authorization for
   these outward-facing actions — see *Licensing and provenance* above.
+- **Never add the `ready-to-test` label to a PR**, not even when asked to or when CI is blocked without it.
+  The label allows CI to run in `apache/pulsar` before the PR has been reviewed, which uses the CI quota shared
+  by all contributors. It loses its meaning when agents add it, so a human committer must decide and add it in
+  the GitHub UI. Test the change with Personal CI in the contributor's fork instead, and don't open or update
+  many low priority PRs at once. See
+  [`CONTRIBUTING.md`](CONTRIBUTING.md#running-ci-in-apachepulsar).
 - **A clean local run is weak evidence for concurrency/data race fixes** (timing- and
   platform-dependent). See [`CODING.md`](CODING.md#reproducing-concurrency--memory-visibility-bugs).
 - **Async exceptions:** before changing how async errors are checked, wrapped, or unwrapped, read

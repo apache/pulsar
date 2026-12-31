@@ -356,6 +356,33 @@ fork. Once it is set up, the loop is:
 Once the PR to `apache/pulsar` has been opened, stop rebasing as part of this loop: step 1's rebase
 no longer applies — bring in upstream changes by merging instead (see [Pull requests](#pull-requests)).
 
+### Running CI in `apache/pulsar`
+
+The CI quota of `apache/pulsar` is shared by all contributors, and the very high number of automated issues
+and PRs overuses it. When the queue is full of small PRs for low priority issues, higher priority work has
+to wait. CI therefore runs in `apache/pulsar` after a PR has been reviewed, instead of running again after
+each review round. The main CI workflows fail in the `Preconditions` job until the PR is ready. A PR is
+ready when either
+
+- it has at least 2 approvals from committers, no committer is requesting changes, no review thread with
+  committer comments is unresolved, it isn't a draft, and it isn't stacked on top of another open PR, or
+- a committer has added the `ready-to-test` label to it.
+
+Until a PR is ready, test the change with **Personal CI** (above) and link the PR in your fork in the PR
+description. The workflows don't restart on their own when the PR is approved, review threads are resolved
+or the label is added: comment `/pulsarbot rerun` on the PR to start them. Documentation-only changes aren't
+subject to this check. The number of approvals and the other rules are configured with the inputs of the
+[`check-pr-ready-to-test`](.github/actions/check-pr-ready-to-test/action.yml) action.
+
+**Use the `ready-to-test` label only when you are sure that the PR needs a CI run in `apache/pulsar` before
+it has been reviewed.** It isn't meant to be added by default. AI agents and other automation must never add
+it, regardless of whose credentials they use: the label loses its meaning unless a committer has made the
+decision and added it in the GitHub UI.
+
+**Pace your changes.** Committers should be aware of what CI runs cost and spend the shared resources in a
+reasonable way. Spread PRs for low priority issues over a longer period of time instead of opening or
+updating many of them at once, so that higher priority work doesn't have to wait in the queue.
+
 ### Retrying CI after flaky-test failures
 
 Pulsar has a large number of flaky tests, so GitHub Actions jobs on a PR sometimes fail for reasons

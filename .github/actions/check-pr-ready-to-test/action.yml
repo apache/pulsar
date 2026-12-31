@@ -20,18 +20,39 @@
 name: check PR readiness for running CI
 description: >
   Fails the workflow when a pull request isn't ready for consuming the shared CI resources of the
-  apache/pulsar repository. Draft pull requests and stacked pull requests which aren't at the bottom
-  of the stack are expected to be tested in the contributor's own fork. The check is overridden by
-  adding the ready-to-test label to the pull request.
+  apache/pulsar repository. A pull request is ready when it has the ready-to-test label, or when it has
+  the required approvals from committers, no changes requested by committers, no unresolved review
+  threads with committer comments and it's neither a draft nor stacked on top of another open pull
+  request. Other pull requests are expected to be tested in the contributor's own fork.
 inputs:
   github-token:
     description: "Token used for reading the pull request state"
     required: false
     default: ${{ github.token }}
   ready-to-test-label:
-    description: "Label which overrides the readiness check"
+    description: "Label which marks the pull request as ready, regardless of the other checks"
     required: false
     default: 'ready-to-test'
+  enforce-ready-to-test:
+    description: >
+      Whether the pull request needs the ready-to-test label or the required reviews. When this is
+      'false', only draft pull requests and stacked pull requests are stopped.
+    required: false
+    default: 'true'
+  required-approvals:
+    description: "Number of committer approvals that are required without the ready-to-test label"
+    required: false
+    default: '2'
+  ignored-approvers:
+    description: >
+      Comma separated GitHub logins whose approvals aren't counted, for example bot users. The [bot]
+      suffix is optional. Changes requested by these users still stop the CI.
+    required: false
+    default: ''
+  check-unresolved-comments:
+    description: "Whether unresolved review threads with committer comments stop the CI"
+    required: false
+    default: 'true'
   trunk-branches:
     description: >
       Comma separated glob patterns of the branches that are considered trunk branches. Used for
@@ -48,6 +69,10 @@ runs:
         ACTION_PATH: ${{ github.action_path }}
         READY_TO_TEST_LABEL: ${{ inputs.ready-to-test-label }}
         TRUNK_BRANCHES: ${{ inputs.trunk-branches }}
+        ENFORCE_READY_TO_TEST: ${{ inputs.enforce-ready-to-test }}
+        REQUIRED_APPROVALS: ${{ inputs.required-approvals }}
+        IGNORED_APPROVERS: ${{ inputs.ignored-approvers }}
+        CHECK_UNRESOLVED_COMMENTS: ${{ inputs.check-unresolved-comments }}
       with:
         github-token: ${{ inputs.github-token }}
         script: |

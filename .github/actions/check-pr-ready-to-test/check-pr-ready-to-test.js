@@ -19,6 +19,7 @@
 
 const DEFAULT_READY_TO_TEST_LABEL = 'ready-to-test';
 const DEFAULT_TRUNK_BRANCHES = 'master,branch-*,pulsar-*';
+const DEFAULT_REQUIRED_APPROVALS = 2;
 
 // GitHub stacked pull requests: https://docs.github.com/en/pull-requests/how-tos/stacked-pull-requests
 // The entries keep their position when a pull request of the stack is merged, so the bottom of the
@@ -49,8 +50,137 @@ const STACK_QUERY = `
     }
   }`;
 
+// The latest approving, change requesting or dismissed review of each reviewer with write access
+const REVIEWS_QUERY = `
+  query($owner: String!, $repo: String!, $number: Int!) {
+    repository(owner: $owner, name: $repo) {
+      pullRequest(number: $number) {
+        latestOpinionatedReviews(first: 100, writersOnly: true) {
+          nodes {
+            state
+            author {
+              login
+            }
+          }
+        }
+      }
+    }
+  }`;
+
+const REVIEW_THREADS_QUERY = `
+  query($owner: String!, $repo: String!, $number: Int!, $cursor: String) {
+    repository(owner: $owner, name: $repo) {
+      pullRequest(number: $number) {
+        reviewThreads(first: 50, after: $cursor) {
+          pageInfo {
+            hasNextPage
+            endCursor
+          }
+          nodes {
+            isResolved
+            comments(first: 100) {
+              nodes {
+                url
+                author {
+                  login
+                }
+                pullRequestReview {
+                  authorCanPushToRepository
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }`;
+
+/**
+ * Normalizes a login for comparisons. The REST API and the GitHub UI add a [bot] suffix to the login of
+ * a GitHub App, the GraphQL API doesn't.
+ */
+function normalizeLogin(login) {
+  return (login || '').toLowerCase().replace(/\[bot]$/, '');
+}
+
+/**
+ * Resolves the state of the committer reviews: the number of approvals, the number of reviewers who
+ * request changes and the links to the committer comments in unresolved review threads. Approvals of
+ * the ignored approvers aren't counted. Comments made by the pull request author aren't review
+ * feedback, so they are ignored.
+ */
+async function resolveReviews({ github, owner, repo, number, author, config }) {
+  const response = await github.graphql(REVIEWS_QUERY, { owner, repo, number });
+  const reviews = response.repository.pullRequest.latestOpinionatedReviews.nodes;
+  const openComments = [];
+  let cursor = null;
+  while (config.checkUnresolvedComments) {
+    const page = await github.graphql(REVIEW_THREADS_QUERY, { owner, repo, number, cursor });
+    const threads = page.repository.pullRequest.reviewThreads;
+    for (const thread of threads.nodes.filter(node => !node.isResolved)) {
+      const comment = thread.comments.nodes.find(node =>
+        node.pullRequestReview?.authorCanPushToRepository && node.author?.login !== author);
+      if (comment) {
+        openComments.push(comment.url);
+      }
+    }
+    if (!threads.pageInfo.hasNextPage) {
+      break;
+    }
+    cursor = threads.pageInfo.endCursor;
+  }
+  return {
+    approvals: reviews.filter(review => review.state === 'APPROVED'
+      && !config.ignoredApprovers.includes(normalizeLogin(review.author?.login))).length,
+    changesRequested: reviews.filter(review => review.state === 'CHANGES_REQUESTED').length,
+    openComments
+  };
+}
+
 function parsePatterns(value) {
   return (value || '').split(/[\s,]+/).filter(pattern => pattern.length > 0);
+}
+
+// An invalid value falls back to the default instead of failing the CI of all pull requests.
+function parseBoolean({ core, name, value, defaultValue }) {
+  const normalized = (value || '').trim().toLowerCase();
+  if (normalized === 'true' || normalized === 'false') {
+    return normalized === 'true';
+  }
+  if (normalized !== '') {
+    core.warning(`Invalid value '${value}' for ${name}, using the default ${defaultValue}.`);
+  }
+  return defaultValue;
+}
+
+function parseCount({ core, name, value, defaultValue }) {
+  const normalized = (value || '').trim();
+  if (/^\d+$/.test(normalized)) {
+    return Number(normalized);
+  }
+  if (normalized !== '') {
+    core.warning(`Invalid value '${value}' for ${name}, using the default ${defaultValue}.`);
+  }
+  return defaultValue;
+}
+
+function readConfig(core) {
+  return {
+    label: process.env.READY_TO_TEST_LABEL || DEFAULT_READY_TO_TEST_LABEL,
+    trunkBranches: parsePatterns(process.env.TRUNK_BRANCHES || DEFAULT_TRUNK_BRANCHES),
+    enforceReadyToTest: parseBoolean({
+      core, name: 'enforce-ready-to-test', value: process.env.ENFORCE_READY_TO_TEST, defaultValue: true
+    }),
+    requiredApprovals: parseCount({
+      core, name: 'required-approvals', value: process.env.REQUIRED_APPROVALS,
+      defaultValue: DEFAULT_REQUIRED_APPROVALS
+    }),
+    ignoredApprovers: parsePatterns(process.env.IGNORED_APPROVERS).map(normalizeLogin),
+    checkUnresolvedComments: parseBoolean({
+      core, name: 'check-unresolved-comments', value: process.env.CHECK_UNRESOLVED_COMMENTS,
+      defaultValue: true
+    })
+  };
 }
 
 function matchesAnyPattern(branch, patterns) {
@@ -105,30 +235,42 @@ async function resolveStack({ github, core, owner, repo, number, baseRef }) {
   };
 }
 
-function renderSummary({ pullRequestUrl, blockers, label }) {
+function renderPolicy({ label, enforceReadyToTest, requiredApprovals }) {
+  if (!enforceReadyToTest) {
+    return `CI in apache/pulsar is reserved for pull requests that are ready to be tested:
+draft pull requests, and the pull requests of a stack above the bottom one, are expected to be tested`;
+  }
+  const approvals = requiredApprovals > 0 ? `at least ${requiredApprovals} committer approval(s) and ` : '';
+  return `CI in apache/pulsar is reserved for pull requests that have the \`${label}\`
+label, or ${approvals}no unaddressed committer feedback. Until then, pull requests are expected to be tested`;
+}
+
+function renderSummary({ pullRequestUrl, blockers, config }) {
+  const { label } = config;
   const steps = [
     ...blockers.map(blocker => blocker.remedy),
     `Test the change in your own fork in the meantime. The full CI pipeline runs in a fork without `
       + `maintainer approval and GitHub Actions provides separate quota for it. See the `
       + `[Personal CI documentation](https://pulsar.apache.org/contribute/personal-ci/) for enabling `
       + `it: push the branch to your fork and let the CI run against the pull request opened in your `
-      + `own fork. As the pull request author, you are responsible for following up on test failures. `
-      + `Please report any flaky tests as new issues at https://github.com/apache/pulsar/issues after `
-      + `checking that the flaky test isn't already reported.`,
+      + `own fork. Add the link to that pull request to the description of ${pullRequestUrl} so that `
+      + `reviewers can verify that the tests pass. As the pull request author, you are responsible for `
+      + `following up on test failures. Please report any flaky tests as new issues at `
+      + `https://github.com/apache/pulsar/issues after checking that the flaky test isn't already `
+      + `reported.`,
     `An Apache Pulsar committer can add the \`${label}\` label to ${pullRequestUrl} to run the CI in `
       + `apache/pulsar regardless of the checks above.`,
-    `This workflow doesn't restart on its own when the pull request is marked as ready for review, `
-      + `when the \`${label}\` label is added or when the pull request below this one in a stack is `
-      + `merged. Once the checks above are addressed, start a new run by pushing to the branch, by `
-      + `adding a "/pulsarbot rerun" comment to the pull request, or by re-running the failed jobs in `
-      + `the GitHub Actions UI.`
+    `This workflow doesn't restart on its own when the pull request is approved or marked as ready `
+      + `for review, when review feedback is resolved, when the \`${label}\` label is added or when `
+      + `the pull request below this one in a stack is merged. Once the checks above are addressed, `
+      + `start a new run by pushing to the branch, by adding a "/pulsarbot rerun" comment to the pull `
+      + `request, or by re-running the failed jobs in the GitHub Actions UI.`
   ];
   return `
 ## Pulsar CI didn't run for this pull request
 
 The apache/pulsar CI based on GitHub Actions has constrained resources and quota which are shared by
-all contributors, so CI in apache/pulsar is reserved for pull requests that are ready to be tested:
-draft pull requests, and the pull requests of a stack above the bottom one, are expected to be tested
+all contributors, so ${renderPolicy(config)}
 with [Personal CI](https://pulsar.apache.org/contribute/personal-ci/) in the contributor's own fork.
 
 ### Why this run was stopped
@@ -146,6 +288,46 @@ If you have any trouble you can get support in multiple ways:
 `;
 }
 
+/**
+ * Finds the reasons why the reviews don't make the pull request ready for testing without the label.
+ * Approvals replace the label, but unlike the label they don't override the draft and stack checks.
+ * A failing query fails the check, which can be re-run.
+ */
+async function findReviewBlockers({ github, core, owner, repo, number, pullRequest, config }) {
+  const { label, requiredApprovals } = config;
+  const blockers = [];
+  const { approvals, changesRequested, openComments } = await resolveReviews(
+    { github, owner, repo, number, author: pullRequest.user?.login, config });
+  const openCommentsText = config.checkUnresolvedComments
+    ? `${openComments.length} unresolved review thread(s) with committer comments`
+    : 'the unresolved comments check disabled';
+  core.info(`#${number} has ${approvals} of the ${requiredApprovals} required committer approvals, `
+    + `${changesRequested} committer(s) requesting changes and ${openCommentsText}.`);
+  if (approvals < requiredApprovals) {
+    blockers.push({
+      reason: `The pull request doesn't have the \`${label}\` label and it has ${approvals} of the `
+        + `${requiredApprovals} committer approval(s) required without the label.`,
+      remedy: `Get the pull request reviewed and approved by at least ${requiredApprovals} committer(s).`
+    });
+  }
+  if (changesRequested > 0) {
+    blockers.push({
+      reason: `Changes have been requested by ${changesRequested} committer(s).`,
+      remedy: 'Address the requested changes and ask the reviewers who requested them for a new review.'
+    });
+  }
+  if (openComments.length > 0) {
+    const links = openComments.slice(0, 10).map((url, index) => `[${index + 1}](${url})`).join(', ');
+    const more = openComments.length > 10 ? ', ...' : '';
+    blockers.push({
+      reason: `There are ${openComments.length} unresolved review thread(s) with committer comments: `
+        + `${links}${more}.`,
+      remedy: 'Address the review comments and resolve the review threads.'
+    });
+  }
+  return blockers;
+}
+
 module.exports = async ({ github, context, core }) => {
   const eventPullRequest = context.payload.pull_request;
   if (!eventPullRequest) {
@@ -154,8 +336,8 @@ module.exports = async ({ github, context, core }) => {
   }
   const { owner, repo } = context.repo;
   const number = eventPullRequest.number;
-  const label = process.env.READY_TO_TEST_LABEL || DEFAULT_READY_TO_TEST_LABEL;
-  const trunkBranches = parsePatterns(process.env.TRUNK_BRANCHES || DEFAULT_TRUNK_BRANCHES);
+  const config = readConfig(core);
+  const { label, trunkBranches } = config;
 
   // The event payload is a snapshot of the pull request from the time the workflow run was triggered.
   // Refresh the state so that re-running the workflow picks up changes made after that, such as
@@ -174,6 +356,12 @@ module.exports = async ({ github, context, core }) => {
     + 'requests below it have been merged or closed, it becomes the lowest open pull request of the '
     + 'stack and its CI runs in apache/pulsar.';
   const blockers = [];
+
+  if (config.enforceReadyToTest) {
+    blockers.push(...await findReviewBlockers({ github, core, owner, repo, number, pullRequest, config }));
+  } else {
+    core.info('The ready-to-test enforcement is disabled, skipping the review checks.');
+  }
   if (pullRequest.draft) {
     blockers.push({
       reason: 'The pull request is a **draft**, so it isn\'t ready to be reviewed and tested yet.',
@@ -216,7 +404,7 @@ module.exports = async ({ github, context, core }) => {
   }
 
   await core.summary
-    .addRaw(renderSummary({ pullRequestUrl: eventPullRequest.html_url, blockers, label }))
+    .addRaw(renderSummary({ pullRequestUrl: eventPullRequest.html_url, blockers, config }))
     .write();
   core.setFailed(`#${number} isn't ready for running the CI in ${owner}/${repo}. `
     + `See the job summary for instructions on how to proceed.`);
