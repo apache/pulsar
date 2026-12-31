@@ -18,6 +18,9 @@
  */
 package org.apache.pulsar.functions.worker.rest.api;
 
+import static java.nio.charset.StandardCharsets.UTF_8;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.Mockito.RETURNS_SELF;
 import static org.mockito.Mockito.any;
 import static org.mockito.Mockito.anyInt;
 import static org.mockito.Mockito.doReturn;
@@ -35,6 +38,7 @@ import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.expectThrows;
 import jakarta.ws.rs.core.Response;
 import java.io.InputStream;
+import java.util.Base64;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -56,7 +60,16 @@ import org.apache.pulsar.client.admin.PulsarAdmin;
 import org.apache.pulsar.client.admin.PulsarAdminException;
 import org.apache.pulsar.client.admin.Tenants;
 import org.apache.pulsar.client.admin.Topics;
+import org.apache.pulsar.client.api.Message;
+import org.apache.pulsar.client.api.MessageId;
+import org.apache.pulsar.client.api.Producer;
+import org.apache.pulsar.client.api.ProducerBuilder;
+import org.apache.pulsar.client.api.PulsarClient;
 import org.apache.pulsar.client.api.PulsarClientException;
+import org.apache.pulsar.client.api.Reader;
+import org.apache.pulsar.client.api.ReaderBuilder;
+import org.apache.pulsar.client.impl.BatchMessageIdImpl;
+import org.apache.pulsar.client.impl.MessageIdImpl;
 import org.apache.pulsar.common.configuration.PulsarConfigurationLoader;
 import org.apache.pulsar.common.functions.FunctionConfig;
 import org.apache.pulsar.common.naming.NamespaceName;
@@ -89,6 +102,7 @@ import org.apache.pulsar.functions.worker.WorkerUtils;
 import org.glassfish.jersey.media.multipart.FormDataContentDisposition;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 public class FunctionsImplTest {
@@ -377,6 +391,63 @@ public class FunctionsImplTest {
         AuthenticationDataSource nonSuperuserAuthData = mock(AuthenticationDataSource.class);
         when(nonSuperuserAuthData.getHttpHeader("mockedUser")).thenReturn("non-superuser");
         assertFalse(functionImpl.isSuperUser("non-superuser", nonSuperuserAuthData));
+    }
+
+    @DataProvider
+    public Object[][] triggerInputs() {
+        String topic = "persistent://public/default/input";
+        String partition = topic + "-partition-1";
+        return new Object[][] {
+                {topic, 1, partition, 1},
+                {partition, -1, partition, 1},
+                {topic, 1, topic, 1},
+                {"input", -1, topic, -1}
+        };
+    }
+
+    @Test(dataProvider = "triggerInputs")
+    @SuppressWarnings("unchecked")
+    public void testTriggerFunctionMatchesInputMessage(String inputTopic, int producerPartition,
+                                                       String sourceTopic, int consumerPartition) throws Exception {
+        FunctionConfig config = createDefaultFunctionConfig();
+        config.setCustomSerdeInputs(Map.of(inputTopic, TopicSchema.DEFAULT_SERDE));
+        FunctionMetaData metadata = new FunctionMetaData();
+        metadata.setFunctionDetails().copyFrom(FunctionConfigUtils.convert(config));
+        when(mockedManager.getFunctionMetaData(tenant, namespace, function)).thenReturn(metadata);
+        when(mockedPulsarAdmin.topics()).thenReturn(mock(Topics.class));
+
+        PulsarClient client = mock(PulsarClient.class);
+        when(mockedWorkerService.getClient()).thenReturn(client);
+        ProducerBuilder<byte[]> producerBuilder = mock(ProducerBuilder.class, RETURNS_SELF);
+        Producer<byte[]> producer = mock(Producer.class);
+        when(client.<byte[]>newProducer(any())).thenReturn(producerBuilder);
+        when(producerBuilder.create()).thenReturn(producer);
+        when(producer.send(any())).thenReturn(new MessageIdImpl(10, 20, producerPartition));
+
+        ReaderBuilder<byte[]> readerBuilder = mock(ReaderBuilder.class, RETURNS_SELF);
+        Reader<byte[]> reader = mock(Reader.class);
+        when(client.newReader()).thenReturn(readerBuilder);
+        when(readerBuilder.create()).thenReturn(reader);
+        MessageId inputId = new MessageIdImpl(10, 20, consumerPartition);
+        doReturn(triggerOutput(sourceTopic + "-other", inputId, "other topic"),
+                triggerOutput("persistent://public/default/input-partition-2", new MessageIdImpl(10, 20, 2),
+                        "other partition"),
+                triggerOutput(sourceTopic, new MessageIdImpl(11, 20, consumerPartition), "other ledger"),
+                triggerOutput(sourceTopic, new MessageIdImpl(10, 21, consumerPartition), "other entry"),
+                triggerOutput(sourceTopic, new BatchMessageIdImpl(10, 20, consumerPartition, 1), "other batch index"),
+                triggerOutput(sourceTopic, inputId, "result"), null).when(reader).readNext(anyInt(), any());
+
+        assertThat(resource.triggerFunction(tenant, namespace, function, "value", null, null, null))
+                .isEqualTo("result");
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Message<byte[]> triggerOutput(String sourceTopic, MessageId inputId, String value) {
+        Message<byte[]> output = mock(Message.class);
+        when(output.getProperties()).thenReturn(Map.of("__pfn_input_topic__", sourceTopic,
+                "__pfn_input_msg_id__", Base64.getEncoder().encodeToString(inputId.toByteArray())));
+        when(output.getData()).thenReturn(value.getBytes(UTF_8));
+        return output;
     }
 
     @Test

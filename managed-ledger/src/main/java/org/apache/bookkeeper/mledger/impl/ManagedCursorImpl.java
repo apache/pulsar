@@ -702,7 +702,15 @@ public class ManagedCursorImpl implements ManagedCursor {
     }
 
     private void retainCursorLedger(LedgerHandle lh, long expectedVersion) {
-        retainedCursorLedgers.put(lh.getId(), new RetainedCursorLedger(lh, expectedVersion));
+        synchronized (this) {
+            if (!cursorMetadataDeleted) {
+                // Added under the monitor, so that asyncDeleteCursorLedger deletes it.
+                retainedCursorLedgers.put(lh.getId(), new RetainedCursorLedger(lh, expectedVersion));
+                return;
+            }
+        }
+        // The cursor z-node has been removed, so it cannot reference this ledger anymore.
+        asyncDeleteLedger(lh);
     }
 
     private void deleteUnreferencedRetainedCursorLedgers(ManagedCursorInfo cursorInfo, Stat stat) {
@@ -3231,7 +3239,9 @@ public class ManagedCursorImpl implements ManagedCursor {
                 // If the position that is mark-deleted is past the read position, it
                 // means that the client has skipped some entries. We need to move
                 // read position forward
-                Position newReadPosition = ledger.getNextValidPosition(markDeletePosition);
+                Position newReadPosition = isNonDurableReadCompacted()
+                        ? markDeletePosition.getNext()
+                        : ledger.getNextValidPosition(markDeletePosition);
                 log.debug()
                         .attr("oldReadPosition", currentReadPosition)
                         .attr("readPosition", newReadPosition)
@@ -3248,6 +3258,10 @@ public class ManagedCursorImpl implements ManagedCursor {
         }
 
         return newMarkDeletePosition;
+    }
+
+    private boolean isNonDurableReadCompacted() {
+        return this instanceof NonDurableCursorImpl cursor && cursor.isReadCompacted();
     }
 
     // Called under the cursor write lock. A lagging writer must not let the covered prefix grow

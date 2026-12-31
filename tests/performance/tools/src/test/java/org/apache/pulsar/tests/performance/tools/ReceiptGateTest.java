@@ -21,6 +21,7 @@ package org.apache.pulsar.tests.performance.tools;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import org.testng.annotations.Test;
 
 public class ReceiptGateTest {
@@ -49,5 +50,29 @@ public class ReceiptGateTest {
         assertThat(gate.enter()).isFalse();
         gate.exit();
         gate.close(10);
+    }
+
+    @Test
+    public void anInterruptionDoesNotShortenTheWaitOfTheClose() throws Exception {
+        ReceiptGate gate = new ReceiptGate();
+        assertThat(gate.enter()).isTrue();
+        AtomicBoolean interrupted = new AtomicBoolean();
+        Thread closing = new Thread(() -> {
+            try {
+                gate.close(60_000);
+            } catch (InterruptedException e) {
+                interrupted.set(true);
+            } catch (TimeoutException e) {
+                throw new IllegalStateException(e);
+            }
+        });
+        closing.start();
+        closing.interrupt();
+        closing.join(200);
+        assertThat(closing.isAlive()).isTrue();
+        gate.exit();
+        closing.join(10_000);
+        assertThat(closing.isAlive()).isFalse();
+        assertThat(interrupted).isTrue();
     }
 }
