@@ -56,6 +56,7 @@ import lombok.CustomLog;
 import lombok.Getter;
 import org.apache.bookkeeper.common.util.OrderedExecutor;
 import org.apache.commons.lang3.StringUtils;
+import org.apache.pulsar.common.migration.MigrationState;
 import org.apache.pulsar.common.stats.CacheMetricsCollector;
 import org.apache.pulsar.common.util.FutureUtil;
 import org.apache.pulsar.common.util.PulsarExecutors;
@@ -68,7 +69,6 @@ import org.apache.pulsar.metadata.api.MetadataEventSynchronizer;
 import org.apache.pulsar.metadata.api.MetadataNodeSizeStats;
 import org.apache.pulsar.metadata.api.MetadataSerde;
 import org.apache.pulsar.metadata.api.MetadataStoreException;
-import org.apache.pulsar.metadata.api.MetadataStoreException.BadVersionException;
 import org.apache.pulsar.metadata.api.Notification;
 import org.apache.pulsar.metadata.api.NotificationType;
 import org.apache.pulsar.metadata.api.Option;
@@ -249,7 +249,8 @@ public abstract class AbstractMetadataStore implements MetadataStoreExtended, Co
                 }
             }
             // else update the event
-            CompletableFuture<?> updateResult = (event.getType() == NotificationType.Deleted)
+            boolean isDelete = event.getType() == NotificationType.Deleted;
+            CompletableFuture<?> updateResult = isDelete
                     ? deleteInternal(event.getPath(), Optional.empty(), Set.of())
                     : putInternal(event.getPath(), event.getValue(),
                     Optional.ofNullable(event.getExpectedVersion()), fromLegacyCreateOptions(options));
@@ -257,8 +258,13 @@ public abstract class AbstractMetadataStore implements MetadataStoreExtended, Co
                 log.debug().attr("path", event.getPath()).log("successfully updated");
                 return result.complete(null);
             }).exceptionally(ex -> {
+                Throwable cause = FutureUtil.unwrapCompletionException(ex);
+                // The publishing cluster can receive its own event after the local delete has completed.
+                if (isDelete && cause instanceof MetadataStoreException.NotFoundException) {
+                    return result.complete(null);
+                }
                 log.warn().attr("path", event.getPath()).exception(ex).log("Failed to update metadata");
-                if (FutureUtil.unwrapCompletionException(ex) instanceof BadVersionException) {
+                if (cause instanceof MetadataStoreException.BadVersionException) {
                     result.complete(null);
                 } else {
                     result.completeExceptionally(ex);
@@ -509,7 +515,7 @@ public abstract class AbstractMetadataStore implements MetadataStoreExtended, Co
             metadataStoreStats.recordDelOpsFailed(System.currentTimeMillis() - start);
             return FutureUtil.failedFuture(new MetadataStoreException.InvalidPathException(path));
         }
-        if (getMetadataEventSynchronizer().isPresent()) {
+        if (isPublishedToSynchronizer(path)) {
             MetadataEvent event = new MetadataEvent(path, null, new HashSet<>(),
                     expectedVersion.orElse(null), Instant.now().toEpochMilli(),
                     getMetadataEventSynchronizer().get().getClusterName(), NotificationType.Deleted);
@@ -532,6 +538,16 @@ public abstract class AbstractMetadataStore implements MetadataStoreExtended, Co
                         }
                     });
         }
+    }
+
+    /**
+     * The state of a metadata store migration and its participants only concern this store. Another cluster must not
+     * get them. Participants also register before the synchronizer can publish anything.
+     */
+    private boolean isPublishedToSynchronizer(String path) {
+        return getMetadataEventSynchronizer().isPresent()
+                && !path.equals(MigrationState.COORDINATOR_PATH)
+                && !path.startsWith(MigrationState.COORDINATOR_PATH + "/");
     }
 
     private CompletableFuture<Void> deleteInternal(String path, Optional<Long> expectedVersion, Set<Option> opts) {
@@ -709,7 +725,7 @@ public abstract class AbstractMetadataStore implements MetadataStoreExtended, Co
         if (deltas != null && !supportsNativeSequenceKeys()) {
             return putWithSequenceKeysCompat(path, data, optExpectedVersion, opts, deltas);
         }
-        if (getMetadataEventSynchronizer().isPresent()) {
+        if (isPublishedToSynchronizer(path)) {
             Long version = optExpectedVersion.isPresent() && optExpectedVersion.get() < 0 ? null
                     : optExpectedVersion.orElse(null);
             MetadataEvent event = new MetadataEvent(path, data, toLegacyCreateOptions(opts), version,
@@ -783,7 +799,8 @@ public abstract class AbstractMetadataStore implements MetadataStoreExtended, Co
             return put(counterPath, encoded, expectedVersion, Set.of())
                     .thenApply(s -> newSeqs)
                     .exceptionallyCompose(ex -> {
-                        if (FutureUtil.unwrapCompletionException(ex) instanceof BadVersionException) {
+                        Throwable cause = FutureUtil.unwrapCompletionException(ex);
+                        if (cause instanceof MetadataStoreException.BadVersionException) {
                             // Concurrent writer beat us — read the new counter value and retry.
                             return atomicIncrementSequenceCounter(prefix, deltas);
                         }

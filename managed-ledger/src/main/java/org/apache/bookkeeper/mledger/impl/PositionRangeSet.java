@@ -358,7 +358,11 @@ class PositionRangeSet implements LongPairRangeSet<Position> {
         resetDirtyKeys();
 
         internalRange.forEach((ledgerId, ranges) -> {
-            rangeBitmapMap.put(ledgerId.longValue(), LongBitmaps.deserializeFromLongArray(ranges));
+            LongBitmap bitmap = LongBitmaps.deserializeFromLongArray(ranges);
+            // firstRange(), lastRange() and span() use the first and last keys as ledgers with ACKs.
+            if (!bitmap.isEmpty()) {
+                rangeBitmapMap.put(ledgerId.longValue(), bitmap);
+            }
         });
         invalidateCaches();
     }
@@ -443,14 +447,16 @@ class PositionRangeSet implements LongPairRangeSet<Position> {
                 : PositionFactory.create(LATEST_LEDGER_ID, LATEST_ENTRY_ID);
 
         long lowerEntryIdOpen = (range.hasLowerBound() && range.lowerBoundType().equals(BoundType.CLOSED))
-                ? getSafeEntry(lowerEndpoint) - 1
+                ? Math.max(getSafeEntry(lowerEndpoint), 0) - 1
                 : getSafeEntry(lowerEndpoint);
         long upperEntryIdClosed = (range.hasUpperBound() && range.upperBoundType().equals(BoundType.CLOSED))
                 ? getSafeEntry(upperEndpoint)
                 : getSafeEntry(upperEndpoint) + 1;
 
-        rangeBitmapMap.computeIfAbsent(lowerEndpoint.getLedgerId(), k -> LongBitmaps.create())
-                .add(lowerEntryIdOpen + 1);
+        if (range.hasLowerBound()) {
+            rangeBitmapMap.computeIfAbsent(lowerEndpoint.getLedgerId(), k -> LongBitmaps.create())
+                    .add(lowerEntryIdOpen + 1);
+        }
         addOpenClosed(lowerEndpoint.getLedgerId(), lowerEntryIdOpen,
                 upperEndpoint.getLedgerId(), upperEntryIdClosed);
     }
@@ -494,8 +500,9 @@ class PositionRangeSet implements LongPairRangeSet<Position> {
         if (sameLedger && lowerSet != null) {
             lowerSet.remove(lowerEntryId, upperEntryId + 1);
         } else {
-            if (lowerSet != null) {
-                lowerSet.remove(lowerEntryId, lastPresentValue(lowerSet));
+            // the entry id of the bound is compared as a long: lowerEntryId is wrong if it does not fit in an int
+            if (lowerSet != null && lowerEndpoint.getEntryId() <= lastPresentValue(lowerSet)) {
+                lowerSet.remove(lowerEntryId, lastPresentValue(lowerSet) + 1);
             }
             if (upperSet != null) {
                 upperSet.remove(0, upperEntryId + 1);

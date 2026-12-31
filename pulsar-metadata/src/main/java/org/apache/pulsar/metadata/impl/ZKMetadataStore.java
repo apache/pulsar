@@ -72,7 +72,6 @@ import org.apache.zookeeper.WatchedEvent;
 import org.apache.zookeeper.Watcher;
 import org.apache.zookeeper.ZooDefs;
 import org.apache.zookeeper.ZooKeeper;
-import org.apache.zookeeper.client.ConnectStringParser;
 
 @CustomLog
 public class ZKMetadataStore extends AbstractBatchedMetadataStore
@@ -84,7 +83,6 @@ public class ZKMetadataStore extends AbstractBatchedMetadataStore
 
     private final Set<CompletableFuture<Optional<GetResult>>> publicationReads = ConcurrentHashMap.newKeySet();
     private final String zkConnectString;
-    private final String rootPath;
     private final MetadataStoreConfig metadataStoreConfig;
     private final boolean isZkManaged;
     private final ZooKeeper zkc;
@@ -95,6 +93,8 @@ public class ZKMetadataStore extends AbstractBatchedMetadataStore
             throws MetadataStoreException {
         super(metadataStoreConfig);
 
+        ZooKeeper newZooKeeper = null;
+        ZKSessionWatcher newSessionWatcher = null;
         try {
             if (metadataURL.startsWith(ZK_SCHEME_IDENTIFIER)) {
                 this.zkConnectString = metadataURL.substring(ZK_SCHEME_IDENTIFIER.length());
@@ -102,28 +102,32 @@ public class ZKMetadataStore extends AbstractBatchedMetadataStore
                 this.zkConnectString = metadataURL;
             }
             this.metadataStoreConfig = metadataStoreConfig;
-            this.rootPath = new ConnectStringParser(zkConnectString).getChrootPath();
 
             isZkManaged = true;
-            zkc = PulsarZooKeeperClient.newBuilder().connectString(zkConnectString)
+            newZooKeeper = PulsarZooKeeperClient.newBuilder().connectString(zkConnectString)
                     .connectRetryPolicy(new BoundExponentialBackoffRetryPolicy(100, 60_000, Integer.MAX_VALUE))
                     .allowReadOnlyMode(metadataStoreConfig.isAllowReadOnlyOperations())
                     .sessionTimeoutMs(metadataStoreConfig.getSessionTimeoutMillis())
                     .watchers(Collections.singleton(this::processSessionWatcher))
                     .configPath(metadataStoreConfig.getConfigFilePath())
                     .build();
+            zkc = newZooKeeper;
             if (enableSessionWatcher) {
-                sessionWatcher = new ZKSessionWatcher(zkc, this::receivedSessionEvent);
-            } else {
-                sessionWatcher = null;
+                newSessionWatcher = new ZKSessionWatcher(zkc, this::receivedSessionEvent);
             }
+            sessionWatcher = newSessionWatcher;
             zkc.addWatch("/", eventWatcher, AddWatchMode.PERSISTENT_RECURSIVE);
             initBatchStrategy();
         } catch (Throwable t) {
-            try {
-                super.close();
-            } catch (Exception e) {
-                t.addSuppressed(e);
+            // The caller doesn't get a store that it could close
+            for (AutoCloseable resource : Arrays.asList(newZooKeeper, newSessionWatcher, super::close)) {
+                try {
+                    if (resource != null) {
+                        resource.close();
+                    }
+                } catch (Exception e) {
+                    t.addSuppressed(e);
+                }
             }
             throw new MetadataStoreException(t);
         }
@@ -173,7 +177,6 @@ public class ZKMetadataStore extends AbstractBatchedMetadataStore
                             boolean startSessionWatcherScheduler) {
         super(config);
         this.zkConnectString = null;
-        this.rootPath = null;
         this.metadataStoreConfig = null;
         this.isZkManaged = isZkManaged;
         this.zkc = zkc;
@@ -378,7 +381,10 @@ public class ZKMetadataStore extends AbstractBatchedMetadataStore
             }
         } else if (opr instanceof OpResult.CreateResult) {
             OpResult.CreateResult cr = (OpResult.CreateResult) opr;
-            op.getFuture().complete(new Stat(cr.getPath(), 0, 0, 0, op.isEphemeral(), true));
+            // Unlike that of create(), the path of a node that multi() has created still starts with the path of the
+            // connect string. It ends with the requested path, followed by the number of a sequential node.
+            String path = cr.getPath().substring(cr.getPath().lastIndexOf(op.getPath()));
+            op.getFuture().complete(new Stat(path, 0, 0, 0, op.isEphemeral(), true));
         } else {
             OpResult.SetDataResult sdr = (OpResult.SetDataResult) opr;
             op.getFuture().complete(getStat(op.getPath(), sdr.getStat()));
@@ -397,8 +403,36 @@ public class ZKMetadataStore extends AbstractBatchedMetadataStore
             }
         } else {
             OpResult.GetDataResult gdr = (OpResult.GetDataResult) opr;
+            op.setNextSequenceNumber(
+                    nextSequenceNumber(gdr.getStat().getCversion(), gdr.getStat().getNumChildren()));
             op.getFuture().complete(Optional.of(new GetResult(gdr.getData(), getStat(op.getPath(), gdr.getStat()))));
         }
+    }
+
+    /**
+     * The number that ZooKeeper gives to the next sequential child of a node: the count of the children that have been
+     * created under it. {@code Stat.getCversion()} is twice that count minus the number of children. The int
+     * arithmetic overflows and recovers, so the result is right up to {@link Integer#MAX_VALUE}.
+     */
+    static int nextSequenceNumber(int cversion, int numChildren) {
+        return (cversion + numChildren) >>> 1;
+    }
+
+    /** A node, with the number of its next sequential child. */
+    public record SequencedNode(GetResult node, int nextSequenceNumber) {
+    }
+
+    /**
+     * Read a node along with the number of its next sequential child, which a migration to another store has to carry
+     * over. It's read in the same way as with {@link #get(String)}.
+     */
+    public CompletableFuture<Optional<SequencedNode>> getSequencedNode(String path) {
+        OpGet op = new OpGet(path, Set.of());
+        return enqueueGet(op).thenApply(result -> result.map(node -> {
+            // the sizes of the records that have been read limit the size of the next read batches
+            nodeSizeStats.recordGetRes(path, node);
+            return new SequencedNode(node, op.getNextSequenceNumber());
+        }));
     }
 
     private void handleGetChildrenResult(OpGetChildren op, OpResult opr) {
@@ -814,10 +848,6 @@ public class ZKMetadataStore extends AbstractBatchedMetadataStore
             throw KeeperException.create(Code.get(rc.get()));
         }
     }
-
-    public String getRootPath() {
-        return rootPath;
-    }
 }
 
 class ZkMetadataStoreProvider implements MetadataStoreProvider {
@@ -835,7 +865,9 @@ class ZkMetadataStoreProvider implements MetadataStoreProvider {
         }
 
         // Create the ZK metadata store
-        ZKMetadataStore zkStore = new ZKMetadataStore(metadataURL, metadataStoreConfig, enableSessionWatcher);
+        // Always enable the session watcher, also when the caller doesn't need the session events: the store uses them
+        // itself, to install its watch again after an expired session and to clear its caches after a reconnection.
+        ZKMetadataStore zkStore = new ZKMetadataStore(metadataURL, metadataStoreConfig, true);
 
         // Wrap with DualMetadataStore to enable migration capability
         return new DualMetadataStore(zkStore, metadataStoreConfig);

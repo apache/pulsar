@@ -273,6 +273,22 @@ public class LocalMemoryMetadataStoreTest {
     }
 
     @Test
+    public void testSyncListenerAcceptsAlreadyDeletedPath() throws Exception {
+        TestMetadataEventSynchronizer sync = new TestMetadataEventSynchronizer();
+        @Cleanup
+        MetadataStore store = MetadataStoreFactory.create("memory:local",
+                MetadataStoreConfig.builder().synchronizer(sync).build());
+
+        String path = "/test";
+        store.put(path, new byte[0], Optional.empty()).get(5, TimeUnit.SECONDS);
+        store.delete(path, Optional.empty()).get(5, TimeUnit.SECONDS);
+
+        MetadataEvent event = sync.notifiedEvents.get(path);
+        assertThat(event.getType()).isEqualTo(NotificationType.Deleted);
+        assertThat(sync.listener.apply(event)).succeedsWithin(5, TimeUnit.SECONDS);
+    }
+
+    @Test
     public void testSyncListenerIgnoresWrappedVersionConflict() throws Exception {
         var synchronizer = new TestMetadataEventSynchronizer();
         @Cleanup
