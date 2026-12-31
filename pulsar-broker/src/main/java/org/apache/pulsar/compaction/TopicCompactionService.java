@@ -66,6 +66,11 @@ public interface TopicCompactionService extends AutoCloseable {
     */
     CompletableFuture<Position> findEntryByPublishTime(long publishTime);
 
+    /** Find the first compacted entry at or after the seek timestamp, preferring broker time when available. */
+    default CompletableFuture<Position> findEntryByTimestamp(long timestamp) {
+        return findEntryByPublishTime(timestamp);
+    }
+
     /**
      * Retrieve the position of the last message before compaction.
      *
