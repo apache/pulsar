@@ -35,6 +35,7 @@ import lombok.Cleanup;
 import org.apache.pulsar.broker.BrokerTestUtil;
 import org.apache.pulsar.broker.ServiceConfiguration;
 import org.apache.pulsar.broker.loadbalance.extensions.ExtensibleLoadManagerImpl;
+import org.apache.pulsar.broker.namespace.NamespaceService;
 import org.apache.pulsar.broker.service.persistent.PersistentTopic;
 import org.apache.pulsar.client.admin.ListNamespaceTopicsOptions;
 import org.apache.pulsar.client.admin.PulsarAdminException;
@@ -135,6 +136,45 @@ public class BrokerServiceAutoTopicCreationTest extends BrokerTestBase{
 
         assertTrue(admin.namespaces().getTopics("prop/ns-abc").contains(topicString));
         assertFalse(admin.topics().getPartitionedTopicList("prop/ns-abc").contains(topicString));
+    }
+
+    @Test
+    public void testAutoTopicCreationRequiresNamespace() throws Exception {
+        pulsar.getConfiguration().setAllowAutoTopicCreation(true);
+        String namespace = BrokerTestUtil.newUniqueName("prop/ns");
+        TopicName topic = TopicName.get("persistent://" + namespace + "/topic");
+        BrokerService broker = pulsar.getBrokerService();
+        assertFalse(broker.isAllowAutoTopicCreationAsync(topic).get());
+        assertFalse(broker.isAllowAutoTopicCreationAsync(topic.getPartition(0)).get());
+        assertFalse(broker.isAllowAutoTopicCreationAsync("non-persistent://" + namespace + "/topic").get());
+
+        admin.namespaces().createNamespace(namespace);
+        assertTrue(broker.isAllowAutoTopicCreationAsync(topic).get());
+        admin.namespaces().deleteNamespace(namespace);
+        assertFalse(broker.isAllowAutoTopicCreationAsync(topic).get());
+    }
+
+    @Test
+    public void testNoPartitionedTopicMetadataInMissingTenant() throws Exception {
+        pulsar.getConfiguration().setAllowAutoTopicCreation(true);
+        pulsar.getConfiguration().setAllowAutoTopicCreationType(TopicType.PARTITIONED);
+        pulsar.getConfiguration().setDefaultNumPartitions(3);
+        TopicName topic = TopicName.get("persistent://" + BrokerTestUtil.newUniqueName("tenant") + "/ns/topic");
+        pulsar.getBrokerService().fetchPartitionedTopicMetadataCheckAllowAutoCreationAsync(topic).get();
+        assertTrue(pulsar.getPulsarResources().getNamespaceResources().getPartitionedTopicResources()
+                .getPartitionedTopicMetadataAsync(topic, true).get().isEmpty());
+    }
+
+    @Test
+    public void testAutoTopicCreationInSystemServiceNamespaces() throws Exception {
+        ServiceConfiguration config = pulsar.getConfiguration();
+        config.setAllowAutoTopicCreation(true);
+        String brokerId = pulsar.getBrokerId();
+        for (NamespaceName namespace : List.of(NamespaceService.getHeartbeatNamespace(brokerId, config),
+                NamespaceService.getSLAMonitorNamespace(brokerId, config), NamespaceName.SYSTEM_NAMESPACE)) {
+            assertTrue(pulsar.getBrokerService().isAllowAutoTopicCreationAsync("persistent://" + namespace + "/topic")
+                    .get(), namespace.toString());
+        }
     }
 
     @Test
