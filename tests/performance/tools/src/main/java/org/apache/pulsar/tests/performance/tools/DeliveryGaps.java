@@ -224,7 +224,7 @@ final class DeliveryGaps {
             }
         }
 
-        private static String csv(String text) {
+        static String csv(String text) {
             return text.contains(",") || text.contains("\"") ? "\"" + text.replace("\"", "\"\"") + "\"" : text;
         }
     }

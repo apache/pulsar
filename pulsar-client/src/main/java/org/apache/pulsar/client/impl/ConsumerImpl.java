@@ -96,6 +96,8 @@ import org.apache.pulsar.client.api.Message;
 import org.apache.pulsar.client.api.MessageCrypto;
 import org.apache.pulsar.client.api.MessageId;
 import org.apache.pulsar.client.api.MessageIdAdv;
+import org.apache.pulsar.client.api.MessagePayload;
+import org.apache.pulsar.client.api.MessagePayloadContext;
 import org.apache.pulsar.client.api.Messages;
 import org.apache.pulsar.client.api.Producer;
 import org.apache.pulsar.client.api.ProducerBuilder;
@@ -292,6 +294,10 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
     private final Counter consumerNacksCounter;
 
     private final Counter consumerDlqMessagesCounter;
+
+    // Guarded by this. Incomplete while an unsubscribe waits for the broker's answer. The state is Closing during that
+    // time, but unlike in a close, the consumer goes back to Ready if the broker rejects the unsubscribe.
+    private CompletableFuture<Void> unsubscribeAnswered = CompletableFuture.completedFuture(null);
 
     private final AtomicReference<ClientCnx> clientCnxUsedForConsumerRegistration = new AtomicReference<>();
     private final AtomicInteger previousExceptionCount = new AtomicInteger();
@@ -572,6 +578,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
     public CompletableFuture<Void> unsubscribeAsync(boolean force) {
         final ClientCnx cnx;
         final long cnxEpoch;
+        final CompletableFuture<Void> answered = new CompletableFuture<>();
         synchronized (this) {
             if (getState() == State.Closing || getState() == State.Closed) {
                 return FutureUtil
@@ -584,6 +591,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                                 + "subscription %s of the topic %s", subscription, topicName.toString())));
             }
             setState(State.Closing);
+            unsubscribeAnswered = answered;
             cnxEpoch = connectionHandler.getEpoch();
         }
         final CompletableFuture<Void> unsubscribeFuture = new CompletableFuture<>();
@@ -596,6 +604,8 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             log.info("Successfully unsubscribed from topic");
             setState(State.Closed);
             closeInterceptors();
+            // Before the application's callbacks, because one of them may wait for a close
+            answered.complete(null);
             // fail all pending-receive futures to notify application, as the close path does
             CompletableFuture.allOf(failPendingReceive(), closeDeadLetterAndRetryProducers())
                     .whenComplete((ignored, ex) -> unsubscribeFuture.complete(null));
@@ -606,18 +616,22 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                 if (getState() == State.Closing) {
                     setState(State.Ready);
                     // This subscription remains usable after a broker rejection. Return credits deferred
-                    // by listener completion or resume(), unless a new connection attempt has replaced it.
-                    if (!connectionHandler.isSupersededAttempt(cnx, cnxEpoch)) {
+                    // by listener completion or resume(), unless a new connection attempt has replaced it, or
+                    // a close that waits for this answer has terminated the queue.
+                    if (!incomingMessages.isTerminated()
+                            && !connectionHandler.isSupersededAttempt(cnx, cnxEpoch)) {
                         flushAvailablePermitsToBroker(cnx);
                     }
                 }
             }
+            // Let a waiting close run before the application's callbacks, because one of them may unsubscribe again
+            answered.complete(null);
             unsubscribeFuture.completeExceptionally(
                     PulsarClientException.wrap(e.getCause(),
                             String.format("Failed to unsubscribe the subscription %s of topic %s",
                                     subscription, topicName.toString())));
             return null;
-        });
+        }).whenComplete((ignore, ex) -> answered.complete(null));
         return unsubscribeFuture;
     }
 
@@ -1153,6 +1167,13 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         unAckedMessageTracker.remove(MessageIdAdvUtils.discardBatch(message.getMessageId()));
     }
 
+    private boolean startsFromRollbackPosition() {
+        // A rejected seek leaves seekMessageId set. Successful seeks increment seekCount before clearing the status.
+        return startMessageRollbackDurationInSec > 0 && startMessageId != null
+                && startMessageId.equals(initialStartMessageId)
+                && (!readCompacted || (!isSeekSent() && seekCount.get() == 0));
+    }
+
     @Override
     public CompletableFuture<Void> connectionOpened(final ClientCnx cnx) {
         previousExceptionCount.set(0);
@@ -1220,10 +1241,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                 si = AutoConsumeSchema.SCHEMA_INFO;
             }
         }
-        // startMessageRollbackDurationInSec should be consider only once when consumer connects to first time
-        long startMessageRollbackDuration = (startMessageRollbackDurationInSec > 0
-                && startMessageId != null
-                && startMessageId.equals(initialStartMessageId)) ? startMessageRollbackDurationInSec : 0;
+        long startMessageRollbackDuration = startsFromRollbackPosition() ? startMessageRollbackDurationInSec : 0;
 
         // synchronized this, because redeliverUnAckMessage eliminate the epoch inconsistency between them
         final CompletableFuture<Void> future = new CompletableFuture<>();
@@ -1554,7 +1572,13 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
 
         if (getState() == State.Closing || getState() == State.Closed) {
             closeConsumerTasks();
-            failPendingReceive().whenComplete((r, t) -> closeFuture.complete(null));
+            CompletableFuture<Void> receivesFailed = failPendingReceive();
+            if (unsubscribeAnswered.isDone()) {
+                receivesFailed.whenComplete((r, t) -> closeFuture.complete(null));
+            } else {
+                // The consumer is still open if the broker rejects the unsubscribe, so close it after the answer
+                FutureUtil.completeAfter(closeFuture, unsubscribeAnswered.thenCompose(ignore -> closeAsync(false)));
+            }
             return compositeCloseFuture;
         }
 
@@ -1903,7 +1927,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                     brokerEntryMetadata, messageMetadata, messageId, this, redeliveryCount, ackSet, consumerEpoch);
             chargedPermits = entryContext.getUnackedMessageCount();
             final BitSet sharedAckSet = entryContext.getAckSetInMessageId();
-            conf.getPayloadProcessor().process(payload, entryContext, schema, message -> {
+            invokePayloadProcessor(payload, entryContext, messageId, schema, message -> {
                 if (message != null) {
                     MessageImpl<T> msgImpl = (MessageImpl<T>) message;
                     // Read before executeNotifyCallback because a pooled message can be released and recycled once
@@ -1959,6 +1983,15 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         }
 
         tryTriggerListener();
+    }
+
+    /**
+     * Run the payload processor on an entry and pass the messages it emits to {@code messageConsumer}.
+     */
+    protected void invokePayloadProcessor(MessagePayload payload, MessagePayloadContext context,
+                                          MessageIdImpl messageId, Schema<T> schema,
+                                          java.util.function.Consumer<Message<T>> messageConsumer) throws Exception {
+        conf.getPayloadProcessor().process(payload, context, schema, messageConsumer);
     }
 
     void messageReceived(CommandMessage cmdMessage, ByteBuf headersAndPayload, ClientCnx cnx) {
@@ -3978,7 +4011,8 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
 
         // we haven't read yet. use startMessageId for comparison
         if (lastDequeuedMessageId == MessageId.earliest) {
-            if (startMessageId == null) {
+            // For a compacted rollback, earliest is a placeholder for the broker's time-based cursor.
+            if (startMessageId == null || (readCompacted && startsFromRollbackPosition())) {
                 internalGetLastMessageIdAsync().thenAccept(response -> {
                     lastMessageIdInBroker = response.lastMessageId;
                     completehasMessageAvailableWithValue(booleanFuture,

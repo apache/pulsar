@@ -18,6 +18,7 @@
  */
 package org.apache.pulsar.websocket;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import io.netty.channel.epoll.Epoll;
 import java.io.IOException;
 import java.lang.reflect.Field;
@@ -25,6 +26,7 @@ import org.apache.pulsar.client.impl.LookupService;
 import org.apache.pulsar.client.impl.PulsarClientImpl;
 import org.apache.pulsar.websocket.service.WebSocketProxyConfiguration;
 import org.testng.Assert;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 public class LookupProtocolTest {
@@ -32,6 +34,27 @@ public class LookupProtocolTest {
     static {
         // Trigger the loading of Epoll immediately, to avoid race condition in test
         Epoll.isAvailable();
+    }
+
+    @DataProvider
+    public Object[][] plainLookupUrls() {
+        return new Object[][] {{"pulsar://localhost:6650"}, {null}};
+    }
+
+    @SuppressWarnings("deprecation")
+    @Test(dataProvider = "plainLookupUrls", timeOut = 10000)
+    public void testPlainLookupWithLegacyTlsEnabled(String brokerServiceUrl) throws IOException {
+        WebSocketProxyConfiguration conf = new WebSocketProxyConfiguration();
+        conf.setTlsEnabled(true);
+        conf.setBrokerClientTlsEnabled(false);
+        conf.setBrokerServiceUrl(brokerServiceUrl);
+        conf.setServiceUrl("http://localhost:8080");
+        try (WebSocketService service = new WebSocketService(conf)) {
+            PulsarClientImpl client = (PulsarClientImpl) service.getPulsarClient();
+            String expectedUrl = brokerServiceUrl != null ? brokerServiceUrl : conf.getServiceUrl();
+            assertThat(client.getConfiguration().getServiceUrl()).isEqualTo(expectedUrl);
+            assertThat(client.getConfiguration().isUseTls()).as("TLS for %s", expectedUrl).isFalse();
+        }
     }
 
     @Test(timeOut = 10000)

@@ -71,6 +71,7 @@ final class BacklogCheck implements AutoCloseable {
         }
     }
 
+    private final SegmentSplits splits;
     private final PulsarAdmin admin;
     private final IotScenario scenario;
     private final Consumer<String> status;
@@ -82,6 +83,12 @@ final class BacklogCheck implements AutoCloseable {
     private Thread thread;
 
     BacklogCheck(PulsarAdmin admin, IotScenario scenario, Consumer<String> status) {
+        this(admin, scenario, status, null);
+    }
+
+    /** With the launcher's splits, whose new segments the check has to include; null without them. */
+    BacklogCheck(PulsarAdmin admin, IotScenario scenario, Consumer<String> status, SegmentSplits splits) {
+        this.splits = splits;
         this.admin = admin;
         this.scenario = scenario;
         this.status = status;
@@ -89,9 +96,11 @@ final class BacklogCheck implements AutoCloseable {
 
     /** Starts the check in the background, which waits until the applications have committed every message. */
     static BacklogCheck start(String adminUrl, String adminToken, IotScenario scenario, Path coordinationDirectory,
-                              String runId, long timeoutSeconds, Consumer<String> status) throws IOException {
+                              String runId, long timeoutSeconds, SegmentSplits splits, Consumer<String> status)
+            throws IOException {
         BacklogCheck check = new BacklogCheck(JwtSettings.adminBuilder(adminUrl, adminToken)
-                .connectionTimeout(5, TimeUnit.SECONDS).readTimeout(10, TimeUnit.SECONDS).build(), scenario, status);
+                .connectionTimeout(5, TimeUnit.SECONDS).readTimeout(10, TimeUnit.SECONDS).build(), scenario, status,
+                splits);
         check.thread = new Thread(() -> check.run(coordinationDirectory, runId, timeoutSeconds), "backlog-check");
         check.thread.setDaemon(true);
         check.thread.start();
@@ -191,7 +200,15 @@ final class BacklogCheck implements AutoCloseable {
         String answer = "no answer";
         while (deadline - System.nanoTime() > 0) {
             try {
-                return await(admin.scalableTopics().getMetadataAsync(topic), deadline).getSegments().keySet();
+                Set<Long> split = splits != null ? splits.awaitSegments(topic, deadline - System.nanoTime()) : Set.of();
+                Set<Long> segments = await(admin.scalableTopics().getMetadataAsync(topic), deadline).getSegments()
+                        .keySet();
+                if (segments.containsAll(split)) {
+                    return segments;
+                }
+                // The broker that answered has the layout from before a split
+                answer = "segments " + segments + ", without all of " + split;
+                TimeUnit.MILLISECONDS.sleep(POLL_INTERVAL_MILLIS);
             } catch (ExecutionException e) {
                 // Asked again, as for the stats
                 answer = e.getCause().getMessage();
