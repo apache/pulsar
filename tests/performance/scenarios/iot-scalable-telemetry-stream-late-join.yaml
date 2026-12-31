@@ -1,0 +1,39 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# Joining with a backlog and slow processing: 2 applications of 4 pods read 5,000 msg/s from three topics of 16 segments
+# with stream consumers. One of them keeps up. The other one joins 60 s into the measurement, and its pods open one after
+# the other while each receives slowly. A further pod gets its segments only once the pods before it have released them.
+# application-summary.json has when the application joined and when its last pod was open, and source-receipts.csv the
+# first message of each segment.
+extends: iot-scalable-telemetry.yaml
+workloads:
+  iotTelemetry:
+    measurement:
+      seconds: 180
+    timeoutSeconds: 600
+    applications:
+      count: 2
+      podsPerApplication: 4
+      scalableConsumer: stream
+      clientCount: 8
+      joinSeconds: [0, 60]
+      # Above the 5,000 msg/s of the gateways, so that it catches up slowly
+      lateReceiveRate: 8200
+      # Writes the times of each segment's first and last message, and every time of at least this long without one
+      deliveryGapMillis: 100
+      drainCheckSeconds: 60

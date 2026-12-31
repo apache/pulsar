@@ -72,12 +72,11 @@ public class PerfStatSidecarTest {
                 "U,bookie-0,",
                 "T,bookie-0,20,,"));
 
-        assertThat(snapshots).containsOnlyKeys("broker-0", "bookie-0");
+        // bookie-0's CPU time couldn't be read
+        assertThat(snapshots).containsOnlyKeys("broker-0");
         assertThat(snapshots.get("broker-0").usageMicros()).isEqualTo(4_000_000);
         assertThat(snapshots.get("broker-0").threadSwitches()).containsOnlyKeys("10", "12");
         assertThat(snapshots.get("broker-0").threadSwitches().get("10")).containsExactly(140, 7);
-        assertThat(snapshots.get("bookie-0").usageMicros()).isZero();
-        assertThat(snapshots.get("bookie-0").threadSwitches()).isEmpty();
     }
 
     @Test
