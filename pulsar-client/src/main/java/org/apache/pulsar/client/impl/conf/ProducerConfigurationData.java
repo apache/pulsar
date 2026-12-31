@@ -21,9 +21,9 @@ package org.apache.pulsar.client.impl.conf;
 import static com.google.common.base.Preconditions.checkArgument;
 import com.fasterxml.jackson.annotation.JsonIgnore;
 import com.google.common.annotations.VisibleForTesting;
-import com.google.common.collect.Sets;
 import io.swagger.v3.oas.annotations.media.Schema;
 import java.io.Serializable;
+import java.util.Comparator;
 import java.util.Set;
 import java.util.SortedMap;
 import java.util.TreeMap;
@@ -270,7 +270,9 @@ public class ProducerConfigurationData implements Serializable, Cloneable {
     public ProducerConfigurationData clone() {
         try {
             ProducerConfigurationData c = (ProducerConfigurationData) super.clone();
-            c.encryptionKeys = Sets.newTreeSet(this.encryptionKeys);
+            // loadConf can bring in null, which mustn't make createAsync throw
+            c.encryptionKeys = new TreeSet<>(Comparator.nullsFirst(Comparator.naturalOrder()));
+            c.encryptionKeys.addAll(this.encryptionKeys);
             c.properties = new TreeMap<>(this.properties);
             return c;
         } catch (CloneNotSupportedException e) {
@@ -314,7 +316,9 @@ public class ProducerConfigurationData implements Serializable, Cloneable {
 
     public void setSendTimeoutMs(int sendTimeout, TimeUnit timeUnit) {
         checkArgument(sendTimeout >= 0, "sendTimeout needs to be >= 0");
-        this.sendTimeoutMs = timeUnit.toMillis(sendTimeout);
+        // Only an explicit zero should disable the send timeout.
+        long timeoutMs = timeUnit.toMillis(sendTimeout);
+        this.sendTimeoutMs = sendTimeout > 0 ? Math.max(1L, timeoutMs) : timeoutMs;
     }
 
     public void setBatchingMaxPublishDelayMicros(long batchDelay, TimeUnit timeUnit) {
