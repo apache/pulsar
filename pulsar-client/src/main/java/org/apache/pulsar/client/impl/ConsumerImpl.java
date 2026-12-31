@@ -3359,13 +3359,18 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
 
     @Override
     protected void updateAutoScaleReceiverQueueHint() {
+        int permits = getAvailablePermits();
+        // While paused, each resize retains its new permits locally. Counting them would keep triggering
+        // growth up to the limit. Still account for any permit debt from a queue shrink.
+        if (paused && permits > 0) {
+            permits = 0;
+        }
         // Called from the enqueue path right after offer(): the message we just added may
         // already have been drained by a concurrent take() (which doesn't hold
         // incomingQueueLock), so clamp incomingMessages.size() to at least 1 to reflect the
         // post-enqueue state and avoid spuriously clearing the hint in that race.
         boolean prev = scaleReceiverQueueHint.getAndSet(
-                getAvailablePermits() + Math.max(1, incomingMessages.size())
-                        >= getCurrentReceiverQueueSize());
+                permits + Math.max(1, incomingMessages.size()) >= getCurrentReceiverQueueSize());
         log.debug().attr("updateautoscalereceiverqueuehint", prev)
                 .attr("get", scaleReceiverQueueHint.get())
                 .log("updateAutoScaleReceiverQueueHint ->");

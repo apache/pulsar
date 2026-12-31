@@ -262,8 +262,55 @@ public class AutoScaledReceiverQueueSizeTest extends SharedPulsarBaseTest {
         Awaitility.await().until(consumer.scaleReceiverQueueHint::get);
         consumer.pause();
 
-        // Pausing keeps all new permits local, so a pending receive can grow the queue up to its limit.
+        // Exercise the last doubling with the existing growth hint without queuing a billion messages.
+        consumer.setCurrentReceiverQueueSize(1 << 30);
         Assert.assertEquals(consumer.batchReceiveAsync().get(5, TimeUnit.SECONDS).size(), 1);
+        Assert.assertEquals(consumer.getCurrentReceiverQueueSize(), Integer.MAX_VALUE);
+    }
+
+    @DataProvider
+    public Object[][] pauseBeforeDelivery() {
+        return new Object[][] {{false}, {true}};
+    }
+
+    @Test(dataProvider = "pauseBeforeDelivery", timeOut = 20000)
+    public void testPausedBatchReceivePreservesPermitsOnResume(boolean pauseBeforeDelivery) throws Exception {
+        String topic = newTopicName();
+        @Cleanup
+        Producer<byte[]> producer = pulsarClient.newProducer().topic(topic).enableBatching(true)
+                .batchingMaxPublishDelay(1, TimeUnit.MINUTES).create();
+        @Cleanup
+        ConsumerImpl<byte[]> consumer = (ConsumerImpl<byte[]>) pulsarClient.newConsumer()
+                .topic(topic).subscriptionName("my-sub")
+                .receiverQueueSize(Integer.MAX_VALUE)
+                .autoScaledReceiverQueueSizeEnabled(true)
+                .batchReceivePolicy(BatchReceivePolicy.builder().maxNumMessages(-1).maxNumBytes(2000)
+                        .timeout(2, TimeUnit.SECONDS).build())
+                .subscribe();
+
+        // Flush a single producer batch either before pausing or while the batch receive is pending.
+        for (int i = 0; i < 10; i++) {
+            producer.sendAsync(new byte[100]);
+        }
+        if (pauseBeforeDelivery) {
+            // The broker can still send a batch on the permit granted before the pause.
+            Awaitility.await().until(() -> admin.topics().getStats(topic).getSubscriptions().get("my-sub")
+                    .getConsumers().get(0).getAvailablePermits() == 1);
+        } else {
+            producer.flush();
+            Awaitility.await().until(() -> consumer.numMessagesInQueue() == 10);
+        }
+
+        consumer.pause();
+        var batch = consumer.batchReceiveAsync();
+        if (pauseBeforeDelivery) {
+            Awaitility.await().until(consumer::hasPendingBatchReceive);
+            producer.flush();
+        }
+        Assert.assertEquals(batch.get(5, TimeUnit.SECONDS).size(), 10);
+        consumer.resume();
+        producer.send(new byte[100]);
+        Assert.assertNotNull(consumer.receive(5, TimeUnit.SECONDS), "Held permits: " + consumer.getAvailablePermits());
     }
 
     @DataProvider(name = "multiTopicsConsumerType")
