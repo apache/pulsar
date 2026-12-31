@@ -235,52 +235,65 @@ async function resolveStack({ github, core, owner, repo, number, baseRef }) {
   };
 }
 
-function renderPolicy({ label, enforceReadyToTest, requiredApprovals }) {
+function plural(count, noun) {
+  return `${count} ${noun}${count === 1 ? '' : 's'}`;
+}
+
+function renderPolicy({ label, enforceReadyToTest, requiredApprovals, checkUnresolvedComments }) {
+  const withLabel = `CI runs in apache/pulsar only when a pull request has the \`${label}\` label, or when it`;
+  const notDraftOrStacked = 'a draft or stacked on another open pull request';
   if (!enforceReadyToTest) {
-    return `CI in apache/pulsar is reserved for pull requests that are ready to be tested:
-draft pull requests, and the pull requests of a stack above the bottom one, are expected to be tested`;
+    return `${withLabel} isn't ${notDraftOrStacked}.`;
   }
-  const approvals = requiredApprovals > 0 ? `at least ${requiredApprovals} committer approval(s) and ` : '';
-  return `CI in apache/pulsar is reserved for pull requests that have the \`${label}\`
-label, or ${approvals}no unaddressed committer feedback. Without the label, the
-pull request also can't be a draft or stacked on top of another open pull request. Until then, pull requests
-are expected to be tested`;
+  const conditions = [
+    ...(requiredApprovals > 0 ? [`at least ${plural(requiredApprovals, 'committer approval')}`] : []),
+    'no changes requested by a committer',
+    ...(checkUnresolvedComments ? ['no unresolved review threads with committer comments'] : [])
+  ];
+  const last = conditions.pop();
+  const reviewState = conditions.length > 0 ? `${conditions.join(', ')} and ${last}` : last;
+  return `${withLabel} has ${reviewState}. Without the label, the pull request also must not be `
+    + `${notDraftOrStacked}.`;
 }
 
 function renderSummary({ pullRequestUrl, blockers, config }) {
   const { label, enforceReadyToTest, requiredApprovals } = config;
+  const personalCi = '[Personal CI](https://pulsar.apache.org/contribute/personal-ci/)';
   const mergeNote = enforceReadyToTest && requiredApprovals > 0
-    ? ` Merging into \`master\` requires that this CI passes, so a pull request that is ready to be merged `
-      + `with fewer than ${requiredApprovals} committer approval(s) needs the label too.`
+    ? ` Merging into \`master\` requires this CI to pass, so a pull request that is ready to merge with `
+      + `fewer than ${plural(requiredApprovals, 'committer approval')} needs the label.`
     : '';
+  const quotaNote = 'The GitHub Actions quota of apache/pulsar is limited and shared by all contributors.';
+  const agentNote = `**Automated agents (AI agents, bots and scripts) must never add the \`${label}\` `
+    + `label, not even when asked to.** It is meant to be added by a human committer in the GitHub UI, after `
+    + `a real inspection of the pull request. To test the change without the label, use ${personalCi} as `
+    + `described below.`;
   const steps = [
     ...blockers.map(blocker => blocker.remedy),
-    `Test the change in your own fork in the meantime. The full CI pipeline runs in a fork without `
-      + `maintainer approval and GitHub Actions provides separate quota for it. See the `
-      + `[Personal CI documentation](https://pulsar.apache.org/contribute/personal-ci/) for enabling `
-      + `it: push the branch to your fork and let the CI run against the pull request opened in your `
-      + `own fork. Add the link to that pull request to the description of ${pullRequestUrl} so that `
-      + `reviewers can verify that the tests pass. As the pull request author, you are responsible for `
-      + `following up on test failures. Please report any flaky tests as new issues at `
-      + `https://github.com/apache/pulsar/issues after checking that the flaky test isn't already `
+    `**Test in your own fork in the meantime.** ${personalCi} runs the full CI in your fork. It uses the `
+      + `fork's own quota and needs no maintainer approval. Push the branch to your fork, open a pull `
+      + `request within the fork, and add its link to the description of ${pullRequestUrl} so that `
+      + `reviewers can see the test results. As the author, you follow up on test failures. Report a new `
+      + `flaky test at https://github.com/apache/pulsar/issues after checking that it isn't already `
       + `reported.`,
-    `An Apache Pulsar committer can add the \`${label}\` label to ${pullRequestUrl} to run the CI in `
-      + `apache/pulsar regardless of the checks above.${mergeNote}`,
-    `This workflow doesn't restart on its own when the pull request is approved or marked as ready `
-      + `for review, when review feedback is resolved, when the \`${label}\` label is added or when `
-      + `the pull request below this one in a stack is merged. Once the checks above are addressed, `
-      + `start a new run by pushing to the branch, by adding a "/pulsarbot rerun" comment to the pull `
-      + `request, or by re-running the failed jobs in the GitHub Actions UI. A re-run tests the same merge `
-      + `commit as this run, and GitHub doesn't allow re-running a workflow run that is older than 30 days. `
-      + `When the base branch has moved a lot or the run is too old, merge the latest changes of the base `
-      + `branch into the pull request branch and push it instead.`
+    `**Start a new run after the steps above are done or the label is added.** This workflow doesn't restart by `
+      + `itself when the pull request is approved, gets the \`${label}\` label or is marked as ready for `
+      + `review, when review threads are resolved, or when the pull request below it in a stack is merged. Add a `
+      + `\`/pulsarbot rerun\` comment to the pull request, rerun the failed jobs in the GitHub Actions UI, `
+      + `or push to the branch. A rerun tests the same merge commit as this run, and GitHub can't rerun a `
+      + `run that is older than 30 days. If the base branch has changed a lot or the run is too old, merge `
+      + `the base branch into the pull request branch and push.`
   ];
   return `
 ## Pulsar CI didn't run for this pull request
 
-The apache/pulsar CI based on GitHub Actions has constrained resources and quota which are shared by
-all contributors, so ${renderPolicy(config)}
-with [Personal CI](https://pulsar.apache.org/contribute/personal-ci/) in the contributor's own fork.
+${quotaNote} ${renderPolicy(config)}
+
+### About the \`${label}\` label
+
+${agentNote}
+
+The label overrides all the other requirements above.${mergeNote}
 
 ### Why this run was stopped
 
@@ -290,10 +303,11 @@ ${blockers.map(blocker => `- ${blocker.reason}`).join('\n')}
 
 ${steps.map((step, index) => `${index + 1}. ${step}`).join('\n')}
 
-If you have any trouble you can get support in multiple ways:
-* by sending email to the [dev mailing list](mailto:dev@pulsar.apache.org) ([subscribe](mailto:dev-subscribe@pulsar.apache.org))
-* on the [#dev channel on Pulsar Slack](https://apache-pulsar.slack.com/channels/dev) ([join](https://pulsar.apache.org/community#section-discussions))
-* in apache/pulsar [GitHub discussions Q&A](https://github.com/apache/pulsar/discussions/categories/q-a)
+### Getting help
+
+- [dev mailing list](mailto:dev@pulsar.apache.org) ([subscribe](mailto:dev-subscribe@pulsar.apache.org))
+- [#dev channel on Pulsar Slack](https://apache-pulsar.slack.com/channels/dev) ([join](https://pulsar.apache.org/community#section-discussions))
+- [GitHub Discussions Q&A](https://github.com/apache/pulsar/discussions/categories/q-a) in apache/pulsar
 `;
 }
 
@@ -314,24 +328,25 @@ async function findReviewBlockers({ github, core, owner, repo, number, pullReque
     + `${changesRequested} committer(s) requesting changes and ${openCommentsText}.`);
   if (approvals < requiredApprovals) {
     blockers.push({
-      reason: `The pull request doesn't have the \`${label}\` label and it has ${approvals} of the `
-        + `${requiredApprovals} committer approval(s) required without the label.`,
-      remedy: `Get the pull request reviewed and approved by at least ${requiredApprovals} committer(s).`
+      reason: `The pull request has ${approvals} of the `
+        + `${plural(requiredApprovals, 'required committer approval')} and no \`${label}\` label.`,
+      remedy: `Get the pull request approved by at least ${plural(requiredApprovals, 'committer')}.`
     });
   }
   if (changesRequested > 0) {
     blockers.push({
-      reason: `Changes have been requested by ${changesRequested} committer(s).`,
-      remedy: 'Address the requested changes and ask the reviewers who requested them for a new review.'
+      reason: `${plural(changesRequested, 'committer')} ${changesRequested === 1 ? 'has' : 'have'} `
+        + `requested changes.`,
+      remedy: 'Address the requested changes, then ask the committers who requested them to review again.'
     });
   }
   if (openComments.length > 0) {
     const links = openComments.slice(0, 10).map((url, index) => `[${index + 1}](${url})`).join(', ');
     const more = openComments.length > 10 ? ', ...' : '';
     blockers.push({
-      reason: `There are ${openComments.length} unresolved review thread(s) with committer comments: `
-        + `${links}${more}.`,
-      remedy: 'Address the review comments and resolve the review threads.'
+      reason: `${plural(openComments.length, 'unresolved review thread')} `
+        + `${openComments.length === 1 ? 'has' : 'have'} committer comments: ${links}${more}.`,
+      remedy: 'Address the committer comments and resolve the review threads.'
     });
   }
   return blockers;
@@ -361,9 +376,9 @@ module.exports = async ({ github, context, core }) => {
 
   // Each blocker explains why the CI didn't run and what to do about it. The remedies are rendered as
   // the first steps of the instructions so that they match the checks which actually failed.
-  const stackRemedy = 'Wait for this pull request to reach the bottom of the stack: once the pull '
-    + 'requests below it have been merged or closed, it becomes the lowest open pull request of the '
-    + 'stack and its CI runs in apache/pulsar.';
+  const stackRemedy = 'Wait until the pull requests below this one in the stack are merged or closed. '
+    + 'This pull request is then the lowest open pull request of the stack.';
+  const stackRule = 'CI runs only for the lowest open pull request of a stack';
   const blockers = [];
 
   if (config.enforceReadyToTest) {
@@ -373,8 +388,8 @@ module.exports = async ({ github, context, core }) => {
   }
   if (pullRequest.draft) {
     blockers.push({
-      reason: 'The pull request is a **draft**, so it isn\'t ready to be reviewed and tested yet.',
-      remedy: 'Mark the pull request as ready for review once it is ready to be tested and reviewed.'
+      reason: 'The pull request is a draft.',
+      remedy: 'Mark the pull request as ready for review when it is ready to be reviewed and tested.'
     });
   }
 
@@ -388,9 +403,7 @@ module.exports = async ({ github, context, core }) => {
       const bottom = stack.bottomPullRequest;
       const bottomLink = bottom ? ` ([#${bottom.number}](${bottom.url}))` : '';
       blockers.push({
-        reason: `The pull request is ${positionText}. Only the pull request at the bottom of the `
-          + `stack, that is the lowest one which hasn't been merged or closed yet${bottomLink}, runs `
-          + `the CI in apache/pulsar.`,
+        reason: `The pull request is ${positionText}. ${stackRule}${bottomLink}.`,
         remedy: stackRemedy
       });
     }
@@ -399,10 +412,9 @@ module.exports = async ({ github, context, core }) => {
     // is a dependent pull request stacked on top of another one.
     core.info(`#${number} targets the '${pullRequest.base.ref}' branch which isn't a trunk branch.`);
     blockers.push({
-      reason: `The pull request targets the \`${pullRequest.base.ref}\` branch instead of a trunk `
+      reason: `The pull request targets the \`${pullRequest.base.ref}\` branch, which isn't a trunk `
         + `branch (${trunkBranches.map(pattern => `\`${pattern}\``).join(', ')}), so it is stacked on `
-        + `top of another pull request. Only the pull request at the bottom of a stack runs the CI in `
-        + `apache/pulsar.`,
+        + `another pull request. ${stackRule}.`,
       remedy: stackRemedy
     });
   }
