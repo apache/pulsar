@@ -201,11 +201,11 @@ public class ScalableTopicLayoutsTest {
         ScalableTopicLayouts layouts = ScalableTopicLayouts.create(admin, scenario(false), run);
         layouts.recordAfter(admin);
 
-        SegmentSplits.Split split = new SegmentSplits.Split(TOPIC, 0, List.of(2L, 3L), 1, 2);
+        SegmentSplits.Split split = new SegmentSplits.Split(TOPIC, 0, List.of(2L, 3L), 1, 2, 1);
         assertThatCode(() -> layouts.verifySplits(List.of(split))).doesNotThrowAnyException();
         assertThatThrownBy(() -> layouts.verifySplits(List.of())).hasMessageContaining("aren't those that the splits");
         assertThatThrownBy(() -> layouts.verifySplits(List.of(split,
-                new SegmentSplits.Split(TOPIC, 1, List.of(4L, 5L), 1, 2))))
+                new SegmentSplits.Split(TOPIC, 1, List.of(4L, 5L), 1, 2, 1))))
                 .hasMessageContaining("aren't those that the splits");
     }
 
@@ -218,9 +218,9 @@ public class ScalableTopicLayoutsTest {
         ScalableTopicLayouts layouts = ScalableTopicLayouts.create(admin, scenario(false), run);
         layouts.recordAfter(admin);
 
-        SegmentSplits.Split split = new SegmentSplits.Split(TOPIC, 0, List.of(2L, 3L), 1, 2);
-        List<SegmentSplits.Split> withMerge = List.of(split, new SegmentSplits.Split(TOPIC, 2, List.of(4L), 3, 4),
-                new SegmentSplits.Split(TOPIC, 3, List.of(4L), 3, 4));
+        SegmentSplits.Split split = new SegmentSplits.Split(TOPIC, 0, List.of(2L, 3L), 1, 2, 1);
+        List<SegmentSplits.Split> withMerge = List.of(split, new SegmentSplits.Split(TOPIC, 2, List.of(4L), 3, 4, 1),
+                new SegmentSplits.Split(TOPIC, 3, List.of(4L), 3, 4, 1));
         assertThat(layouts.hasSplits(withMerge)).isTrue();
         assertThatCode(() -> layouts.verifySplits(withMerge)).doesNotThrowAnyException();
         assertThatThrownBy(() -> layouts.verifySplits(List.of(split)))

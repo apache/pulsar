@@ -1014,13 +1014,16 @@ public class RunReportTest {
                 + " \"warmupMessages\": 20000, \"measurementStartEpochMs\": " + START
                 + ", \"measurementEndEpochMs\": " + (START + 120_000) + "}");
 
+        Files.writeString(run.resolve("segment-splits.json"), "[]");
+
         Path file = RunReport.write(run, new RunReport.Run("scenario.yaml", "run-1", "image:tag",
                 json(CLUSTER),
                 json("{\"applications\": {\"count\": 1}, \"measurement\": {\"messages\": 0},"
                         + " \"warmup\": {\"messages\": 0},"
                         + " \"rate\": 1000}"), null, null, List.of()), mapper);
 
-        assertThat(Files.readString(file)).contains("| Messages | 120,000 measured, 20,000 warmup |");
+        assertThat(Files.readString(file)).contains("| Messages | 120,000 measured, 20,000 warmup |")
+                .contains("## Splits and merges");
     }
 
     private JsonNode json(String text) throws IOException {
@@ -1096,6 +1099,37 @@ public class RunReportTest {
         JsonNode defaults = mapper.readTree("{\"topics\": {\"count\": 1}, \"applications\": {}}");
         assertThat(RunReport.topicDivision(defaults.path("topics"))).isEmpty();
         assertThat(RunReport.consumerType(defaults)).isEqualTo("Key_Shared");
+    }
+
+    @Test
+    public void reportsHowLongTheNewSegmentsOfSplitsAndMergesTook() throws IOException {
+        JsonNode workload = mapper.readTree("{\"applications\": {\"count\": 3, \"subscriptionPrefix\": \"app-\"}}");
+        StringBuilder report = new StringBuilder();
+        RunReport.appendSegmentSplits(report, run, workload, mapper, 1_000);
+        assertThat(report).isEmpty();
+        String split = "{\"topic\": \"a,b\", \"segmentId\": %d, \"children\": %s, \"requestedEpochMs\": %d,"
+                + " \"completedEpochMs\": %d, \"round\": %d}";
+        Files.writeString(run.resolve("segment-splits.json"), "[" + String.join(",",
+                split.formatted(0, "[2, 3]", 11_000, 11_100, 1), split.formatted(1, "[4, 5]", 11_200, 11_500, 1),
+                split.formatted(2, "[6]", 16_000, 16_040, 1), split.formatted(3, "[6]", 16_000, 16_040, 1),
+                split.formatted(6, "[7, 8]", 31_010, 31_030, 2)) + "]");
+        String header = "topic,segmentId,messages,firstReceivedEpochMs,lastReceivedEpochMs\n";
+        for (int application = 0; application < 2; application++) {
+            Path directory = RunReport.applicationDirectory(run, workload, application);
+            Files.createDirectories(directory);
+            // The second application gets nothing from segments 5 and later
+            List<String> receipts = List.of("0,9,1500,11050", "2,9,11150,1", "3,9,11160,1", "4,9,11600,1",
+                    "5,9,13200,1", "6,9,16070,1");
+            Files.writeString(directory.resolve("segment-receipts.csv"), header + "\"a,b\","
+                    + String.join("\n\"a,b\",", receipts.subList(0, application == 0 ? 6 : 4)) + "\n");
+        }
+        // Whether the third one received something isn't known
+        Files.createDirectories(RunReport.applicationDirectory(run, workload, 2));
+        RunReport.appendSegmentSplits(report, run, workload, mapper, 1_000);
+        assertThat(report.toString()).contains(
+                "| Splits, round 1 | 10.0 s | 2 | 0.5 s | 100 ms | 300 ms | 160 ms | 2,000 ms | 1 of 8 |\n"
+                + "| Merges, round 1 | 15.0 s | 1 | 0.0 s | 40 ms | 40 ms | 70 ms | 70 ms | 1 of 2 |\n"
+                + "| Splits, round 2 | 30.0 s | 1 | 0.0 s | 20 ms | 20 ms | – | – | 4 of 4 |\n");
     }
 
     @Test

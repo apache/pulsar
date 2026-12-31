@@ -148,6 +148,7 @@ public class SegmentSplitsTest {
                 8L, 9L);
         assertThat(made).extracting(SegmentSplits.Split::children).containsExactly(List.of(2L, 3L), List.of(4L),
                 List.of(4L), List.of(5L, 6L), List.of(7L), List.of(7L), List.of(8L, 9L), List.of(10L), List.of(10L));
+        assertThat(made).extracting(SegmentSplits.Split::round).containsExactly(1, 1, 1, 2, 2, 2, 3, 3, 3);
         assertThat(made.get(1).requestedEpochMs()).isEqualTo(made.get(2).requestedEpochMs())
                 .isGreaterThanOrEqualTo(start + 1_000);
         assertThat(splits.awaitSegments(TOPIC, 1)).containsExactly(0L, 1L, 2L, 3L, 4L, 5L, 6L, 7L, 8L, 9L,
@@ -243,7 +244,7 @@ public class SegmentSplitsTest {
     }
 
     private static void verify(String... receipts) throws Exception {
-        verify(List.of(new SegmentSplits.Split(TOPIC, 0, List.of(2L, 3L), 1_000, 1_010)), receipts);
+        verify(List.of(new SegmentSplits.Split(TOPIC, 0, List.of(2L, 3L), 1_000, 1_010, 1)), receipts);
     }
 
     private static void verify(List<SegmentSplits.Split> splits, String... receipts) throws Exception {
@@ -275,9 +276,9 @@ public class SegmentSplitsTest {
         all.addAll(List.of(lines));
         Files.write(application.resolve(SegmentSplits.REPUBLISHED_FILE), all);
         List<String> status = new ArrayList<>();
-        SegmentSplits.verifyRepublished(List.of(new SegmentSplits.Split(topic, 0, List.of(2L, 3L), 1, 2),
-                        new SegmentSplits.Split(topic, 2, List.of(4L), 3, 4),
-                        new SegmentSplits.Split(topic, 3, List.of(4L), 3, 4)),
+        SegmentSplits.verifyRepublished(List.of(new SegmentSplits.Split(topic, 0, List.of(2L, 3L), 1, 2, 1),
+                        new SegmentSplits.Split(topic, 2, List.of(4L), 3, 4, 1),
+                        new SegmentSplits.Split(topic, 3, List.of(4L), 3, 4, 1)),
                 scenario(new IotScenario.Splits(0, 1, 1, 0, 1)), applications, status::add);
         return status;
     }
@@ -308,8 +309,8 @@ public class SegmentSplitsTest {
 
     @Test
     public void aStreamConsumerReadsAMergedSegmentAfterBothOldOnes() throws Exception {
-        List<SegmentSplits.Split> merge = List.of(new SegmentSplits.Split(TOPIC, 2, List.of(4L), 1_000, 1_010),
-                new SegmentSplits.Split(TOPIC, 3, List.of(4L), 1_000, 1_010));
+        List<SegmentSplits.Split> merge = List.of(new SegmentSplits.Split(TOPIC, 2, List.of(4L), 1_000, 1_010, 1),
+                new SegmentSplits.Split(TOPIC, 3, List.of(4L), 1_000, 1_010, 1));
         verify(merge, "2,5,100,2000", "3,5,100,2500", "4,5,2500,3000");
         assertThatThrownBy(() -> verify(merge, "2,5,100,2000", "3,5,100,2500", "4,5,2100,3000"))
                 .hasMessageContaining("400 ms before the last one of segment 3");

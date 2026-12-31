@@ -72,8 +72,10 @@ final class SegmentSplits implements AutoCloseable {
      *
      * @param requestedEpochMs when the launcher sent the request
      * @param completedEpochMs when it had the answer, with which the new segments are in the topic's layout
+     * @param round the round of the split, or of the split whose new segments the merge takes, from 1
      */
-    record Split(String topic, long segmentId, List<Long> children, long requestedEpochMs, long completedEpochMs) {
+    record Split(String topic, long segmentId, List<Long> children, long requestedEpochMs, long completedEpochMs,
+                 int round) {
     }
 
     private final PulsarAdmin admin;
@@ -185,7 +187,7 @@ final class SegmentSplits implements AutoCloseable {
                 List<Long> children = awaitSealed(topic, List.of(segmentId), 2);
                 segments.remove(segmentId);
                 segments.addAll(children);
-                splits.add(new Split(topic, segmentId, children, requested, completed));
+                splits.add(new Split(topic, segmentId, children, requested, completed, round + 1));
                 // After each, so that a failure leaves those before it
                 MAPPER.writeValue(file.toFile(), splits);
             }
@@ -214,7 +216,7 @@ final class SegmentSplits implements AutoCloseable {
             split.children().forEach(segments::remove);
             segments.addAll(merged);
             split.children().forEach(segmentId ->
-                    splits.add(new Split(split.topic(), segmentId, merged, requested, completed)));
+                    splits.add(new Split(split.topic(), segmentId, merged, requested, completed, round + 1)));
             MAPPER.writeValue(file.toFile(), splits);
         }
         status.accept(String.format(Locale.ROOT, "Merged %d pair(s) of segments in %.1f s, round %d of %d",
