@@ -227,6 +227,8 @@ public class PersistentTopicTest extends MockedBookKeeperTestCase {
                 .compactor(compactor)
                 .build();
         brokerService = pulsarTestContext.getBrokerService();
+        pulsarTestContext.getPulsarResources().getNamespaceResources()
+                .createPolicies(TopicName.get(successTopicName).getNamespaceObject(), new Policies());
 
         managedLedgerFactory = pulsarTestContext.getDefaultManagedLedgerFactory();
         doAnswer(invocationOnMock -> CompletableFuture.completedFuture(null))
@@ -1451,8 +1453,7 @@ public class PersistentTopicTest extends MockedBookKeeperTestCase {
         policies.max_consumers_per_topic = 3;
 
         pulsarTestContext.getPulsarResources().getNamespaceResources()
-                .createPolicies(TopicName.get(successTopicName).getNamespaceObject(),
-                        policies);
+                .setPolicies(TopicName.get(successTopicName).getNamespaceObject(), __ -> policies);
 
         testMaxConsumersShared();
     }
@@ -1545,8 +1546,7 @@ public class PersistentTopicTest extends MockedBookKeeperTestCase {
         policies.max_consumers_per_topic = 3;
 
         pulsarTestContext.getPulsarResources().getNamespaceResources()
-                .createPolicies(TopicName.get(successTopicName).getNamespaceObject(),
-                        policies);
+                .setPolicies(TopicName.get(successTopicName).getNamespaceObject(), __ -> policies);
 
         testMaxConsumersFailover();
     }
@@ -2526,8 +2526,7 @@ public class PersistentTopicTest extends MockedBookKeeperTestCase {
         policies.compaction_threshold = 1L;
 
         pulsarTestContext.getPulsarResources().getNamespaceResources()
-                .createPolicies(TopicName.get(successTopicName).getNamespaceObject(),
-                        policies);
+                .setPolicies(TopicName.get(successTopicName).getNamespaceObject(), __ -> policies);
 
         PersistentTopic topic = ownMock(Mockito.spy(new PersistentTopic(successTopicName, ledgerMock, brokerService)));
         topic.initialize().get();
@@ -2566,8 +2565,7 @@ public class PersistentTopicTest extends MockedBookKeeperTestCase {
         policies.compaction_threshold = 1L;
 
         pulsarTestContext.getPulsarResources().getNamespaceResources()
-                .createPolicies(TopicName.get(successTopicName).getNamespaceObject(),
-                        policies);
+                .setPolicies(TopicName.get(successTopicName).getNamespaceObject(), __ -> policies);
 
         PersistentTopic topic = ownMock(Mockito.spy(new PersistentTopic(successTopicName, ledgerMock, brokerService)));
         topic.initialize().get();
@@ -2601,8 +2599,7 @@ public class PersistentTopicTest extends MockedBookKeeperTestCase {
         policies.compaction_threshold = 0L;
 
         pulsarTestContext.getPulsarResources().getNamespaceResources()
-                .createPolicies(TopicName.get(successTopicName).getNamespaceObject(),
-                        policies);
+                .setPolicies(TopicName.get(successTopicName).getNamespaceObject(), __ -> policies);
 
         doReturn(1000L).when(ledgerMock).getEstimatedBacklogSize();
 
@@ -2776,10 +2773,6 @@ public class PersistentTopicTest extends MockedBookKeeperTestCase {
         Consumer consumer = new Consumer(nonDeletableSubscription1, SubType.Shared, topic.getName(), 1, 0, "consumer1",
                 true, serverCnx, "app1", Collections.emptyMap(), false, null, MessageId.latest, DEFAULT_CONSUMER_EPOCH);
         addConsumerToSubscription.invoke(topic, nonDeletableSubscription1, consumer);
-
-        pulsarTestContext.getPulsarResources().getNamespaceResources()
-                .createPolicies(TopicName.get(successTopicName).getNamespaceObject(),
-                        new Policies());
 
         doReturn(System.currentTimeMillis() - TimeUnit.MINUTES.toMillis(6)).when(cursorMock).getLastActive();
 
@@ -2991,7 +2984,7 @@ public class PersistentTopicTest extends MockedBookKeeperTestCase {
         namespaceClusters.add("namespace-cluster");
         policies.replication_clusters = namespaceClusters;
         pulsarTestContext.getPulsarResources().getNamespaceResources()
-                .createPolicies(TopicName.get(successTopicName).getNamespaceObject(), policies);
+                .setPolicies(TopicName.get(successTopicName).getNamespaceObject(), __ -> policies);
 
         topic = new PersistentTopic(successTopicName, ledgerMock, brokerService);
         topic.initialize().join();
