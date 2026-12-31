@@ -111,7 +111,7 @@ public class ReaderBuilderImpl<T> implements ReaderBuilder<T> {
         // Creating the reader goes on after this method has returned. With a copy, the builder can be changed and used
         // again meanwhile.
         ReaderConfigurationData<T> readerConf = conf.clone();
-        // This list is a view of the array that was passed to the builder
+        // ReaderConfigurationData.clone() shares the interceptor list with the builder.
         if (readerConf.getReaderInterceptorList() != null) {
             readerConf.setReaderInterceptorList(new ArrayList<>(readerConf.getReaderInterceptorList()));
         }
@@ -282,7 +282,7 @@ public class ReaderBuilderImpl<T> implements ReaderBuilder<T> {
     @SafeVarargs
     public final ReaderBuilder<T> intercept(ReaderInterceptor<T>... interceptors) {
         if (interceptors != null) {
-            this.conf.setReaderInterceptorList(Arrays.asList(interceptors));
+            this.conf.setReaderInterceptorList(Arrays.asList(interceptors.clone()));
         }
         return this;
     }
