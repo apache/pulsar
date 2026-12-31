@@ -85,9 +85,13 @@ public class KeyValueSchemaImpl<K, V> extends AbstractSchema<KeyValue<K, V>> imp
         return new KeyValueSchemaImpl<>(keySchema, valueSchema, keyValueEncodingType);
     }
 
-    private static final Schema<KeyValue<byte[], byte[]>> KV_BYTES = new KeyValueSchemaImpl<>(
-        BytesSchema.of(),
-        BytesSchema.of());
+    private static final Schema<KeyValue<byte[], byte[]>> KV_BYTES = newSharedKvBytes();
+
+    private static Schema<KeyValue<byte[], byte[]>> newSharedKvBytes() {
+        KeyValueSchemaImpl<byte[], byte[]> schema = new KeyValueSchemaImpl<>(BytesSchema.of(), BytesSchema.of());
+        schema.schemaInfo = ImmutableSchemaInfo.copyOf(schema.schemaInfo);
+        return schema;
+    }
 
     public static Schema<KeyValue<byte[], byte[]>> kvBytes() {
         return KV_BYTES;

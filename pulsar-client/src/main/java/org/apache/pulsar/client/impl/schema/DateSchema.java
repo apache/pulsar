@@ -32,10 +32,7 @@ public class DateSchema extends AbstractSchema<Date> {
    private static final SchemaInfo SCHEMA_INFO;
 
    static {
-       SCHEMA_INFO = SchemaInfoImpl.builder()
-             .name("Date")
-             .type(SchemaType.DATE)
-             .schema(new byte[0]).build();
+       SCHEMA_INFO = ImmutableSchemaInfo.of("Date", SchemaType.DATE);
        INSTANCE = new DateSchema();
    }
 

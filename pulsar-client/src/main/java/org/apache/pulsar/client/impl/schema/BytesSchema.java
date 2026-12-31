@@ -31,10 +31,7 @@ public class BytesSchema extends AbstractSchema<byte[]> {
     private static final SchemaInfo SCHEMA_INFO;
 
     static {
-        SCHEMA_INFO = SchemaInfoImpl.builder()
-            .name("Bytes")
-            .type(SchemaType.BYTES)
-            .schema(new byte[0]).build();
+        SCHEMA_INFO = ImmutableSchemaInfo.of("Bytes", SchemaType.BYTES);
         INSTANCE = new BytesSchema();
     }
 

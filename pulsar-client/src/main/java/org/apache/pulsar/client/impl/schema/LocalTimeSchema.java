@@ -32,10 +32,7 @@ public class LocalTimeSchema extends AbstractSchema<LocalTime> {
    private static final SchemaInfo SCHEMA_INFO;
 
    static {
-       SCHEMA_INFO = SchemaInfoImpl.builder()
-             .name("LocalTime")
-             .type(SchemaType.LOCAL_TIME)
-             .schema(new byte[0]).build();
+       SCHEMA_INFO = ImmutableSchemaInfo.of("LocalTime", SchemaType.LOCAL_TIME);
        INSTANCE = new LocalTimeSchema();
    }
 

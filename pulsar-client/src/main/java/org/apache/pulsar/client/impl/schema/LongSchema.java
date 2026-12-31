@@ -32,10 +32,7 @@ public class LongSchema extends AbstractSchema<Long> {
     private static final SchemaInfo SCHEMA_INFO;
 
     static {
-        SCHEMA_INFO = SchemaInfoImpl.builder()
-            .name("INT64")
-            .type(SchemaType.INT64)
-            .schema(new byte[0]).build();
+        SCHEMA_INFO = ImmutableSchemaInfo.of("INT64", SchemaType.INT64);
         INSTANCE = new LongSchema();
     }
 

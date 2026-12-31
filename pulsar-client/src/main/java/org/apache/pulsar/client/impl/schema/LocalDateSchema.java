@@ -32,10 +32,7 @@ public class LocalDateSchema extends AbstractSchema<LocalDate> {
    private static final SchemaInfo SCHEMA_INFO;
 
    static {
-       SCHEMA_INFO = SchemaInfoImpl.builder()
-             .name("LocalDate")
-             .type(SchemaType.LOCAL_DATE)
-             .schema(new byte[0]).build();
+       SCHEMA_INFO = ImmutableSchemaInfo.of("LocalDate", SchemaType.LOCAL_DATE);
        INSTANCE = new LocalDateSchema();
    }
 

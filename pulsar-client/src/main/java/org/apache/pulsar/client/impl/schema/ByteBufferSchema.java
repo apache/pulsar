@@ -32,10 +32,7 @@ public class ByteBufferSchema extends AbstractSchema<ByteBuffer> {
     private static final SchemaInfo SCHEMA_INFO;
 
     static {
-        SCHEMA_INFO = SchemaInfoImpl.builder()
-            .name("ByteBuffer")
-            .type(SchemaType.BYTES)
-            .schema(new byte[0]).build();
+        SCHEMA_INFO = ImmutableSchemaInfo.of("ByteBuffer", SchemaType.BYTES);
         INSTANCE = new ByteBufferSchema();
     }
 

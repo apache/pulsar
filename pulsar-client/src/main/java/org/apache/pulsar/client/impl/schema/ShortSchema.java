@@ -32,10 +32,7 @@ public class ShortSchema extends AbstractSchema<Short> {
     private static final SchemaInfo SCHEMA_INFO;
 
     static {
-        SCHEMA_INFO = SchemaInfoImpl.builder()
-            .name("INT16")
-            .type(SchemaType.INT16)
-            .schema(new byte[0]).build();
+        SCHEMA_INFO = ImmutableSchemaInfo.of("INT16", SchemaType.INT16);
         INSTANCE = new ShortSchema();
     }
 

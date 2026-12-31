@@ -57,11 +57,7 @@ public class AutoConsumeSchema implements Schema<GenericRecord> {
 
     private SchemaInfoProvider schemaInfoProvider;
 
-    public static final SchemaInfo SCHEMA_INFO = SchemaInfoImpl.builder()
-            .name("AutoConsume")
-            .type(SchemaType.AUTO_CONSUME)
-            .schema(new byte[0])
-            .build();
+    public static final SchemaInfo SCHEMA_INFO = ImmutableSchemaInfo.of("AutoConsume", SchemaType.AUTO_CONSUME);
 
     private ConcurrentMap<SchemaVersion, Schema<?>> initSchemaMap() {
         ConcurrentMap<SchemaVersion, Schema<?>> schemaMap = new ConcurrentHashMap<>();

@@ -32,10 +32,7 @@ public class FloatSchema extends AbstractSchema<Float> {
     private static final SchemaInfo SCHEMA_INFO;
 
     static {
-        SCHEMA_INFO = SchemaInfoImpl.builder()
-                .name("Float")
-                .type(SchemaType.FLOAT)
-                .schema(new byte[0]).build();
+        SCHEMA_INFO = ImmutableSchemaInfo.of("Float", SchemaType.FLOAT);
         INSTANCE = new FloatSchema();
     }
 
