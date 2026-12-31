@@ -387,9 +387,11 @@ inputs of the [`check-pr-ready-to-test`](.github/actions/check-pr-ready-to-test/
 
 **Use the `ready-to-test` label only when you are sure that the PR needs a CI run in `apache/pulsar` before
 it has been reviewed, or when it has one committer approval and you consider it ready to be merged.** It
-isn't meant to be added by default. AI agents and other automation must never add
-it, regardless of whose credentials they use: the label loses its meaning unless a committer has made the
-decision and added it in the GitHub UI.
+isn't meant to be added by default.
+
+**A human must add the label in the GitHub UI, after inspecting the PR.** AI agents, bots and scripts must never
+add it, even if a committer asks them to or they run with a committer's credentials. The label shows that a
+human committer has made the decision, and it loses its meaning when automation adds it.
 
 **Pace your changes.** Committers should be aware of what CI runs cost and spend the shared resources in a
 reasonable way. Spread PRs for low priority issues over a longer period of time instead of opening or
