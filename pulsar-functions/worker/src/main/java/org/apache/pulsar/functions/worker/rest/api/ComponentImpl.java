@@ -63,6 +63,7 @@ import org.apache.pulsar.client.admin.PulsarAdminException;
 import org.apache.pulsar.client.admin.internal.FunctionsImpl;
 import org.apache.pulsar.client.api.Message;
 import org.apache.pulsar.client.api.MessageId;
+import org.apache.pulsar.client.api.MessageIdAdv;
 import org.apache.pulsar.client.api.Producer;
 import org.apache.pulsar.client.api.Reader;
 import org.apache.pulsar.client.api.Schema;
@@ -1095,21 +1096,20 @@ public abstract class ComponentImpl implements Component<PulsarWorkerService> {
             if (reader == null) {
                 return null;
             }
+            TopicName inputTopic = TopicName.get(inputTopicToWrite);
             long curTime = System.currentTimeMillis();
             long maxTime = curTime + 1000;
             while (curTime < maxTime) {
-                Message msg = reader.readNext(10000, TimeUnit.MILLISECONDS);
+                Message<byte[]> msg = reader.readNext(10000, TimeUnit.MILLISECONDS);
                 if (msg == null) {
                     break;
                 }
                 if (msg.getProperties().containsKey("__pfn_input_msg_id__")
                         && msg.getProperties().containsKey("__pfn_input_topic__")) {
-                    MessageId newMsgId = MessageId.fromByteArray(
-                            Base64.getDecoder().decode((String) msg.getProperties().get("__pfn_input_msg_id__")));
-
-                    if (msgId.equals(newMsgId)
-                            && msg.getProperties().get("__pfn_input_topic__")
-                            .equals(TopicName.get(inputTopicToWrite).toString())) {
+                    MessageId sourceId = MessageId.fromByteArray(
+                            Base64.getDecoder().decode(msg.getProperties().get("__pfn_input_msg_id__")));
+                    String sourceTopic = msg.getProperties().get("__pfn_input_topic__");
+                    if (matchesTriggerInput(inputTopic, msgId, sourceTopic, sourceId)) {
                         return new String(msg.getData());
                     }
                 }
@@ -1131,6 +1131,24 @@ public abstract class ComponentImpl implements Component<PulsarWorkerService> {
                 producer.closeAsync();
             }
         }
+    }
+
+    private static boolean matchesTriggerInput(TopicName inputTopic, MessageId sentId,
+                                               String sourceTopic, MessageId sourceId) {
+        if (sentId.equals(sourceId) && inputTopic.toString().equals(sourceTopic)) {
+            return true;
+        }
+        if (!(sentId instanceof MessageIdAdv sent) || !(sourceId instanceof MessageIdAdv source)) {
+            return false;
+        }
+        // The sink records the physical partition. A partitioned producer reports its index in the ID,
+        // while a producer opened directly on a partition reports -1 and the topic already names it.
+        TopicName partition = inputTopic.getPartition(sent.getPartitionIndex());
+        return partition.toString().equals(sourceTopic)
+                && partition.getPartitionIndex() == source.getPartitionIndex()
+                && sent.getLedgerId() == source.getLedgerId()
+                && sent.getEntryId() == source.getEntryId()
+                && sent.getBatchIndex() == source.getBatchIndex();
     }
 
     @Override
