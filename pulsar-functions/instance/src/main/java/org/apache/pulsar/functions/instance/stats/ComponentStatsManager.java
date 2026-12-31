@@ -28,6 +28,7 @@ import java.util.concurrent.TimeUnit;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.pulsar.functions.proto.Function;
 import org.apache.pulsar.functions.proto.InstanceCommunication;
+import org.apache.pulsar.functions.proto.InstanceCommunication.FunctionStatus;
 
 @Slf4j
 public abstract class ComponentStatsManager implements AutoCloseable {
@@ -39,6 +40,22 @@ public abstract class ComponentStatsManager implements AutoCloseable {
     protected final FunctionCollectorRegistry collectorRegistry;
 
     protected final EvictingQueue emptyQueue = EvictingQueue.create(0);
+
+    /** Serialize eviction and insertion with snapshots so status readers never iterate the live queue. */
+    static final class ExceptionHistory {
+        private static final int CAPACITY = 10;
+        private final EvictingQueue<FunctionStatus.ExceptionInformation> exceptions = EvictingQueue.create(CAPACITY);
+
+        synchronized void add(FunctionStatus.ExceptionInformation info) {
+            exceptions.add(info);
+        }
+
+        synchronized EvictingQueue<FunctionStatus.ExceptionInformation> snapshot() {
+            EvictingQueue<FunctionStatus.ExceptionInformation> snapshot = EvictingQueue.create(CAPACITY);
+            snapshot.addAll(exceptions);
+            return snapshot;
+        }
+    }
 
     public static final String USER_METRIC_PREFIX = "user_metric_";
 
