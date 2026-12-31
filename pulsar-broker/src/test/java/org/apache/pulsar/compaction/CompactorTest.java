@@ -38,6 +38,7 @@ import java.util.Optional;
 import java.util.Random;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
@@ -367,7 +368,7 @@ public class CompactorTest extends MockedPulsarServiceBaseTest {
         Assert.assertEquals(compactor.getPhaseOneLoopReadTimeoutInSeconds(), 60);
     }
 
-    @Test
+    @Test(timeOut = 10000)
     public void testCompactedWithConcurrentSend() throws Exception {
         String topic = "persistent://my-property/my-ns/testCompactedWithConcurrentSend";
 
@@ -377,23 +378,28 @@ public class CompactorTest extends MockedPulsarServiceBaseTest {
                 .messageRoutingMode(MessageRoutingMode.SinglePartition)
                 .create();
 
+        // Give the compactor a non-empty topic even if it starts before the background sender.
+        producer.newMessage().key("0").value("0".getBytes()).send();
+
+        // The sends block, so they don't run on the common pool
+        @Cleanup("shutdownNow")
+        ExecutorService sender = Executors.newSingleThreadExecutor();
         var future = CompletableFuture.runAsync(() -> {
-            for (int i = 0; i < 100; i++) {
+            for (int i = 1; i < 100; i++) {
                 try {
                     producer.newMessage().key(String.valueOf(i)).value(String.valueOf(i).getBytes()).send();
                 } catch (PulsarClientException e) {
                     throw new RuntimeException(e);
                 }
             }
-        });
+        }, sender);
 
         PersistentTopic persistentTopic = (PersistentTopic) pulsar.getBrokerService().getTopicReference(topic).get();
         PulsarTopicCompactionService topicCompactionService =
                 (PulsarTopicCompactionService) persistentTopic.getTopicCompactionService();
 
+        long compactedLedgerId = compact(topic);
         Awaitility.await().untilAsserted(() -> {
-            long compactedLedgerId = compact(topic);
-            Thread.sleep(300);
             Optional<CompactedTopicContext> compactedTopicContext = topicCompactionService.getCompactedTopic()
                     .getCompactedTopicContext();
             Assert.assertTrue(compactedTopicContext.isPresent());
@@ -407,7 +413,7 @@ public class CompactorTest extends MockedPulsarServiceBaseTest {
                 lastCompactedPosition.getEntryId()).compareTo(lastMessagePosition.ledgerId(),
                 lastMessagePosition.entryId()) >= 0);
 
-        future.join();
+        future.get();
     }
 
     @Test

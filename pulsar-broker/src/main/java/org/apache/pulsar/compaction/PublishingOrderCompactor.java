@@ -49,17 +49,19 @@ public class PublishingOrderCompactor extends AbstractTwoPhaseCompactor<MessageI
 
     @Override
     protected boolean compactMessage(String topic, Map<String, MessageId> latestForKey,
-        RawMessage m, MessageMetadata metadata, MessageId id) {
+        RawMessage m, MessageMetadata metadata, MessageId id, CompactionContext context) {
         boolean deletedMessage = false;
         boolean replaceMessage = false;
         Pair<String, Integer> keyAndSize = extractKeyAndSize(m, metadata);
         if (keyAndSize != null) {
             if (keyAndSize.getRight() > 0) {
+                context.recordValue(keyAndSize.getLeft());
                 MessageId old = latestForKey.put(keyAndSize.getLeft(), id);
                 replaceMessage = old != null;
             } else {
                 deletedMessage = true;
                 latestForKey.remove(keyAndSize.getLeft());
+                context.recordTombstone(keyAndSize.getLeft(), id);
             }
         } else {
             if (!topicCompactionRetainNullKey) {
@@ -74,7 +76,7 @@ public class PublishingOrderCompactor extends AbstractTwoPhaseCompactor<MessageI
 
     @Override
     protected boolean compactBatchMessage(String topic, Map<String, MessageId> latestForKey,
-        RawMessage m, MessageMetadata metadata, MessageId id) {
+        RawMessage m, MessageMetadata metadata, MessageId id, CompactionContext context) {
         boolean deletedMessage = false;
         try {
             int numMessagesInBatch = metadata.getNumMessagesInBatch();
@@ -91,6 +93,7 @@ public class PublishingOrderCompactor extends AbstractTwoPhaseCompactor<MessageI
                         continue;
                     }
                     if (e.getRight() > 0) {
+                        context.recordValue(e.getMiddle());
                         MessageId old = latestForKey.put(e.getMiddle(), e.getLeft());
                         if (old != null) {
                             mxBean.addCompactionRemovedEvent(topic);
@@ -98,6 +101,7 @@ public class PublishingOrderCompactor extends AbstractTwoPhaseCompactor<MessageI
                     } else {
                         latestForKey.remove(e.getMiddle());
                         deleteCnt++;
+                        context.recordTombstone(e.getMiddle(), e.getLeft());
                         mxBean.addCompactionRemovedEvent(topic);
                     }
                 }
@@ -106,6 +110,7 @@ public class PublishingOrderCompactor extends AbstractTwoPhaseCompactor<MessageI
                 deletedMessage = true;
             }
         } catch (IOException ioe) {
+            context.unreadableBatch = true;
             log.info()
                     .attr("message", id)
                     .exception(ioe)
@@ -118,7 +123,7 @@ public class PublishingOrderCompactor extends AbstractTwoPhaseCompactor<MessageI
     protected List<ImmutableTriple<MessageId, String, Integer>> extractIdsAndKeysAndSizeFromBatch(
         RawMessage msg, MessageMetadata metadata)
         throws IOException {
-        return RawBatchConverter.extractIdsAndKeysAndSize(msg, metadata);
+        return RawBatchConverter.extractIdsAndKeysAndSize(msg, metadata, conf.getMaxMessageUncompressedSize());
     }
 
 }

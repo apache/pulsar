@@ -88,6 +88,10 @@ public class ManagedLedgerConfig {
     @Getter
     @Setter
     private boolean cacheEvictionByMarkDeletedPosition = false;
+    /**
+     * Selects the active cursor container when the ledger opens. Changes to this setting, including through
+     * {@link ManagedLedger#setConfig(ManagedLedgerConfig)}, do not affect an already open ledger.
+     */
     @Getter
     @Setter
     private boolean cacheEvictionByExpectedReadCount = true;

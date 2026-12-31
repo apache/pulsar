@@ -21,14 +21,14 @@ package org.apache.pulsar.broker.resources;
 /**
  * Persisted subscription-level metadata for a scalable topic.
  *
- * <p>Stored at: {@code /topics/{tenant}/{namespace}/{topic}/subscriptions/{subscription}}
+ * <p>Stored at: {@code /topics/{tenant}/{namespace}/{encodedTopicName}/subscriptions/{encodedSubscription}}
  *
  * <p>The subscription name is encoded in the znode path, so only subscription-kind info
  * is carried in the value. The {@link SubscriptionType} tells the controller whether to
  * coordinate segment-to-consumer assignment for this subscription.
  *
  * <p>The set of consumer registrations for this subscription is persisted as children
- * of this node under {@code .../consumers/{consumerName}} — see
+ * of this node under {@code .../consumers/{encodedConsumerName}} — see
  * {@link ConsumerRegistration}.
  */
 public record SubscriptionMetadata(SubscriptionType type) {}

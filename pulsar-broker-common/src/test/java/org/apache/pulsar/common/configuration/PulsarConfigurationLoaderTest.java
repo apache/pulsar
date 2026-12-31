@@ -251,6 +251,17 @@ public class PulsarConfigurationLoaderTest {
     }
 
     @Test
+    public void testSubscriptionPatternMaxLengthAllowsLegacyNegativeAtStartup() throws Exception {
+        Properties properties = new Properties();
+        properties.setProperty("clusterName", "test");
+        properties.setProperty("subscriptionPatternMaxLength", "-1");
+        ServiceConfiguration configuration =
+                PulsarConfigurationLoader.create(properties, ServiceConfiguration.class);
+        assertEquals(configuration.getSubscriptionPatternMaxLength(), -1);
+        assertTrue(isComplete(configuration));
+    }
+
+    @Test
     public void testBackwardCompatibility() throws IOException {
         File testConfigFile = new File("tmp." + System.currentTimeMillis() + ".properties");
         if (testConfigFile.exists()) {

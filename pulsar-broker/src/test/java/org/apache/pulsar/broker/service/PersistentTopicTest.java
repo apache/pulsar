@@ -30,6 +30,7 @@ import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.anyString;
 import static org.mockito.Mockito.atLeast;
+import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.doReturn;
@@ -38,6 +39,7 @@ import static org.mockito.Mockito.eq;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.matches;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
@@ -46,6 +48,7 @@ import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertSame;
+import static org.testng.Assert.assertThrows;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.fail;
 import io.netty.buffer.ByteBuf;
@@ -86,6 +89,7 @@ import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
 import lombok.Cleanup;
 import lombok.CustomLog;
@@ -114,6 +118,8 @@ import org.apache.pulsar.broker.PulsarService;
 import org.apache.pulsar.broker.ServiceConfiguration;
 import org.apache.pulsar.broker.namespace.NamespaceService;
 import org.apache.pulsar.broker.namespace.TopicExistsInfo;
+import org.apache.pulsar.broker.service.nonpersistent.NonPersistentStickyKeyDispatcherMultipleConsumers;
+import org.apache.pulsar.broker.service.nonpersistent.NonPersistentTopic;
 import org.apache.pulsar.broker.service.persistent.AbstractPersistentDispatcherMultipleConsumers;
 import org.apache.pulsar.broker.service.persistent.GeoPersistentReplicator;
 import org.apache.pulsar.broker.service.persistent.PersistentDispatcherMultipleConsumers;
@@ -133,8 +139,10 @@ import org.apache.pulsar.client.api.Schema;
 import org.apache.pulsar.client.api.transaction.TxnID;
 import org.apache.pulsar.client.impl.ConnectionPool;
 import org.apache.pulsar.client.impl.LookupService;
+import org.apache.pulsar.client.impl.MessageIdImpl;
 import org.apache.pulsar.client.impl.ProducerBuilderImpl;
 import org.apache.pulsar.client.impl.PulsarClientImpl;
+import org.apache.pulsar.client.impl.TopicMessageIdImpl;
 import org.apache.pulsar.client.impl.conf.ProducerConfigurationData;
 import org.apache.pulsar.common.allocator.PulsarByteBufAllocator;
 import org.apache.pulsar.common.api.proto.CommandAck.AckType;
@@ -172,6 +180,7 @@ import org.mockito.stubbing.Answer;
 import org.testng.Assert;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 @Test(groups = "broker")
@@ -223,10 +232,10 @@ public class PersistentTopicTest extends MockedBookKeeperTestCase {
         doAnswer(invocationOnMock -> CompletableFuture.completedFuture(null))
                 .when(managedLedgerFactory).getManagedLedgerPropertiesAsync(any());
         doAnswer(invocation -> {
-            DeleteLedgerCallback deleteLedgerCallback = invocation.getArgument(1);
+            DeleteLedgerCallback deleteLedgerCallback = invocation.getArgument(2);
             deleteLedgerCallback.deleteLedgerComplete(null);
             return null;
-        }).when(managedLedgerFactory).asyncDelete(any(), any(), any());
+        }).when(managedLedgerFactory).asyncDelete(any(), any(), any(), any());
         // Mock serviceCnx.
         serverCnx = ownMock(spyWithClassAndConstructorArgsRecordingInvocations(ServerCnx.class,
                 pulsarTestContext.getPulsarService()));
@@ -242,7 +251,7 @@ public class PersistentTopicTest extends MockedBookKeeperTestCase {
         eventLoopGroup = new MultiThreadIoEventLoopGroup(LocalIoHandler.newFactory());
         doReturn(eventLoopGroup.next()).when(channel).eventLoop();
         doReturn(channel).when(ctx).channel();
-        doReturn(ctx).when(serverCnx).ctx();
+        stubServerCnxEventLoop(serverCnx);
         doReturn(CompletableFuture.completedFuture(Optional.of(true))).when(serverCnx).checkConnectionLiveness();
 
         NamespaceService nsSvc = pulsarTestContext.getPulsarService().getNamespaceService();
@@ -395,11 +404,40 @@ public class PersistentTopicTest extends MockedBookKeeperTestCase {
     }
 
     @Test
+    public void testMarkerPublishDoesNotDriveNonMarkerCounterNegativeWhenContextIsRecycled() {
+        PersistentTopic topic = new PersistentTopic(successTopicName, ledgerMock, brokerService);
+
+        // A replicated marker's pooled publish context can be recycled and re-obtained for a non-marker message
+        // once completed() runs, so the decrement must use the marker flag captured at publish time.
+        final AtomicBoolean marker = new AtomicBoolean(true);
+        Topic.PublishContext publishContext = new Topic.PublishContext() {
+            @Override
+            public void completed(Exception e, long ledgerId, long entryId) {
+                marker.set(false);
+            }
+
+            @Override
+            public boolean isMarkerMessage() {
+                return marker.get();
+            }
+        };
+        ByteBuf payload = Unpooled.wrappedBuffer("content".getBytes());
+        try {
+            topic.publishMessage(payload, publishContext);
+        } finally {
+            payload.release();
+        }
+
+        assertEquals(topic.getPendingWriteOps().get(), 0L);
+        assertEquals(topic.getPendingNonMarkerWriteOps().get(), 0L);
+    }
+
+    @Test
     public void testPublishTxnMessageCompletesPublishContextOnce() throws Exception {
         pulsarTestContext.getConfig().setTransactionCoordinatorEnabled(true);
         TransactionBuffer transactionBuffer = mock(TransactionBuffer.class);
         doReturn(CompletableFuture.completedFuture(PositionFactory.create(1, 2)))
-                .when(transactionBuffer).appendBufferToTxn(any(), anyLong(), any());
+                .when(transactionBuffer).appendBufferToTxn(any(), anyLong(), any(), any());
         TransactionBufferProvider transactionBufferProvider = mock(TransactionBufferProvider.class);
         doReturn(transactionBuffer).when(transactionBufferProvider).newTransactionBuffer(any());
         doReturn(transactionBufferProvider).when(pulsarTestContext.getPulsarService()).getTransactionBufferProvider();
@@ -644,6 +682,10 @@ public class PersistentTopicTest extends MockedBookKeeperTestCase {
         topic.getProducers().values().forEach(producer -> Assert.assertEquals(producer.getEpoch(), 3));
     }
 
+    private void stubServerCnxEventLoop(ServerCnx cnx) {
+        doReturn(ctx).when(cnx).ctx();
+    }
+
     private Producer getMockedProducerWithSpecificAddress(Topic topic, long producerId, InetAddress address) {
         final String producerNameBase = "producer";
         final String role = "appid1";
@@ -654,6 +696,7 @@ public class PersistentTopicTest extends MockedBookKeeperTestCase {
         doReturn(new InetSocketAddress(address, 1234)).when(cnx).clientAddress();
         doReturn(address.getHostAddress()).when(cnx).clientSourceAddress();
         doReturn(new PulsarCommandSenderImpl(null, cnx, maxTopicListInFlightLimiter)).when(cnx).getCommandSender();
+        stubServerCnxEventLoop(cnx);
 
         return new Producer(topic, cnx, producerId, producerNameBase + producerId, role, false, null,
                 SchemaVersion.Latest, 0, false, ProducerAccessMode.Shared, Optional.empty(), true);
@@ -767,6 +810,215 @@ public class PersistentTopicTest extends MockedBookKeeperTestCase {
     }
 
     @Test
+    public void testFailedCursorOpenLeavesUsageCount() throws Exception {
+        PersistentTopic topic = new PersistentTopic(successTopicName, ledgerMock, brokerService);
+        topic.initialize().join();
+        ManagedLedgerException failure = new ManagedLedgerException("cursor open failed");
+        doAnswer(invocation -> {
+            OpenCursorCallback callback = invocation.getArgument(4);
+            callback.openCursorFailed(failure, invocation.getArgument(5));
+            return null;
+        }).when(ledgerMock).asyncOpenCursor(eq(successSubName), any(InitialPosition.class), any(), any(), any(), any());
+
+        // Creating a subscription doesn't count as a use of the topic
+        assertThatThrownBy(() -> topic.createSubscription(successSubName, InitialPosition.Latest, false,
+                Collections.emptyMap()).get(30, TimeUnit.SECONDS))
+                .hasRootCause(failure);
+        assertThat(topic.currentUsageCount()).isZero();
+
+        // A consumer that fails to subscribe is counted and then uncounted once
+        CommandSubscribe cmd = new CommandSubscribe()
+                .setConsumerId(1)
+                .setTopic(successTopicName)
+                .setSubscription(successSubName)
+                .setConsumerName("consumer-name")
+                .setRequestId(1)
+                .setSubType(SubType.Exclusive);
+        assertThatThrownBy(() -> topic.subscribe(getSubscriptionOption(cmd)).get(30, TimeUnit.SECONDS))
+                .hasRootCause(failure);
+        assertThat(topic.currentUsageCount()).isZero();
+    }
+
+    @DataProvider
+    public Object[][] topicDomains() {
+        return new Object[][]{{true}, {false}};
+    }
+
+    private AbstractTopic newTopic(boolean persistent) throws Exception {
+        AbstractTopic topic = persistent ? new PersistentTopic(successTopicName, ledgerMock, brokerService)
+                : new NonPersistentTopic("non-persistent://prop/ns-abc/successTopic", brokerService);
+        topic.initialize().get(30, TimeUnit.SECONDS);
+        return topic;
+    }
+
+    @Test(dataProvider = "topicDomains")
+    public void testSubscribeOfClosedConnectionLeavesUsageCount(boolean persistent) throws Exception {
+        AbstractTopic topic = newTopic(persistent);
+        doReturn(false).when(serverCnx).isActive();
+        CommandSubscribe cmd = new CommandSubscribe()
+                .setConsumerId(1)
+                .setTopic(successTopicName)
+                .setSubscription(successSubName)
+                .setConsumerName("consumer-name")
+                .setRequestId(1)
+                .setSubType(SubType.Exclusive);
+
+        assertThatThrownBy(() -> topic.subscribe(getSubscriptionOption(cmd)).get(30, TimeUnit.SECONDS))
+                .hasRootCauseInstanceOf(BrokerServiceException.ConnectionClosedException.class);
+        // The consumer was counted, and is uncounted once.
+        Awaitility.await().untilAsserted(() -> assertThat(topic.currentUsageCount()).isZero());
+    }
+
+    @DataProvider
+    public Object[][] dispatcherFamilies() {
+        return new Object[][]{{true, SubType.Exclusive}, {true, SubType.Shared},
+                {false, SubType.Exclusive}, {false, SubType.Shared}, {false, SubType.Key_Shared}};
+    }
+
+    /** As when a cursor reset or a topic close removes the consumer before the subscribe sees the closed connection. */
+    @Test(dataProvider = "dispatcherFamilies")
+    public void testSubscribeOfRemovedConsumerLeavesUsageCount(boolean persistent, SubType subType) throws Exception {
+        AbstractTopic topic = newTopic(persistent);
+        AtomicInteger removed = new AtomicInteger();
+        doAnswer(invocation -> {
+            for (Consumer consumer : List.copyOf(topic.getSubscription(successSubName).getConsumers())) {
+                consumer.close();
+                removed.incrementAndGet();
+            }
+            return false;
+        }).when(serverCnx).isActive();
+
+        assertThatThrownBy(() -> subscribe(topic, subType, 1))
+                .isInstanceOf(ExecutionException.class);
+        assertThat(removed.get()).isEqualTo(1);
+        Awaitility.await().untilAsserted(() -> assertThat(topic.currentUsageCount()).isZero());
+    }
+
+    @DataProvider
+    public Object[][] replacements() {
+        return new Object[][]{{true, SubType.Exclusive, 0}, {true, SubType.Failover, 1},
+                {false, SubType.Exclusive, 0}, {false, SubType.Failover, 1},
+                {false, SubType.Shared, 0}, {false, SubType.Shared, 1},
+                {false, SubType.Key_Shared, 0}, {false, SubType.Key_Shared, 1}};
+    }
+
+    /** A replacement equals the consumer it replaces: same consumer ID and client address. */
+    @Test(dataProvider = "replacements")
+    public void testLateCloseLeavesTheReplacement(boolean persistent, SubType subType, int others) throws Exception {
+        AbstractTopic topic = newTopic(persistent);
+        // This selector looks consumers up by equality.
+        brokerService.getPulsar().getConfiguration().setSubscriptionKeySharedUseConsistentHashing(false);
+        // Another consumer keeps the subscription alive. Without one, a non-persistent topic gets a new subscription.
+        if (others > 0) {
+            subscribe(topic, subType, 2);
+        }
+        Consumer consumer = subscribe(topic, subType, 1);
+        consumer.close();
+        Consumer replacement = subscribe(topic, subType, 1);
+        assertThat(replacement).isEqualTo(consumer);
+
+        try {
+            consumer.close();
+        } catch (BrokerServiceException expected) {
+            // A single-active dispatcher says that it doesn't have the consumer.
+        }
+        Subscription subscription = topic.getSubscription(successSubName);
+        assertThat(subscription.getConsumers()).anyMatch(attached -> attached == replacement);
+        if (subType == SubType.Key_Shared) {
+            assertThat(selectableConsumers(subscription)).anyMatch(attached -> attached == replacement);
+        }
+        assertThat(topic.currentUsageCount()).isEqualTo(others + 1);
+
+        replacement.close();
+        assertThat(topic.currentUsageCount()).isEqualTo(others);
+    }
+
+    private static Set<Consumer> selectableConsumers(Subscription subscription) {
+        return ((NonPersistentStickyKeyDispatcherMultipleConsumers) subscription.getDispatcher()).getSelector()
+                .getConsumerKeyHashRanges().keySet();
+    }
+
+    /** As when a client subscribes again on the same connection while the broker disconnects its consumer. */
+    @Test
+    public void testReplacementAddedBeforeTheRemovalIsRemovedAtItsClose() throws Exception {
+        AbstractTopic topic = newTopic(false);
+        Consumer other = subscribe(topic, SubType.Key_Shared, 2);
+        Consumer consumer = subscribe(topic, SubType.Key_Shared, 1);
+        Consumer replacement = subscribe(topic, SubType.Key_Shared, 1);
+
+        consumer.close();
+        Subscription subscription = topic.getSubscription(successSubName);
+        assertThat(subscription.getConsumers()).hasSize(2).anyMatch(attached -> attached == replacement);
+
+        replacement.close();
+        assertThat(subscription.getConsumers()).containsExactly(other);
+        assertThat(selectableConsumers(subscription)).containsExactly(other);
+        assertThat(topic.currentUsageCount()).isEqualTo(1);
+    }
+
+    /** The first consumer is closed while its range is being checked, and a replacement joins before the rejection. */
+    @Test
+    public void testRejectedStickyConsumerIsCountedOnceAndLeavesTheReplacement() throws Exception {
+        AbstractTopic topic = newTopic(false);
+        Consumer other = subscribeAsync(topic, SubType.Key_Shared, 2, stickyRange(0, 9)).get(30, TimeUnit.SECONDS);
+        CompletableFuture<Optional<Boolean>> livenessCheck = new CompletableFuture<>();
+        doReturn(livenessCheck).when(serverCnx).checkConnectionLiveness();
+        CompletableFuture<Consumer> rejected = subscribeAsync(topic, SubType.Key_Shared, 1, stickyRange(0, 9));
+        Subscription subscription = topic.getSubscription(successSubName);
+        Consumer pending = subscription.getConsumers().stream().filter(c -> c != other).findFirst().orElseThrow();
+        pending.close();
+        Consumer replacement =
+                subscribeAsync(topic, SubType.Key_Shared, 1, stickyRange(10, 19)).get(30, TimeUnit.SECONDS);
+        assertThat(replacement).isEqualTo(pending);
+
+        livenessCheck.complete(Optional.of(true));
+        assertThatThrownBy(() -> rejected.get(30, TimeUnit.SECONDS))
+                .hasRootCauseInstanceOf(BrokerServiceException.ConsumerAssignException.class);
+        assertThat(subscription.getConsumers()).hasSize(2).anyMatch(attached -> attached == replacement);
+        assertThat(topic.currentUsageCount()).isEqualTo(2);
+    }
+
+    private static KeySharedMeta stickyRange(int start, int end) {
+        KeySharedMeta meta = new KeySharedMeta().setKeySharedMode(KeySharedMode.STICKY);
+        meta.addHashRange().setStart(start).setEnd(end);
+        return meta;
+    }
+
+    private Consumer subscribe(Topic topic, SubType subType, long consumerId) throws Exception {
+        return subscribeAsync(topic, subType, consumerId,
+                new KeySharedMeta().setKeySharedMode(KeySharedMode.AUTO_SPLIT)).get(30, TimeUnit.SECONDS);
+    }
+
+    private CompletableFuture<Consumer> subscribeAsync(Topic topic, SubType subType, long consumerId,
+                                                       KeySharedMeta keySharedMeta) {
+        return topic.subscribe(SubscriptionOption.builder().cnx(serverCnx)
+                .subscriptionName(successSubName).consumerId(consumerId).subType(subType)
+                .consumerName("consumer-" + consumerId).isDurable(topic instanceof PersistentTopic)
+                .metadata(Collections.emptyMap()).initialPosition(InitialPosition.Latest)
+                .subscriptionProperties(Optional.empty())
+                .keySharedMeta(keySharedMeta)
+                .build());
+    }
+
+    /** A start message ID of a type that the non-durable subscribe doesn't take makes it throw. */
+    @Test
+    public void testSubscribeThatThrowsLeavesUsageCount() throws Exception {
+        PersistentTopic topic = new PersistentTopic(successTopicName, ledgerMock, brokerService);
+        topic.initialize().join();
+        SubscriptionOption option = SubscriptionOption.builder().cnx(serverCnx)
+                .subscriptionName(successSubName).consumerId(1).subType(SubType.Exclusive)
+                .consumerName("consumer-name").isDurable(false)
+                .startMessageId(new TopicMessageIdImpl(successTopicName, new MessageIdImpl(1, 1, -1)))
+                .metadata(Collections.emptyMap()).initialPosition(InitialPosition.Latest)
+                .subscriptionProperties(Optional.empty())
+                .build();
+
+        assertThatThrownBy(() -> topic.subscribe(option).get(30, TimeUnit.SECONDS))
+                .hasRootCauseInstanceOf(ClassCastException.class);
+        Awaitility.await().untilAsserted(() -> assertThat(topic.currentUsageCount()).isZero());
+    }
+
+    @Test
     public void testDurableCursorFencingRequiresFreshOwnershipBeforeClose() throws Exception {
         PersistentTopic topic = (PersistentTopic) brokerService.getOrCreateTopic(successTopicName)
                 .get(30, TimeUnit.SECONDS);
@@ -814,12 +1066,14 @@ public class PersistentTopicTest extends MockedBookKeeperTestCase {
 
     @Test
     public void testFencedPublishStillClosesTopicWhenReadmissionGateFails() throws Exception {
-        PersistentTopic topic = (PersistentTopic) brokerService.getOrCreateTopic(successTopicName)
-                .get(30, TimeUnit.SECONDS);
         NamespaceService nsSvc = pulsarTestContext.getPulsarService().getNamespaceService();
         // For example, a custom bundle assignment strategy throws while the gate resolves the topic's bundle.
         doThrow(new IllegalStateException("bundle assignment failed"))
                 .when(nsSvc).requireFreshOwnershipBeforeReadmission(TopicName.get(successTopicName));
+        // Load the topic only after stubbing nsSvc: the loading thread still calls nsSvc after it completes the load
+        // future, and a call from another thread on a mock that is being stubbed can break the stubbing.
+        PersistentTopic topic = (PersistentTopic) brokerService.getOrCreateTopic(successTopicName)
+                .get(30, TimeUnit.SECONDS);
         ManagedLedgerFencedException fenced = new ManagedLedgerFencedException("publish observed fencing");
         List<Runnable> pendingAddFailures = new ArrayList<>();
         doAnswer(invocation -> {
@@ -842,11 +1096,13 @@ public class PersistentTopicTest extends MockedBookKeeperTestCase {
 
     @Test
     public void testFencedCursorOpenStillClosesTopicWhenReadmissionGateFails() throws Exception {
-        PersistentTopic topic = (PersistentTopic) brokerService.getOrCreateTopic(successTopicName)
-                .get(30, TimeUnit.SECONDS);
         NamespaceService nsSvc = pulsarTestContext.getPulsarService().getNamespaceService();
         doThrow(new IllegalStateException("bundle assignment failed"))
                 .when(nsSvc).requireFreshOwnershipBeforeReadmission(TopicName.get(successTopicName));
+        // Load the topic only after stubbing nsSvc: the loading thread still calls nsSvc after it completes the load
+        // future, and a call from another thread on a mock that is being stubbed can break the stubbing.
+        PersistentTopic topic = (PersistentTopic) brokerService.getOrCreateTopic(successTopicName)
+                .get(30, TimeUnit.SECONDS);
         ManagedLedgerFencedException fenced = new ManagedLedgerFencedException("cursor open observed fencing");
         List<Runnable> pendingCursorFailures = new ArrayList<>();
         doAnswer(invocation -> {
@@ -863,6 +1119,105 @@ public class PersistentTopicTest extends MockedBookKeeperTestCase {
         assertThatThrownBy(() -> subscription.getNow(null)).hasRootCause(fenced);
         Awaitility.await().untilAsserted(() ->
                 assertThat(brokerService.getTopicReference(successTopicName)).isEmpty());
+    }
+
+    @Test
+    public void testManagedLedgerVersionConflictOnLoadRequiresFreshOwnership() throws Exception {
+        final String topic = "persistent://prop/ns-abc/versionConflictTopic";
+        // Another broker updated the managed-ledger metadata while this broker was initializing it.
+        ManagedLedgerException.BadVersionException conflict =
+                new ManagedLedgerException.BadVersionException("another writer updated the managed ledger");
+        failManagedLedgerOpen(topic, new ManagedLedgerException(conflict));
+
+        assertThatThrownBy(() -> brokerService.getOrCreateTopic(topic).get(30, TimeUnit.SECONDS))
+                .hasRootCause(conflict);
+        verify(pulsarTestContext.getPulsarService().getNamespaceService())
+                .requireFreshOwnershipBeforeReadmission(TopicName.get(topic));
+    }
+
+    @Test
+    public void testUnrelatedManagedLedgerFailureOnLoadKeepsCachedOwnership() throws Exception {
+        final String topic = "persistent://prop/ns-abc/bookiesUnavailableTopic";
+        ManagedLedgerException unavailable = new ManagedLedgerException("bookies are unavailable");
+        failManagedLedgerOpen(topic, unavailable);
+
+        assertThatThrownBy(() -> brokerService.getOrCreateTopic(topic).get(30, TimeUnit.SECONDS))
+                .hasRootCause(unavailable);
+        verify(pulsarTestContext.getPulsarService().getNamespaceService(), never())
+                .requireFreshOwnershipBeforeReadmission(any());
+    }
+
+    @Test
+    public void testCompactionCursorFenceDuringLoadRequiresFreshOwnership() throws Exception {
+        pulsarTestContext.getConfig().setBrokerServiceCompactionThresholdInBytes(1);
+        ManagedLedgerFencedException fenced = new ManagedLedgerFencedException("compaction cursor observed fencing");
+        doAnswer(invocation -> {
+            OpenCursorCallback callback = invocation.getArgument(4);
+            callback.openCursorFailed(fenced, invocation.getArgument(5));
+            return null;
+        }).when(ledgerMock).asyncOpenCursor(eq(Codec.encode(Compactor.COMPACTION_SUBSCRIPTION)),
+                any(InitialPosition.class), any(), any(), any(), any());
+
+        assertThatThrownBy(() -> brokerService.getOrCreateTopic(successTopicName).get(30, TimeUnit.SECONDS))
+                .hasRootCause(fenced);
+        verify(pulsarTestContext.getPulsarService().getNamespaceService(), atLeastOnce())
+                .requireFreshOwnershipBeforeReadmission(TopicName.get(successTopicName));
+    }
+
+    @Test
+    public void testDeduplicationCursorFenceDuringLoadRequiresFreshOwnership() throws Exception {
+        pulsarTestContext.getConfig().setBrokerDeduplicationEnabled(true);
+        ManagedLedgerFencedException fenced =
+                new ManagedLedgerFencedException("deduplication cursor observed fencing");
+        doAnswer(invocation -> {
+            OpenCursorCallback callback = invocation.getArgument(1);
+            callback.openCursorFailed(fenced, invocation.getArgument(2));
+            return null;
+        }).when(ledgerMock).asyncOpenCursor(eq(PersistentTopic.DEDUPLICATION_CURSOR_NAME),
+                any(OpenCursorCallback.class), any());
+
+        assertThatThrownBy(() -> brokerService.getOrCreateTopic(successTopicName).get(30, TimeUnit.SECONDS))
+                .hasRootCause(fenced);
+        verify(pulsarTestContext.getPulsarService().getNamespaceService())
+                .requireFreshOwnershipBeforeReadmission(TopicName.get(successTopicName));
+    }
+
+    @Test
+    public void testReplicatorCursorFenceHiddenByAnotherReplicatorRequiresFreshOwnership() throws Exception {
+        PersistentTopic topic = (PersistentTopic) brokerService.getOrCreateTopic(successTopicName).get();
+        String localCluster = pulsarTestContext.getConfig().getClusterName();
+        ManagedLedgerException unavailable = new ManagedLedgerException("first replicator cursor is unavailable");
+        ManagedLedgerFencedException fenced = new ManagedLedgerFencedException("second replicator cursor is fenced");
+        failReplicatorCursorOpen(topic, "remote-1", unavailable);
+        failReplicatorCursorOpen(topic, "remote-2", fenced);
+        topic.topicPolicies.getReplicationClusters()
+                .updateNamespaceValue(Arrays.asList(localCluster, "remote-1", "remote-2"));
+
+        // The replication check reports only the first replicator's failure, which hides the fence.
+        assertThatThrownBy(() -> topic.checkReplication().get(30, TimeUnit.SECONDS))
+                .hasRootCause(unavailable);
+        verify(pulsarTestContext.getPulsarService().getNamespaceService())
+                .requireFreshOwnershipBeforeReadmission(TopicName.get(successTopicName));
+    }
+
+    private void failReplicatorCursorOpen(PersistentTopic topic, String remoteCluster,
+                                          ManagedLedgerException failure) {
+        doAnswer(invocation -> {
+            OpenCursorCallback callback = invocation.getArgument(2);
+            callback.openCursorFailed(failure, invocation.getArgument(3));
+            return null;
+        }).when(ledgerMock).asyncOpenCursor(
+                eq(PersistentReplicator.getReplicatorName(topic.getReplicatorPrefix(), remoteCluster)),
+                any(InitialPosition.class), any(OpenCursorCallback.class), any());
+    }
+
+    @SuppressWarnings("unchecked")
+    private void failManagedLedgerOpen(String topic, ManagedLedgerException failure) {
+        doAnswer(invocation -> {
+            ((OpenLedgerCallback) invocation.getArgument(2)).openLedgerFailed(failure, null);
+            return null;
+        }).when(managedLedgerFactory).asyncOpen(eq(TopicName.get(topic).getPersistenceNamingEncoding()),
+                any(ManagedLedgerConfig.class), any(OpenLedgerCallback.class), any(Supplier.class), any());
     }
 
     @Test
@@ -942,6 +1297,22 @@ public class PersistentTopicTest extends MockedBookKeeperTestCase {
             consumer.close();
             previousSubType = subType;
         }
+    }
+
+    @Test
+    public void testConsumerCloseSchedulesCloseNotificationWhenRemoveFails() throws Exception {
+        PersistentTopic topic = new PersistentTopic(successTopicName, ledgerMock, brokerService);
+        PersistentSubscription sub = new PersistentSubscription(topic, "sub-1", cursorMock, false);
+        Consumer consumer = new Consumer(sub, SubType.Exclusive, topic.getName(), 1 /* consumer id */, 0,
+                "Cons1"/* consumer name */,
+                true, serverCnx, "myrole-1", Collections.emptyMap(), false /* read compacted */, null, MessageId.latest,
+                DEFAULT_CONSUMER_EPOCH);
+        sub.addConsumer(consumer);
+        sub.removeConsumer(consumer);
+
+        // The Exclusive dispatcher no longer has the consumer, so removeConsumer throws inside close()
+        assertThrows(BrokerServiceException.ServerMetadataException.class, consumer::close);
+        verify(serverCnx).scheduleNotifyConsumerClosed(consumer);
     }
 
     @Test
@@ -1191,6 +1562,7 @@ public class PersistentTopicTest extends MockedBookKeeperTestCase {
         doReturn(new InetSocketAddress(address, 1234)).when(cnx).clientAddress();
         doReturn(address.getHostAddress()).when(cnx).clientSourceAddress();
         doReturn(new PulsarCommandSenderImpl(null, cnx, maxTopicListInFlightLimiter)).when(cnx).getCommandSender();
+        stubServerCnxEventLoop(cnx);
 
         return new Consumer(sub, SubType.Shared, topic.getName(), consumerId, 0, consumerNameBase + consumerId, true,
                 cnx, role, Collections.emptyMap(), false, null, MessageId.latest, DEFAULT_CONSUMER_EPOCH);
@@ -2050,6 +2422,50 @@ public class PersistentTopicTest extends MockedBookKeeperTestCase {
         verify(compactedTopic, Mockito.times(1)).newCompactedLedger(position, ledgerId);
     }
 
+    private static CompactedTopicContext mockCompactedTopicContext(long ledgerId) {
+        LedgerHandle ledgerHandle = mock(LedgerHandle.class);
+        when(ledgerHandle.getId()).thenReturn(ledgerId);
+        CompactedTopicContext context = mock(CompactedTopicContext.class);
+        when(context.getLedger()).thenReturn(ledgerHandle);
+        return context;
+    }
+
+    @Test
+    public void testCompactorSubscriptionKeepsLedgerStoredByOverlappingAck() {
+        List<MarkDeleteCallback> markDeletes = new ArrayList<>();
+        doAnswer(invocation -> markDeletes.add(invocation.getArgument(2)))
+                .when(cursorMock).asyncMarkDelete(any(), any(), any(MarkDeleteCallback.class), any());
+        // Each acknowledgment replaces the ledger of the one before it. Ledger 1 is the one stored at first.
+        CompactedTopic compactedTopic = mock(CompactedTopic.class);
+        for (long ledgerId = 2; ledgerId <= 4; ledgerId++) {
+            CompactedTopicContext previousContext = mockCompactedTopicContext(ledgerId - 1);
+            when(compactedTopic.newCompactedLedger(any(Position.class), eq(ledgerId)))
+                    .thenReturn(CompletableFuture.completedFuture(previousContext));
+        }
+        PersistentSubscription sub = new PulsarCompactorSubscription(
+                new PersistentTopic(successTopicName, ledgerMock, brokerService), compactedTopic,
+                Compactor.COMPACTION_SUBSCRIPTION, cursorMock);
+
+        // The mark-delete of ledger 3 fails while the one of ledger 2 is still being persisted
+        sub.acknowledgeMessageAsync(List.of(PositionFactory.create(1, 2)), AckType.Cumulative,
+                Map.of(Compactor.COMPACTED_TOPIC_LEDGER_PROPERTY, 2L));
+        sub.acknowledgeMessageAsync(List.of(PositionFactory.create(1, 3)), AckType.Cumulative,
+                Map.of(Compactor.COMPACTED_TOPIC_LEDGER_PROPERTY, 3L));
+        markDeletes.get(1).markDeleteFailed(new ManagedLedgerException("injected"), null);
+        doReturn(PositionFactory.create(1, 2)).when(cursorMock).getPersistentMarkDeletedPosition();
+        markDeletes.get(0).markDeleteComplete(null);
+        verify(compactedTopic).deleteCompactedLedger(1);
+        verify(compactedTopic, never()).deleteCompactedLedger(2);
+
+        sub.acknowledgeMessageAsync(List.of(PositionFactory.create(1, 4)), AckType.Cumulative,
+                Map.of(Compactor.COMPACTED_TOPIC_LEDGER_PROPERTY, 4L));
+        doReturn(PositionFactory.create(1, 4)).when(cursorMock).getPersistentMarkDeletedPosition();
+        markDeletes.get(2).markDeleteComplete(null);
+        verify(compactedTopic).deleteCompactedLedger(2);
+        verify(compactedTopic).deleteCompactedLedger(3);
+        verify(compactedTopic, never()).deleteCompactedLedger(4);
+    }
+
     @Test
     public void testCompactorSubscriptionCannotBeReplicated() {
         PersistentTopic topic = new PersistentTopic(successTopicName, ledgerMock, brokerService);
@@ -2064,6 +2480,22 @@ public class PersistentTopicTest extends MockedBookKeeperTestCase {
 
         // Disabling still works, so a replicated status that was set before can be removed
         assertTrue(sub.setReplicated(false));
+    }
+
+    @Test
+    public void testNonDurableSubscriptionCannotBeReplicated() {
+        PersistentTopic topic = new PersistentTopic(successTopicName, ledgerMock, brokerService);
+        PersistentSubscription sub = new PersistentSubscription(topic, successSubName, cursorMock, false);
+        doReturn(false).when(cursorMock).isDurable();
+        doReturn(true).when(cursorMock).putProperty(anyString(), anyLong());
+        doReturn(true).when(cursorMock).removeProperty(anyString());
+
+        assertThat(sub.setReplicated(true)).as("result of enabling the replicated status").isFalse();
+        assertThat(sub.isReplicated()).as("replicated status").isFalse();
+        assertThat(sub.getReplicatedControlled()).as("requested replicated status").isFalse();
+        verify(cursorMock, Mockito.never()).putProperty(anyString(), anyLong());
+
+        assertThat(sub.setReplicated(false)).as("result of disabling the replicated status").isTrue();
     }
 
     @Test
@@ -2423,6 +2855,7 @@ public class PersistentTopicTest extends MockedBookKeeperTestCase {
         ManagedCursor mockCursor = ownMock(mock(ManagedCursorImpl.class));
         Position mockPosition = mock(Position.class);
         doReturn("test").when(mockCursor).getName();
+        doReturn(true).when(mockCursor).isDurable();
         doAnswer((Answer<Object>) invocationOnMock -> {
             ((AsyncCallbacks.FindEntryCallback) invocationOnMock.getArguments()[2]).findEntryComplete(mockPosition,
                     invocationOnMock.getArguments()[3]);

@@ -41,6 +41,7 @@ import static org.hamcrest.Matchers.lessThanOrEqualTo;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doCallRealMethod;
@@ -73,6 +74,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -95,23 +97,29 @@ import org.apache.pulsar.broker.loadbalance.extensions.LoadManagerContext;
 import org.apache.pulsar.broker.loadbalance.extensions.models.Split;
 import org.apache.pulsar.broker.loadbalance.extensions.models.Unload;
 import org.apache.pulsar.broker.loadbalance.extensions.store.LoadDataStore;
+import org.apache.pulsar.broker.loadbalance.impl.LoadManagerShared;
 import org.apache.pulsar.broker.namespace.NamespaceService;
 import org.apache.pulsar.broker.service.BrokerServiceException;
+import org.apache.pulsar.broker.testcontext.NonClosingProxyHandler;
 import org.apache.pulsar.broker.testcontext.PulsarTestContext;
 import org.apache.pulsar.client.admin.Brokers;
 import org.apache.pulsar.client.admin.PulsarAdmin;
 import org.apache.pulsar.client.api.TableView;
 import org.apache.pulsar.common.naming.NamespaceBundle;
+import org.apache.pulsar.common.naming.NamespaceBundleFactory;
 import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.policies.data.TopicType;
 import org.apache.pulsar.common.stats.Metrics;
 import org.apache.pulsar.common.util.FutureUtil;
+import org.apache.pulsar.metadata.api.MetadataStore;
 import org.apache.pulsar.metadata.api.MetadataStoreException;
 import org.apache.pulsar.metadata.api.NotificationType;
 import org.apache.pulsar.metadata.api.coordination.LeaderElectionState;
 import org.apache.pulsar.metadata.api.extended.SessionEvent;
+import org.apache.pulsar.metadata.impl.MetadataStoreSessionEventsForTest;
 import org.apache.zookeeper.KeeperException;
 import org.apache.zookeeper.MockZooKeeper;
+import org.assertj.core.api.Assertions;
 import org.awaitility.Awaitility;
 import org.mockito.Answers;
 import org.testng.annotations.AfterClass;
@@ -172,6 +180,8 @@ public class ServiceUnitStateChannelTest extends MockedPulsarServiceBaseTest {
             CompletableFuture.failedFuture(new RuntimeException("failed"));
     private final AtomicReference<CompletableFuture<Void>> brokerHealthCheck =
             new AtomicReference<>(FAILED_HEALTH_CHECK);
+    // What the registry says about its registration, or null for what it really is
+    private final AtomicReference<Boolean> brokerRegistered = new AtomicReference<>();
 
     @DataProvider(name = "serviceUnitStateTableViewClassName")
     public static Object[][] serviceUnitStateTableViewClassName() {
@@ -214,11 +224,16 @@ public class ServiceUnitStateChannelTest extends MockedPulsarServiceBaseTest {
         brokerLookups.clear();
         selectedBroker.set(null);
         brokerHealthCheck.set(FAILED_HEALTH_CHECK);
+        brokerRegistered.set(null);
         registry = spy(new BrokerRegistryImpl(pulsar1));
         doAnswer(invocation -> {
             var lookup = brokerLookups.get(invocation.getArgument(0, String.class));
             return lookup != null ? lookup : invocation.callRealMethod();
         }).when(registry).lookupAsync(any());
+        doAnswer(invocation -> {
+            var registered = brokerRegistered.get();
+            return registered != null ? registered : invocation.callRealMethod();
+        }).when(registry).isRegistered();
         registry.start();
         pulsarAdmin = spy(pulsar.getAdminClient());
         doAnswer(invocation -> failBrokerHealthChecks.get() ? brokers : invocation.callRealMethod())
@@ -814,6 +829,50 @@ public class ServiceUnitStateChannelTest extends MockedPulsarServiceBaseTest {
 
     }
 
+    @Test
+    public void testSplitFutureCompletesWhenExecutorIsShutDownBeforeRetry() throws Exception {
+        var channel = (ServiceUnitStateChannelImpl) channel1;
+        var shutDownExecutor = Executors.newSingleThreadScheduledExecutor();
+        shutDownExecutor.shutdownNow();
+        var closingPulsar = mock(PulsarService.class);
+        doReturn(shutDownExecutor).when(closingPulsar).getExecutor();
+        var originalPulsar = FieldUtils.readDeclaredField(channel, "pulsar", true);
+        try {
+            var parent = mock(NamespaceBundle.class);
+            doReturn("tenant/ns/0x00000000_0xffffffff").when(parent).toString();
+            var child = mock(NamespaceBundle.class);
+            doReturn("tenant/ns/0x00000000_0x7fffffff").when(child).toString();
+            // The child is already owned, so the split goes straight to the bundle lookup, which fails with BadVersion.
+            overrideTableView(channel, child.toString(), new ServiceUnitStateData(Owned, brokerId1, 1));
+            // Swap the PulsarService only after the seeding, so that the channel does not handle the seeded event
+            // against the mock.
+            FieldUtils.writeDeclaredField(channel, "pulsar", closingPulsar, true);
+            var bundleFactory = mock(NamespaceBundleFactory.class);
+            doReturn(FutureUtil.failedFuture(new MetadataStoreException.BadVersionException("bad version")))
+                    .when(bundleFactory).getBundlesAsync(any());
+            var completionFuture = new CompletableFuture<Void>();
+
+            channel.splitServiceUnitOnceAndRetry(mock(NamespaceService.class), bundleFactory, null, parent,
+                    List.of(child), null, new ServiceUnitStateData(Splitting, null, brokerId1, 1),
+                    new AtomicInteger(0), System.nanoTime(), completionFuture);
+
+            // The retry cannot be scheduled on the shut down executor, so the split must fail instead of hanging.
+            try {
+                completionFuture.get(5, TimeUnit.SECONDS);
+                fail("The split should not succeed");
+            } catch (TimeoutException e) {
+                fail("The split future was never completed after the executor rejected the retry");
+            } catch (ExecutionException e) {
+                assertTrue(e.getCause() instanceof RejectedExecutionException, String.valueOf(e.getCause()));
+            }
+        } finally {
+            FieldUtils.writeDeclaredField(channel, "pulsar", originalPulsar, true);
+            overrideTableView(channel, "tenant/ns/0x00000000_0x7fffffff", null);
+            // The channel is a spy shared with the other tests that verify its invocations.
+            clearInvocations(channel);
+        }
+    }
+
     @Test(priority = 6)
     public void splitAndRetryTest() throws Exception {
         channel1.publishAssignEventAsync(bundle, brokerId1);
@@ -906,6 +965,39 @@ public class ServiceUnitStateChannelTest extends MockedPulsarServiceBaseTest {
                 "inFlightStateWaitingTimeInMillis", 30 * 1000, true);
         FieldUtils.writeDeclaredField(channel2,
                 "stateTombstoneDelayTimeInMillis", 300 * 1000, true);
+    }
+
+    @Test(priority = 7)
+    public void testOwnedServiceUnitsAfterSessionLoss() throws Exception {
+        var view = getTableView(channel1);
+        if (!view.isMetadataStoreBased()) {
+            return;
+        }
+        // The heartbeat and SLA monitor bundles have no entries in the table view.
+        var systemBundles = Set.copyOf(channel1.getOwnedServiceUnits());
+        var expected = new HashSet<>(systemBundles);
+        expected.add(LoadManagerShared.getNamespaceBundle(pulsar1, bundle1));
+        channel1.publishAssignEventAsync(bundle1, brokerId1).get(10, TimeUnit.SECONDS);
+        channel1.publishAssignEventAsync(bundle2, brokerId2).get(10, TimeUnit.SECONDS);
+        view.put(bundle3, new ServiceUnitStateData(Free, null, brokerId2, 1)).get(10, TimeUnit.SECONDS);
+        Assertions.assertThat(channel1.getOwnedServiceUnits()).isEqualTo(expected);
+
+        MetadataStore store = NonClosingProxyHandler.getDelegate(pulsar1.getLocalMetadataStore());
+        Set<NamespaceBundle> ownedWhileLost;
+        MetadataStoreSessionEventsForTest.send(store, SessionLost);
+        try {
+            Awaitility.await().until(() -> view.get(bundle1) == null && view.get(bundle2) == null);
+            ownedWhileLost = Set.copyOf(channel1.getOwnedServiceUnits());
+            // A deleted entry will not be seen again when the view refills.
+            getTableView(channel2).delete(bundle3).get(10, TimeUnit.SECONDS);
+        } finally {
+            MetadataStoreSessionEventsForTest.send(store, SessionReestablished);
+        }
+        waitUntilState(channel1, bundle1, Owned);
+        waitUntilState(channel1, bundle2, Owned);
+        Assertions.assertThat(ownedWhileLost).isEqualTo(systemBundles);
+        Awaitility.await().untilAsserted(() ->
+                Assertions.assertThat(channel1.getOwnedServiceUnits()).isEqualTo(expected));
     }
 
     @Test(priority = 7)
@@ -1729,6 +1821,180 @@ public class ServiceUnitStateChannelTest extends MockedPulsarServiceBaseTest {
         }
     }
 
+    @Test(priority = 15)
+    public void testIsOwnedInLocalViewWithOwnerLookupInFlight() throws Exception {
+        channel1.publishAssignEventAsync(bundle, brokerId1);
+        waitUntilNewOwner(channel1, bundle, brokerId1);
+
+        var tableView = getTableView(channel1);
+        // What the view of broker1 holds once a transfer to broker2 has reached it. Stubbed before the channel gets
+        // it: other threads call the channel's view.
+        var viewAfterTransfer = spy(tableView);
+        doReturn(new ServiceUnitStateData(Owned, brokerId2, brokerId1, 2)).when(viewAfterTransfer).get(bundle);
+        // From now on an owner lookup on broker1 waits for the registration of broker1
+        var registration = new CompletableFuture<Object>();
+        brokerLookups.put(brokerId1, registration);
+        try {
+            var lookupBeforeTransfer = channel1.getOwnerAsync(bundle);
+            Assertions.assertThat(lookupBeforeTransfer)
+                    .as("the owner lookup on broker1, which waits for the registration of broker1").isNotDone();
+            Assertions.assertThat(channel1.isOwnedInLocalView(bundle))
+                    .as("whether broker1 owns the bundle in its view, with an owner lookup in flight").isTrue();
+
+            // The transfer has reached the view of broker1, and the channel has not handled it yet, so the owner
+            // lookup from before the transfer is still there
+            setTableView(channel1, viewAfterTransfer);
+            var lookupAfterTransfer = channel1.getOwnerAsync(bundle);
+            Assertions.assertThat(channel1.isOwnedInLocalView(bundle))
+                    .as("whether broker1 owns the bundle in its view, which names broker2").isFalse();
+
+            registration.complete(Optional.of(brokerId1));
+            Assertions.assertThat(lookupAfterTransfer.get(5, TimeUnit.SECONDS))
+                    .as("the answer of the owner lookup after the transfer, which joined the one from before it")
+                    .contains(brokerId1);
+            Assertions.assertThat(channel1.isOwnedInLocalView(bundle))
+                    .as("whether broker1 owns the bundle in its view, after the owner lookup answered broker1")
+                    .isFalse();
+        } finally {
+            // Also settles the lookups that still wait for it when an assertion above failed
+            registration.complete(Optional.of(brokerId1));
+            brokerLookups.remove(brokerId1);
+            setTableView(channel1, tableView);
+        }
+    }
+
+    @Test(priority = 15)
+    public void testIsOwnedInLocalViewByState() throws Exception {
+        var tableView = getTableView(channel1);
+        var viewData = new AtomicReference<ServiceUnitStateData>();
+        // Stubbed before the channel gets it: other threads call the channel's view
+        var view = spy(tableView);
+        doAnswer(invocation -> viewData.get()).when(view).get(bundle);
+        try {
+            setTableView(channel1, view);
+            viewData.set(new ServiceUnitStateData(Owned, brokerId1, 1));
+            Assertions.assertThat(channel1.isOwnedInLocalView(bundle))
+                    .as("whether broker1 owns a bundle that its view holds as Owned by broker1").isTrue();
+
+            for (var notOwned : List.of(
+                    new ServiceUnitStateData(Owned, brokerId2, brokerId1, 1),
+                    new ServiceUnitStateData(Assigning, brokerId1, 1),
+                    new ServiceUnitStateData(Releasing, brokerId1, brokerId2, 1),
+                    new ServiceUnitStateData(Splitting, null, brokerId1, 1),
+                    new ServiceUnitStateData(Free, null, brokerId1, 1),
+                    new ServiceUnitStateData(Deleted, null, brokerId1, 1))) {
+                viewData.set(notOwned);
+                Assertions.assertThat(channel1.isOwnedInLocalView(bundle))
+                        .as("whether broker1 owns a bundle that its view holds as %s", notOwned).isFalse();
+            }
+            viewData.set(null);
+            Assertions.assertThat(channel1.isOwnedInLocalView(bundle))
+                    .as("whether broker1 owns a bundle that its view does not hold").isFalse();
+
+            // Owned by broker1 in its view, but not certain
+            viewData.set(new ServiceUnitStateData(Owned, brokerId1, 1));
+            ((ServiceUnitStateChannelImpl) channel1).disable();
+            try {
+                Assertions.assertThat(channel1.isOwnedInLocalView(bundle))
+                        .as("whether broker1 owns the bundle in its view, while its channel is disabled").isFalse();
+            } finally {
+                ((ServiceUnitStateChannelImpl) channel1).enable();
+            }
+            brokerRegistered.set(false);
+            try {
+                Assertions.assertThat(channel1.isOwnedInLocalView(bundle))
+                        .as("whether broker1 owns the bundle in its view, while broker1 is not registered").isFalse();
+            } finally {
+                brokerRegistered.set(null);
+            }
+            Assertions.assertThat(channel1.isOwnedInLocalView(bundle))
+                    .as("whether broker1 owns the bundle in its view, with the channel enabled and broker1 registered")
+                    .isTrue();
+        } finally {
+            setTableView(channel1, tableView);
+        }
+    }
+
+    @Test(priority = 15)
+    public void testIsOwnedInLatestState() throws Exception {
+        channel1.publishAssignEventAsync(bundle, brokerId1);
+        waitUntilNewOwner(channel1, bundle, brokerId1);
+        Assertions.assertThat(channel1.isOwnedInLatestStateAsync(bundle))
+                .as("whether broker1 owns the bundle that it has got")
+                .succeedsWithin(10, TimeUnit.SECONDS).isEqualTo(true);
+
+        var tableView = getTableView(channel1);
+        var latest = new AtomicReference<CompletableFuture<ServiceUnitStateData>>();
+        // The view names broker1 until the end. Stubbed before the channel gets it: other threads call it.
+        var view = spy(tableView);
+        doReturn(new ServiceUnitStateData(Owned, brokerId1, 1)).when(view).get(bundle);
+        doAnswer(invocation -> {
+            if (latest.get() == null) {
+                throw new IllegalStateException("injected");
+            }
+            return latest.get();
+        }).when(view).getLatestAsync(eq(bundle), any());
+        try {
+            setTableView(channel1, view);
+            latest.set(CompletableFuture.completedFuture(new ServiceUnitStateData(Owned, brokerId1, 1)));
+            assertOwnedInLatestState(true, "with broker1 as the latest owner");
+            latest.set(CompletableFuture.completedFuture(new ServiceUnitStateData(Owned, brokerId2, brokerId1, 2)));
+            assertOwnedInLatestState(false, "with broker2 as the latest owner");
+            latest.set(CompletableFuture.completedFuture(null));
+            assertOwnedInLatestState(false, "without a latest state");
+            latest.set(CompletableFuture.failedFuture(new TimeoutException("injected")));
+            assertLatestStateUnknown("when the latest state can't be read");
+            // The view throws instead of returning a future
+            latest.set(null);
+            assertLatestStateUnknown("when the view fails");
+        } finally {
+            setTableView(channel1, tableView);
+        }
+    }
+
+    private void assertLatestStateUnknown(String when) {
+        Assertions.assertThat(channel1.isOwnedInLatestStateAsync(bundle)).as("the ownership check, %s", when)
+                .failsWithin(10, TimeUnit.SECONDS).withThrowableThat()
+                .withCauseInstanceOf(BrokerServiceException.ServiceUnitNotReadyException.class);
+    }
+
+    private void assertOwnedInLatestState(boolean owned, String when) {
+        Assertions.assertThat(channel1.isOwnedInLatestStateAsync(bundle))
+                .as("whether broker1 owns the bundle, %s", when)
+                .succeedsWithin(10, TimeUnit.SECONDS).isEqualTo(owned);
+    }
+
+    @Test(priority = 15)
+    public void testIsOwnedInLocalViewWithViewFailingDuringClose() throws Exception {
+        // A channel of its own, because the test closes it
+        var channel = createChannel(pulsar);
+        try {
+            channel.start();
+            // The built-in view throws it when close() drops its table view between the view's check and its read
+            var failure = new NullPointerException("the table view is closed");
+            var closeBeforeFailing = new AtomicBoolean();
+            // Stubbed before the channel gets it: other threads call the channel's view
+            var view = spy(channel.getTableView());
+            doAnswer(invocation -> {
+                if (closeBeforeFailing.get()) {
+                    channel.close();
+                }
+                throw failure;
+            }).when(view).get(bundle);
+            channel.setTableView(view);
+            Assertions.assertThatThrownBy(() -> channel.isOwnedInLocalView(bundle))
+                    .as("the check on a started channel whose view fails").isSameAs(failure);
+
+            closeBeforeFailing.set(true);
+            Assertions.assertThat(channel.isOwnedInLocalView(bundle))
+                    .as("whether the broker owns the bundle, with a view that fails after close() has taken the"
+                            + " channel out of the started state")
+                    .isFalse();
+        } finally {
+            channel.close();
+        }
+    }
+
     @Test(priority = 16)
     public void testGetOwnerAsync() throws Exception {
         try {
@@ -2251,18 +2517,27 @@ public class ServiceUnitStateChannelTest extends MockedPulsarServiceBaseTest {
             throws Exception {
         String topic = "persistent://pulsar/system/test-system-topic";
         NamespaceBundle bundleName = pulsar.getNamespaceService().getBundle(TopicName.get(topic));
-        var releasing = new ServiceUnitStateData(Releasing, pulsar2.getBrokerId(), pulsar1.getBrokerId(), 1);
-        selectedBroker.set(CompletableFuture.completedFuture(Optional.of(brokerId1)));
+        var serviceUnit = bundleName.toString();
+        var tableView = getTableView(channel1);
+        selectedBroker.set(CompletableFuture.completedFuture(Optional.of(brokerId2)));
 
         try {
             disableChannels();
-            overrideTableView(channel1, bundleName.toString(), releasing);
+            tableView.put(serviceUnit, new ServiceUnitStateData(Owned, brokerId1, true, 1)).get();
+            waitUntilState(channel1, serviceUnit, Owned);
+            tableView.put(serviceUnit, new ServiceUnitStateData(Releasing, brokerId2, brokerId1, 2)).get();
+            waitUntilState(channel1, serviceUnit, Releasing);
         } finally {
             enableChannels();
         }
 
         channel1.cleanOwnerships();
-        channel2.cleanOwnerships();
+        verify(loadManager, atLeastOnce()).selectAsync(eq(bundleName), eq(Set.of(brokerId1)), any());
+        Awaitility.await().untilAsserted(() -> {
+            var current = getTableView(channel2).get(serviceUnit);
+            assertEquals(Owned, state(current));
+            assertEquals(brokerId2, current.dstBroker());
+        });
     }
 
     @Test(priority = 24)
@@ -2987,6 +3262,36 @@ public class ServiceUnitStateChannelTest extends MockedPulsarServiceBaseTest {
         boolean isAwaitingInit() {
             beforeAwaitingInitCheck.run();
             return !serviceUnitsAwaitingInit.isEmpty();
+        }
+    }
+
+    @Test
+    public void testHealthCheckFailsFastWhenPulsarExecutorIsShutDown() throws Exception {
+        // A channel of its own that is never started, whose PulsarService has a shut-down executor, as in
+        // PulsarService.closeAsync before the load manager is stopped
+        var shutDownExecutor = Executors.newSingleThreadScheduledExecutor();
+        shutDownExecutor.shutdownNow();
+        var closingPulsar = mock(PulsarService.class);
+        doReturn(shutDownExecutor).when(closingPulsar).getExecutor();
+        var channel = spy(new ServiceUnitStateChannelImpl(pulsar1));
+        FieldUtils.writeDeclaredField(channel, "pulsar", closingPulsar, true);
+        doReturn(pulsarAdmin).when(channel).getPulsarAdmin();
+
+        clearInvocations(brokers);
+        brokerHealthCheck.set(FAILED_HEALTH_CHECK);
+        failBrokerHealthChecks.set(true);
+        try {
+            var future = channel.healthCheckBrokerAsync("broker-x");
+
+            // The retry can't be scheduled. The future must fail with the cause, not stay pending until the
+            // caller's timeout.
+            Awaitility.await().atMost(5, TimeUnit.SECONDS)
+                    .untilAsserted(() -> assertTrue(future.isDone(),
+                            "The health-check future is never completed when the executor rejects the retry"));
+            var e = expectThrows(ExecutionException.class, future::get);
+            assertTrue(e.getCause() instanceof RejectedExecutionException, "" + e.getCause());
+        } finally {
+            failBrokerHealthChecks.set(false);
         }
     }
 }

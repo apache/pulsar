@@ -18,6 +18,7 @@
  */
 package org.apache.pulsar.client.impl.auth.oauth2;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.any;
 import static org.mockito.Mockito.atLeast;
 import static org.mockito.Mockito.doAnswer;
@@ -28,6 +29,7 @@ import static org.mockito.Mockito.verify;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertThrows;
+import static org.testng.Assert.assertTrue;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.io.ByteArrayOutputStream;
 import java.io.ObjectOutputStream;
@@ -39,7 +41,12 @@ import java.time.Instant;
 import java.time.ZoneOffset;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import lombok.Cleanup;
 import org.apache.pulsar.client.api.AuthenticationDataProvider;
 import org.apache.pulsar.client.api.PulsarClientException;
@@ -378,6 +385,92 @@ public class AuthenticationOAuth2Test {
         auth.close();
         verify(this.flow, atLeast(2)).authenticate();
         verify(this.flow).close();
+    }
+
+    // The internal scheduler keeps a thread while any task is queued, so close() has to remove the next refresh
+    // from its queue, not only cancel it; otherwise a thread stays until the time the refresh was due.
+    @Test
+    public void testCloseRemovesScheduledRefreshFromInternalScheduler() throws Exception {
+        ScheduledThreadPoolExecutor internalScheduler = AuthenticationOAuth2.getInternalScheduler();
+        AuthenticationOAuth2 auth = new AuthenticationOAuth2(flow, this.clock, 0.8, null);
+        TokenResult tr = TokenResult.builder().accessToken(TEST_ACCESS_TOKEN).expiresIn(TEST_EXPIRES_IN).build();
+        doReturn(tr).when(this.flow).authenticate();
+        auth.getAuthData();
+
+        // Read the refresh on the scheduler thread, after the task that schedules it.
+        ScheduledFuture<?> refresh = internalScheduler.submit(auth::getNextRefreshAttempt).get();
+        assertNotNull(refresh);
+        assertThat(internalScheduler.getQueue().contains(refresh)).as("refresh is queued").isTrue();
+
+        auth.close();
+        // close() cancels the refresh on the scheduler thread; wait for that task to run.
+        internalScheduler.submit(() -> { }).get();
+
+        assertThat(refresh.isCancelled()).isTrue();
+        assertThat(internalScheduler.getQueue().contains(refresh)).as("cancelled refresh is queued").isFalse();
+    }
+
+    // A token fetched by getAuthData() schedules a refresh, so the refresh scheduled for the previous token must be
+    // cancelled; otherwise it keeps running, and close() cancels only the latest one.
+    @Test
+    public void testGetAuthDataReplacesPendingRefresh() throws Exception {
+        ScheduledThreadPoolExecutor scheduler = new ScheduledThreadPoolExecutor(1);
+        try {
+            AuthenticationOAuth2 auth = new AuthenticationOAuth2(flow, this.clock, 0.8, scheduler);
+            TokenResult tr = TokenResult.builder().accessToken(TEST_ACCESS_TOKEN).expiresIn(TEST_EXPIRES_IN).build();
+            doReturn(tr).when(this.flow).authenticate();
+            auth.getAuthData();
+            ScheduledFuture<?> firstRefresh = scheduler.submit(auth::getNextRefreshAttempt).get();
+            assertNotNull(firstRefresh);
+
+            // The token expires before the refresh is due, so getAuthData() fetches a new one.
+            clock.advance(Duration.ofSeconds(TEST_EXPIRES_IN + 1));
+            auth.getAuthData();
+            ScheduledFuture<?> secondRefresh = scheduler.submit(auth::getNextRefreshAttempt).get();
+
+            assertThat(secondRefresh != firstRefresh).as("a new refresh is scheduled").isTrue();
+            assertThat(firstRefresh.isCancelled()).as("the previous refresh is cancelled").isTrue();
+            auth.close();
+            scheduler.submit(() -> { }).get();
+            assertThat(secondRefresh.isCancelled()).as("close() cancels the latest refresh").isTrue();
+        } finally {
+            scheduler.shutdownNow();
+        }
+    }
+
+    // A refresh that is in progress when close() runs completes after close() has cancelled the next refresh, so it
+    // must not schedule another one.
+    @Test
+    public void testRefreshInProgressDuringCloseDoesNotScheduleAnotherRefresh() throws Exception {
+        ScheduledThreadPoolExecutor scheduler = new ScheduledThreadPoolExecutor(1);
+        try {
+            AuthenticationOAuth2 auth = new AuthenticationOAuth2(flow, this.clock, 0.1, scheduler);
+            TokenResult tr = TokenResult.builder().accessToken(TEST_ACCESS_TOKEN).expiresIn(1).build();
+            AtomicInteger authenticateCalls = new AtomicInteger();
+            CountDownLatch refreshStarted = new CountDownLatch(1);
+            CountDownLatch closed = new CountDownLatch(1);
+            doAnswer(invocation -> {
+                if (authenticateCalls.incrementAndGet() == 2) {
+                    // The background refresh: hold it until close() has run.
+                    refreshStarted.countDown();
+                    closed.await();
+                }
+                return tr;
+            }).when(this.flow).authenticate();
+
+            auth.getAuthData();
+            assertTrue(refreshStarted.await(10, TimeUnit.SECONDS));
+            auth.close();
+            closed.countDown();
+            // The first task runs after the refresh has completed, the second after the task the refresh queued.
+            scheduler.submit(() -> { }).get();
+            scheduler.submit(() -> { }).get();
+
+            assertThat(scheduler.getQueue().size()).as("refreshes scheduled after close()").isZero();
+            verify(this.flow, times(2)).authenticate();
+        } finally {
+            scheduler.shutdownNow();
+        }
     }
 
     // This test ensures scheduler is used when passed in

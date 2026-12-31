@@ -25,6 +25,8 @@ import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import org.eclipse.jetty.server.Server;
 import org.eclipse.jetty.server.ServerConnector;
@@ -82,14 +84,20 @@ public class WebExecutorThreadPoolTest {
     }
 
     private static void assertJoinCompletes(WebExecutorThreadPool pool) {
-        CompletableFuture<Void> joined = CompletableFuture.runAsync(() -> {
-            try {
-                pool.join();
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                throw new RuntimeException(e);
-            }
-        });
-        assertThat(joined).succeedsWithin(10, TimeUnit.SECONDS);
+        // join() blocks, so it doesn't run on the common pool
+        ExecutorService joiner = Executors.newSingleThreadExecutor();
+        try {
+            CompletableFuture<Void> joined = CompletableFuture.runAsync(() -> {
+                try {
+                    pool.join();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new RuntimeException(e);
+                }
+            }, joiner);
+            assertThat(joined).succeedsWithin(10, TimeUnit.SECONDS);
+        } finally {
+            joiner.shutdownNow();
+        }
     }
 }

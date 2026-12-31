@@ -126,10 +126,12 @@ func newInstanceConfWithConf(cfg *conf.Conf) *instanceConf {
 		tlsAllowInsecure:        cfg.TLSAllowInsecureConnection,
 		tlsHostnameVerification: cfg.TLSHostnameVerificationEnable,
 	}
-	// parse the raw function details and ignore the unmarshal error(fallback to original way)
+	// A newer worker may send fields this Go binary doesn't know. Keep the known
+	// fields and fall back to the individual settings only if parsing fails.
 	if cfg.FunctionDetails != "" {
 		functionDetails := pb.FunctionDetails{}
-		if err := protojson.Unmarshal([]byte(cfg.FunctionDetails), &functionDetails); err != nil {
+		options := protojson.UnmarshalOptions{DiscardUnknown: true}
+		if err := options.Unmarshal([]byte(cfg.FunctionDetails), &functionDetails); err != nil {
 			log.Errorf("Failed to unmarshal function details: %v", err)
 		} else {
 			instanceConf.funcDetails = functionDetails

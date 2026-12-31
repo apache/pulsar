@@ -18,9 +18,12 @@
  */
 package org.apache.pulsar.broker.admin.v3;
 
+import static org.assertj.core.api.Assertions.catchThrowable;
+import static org.assertj.core.api.SoftAssertions.assertSoftly;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertTrue;
+import static org.testng.Assert.expectThrows;
 import static org.testng.Assert.fail;
 import java.io.File;
 import java.io.IOException;
@@ -51,6 +54,7 @@ public class PackagesApiTest extends MockedPulsarServiceBaseTest {
         conf.setEnablePackagesManagement(true);
         conf.setPackagesManagementStorageProvider(MockedPackagesStorageProvider.class.getName());
         super.internalSetup();
+        setupDefaultTenantAndNamespace();
     }
 
     @AfterMethod(alwaysRun = true)
@@ -73,6 +77,38 @@ public class PackagesApiTest extends MockedPulsarServiceBaseTest {
             fail();
         } catch (PulsarAdminException e) {
             assertEquals(e.getStatusCode(), 409);
+        }
+    }
+
+    @DataProvider
+    public static Object[][] tenantExists() {
+        return new Object[][]{{false}, {true}};
+    }
+
+    @Test(dataProvider = "tenantExists", timeOut = 60000)
+    public void testUploadRequiresExistingNamespace(boolean tenantExists) throws Exception {
+        String tenant = tenantExists ? "public" : "package-tenant";
+        String namespace = tenant + "/package-namespace";
+        String packageName = "function://" + namespace + "/test@v1";
+
+        Path file = Files.createTempFile("package-api-test", ".package");
+        try {
+            PackageMetadata metadata = PackageMetadata.builder().description("test").build();
+            Throwable uploadError = catchThrowable(
+                    () -> admin.packages().upload(metadata, packageName, file.toString()));
+
+            if (!tenantExists) {
+                admin.tenants().createTenant(tenant, createDefaultTenantInfo());
+            }
+            admin.namespaces().createNamespace(namespace);
+            List<String> packages = admin.packages().listPackages("function", namespace);
+            assertSoftly(softly -> {
+                softly.assertThat(uploadError).as("upload error")
+                        .isInstanceOf(PulsarAdminException.NotFoundException.class);
+                softly.assertThat(packages).as("packages after creating the namespace").isEmpty();
+            });
+        } finally {
+            Files.deleteIfExists(file);
         }
     }
 
@@ -126,9 +162,12 @@ public class PackagesApiTest extends MockedPulsarServiceBaseTest {
 
     @Test(timeOut = 60000)
     public void testPackagesOperationsFailed() throws IOException {
-        // download a non-existent package should return not found exception
         String unknownPackageName = "function://public/default/unknown@v1";
+        PulsarAdminException deleteError =
+                expectThrows(PulsarAdminException.class, () -> admin.packages().delete(unknownPackageName));
+        assertEquals(deleteError.getStatusCode(), 404);
 
+        // download a non-existent package should return not found exception
         Path tmp = Files.createTempDirectory("package-test-tmp");
         try {
             admin.packages().download(unknownPackageName, tmp.toAbsolutePath() + "/unknown");
@@ -190,28 +229,29 @@ public class PackagesApiTest extends MockedPulsarServiceBaseTest {
     @DataProvider(name = "invalidPackagePaths")
     public static Object[][] invalidPackagePaths() {
         return new Object[][]{
-            {"GET", "function/public/default/test/%2E%2E/metadata"},
-            {"GET", "function/public/default/test/%2E/metadata"},
-            {"GET", "function/public/default/%2E%2E/v1/metadata"},
-            {"GET", "function/public/default/test/v%5C1/metadata"},
-            {"GET", "function/public/default/test/%2E%2E"},
-            {"GET", "function/public/default/%2E%2E"},
-            {"GET", "function/public/%2E%2E"},
-            {"GET", "function/public/%2E"},
-            {"GET", "function/public/n%5Cs"},
-            {"DELETE", "function/public/default/test/%2E%2E"},
+            // dot segments are rejected by the web server before the request reaches the resource
+            {"GET", "function/public/default/test/%2E%2E/metadata", 400},
+            {"GET", "function/public/default/test/%2E/metadata", 400},
+            {"GET", "function/public/default/%2E%2E/v1/metadata", 400},
+            {"GET", "function/public/default/test/v%5C1/metadata", 412},
+            {"GET", "function/public/default/test/%2E%2E", 400},
+            {"GET", "function/public/default/%2E%2E", 400},
+            {"GET", "function/public/%2E%2E", 400},
+            {"GET", "function/public/%2E", 400},
+            {"GET", "function/public/n%5Cs", 412},
+            {"DELETE", "function/public/default/test/%2E%2E", 400},
         };
     }
 
     @Test(timeOut = 60000, dataProvider = "invalidPackagePaths")
-    public void testInvalidPackagePathIsRejectedAsPreconditionFailed(String method, String path) throws Exception {
+    public void testInvalidPackagePathIsRejected(String method, String path, int expectedStatus) throws Exception {
         // use a plain HTTP client so that the request is not validated on the client side
         URI uri = URI.create(brokerUrl.toString().replaceAll("/$", "") + "/admin/v3/packages/" + path);
         HttpRequest request = HttpRequest.newBuilder(uri)
                 .method(method, HttpRequest.BodyPublishers.noBody())
                 .build();
         HttpResponse<String> response = HttpClient.newHttpClient().send(request, HttpResponse.BodyHandlers.ofString());
-        assertEquals(response.statusCode(), 412,
+        assertEquals(response.statusCode(), expectedStatus,
                 "Unexpected response for " + method + " " + uri + ": " + response.body());
     }
 }

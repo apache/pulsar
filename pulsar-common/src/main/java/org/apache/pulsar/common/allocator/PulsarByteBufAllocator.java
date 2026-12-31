@@ -20,12 +20,15 @@ package org.apache.pulsar.common.allocator;
 
 import com.google.common.annotations.VisibleForTesting;
 import io.netty.buffer.AdaptiveByteBufAllocator;
+import io.netty.buffer.ByteBuf;
 import io.netty.buffer.ByteBufAllocator;
 import io.netty.buffer.ByteBufAllocatorMetric;
 import io.netty.buffer.ByteBufAllocatorMetricProvider;
 import io.netty.buffer.PooledByteBufAllocator;
 import io.netty.buffer.UnpooledByteBufAllocator;
 import io.netty.util.ResourceLeakDetector;
+import io.netty.util.concurrent.FastThreadLocal;
+import io.netty.util.internal.SystemPropertyUtil;
 import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
@@ -70,6 +73,9 @@ public class PulsarByteBufAllocator {
 
     private static final List<Consumer<OutOfMemoryError>> LISTENERS = new CopyOnWriteArrayList<>();
 
+    // An allocator rethrows the error that it reported, and Netty passes it to exceptionCaught() on the same thread
+    private static final FastThreadLocal<OutOfMemoryError> REPORTED_BY_ALLOCATOR = new FastThreadLocal<>();
+
     public static void registerOOMListener(Consumer<OutOfMemoryError> listener) {
         LISTENERS.add(listener);
     }
@@ -78,6 +84,20 @@ public class PulsarByteBufAllocator {
 
     static {
         DEFAULT = getOrCreate(DEFAULT_ALLOCATOR_NAME);
+    }
+
+    /**
+     * Reports an {@link OutOfMemoryError} that no allocation through an allocator of this class raised.
+     *
+     * <p>An allocator notifies the OOM listeners only when a new allocation fails. Netty also throws the error
+     * from other places, for example when a buffer fails to grow. Code that catches such an error reports it here.
+     * The error then has the same effect as a failed allocation through {@link #DEFAULT}.
+     *
+     * <p>The method does nothing for an error that an allocator of this class already reported on the calling
+     * thread, so that the OOM listeners receive each error once.
+     */
+    public static void notifyOutOfMemory(OutOfMemoryError oomException) {
+        REGISTRY.notifyOutOfMemory(oomException);
     }
 
     /** Returns the registered allocator, creating it atomically on first use. Settings are read once per identifier. */
@@ -105,6 +125,18 @@ public class PulsarByteBufAllocator {
         }
 
         ByteBufAllocator getOrCreate(String id) {
+            return register(id).allocator();
+        }
+
+        void notifyOutOfMemory(OutOfMemoryError oomException) {
+            if (REPORTED_BY_ALLOCATOR.get() == oomException) {
+                REPORTED_BY_ALLOCATOR.remove();
+                return;
+            }
+            handleOutOfMemory(oomException, register(DEFAULT_ALLOCATOR_NAME).exitOnOutOfMemory());
+        }
+
+        private RegisteredAllocator register(String id) {
             if (id == null || !id.matches("[a-zA-Z0-9_-]+")) {
                 throw new IllegalArgumentException("Invalid allocator identifier: " + id);
             }
@@ -114,10 +146,15 @@ public class PulsarByteBufAllocator {
                             + "." + key.substring(PROPERTY_PREFIX.length()));
                     return override != null ? override : propertyResolver.apply(key);
                 };
-                ByteBufAllocator nettyAllocator = createNettyAllocator(resolveAllocatorType(resolver, name), name);
-                return new RegisteredAllocator(createByteBufAllocator(name, resolver, nettyAllocator),
-                        ((ByteBufAllocatorMetricProvider) nettyAllocator).metric());
-            }).allocator();
+                AllocatorType type = resolveAllocatorType(resolver, name);
+                ByteBufAllocator nettyAllocator = createNettyAllocator(type, name);
+                boolean exitOnOutOfMemory = "true".equalsIgnoreCase(resolver.apply(PULSAR_ALLOCATOR_EXIT_ON_OOM));
+                return new RegisteredAllocator(
+                        createByteBufAllocator(name, type, nettyAllocator, exitOnOutOfMemory,
+                                OutOfMemoryPolicy.valueOf(Objects.requireNonNullElse(
+                                        resolver.apply(PULSAR_ALLOCATOR_OUT_OF_MEMORY_POLICY), "FallbackToHeap"))),
+                        ((ByteBufAllocatorMetricProvider) nettyAllocator).metric(), exitOnOutOfMemory);
+            });
         }
 
         ByteBufAllocatorMetric getAllocatorMetric(String id) {
@@ -126,7 +163,8 @@ public class PulsarByteBufAllocator {
         }
     }
 
-    private record RegisteredAllocator(ByteBufAllocator allocator, ByteBufAllocatorMetric metric) {
+    private record RegisteredAllocator(ByteBufAllocator allocator, ByteBufAllocatorMetric metric,
+                                       boolean exitOnOutOfMemory) {
     }
 
     @VisibleForTesting
@@ -171,15 +209,49 @@ public class PulsarByteBufAllocator {
         return new AllocatorRegistry(propertyResolver).getOrCreate(DEFAULT_ALLOCATOR_NAME);
     }
 
-    private static ByteBufAllocator createByteBufAllocator(String id, Function<String, String> propertyResolver,
-                                                          ByteBufAllocator nettyAllocator) {
-        final AllocatorType allocatorType = resolveAllocatorType(propertyResolver, id);
-        final boolean isExitOnOutOfMemory = "true".equalsIgnoreCase(
-                propertyResolver.apply(PULSAR_ALLOCATOR_EXIT_ON_OOM));
-        final OutOfMemoryPolicy outOfMemoryPolicy = OutOfMemoryPolicy.valueOf(
-                Objects.requireNonNullElse(propertyResolver.apply(PULSAR_ALLOCATOR_OUT_OF_MEMORY_POLICY),
-                        "FallbackToHeap"));
+    /** The channel-facing OOM policy wrapper and the pool whose counters cover its allocations. */
+    public record RequestPool(ByteBufAllocator allocator, PooledByteBufAllocator backend) {
+    }
 
+    public static RequestPool createRequestPool() {
+        if (!SystemPropertyUtil.getBoolean("io.netty.trackPinnedMemory", true)) {
+            throw new IllegalArgumentException(
+                    "Plaintext request memory accounting requires io.netty.trackPinnedMemory=true");
+        }
+        var pool = new PooledByteBufAllocator(true, PooledByteBufAllocator.defaultNumHeapArena(),
+                PooledByteBufAllocator.defaultNumDirectArena(), PooledByteBufAllocator.defaultPageSize(),
+                PooledByteBufAllocator.defaultMaxOrder(), PooledByteBufAllocator.defaultSmallCacheSize() / 2,
+                PooledByteBufAllocator.defaultNormalCacheSize() / 2,
+                PooledByteBufAllocator.defaultUseCacheForAllThreads());
+        if (!pool.isDirectBufferPooled()) {
+            throw new IllegalArgumentException("Plaintext request memory accounting requires a pooled direct arena");
+        }
+        boolean exitOnOom = Boolean.parseBoolean(System.getProperty("pulsar.allocator.broker-request.exit_on_oom",
+                System.getProperty(PULSAR_ALLOCATOR_EXIT_ON_OOM)));
+        ByteBufAllocator allocator = createByteBufAllocator("broker-request", AllocatorType.POOLED, pool, exitOnOom,
+                OutOfMemoryPolicy.ThrowException);
+        long baseline = pool.pinnedDirectMemory();
+        ByteBuf probe = allocator.ioBuffer(64, 64);
+        try {
+            if (!probe.isDirect() || baseline < 0 || pool.pinnedDirectMemory() <= baseline
+                    || pool.metric().usedDirectMemory() < 0) {
+                throw new IllegalStateException("Plaintext request pool probe failed; enable Netty pinned tracking");
+            }
+        } finally {
+            probe.release();
+        }
+        if (pool.pinnedDirectMemory() != baseline) {
+            throw new IllegalStateException("Plaintext request pool probe did not restore pinned memory on release");
+        }
+        log.info().attr("directArenas", pool.metric().numDirectArenas()).attr("chunkSize", pool.metric().chunkSize())
+                .attr("smallCache", pool.metric().smallCacheSize()).attr("normalCache", pool.metric().normalCacheSize())
+                .log("Validated plaintext pooled direct allocator with halved thread caches and no heap fallback");
+        return new RequestPool(allocator, pool);
+    }
+
+    private static ByteBufAllocator createByteBufAllocator(String id, AllocatorType allocatorType,
+                                                           ByteBufAllocator nettyAllocator, boolean isExitOnOutOfMemory,
+                                                           OutOfMemoryPolicy outOfMemoryPolicy) {
         // BookKeeper's builder sets Netty's global level. Preserve the current level instead of configuring it per ID.
         final LeakDetectionPolicy leakDetectionPolicy =
                 LeakDetectionPolicy.parseLevel(ResourceLeakDetector.getLevel().name());
@@ -190,19 +262,8 @@ public class PulsarByteBufAllocator {
                 .leakDetectionPolicy(leakDetectionPolicy)
                 .pooledAllocator(nettyAllocator)
                 .outOfMemoryListener(oomException -> {
-                    // First notify all listeners
-                    LISTENERS.forEach(c -> {
-                        try {
-                            c.accept(oomException);
-                        } catch (Throwable t) {
-                            log.warn().exception(t).log("Exception during OOM listener");
-                        }
-                    });
-
-                    if (isExitOnOutOfMemory) {
-                        log.info().exception(oomException).log("Exiting JVM process for OOM error");
-                        ShutdownUtil.triggerImmediateForcefulShutdown();
-                    }
+                    handleOutOfMemory(oomException, isExitOnOutOfMemory);
+                    REPORTED_BY_ALLOCATOR.set(oomException);
                 });
 
         if (allocatorType != AllocatorType.UNPOOLED) {
@@ -212,5 +273,20 @@ public class PulsarByteBufAllocator {
         }
         builder.outOfMemoryPolicy(outOfMemoryPolicy);
         return builder.build();
+    }
+
+    private static void handleOutOfMemory(OutOfMemoryError oomException, boolean isExitOnOutOfMemory) {
+        LISTENERS.forEach(c -> {
+            try {
+                c.accept(oomException);
+            } catch (Throwable t) {
+                log.warn().exception(t).log("Exception during OOM listener");
+            }
+        });
+
+        if (isExitOnOutOfMemory) {
+            log.info().exception(oomException).log("Exiting JVM process for OOM error");
+            ShutdownUtil.triggerImmediateForcefulShutdown();
+        }
     }
 }

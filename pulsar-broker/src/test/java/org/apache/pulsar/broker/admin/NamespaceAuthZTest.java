@@ -41,6 +41,7 @@ import java.util.HashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
@@ -55,6 +56,7 @@ import org.apache.commons.lang3.StringUtils;
 import org.apache.commons.lang3.reflect.FieldUtils;
 import org.apache.pulsar.broker.BrokerTestUtil;
 import org.apache.pulsar.broker.authorization.AuthorizationService;
+import org.apache.pulsar.broker.resources.NamespaceResources;
 import org.apache.pulsar.broker.service.Topic;
 import org.apache.pulsar.broker.service.persistent.PersistentReplicator;
 import org.apache.pulsar.broker.service.persistent.PersistentTopic;
@@ -89,6 +91,7 @@ import org.apache.pulsar.common.policies.data.RetentionPolicies;
 import org.apache.pulsar.common.policies.data.SubscribeRate;
 import org.apache.pulsar.common.policies.data.SubscriptionAuthMode;
 import org.apache.pulsar.common.policies.data.TenantInfo;
+import org.apache.pulsar.compaction.Compactor;
 import org.apache.pulsar.packages.management.core.MockedPackagesStorageProvider;
 import org.apache.pulsar.packages.management.core.common.PackageMetadata;
 import org.apache.pulsar.security.MockedPulsarStandalone;
@@ -460,6 +463,30 @@ public class NamespaceAuthZTest extends MockedPulsarStandalone {
         }
 
         superUserAdmin.topics().delete(topic, true);
+    }
+
+    @Test
+    public void testGetBundlesWhenPoliciesAreReadOnly() throws Exception {
+        String namespace = BrokerTestUtil.newUniqueName("public/readonly");
+        @Cleanup PulsarAdmin nobody = PulsarAdmin.builder()
+                .serviceHttpUrl(getPulsarService().getWebServiceAddress())
+                .authentication(new AuthenticationToken(NOBODY_TOKEN))
+                .build();
+        superUserAdmin.namespaces().createNamespace(namespace, 4);
+        var store = getPulsarService().getConfigurationMetadataStore();
+        store.put(NamespaceResources.POLICIES_READONLY_FLAG_PATH, new byte[0], Optional.empty()).join();
+        try {
+            BundlesData expected = superUserAdmin.namespaces().getPolicies(namespace).bundles;
+            assertEquals(tenantManagerAdmin.namespaces().getBundles(namespace), expected);
+            Assert.assertThrows(PulsarAdminException.NotAuthorizedException.class,
+                    () -> nobody.namespaces().getBundles(namespace));
+            Assert.assertThrows(PulsarAdminException.NotAuthorizedException.class,
+                    () -> superUserAdmin.namespaces().splitNamespaceBundle(namespace,
+                            Policies.BundleType.LARGEST.toString(), false, null));
+        } finally {
+            store.delete(NamespaceResources.POLICIES_READONLY_FLAG_PATH, Optional.empty()).join();
+            deleteNamespaceWithRetry(namespace, true, superUserAdmin);
+        }
     }
 
     @Test
@@ -836,6 +863,47 @@ public class NamespaceAuthZTest extends MockedPulsarStandalone {
         }
 
         superUserAdmin.topics().delete(topic, true);
+    }
+
+    @Test
+    public void testClearNamespaceBacklogForOrdinaryRoleKeepsCompactionCursor() throws Exception {
+        final String random = UUID.randomUUID().toString();
+        final String namespace = "public/" + random;
+        final String topic = "persistent://" + namespace + "/" + random;
+        final String subject = UUID.randomUUID().toString();
+        final String token = Jwts.builder()
+                .claim("sub", subject).signWith(SECRET_KEY).compact();
+        final String sub = "sub";
+        final String defaultBundle = "0x00000000_0xffffffff";
+        superUserAdmin.namespaces().createNamespace(namespace, 1);
+        superUserAdmin.topics().createNonPartitionedTopic(topic);
+        @Cleanup final PulsarAdmin subAdmin = PulsarAdmin.builder()
+                .serviceHttpUrl(getPulsarService().getWebServiceAddress())
+                .authentication(new AuthenticationToken(token))
+                .build();
+        superUserAdmin.namespaces().grantPermissionOnNamespace(namespace, subject, Set.of(AuthAction.consume));
+        @Cleanup Producer<byte[]> producer = pulsarClient.newProducer().topic(topic)
+                .enableBatching(false).create();
+        producer.send("msg-1".getBytes());
+        superUserAdmin.topics().createSubscription(topic, sub, MessageId.earliest);
+        superUserAdmin.topics().createSubscription(topic, Compactor.COMPACTION_SUBSCRIPTION,
+                MessageId.earliest);
+        String compactionPosition = superUserAdmin.topics().getInternalStats(topic)
+                .cursors.get(Compactor.COMPACTION_SUBSCRIPTION).markDeletePosition;
+
+        producer.send("msg-2".getBytes());
+        subAdmin.namespaces().clearNamespaceBacklog(namespace);
+        assertEquals(superUserAdmin.topics().getStats(topic).getSubscriptions().get(sub).getMsgBacklog(), 0);
+        assertEquals(superUserAdmin.topics().getInternalStats(topic)
+                .cursors.get(Compactor.COMPACTION_SUBSCRIPTION).markDeletePosition, compactionPosition);
+
+        producer.send("msg-3".getBytes());
+        subAdmin.namespaces().clearNamespaceBundleBacklog(namespace, defaultBundle);
+        assertEquals(superUserAdmin.topics().getStats(topic).getSubscriptions().get(sub).getMsgBacklog(), 0);
+        assertEquals(superUserAdmin.topics().getInternalStats(topic)
+                .cursors.get(Compactor.COMPACTION_SUBSCRIPTION).markDeletePosition, compactionPosition);
+
+        deleteNamespaceWithRetry(namespace, true, superUserAdmin);
     }
 
     @Test

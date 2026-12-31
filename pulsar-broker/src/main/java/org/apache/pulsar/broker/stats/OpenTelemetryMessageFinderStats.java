@@ -23,7 +23,7 @@ import io.opentelemetry.api.common.Attributes;
 import io.opentelemetry.api.metrics.DoubleHistogram;
 import io.opentelemetry.api.metrics.LongCounter;
 import io.opentelemetry.api.metrics.Meter;
-import java.util.Arrays;
+import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.TimeUnit;
 import org.apache.pulsar.broker.PulsarService;
@@ -61,7 +61,10 @@ public class OpenTelemetryMessageFinderStats {
     }
 
     public static final String FIND_DURATION_METRIC_NAME = "pulsar.broker.message.find.duration";
+    static final List<Double> DURATION_BUCKETS = List.of(0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5,
+            1.0, 2.5, 5.0, 10.0, 30.0, 60.0);
     private final DoubleHistogram findDuration;
+    private final BrokerPrometheusMetrics prometheus;
 
     public static final String FIND_ENTRY_READ_COUNT_METRIC_NAME = "pulsar.broker.message.find.entry.read.count";
     private final LongCounter entryReadCounter;
@@ -73,15 +76,19 @@ public class OpenTelemetryMessageFinderStats {
     private final Attributes[][] storageAttributes;
 
     public OpenTelemetryMessageFinderStats(PulsarService pulsar) {
-        this(pulsar.getOpenTelemetry().getMeter());
+        this(pulsar.getOpenTelemetry().getMeter(), pulsar.getOpenTelemetry().getPrometheusMetrics());
     }
 
     public OpenTelemetryMessageFinderStats(Meter meter) {
+        this(meter, null);
+    }
+
+    private OpenTelemetryMessageFinderStats(Meter meter, BrokerPrometheusMetrics prometheus) {
+        this.prometheus = prometheus;
         findDuration = meter.histogramBuilder(FIND_DURATION_METRIC_NAME)
                 .setDescription("Time taken to find the position of a message by timestamp")
                 .setUnit("s")
-                .setExplicitBucketBoundariesAdvice(Arrays.asList(0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5,
-                        1.0, 2.5, 5.0, 10.0, 30.0, 60.0))
+                .setExplicitBucketBoundariesAdvice(DURATION_BUCKETS)
                 .build();
         entryReadCounter = meter.counterBuilder(FIND_ENTRY_READ_COUNT_METRIC_NAME)
                 .setDescription("The number of entries read while finding the position of a message by timestamp, "
@@ -115,10 +122,17 @@ public class OpenTelemetryMessageFinderStats {
         Attributes attributes = storageAttributes[reason.ordinal()][storage.ordinal()];
         entryReadCounter.add(1, attributes);
         entryReadSizeCounter.add(sizeInBytes, attributes);
+        if (prometheus != null) {
+            prometheus.entryRead(attributes, sizeInBytes);
+        }
     }
 
     public void recordFindCompleted(FindReason reason, FindResult result, long durationNanos) {
-        findDuration.record(MetricsUtil.convertToSeconds(durationNanos, TimeUnit.NANOSECONDS),
-                resultAttributes[reason.ordinal()][result.ordinal()]);
+        Attributes attributes = resultAttributes[reason.ordinal()][result.ordinal()];
+        double seconds = MetricsUtil.convertToSeconds(durationNanos, TimeUnit.NANOSECONDS);
+        findDuration.record(seconds, attributes);
+        if (prometheus != null) {
+            prometheus.findCompleted(attributes, seconds);
+        }
     }
 }

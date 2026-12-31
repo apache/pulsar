@@ -104,8 +104,9 @@ public class NonPersistentDispatcherMultipleConsumers extends AbstractDispatcher
 
     @Override
     public synchronized void removeConsumer(Consumer consumer) throws BrokerServiceException {
-        if (consumerSet.removeAll(consumer) == 1) {
-            removeConsumerFromList(consumer);
+        if (isInConsumerList(consumer)) {
+            removeConsumerInstance(consumer);
+            removeConsumerInstanceFromList(consumer);
             log.info().attr("consumer", consumer).log("Removed consumer");
             if (consumerList.isEmpty()) {
                 if (closeFuture != null) {
@@ -117,9 +118,22 @@ public class NonPersistentDispatcherMultipleConsumers extends AbstractDispatcher
                 TOTAL_AVAILABLE_PERMITS_UPDATER.addAndGet(this, -consumer.getAvailablePermits());
             }
         } else {
+            // Its permits were subtracted when it was removed
             log.debug().attr("consumer", consumer).log("Trying to remove a non-connected consumer");
-            TOTAL_AVAILABLE_PERMITS_UPDATER.addAndGet(this, -consumer.getAvailablePermits());
         }
+    }
+
+    /**
+     * By instance, and in the list: the set doesn't take a replacement that is added before the consumer that it
+     * equals is removed.
+     */
+    protected final boolean isInConsumerList(Consumer consumer) {
+        for (Consumer registered : consumerList) {
+            if (registered == consumer) {
+                return true;
+            }
+        }
+        return false;
     }
 
     @Override
@@ -203,7 +217,9 @@ public class NonPersistentDispatcherMultipleConsumers extends AbstractDispatcher
         if (consumer != null) {
             SendMessageInfo sendMessageInfo = SendMessageInfo.getThreadLocal();
             EntryBatchSizes batchSizes = EntryBatchSizes.get(entries.size());
-            filterEntriesForConsumer(entries, batchSizes, sendMessageInfo, null, null, false, consumer);
+            if (!tryFilterEntriesForConsumer(entries, batchSizes, sendMessageInfo, consumer, msgDrop)) {
+                return;
+            }
             consumer.sendMessages(entries, batchSizes, null, sendMessageInfo.getTotalMessages(),
                     sendMessageInfo.getTotalBytes(), sendMessageInfo.getTotalChunkedMessages(), getRedeliveryTracker());
 

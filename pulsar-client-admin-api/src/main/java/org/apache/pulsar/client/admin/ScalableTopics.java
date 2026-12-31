@@ -120,6 +120,10 @@ public interface ScalableTopics {
      * scalable, if it doesn't exist, or if any legacy v4 client is still connected (unless
      * {@code force} is set).
      *
+     * <p>If a migration was interrupted after the topic became scalable, some old topics may still
+     * accept writes from v4 clients. Calling this again then terminates them, also without
+     * {@code force}.
+     *
      * @param topic Topic name in the format "tenant/namespace/topic"
      * @param force Migrate even if legacy v4 clients are still connected
      */
@@ -379,8 +383,11 @@ public interface ScalableTopics {
                                                      ScalableSubscriptionType type);
 
     /**
-     * Delete a subscription from a scalable topic. Unregisters all consumers and removes
-     * the subscription from every segment topic.
+     * Delete a subscription from a scalable topic. Removes the subscription from every segment topic.
+     *
+     * <p>Fails with {@link PulsarAdminException.PreconditionFailedException} if the subscription has active
+     * consumers: close them and call it again. Also fails if a segment can't delete the subscription. It may
+     * have been deleted from other segments after a failure.
      *
      * @param topic        Topic name in the format "tenant/namespace/topic"
      * @param subscription Name of the subscription to delete

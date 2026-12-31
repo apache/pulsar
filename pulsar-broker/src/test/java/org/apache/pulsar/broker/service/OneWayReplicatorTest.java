@@ -1006,6 +1006,23 @@ public class OneWayReplicatorTest extends OneWayReplicatorTestBase {
         admin2.topics().delete(topicName);
     }
 
+    @Test
+    public void testNonPersistentPolicyUpdateCompletesAfterReplicatorRemoval() throws Exception {
+        String topicName = BrokerTestUtil.newUniqueName("non-persistent://" + replicatedNamespace + "/tp_");
+        @Cleanup
+        Producer<byte[]> producer = client1.newProducer().topic(topicName).create();
+        if (config1.isDefaultTopicTypePartitioned()) {
+            topicName = TopicName.get(topicName).getPartition(0).toString();
+        }
+        waitReplicatorStarted(topicName);
+        Topic topic = broker1.getTopicReference(topicName).orElseThrow();
+        var policies = admin1.namespaces().getPolicies(replicatedNamespace);
+        assertTrue(policies.replication_clusters.remove(cluster2));
+
+        topic.onPoliciesUpdate(policies).get(10, TimeUnit.SECONDS);
+        assertFalse(topic.getReplicators().containsKey(cluster2));
+    }
+
     /**
      * Since {@link NonPersistentReplicator} never implement the rate limitation, the config
      * "replicationProducerQueueSize" should not affect {@link NonPersistentReplicator}.
@@ -1314,6 +1331,7 @@ public class OneWayReplicatorTest extends OneWayReplicatorTestBase {
         assertEquals(topicMetadata2.partitions, 2);
         // cleanup.
         admin1.topics().setReplicationClusters(topicName, Arrays.asList(cluster1));
+        admin2.lookups().lookupPartitionedTopic(topicName);
         waitReplicatorStopped(partition0, false);
         waitReplicatorStopped(partition1, false);
         admin1.topics().deletePartitionedTopic(topicName);
@@ -2811,6 +2829,7 @@ public class OneWayReplicatorTest extends OneWayReplicatorTestBase {
             admin1.topics().createNonPartitionedTopic(tp);
         }
         admin1.namespaces().setNamespaceReplicationClusters(ns, new HashSet<>(Arrays.asList(cluster1, cluster2)), true);
+        admin1.lookups().lookupTopic(isPartitioned ? TopicName.get(tp).getPartition(0).toString() : tp);
 
         Awaitility.await().untilAsserted(() -> {
             PersistentTopic persistentTopic =
@@ -2856,6 +2875,7 @@ public class OneWayReplicatorTest extends OneWayReplicatorTestBase {
                 new HashSet<>(Arrays.asList(cluster1, cluster2)), false);
         admin2.namespaces().setNamespaceReplicationClusters(ns,
                 new HashSet<>(Arrays.asList(cluster1, cluster2)), false);
+        admin1.lookups().lookupTopic(TopicName.get(tp).getPartition(0).toString());
 
         Awaitility.await().untilAsserted(() -> {
             PersistentTopic persistentTopic =
@@ -2928,6 +2948,8 @@ public class OneWayReplicatorTest extends OneWayReplicatorTestBase {
                 new HashSet<>(Arrays.asList(cluster1, cluster2)), false);
         admin2.namespaces().setNamespaceReplicationClusters(ns,
                 new HashSet<>(Arrays.asList(cluster1, cluster2)), false);
+        admin1.lookups().lookupTopic(TopicName.get(tp).getPartition(0).toString());
+        admin2.lookups().lookupTopic(TopicName.get(tp).getPartition(0).toString());
 
         Awaitility.await().untilAsserted(() -> {
             PersistentTopic persistentTopic =

@@ -20,6 +20,7 @@ package org.apache.pulsar.broker.service.persistent;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static org.apache.pulsar.broker.service.AbstractReplicator.State.Disconnected;
+import static org.apache.pulsar.broker.service.AbstractReplicator.State.Disconnecting;
 import static org.apache.pulsar.broker.service.AbstractReplicator.State.Started;
 import static org.apache.pulsar.broker.service.AbstractReplicator.State.Starting;
 import static org.apache.pulsar.broker.service.AbstractReplicator.State.Terminated;
@@ -107,7 +108,6 @@ public abstract class PersistentReplicator extends AbstractReplicator
     private final Object dispatchRateLimiterLock = new Object();
 
     private volatile int readBatchSize;
-    private final int readMaxSizeBytes;
     private final int maxReadProcessingStepsPerTurn;
 
     private final int producerQueueThreshold;
@@ -165,16 +165,22 @@ public abstract class PersistentReplicator extends AbstractReplicator
                 Codec.decode(cursor.getName()), cursor, null);
 
         readBatchSize = getMaxReadBatchSize();
-        readMaxSizeBytes = brokerService.pulsar().getConfiguration().getDispatcherMaxReadSizeBytes();
         maxReadProcessingStepsPerTurn =
                 brokerService.pulsar().getConfiguration().getReplicationMaxReadProcessingStepsPerTurn();
         checkArgument(maxReadProcessingStepsPerTurn > 0,
                 "replicationMaxReadProcessingStepsPerTurn must be at least 1");
-        producerQueueThreshold = (int) (producerQueueSize * 0.9);
+        // The send callback resumes reads strictly below this threshold, even for a one-entry queue.
+        producerQueueThreshold = Math.max(1, (int) (producerQueueSize * 0.9));
 
         this.initializeDispatchRateLimiterIfNeeded();
 
         startProducer();
+    }
+
+    private int getMaxReadSizeBytes() {
+        // a non-positive value would make ReadLimits unreadable and stall the replicator; the dispatchers
+        // guard against it the same way
+        return Math.max(brokerService.pulsar().getConfiguration().getDispatcherMaxReadSizeBytes(), 1);
     }
 
     private int getMaxReadBatchSize() {
@@ -258,7 +264,7 @@ public abstract class PersistentReplicator extends AbstractReplicator
 
     /**
      * Calculate read limits for a read operation. Takes the rate limiter into account if it's enabled.
-     * Also limits to current readBatchSize and readMaxSizeBytes.
+     * Also limits to current readBatchSize and the current dynamic maximum read size in bytes.
      */
     private ReadLimits getReadLimits(int permits) {
 
@@ -272,6 +278,8 @@ public abstract class PersistentReplicator extends AbstractReplicator
 
         long readLimitOnMsg;
         long readLimitOnByte;
+        // read at use time so that a dynamic update of dispatcherMaxReadSizeBytes reaches running replicators
+        int maxReadSizeBytes = getMaxReadSizeBytes();
 
         // handle rate limit
         if (dispatchRateLimiter.isPresent() && dispatchRateLimiter.get().isDispatchRateLimitingEnabled()) {
@@ -292,11 +300,11 @@ public abstract class PersistentReplicator extends AbstractReplicator
             }
             // use given permits if no rate limit configured, otherwise limit to returned rate limiter permits
             readLimitOnMsg = readLimitOnMsg == -1 ? permits : Math.min(permits, readLimitOnMsg);
-            // use readMaxSizeBytes if no rate limit configured, otherwise limit to returned rate limiter permits
-            readLimitOnByte = readLimitOnByte == -1 ? readMaxSizeBytes : Math.min(readMaxSizeBytes, readLimitOnByte);
+            // use maxReadSizeBytes if no rate limit configured, otherwise limit to returned rate limiter permits
+            readLimitOnByte = readLimitOnByte == -1 ? maxReadSizeBytes : Math.min(maxReadSizeBytes, readLimitOnByte);
         } else {
             readLimitOnMsg = permits;
-            readLimitOnByte = readMaxSizeBytes;
+            readLimitOnByte = maxReadSizeBytes;
         }
 
         // Limit messages by the adaptive batch size and the current dynamic maximum.
@@ -807,12 +815,17 @@ public abstract class PersistentReplicator extends AbstractReplicator
                 rewindRequested = true;
             }
         }
-        if (state != Started) {
-            return;
-        }
         if (exception instanceof CursorAlreadyClosedException) {
             log.warn().exception(exception).log("Cursor closed while reading replication entries");
             terminate();
+            return;
+        }
+        if (state != Started) {
+            if (state == Disconnected || state == Disconnecting) {
+                // The waiting read failed after the producer was disconnected due to inactivity.
+                // Restarting the producer triggers the next read when it connects, and retries startup on failure.
+                startProducer();
+            }
             return;
         }
         readBatchSize = brokerService.pulsar().getConfiguration().getDispatcherMinReadBatchSize();
@@ -1130,7 +1143,6 @@ public abstract class PersistentReplicator extends AbstractReplicator
     protected void doReleaseResources() {
         dispatchRateLimiter.ifPresent(DispatchRateLimiter::close);
     }
-    @VisibleForTesting
     public ManagedCursor getCursor() {
         return cursor;
     }

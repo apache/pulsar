@@ -44,8 +44,8 @@ import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import lombok.CustomLog;
 import org.apache.pulsar.broker.admin.AdminResource;
+import org.apache.pulsar.broker.admin.impl.PersistentTopicsBase;
 import org.apache.pulsar.broker.resources.ScalableTopicResources;
-import org.apache.pulsar.broker.service.Topic;
 import org.apache.pulsar.broker.service.persistent.PersistentTopic;
 import org.apache.pulsar.broker.transaction.metadata.TxnMetadataStore;
 import org.apache.pulsar.broker.web.RestException;
@@ -54,6 +54,7 @@ import org.apache.pulsar.common.naming.TopicDomain;
 import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.scalable.SegmentTopicName;
 import org.apache.pulsar.common.util.FutureUtil;
+import org.glassfish.jersey.uri.UriComponent;
 
 /**
  * Admin REST API for segment topic operations.
@@ -75,8 +76,8 @@ public class Segments extends AdminResource {
 
     private TopicName segmentTopicName(String tenant, String namespace,
                                        String encodedTopic, String descriptor) {
-        return TopicName.get(TopicDomain.segment.value() + "://" + tenant + "/" + namespace + "/"
-                + encodedTopic + "/" + descriptor);
+        return parseTopicName(TopicDomain.segment.value() + "://" + tenant + "/" + namespace + "/"
+                + UriComponent.decode(encodedTopic, UriComponent.Type.PATH_SEGMENT) + "/" + descriptor);
     }
 
     @PUT
@@ -129,8 +130,10 @@ public class Segments extends AdminResource {
                 })
                 .thenAccept(__ -> asyncResponse.resume(Response.noContent().build()))
                 .exceptionally(ex -> {
-                    log.error().attr("clientAppId", clientAppId()).attr("segment", segmentTopic)
-                            .exception(ex).log("Failed to create segment topic");
+                    if (isNot307And4xxException(ex)) {
+                        log.error().attr("clientAppId", clientAppId()).attr("segment", segmentTopic)
+                                .exception(ex).log("Failed to create segment topic");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
@@ -180,8 +183,10 @@ public class Segments extends AdminResource {
                     asyncResponse.resume(Response.noContent().build());
                 })
                 .exceptionally(ex -> {
-                    log.error().attr("clientAppId", clientAppId()).attr("segment", segmentTopic)
-                            .exception(ex).log("Failed to terminate segment topic");
+                    if (isNot307And4xxException(ex)) {
+                        log.error().attr("clientAppId", clientAppId()).attr("segment", segmentTopic)
+                                .exception(ex).log("Failed to terminate segment topic");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
@@ -228,9 +233,11 @@ public class Segments extends AdminResource {
                     asyncResponse.resume(Response.noContent().build());
                 })
                 .exceptionally(ex -> {
-                    log.error().attr("clientAppId", clientAppId()).attr("segment", segmentTopic)
-                            .attr("subscription", subscription)
-                            .exception(ex).log("Failed to create subscription on segment");
+                    if (isNot307And4xxException(ex)) {
+                        log.error().attr("clientAppId", clientAppId()).attr("segment", segmentTopic)
+                                .attr("subscription", subscription)
+                                .exception(ex).log("Failed to create subscription on segment");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
@@ -243,6 +250,7 @@ public class Segments extends AdminResource {
             @ApiResponse(responseCode = "204", description = "Subscription cursor deleted (or never existed)"),
             @ApiResponse(responseCode = "401", description = "This operation requires super-user access"),
             @ApiResponse(responseCode = "403", description = "This operation requires super-user access"),
+            @ApiResponse(responseCode = "412", description = "Subscription has active consumers"),
             @ApiResponse(responseCode = "500", description = "Internal server error")})
     public void deleteSubscription(
             @Suspended final AsyncResponse asyncResponse,
@@ -283,9 +291,17 @@ public class Segments extends AdminResource {
                     asyncResponse.resume(Response.noContent().build());
                 })
                 .exceptionally(ex -> {
-                    log.error().attr("clientAppId", clientAppId()).attr("segment", segmentTopic)
-                            .attr("subscription", subscription)
-                            .exception(ex).log("Failed to delete subscription on segment");
+                    if (isSubscriptionBusyException(FutureUtil.unwrapCompletionException(ex))) {
+                        // As for a regular topic. The subscription has logged the rejection.
+                        asyncResponse.resume(new RestException(Response.Status.PRECONDITION_FAILED,
+                                PersistentTopicsBase.SUBSCRIPTION_BUSY_MESSAGE));
+                        return null;
+                    }
+                    if (isNot307And4xxException(ex)) {
+                        log.error().attr("clientAppId", clientAppId()).attr("segment", segmentTopic)
+                                .attr("subscription", subscription)
+                                .exception(ex).log("Failed to delete subscription on segment");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
@@ -337,8 +353,10 @@ public class Segments extends AdminResource {
                     asyncResponse.resume(sub.getNumberOfEntriesInBacklog(false));
                 })
                 .exceptionally(ex -> {
-                    log.error().attr("clientAppId", clientAppId()).attr("segment", segmentTopic)
-                            .exception(ex).log("Failed to get segment subscription backlog");
+                    if (isNot307And4xxException(ex)) {
+                        log.error().attr("clientAppId", clientAppId()).attr("segment", segmentTopic)
+                                .exception(ex).log("Failed to get segment subscription backlog");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
@@ -411,9 +429,11 @@ public class Segments extends AdminResource {
                 })
                 .thenAccept(__ -> asyncResponse.resume(Response.noContent().build()))
                 .exceptionally(ex -> {
-                    log.error().attr("clientAppId", clientAppId()).attr("segment", segmentTopic)
-                            .attr("subscription", subscription).attr("timestampMs", timestampMs)
-                            .exception(ex).log("Failed to seek segment subscription");
+                    if (isNot307And4xxException(ex)) {
+                        log.error().attr("clientAppId", clientAppId()).attr("segment", segmentTopic)
+                                .attr("subscription", subscription).attr("timestampMs", timestampMs)
+                                .exception(ex).log("Failed to seek segment subscription");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
@@ -466,9 +486,11 @@ public class Segments extends AdminResource {
                 })
                 .thenAccept(__ -> asyncResponse.resume(Response.noContent().build()))
                 .exceptionally(ex -> {
-                    log.error().attr("clientAppId", clientAppId()).attr("segment", segmentTopic)
-                            .attr("subscription", subscription)
-                            .exception(ex).log("Failed to clear segment subscription backlog");
+                    if (isNot307And4xxException(ex)) {
+                        log.error().attr("clientAppId", clientAppId()).attr("segment", segmentTopic)
+                                .attr("subscription", subscription)
+                                .exception(ex).log("Failed to clear segment subscription backlog");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
@@ -500,14 +522,16 @@ public class Segments extends AdminResource {
         TopicName segmentTopic = segmentTopicName(tenant, namespace, encodedTopic, descriptor);
 
         validateSuperUserAccessAsync()
+                .thenCompose(__ -> validatePoliciesReadOnlyAccessAsync())
                 .thenCompose(__ -> validateTopicOwnershipAsync(segmentTopic, authoritative))
                 .thenCompose(__ -> pulsar().getBrokerService().getTopicIfExists(segmentTopic.toString()))
                 .thenCompose(optTopic -> {
                     if (optTopic.isEmpty()) {
                         return CompletableFuture.completedFuture(null);
                     }
-                    Topic t = optTopic.get();
-                    return (force ? t.deleteForcefully() : t.delete()).thenApply(__ -> null);
+                    // Not the topic's own method: if the managed ledger is fenced, that one only closes the topic, and
+                    // the callers don't retry.
+                    return pulsar().getBrokerService().deleteTopic(segmentTopic.toString(), force);
                 })
                 .thenCompose(__ -> deleteSegmentTxnState(segmentTopic))
                 .thenAccept(__ -> {
@@ -516,8 +540,10 @@ public class Segments extends AdminResource {
                     asyncResponse.resume(Response.noContent().build());
                 })
                 .exceptionally(ex -> {
-                    log.error().attr("clientAppId", clientAppId()).attr("segment", segmentTopic)
-                            .exception(ex).log("Failed to delete segment topic");
+                    if (isNot307And4xxException(ex)) {
+                        log.error().attr("clientAppId", clientAppId()).attr("segment", segmentTopic)
+                                .exception(ex).log("Failed to delete segment topic");
+                    }
                     resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });

@@ -35,6 +35,7 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.apache.bookkeeper.mledger.impl.ManagedLedgerImpl;
+import org.apache.pulsar.broker.service.PublishTraceRule.Scope;
 import org.apache.pulsar.broker.service.persistent.PersistentTopic;
 import org.apache.pulsar.broker.transaction.buffer.impl.TopicTransactionBuffer;
 import org.apache.pulsar.client.api.transaction.TxnID;
@@ -42,6 +43,7 @@ import org.apache.pulsar.common.api.proto.MessageMetadata;
 import org.apache.pulsar.common.api.proto.ProducerAccessMode;
 import org.apache.pulsar.common.protocol.Commands;
 import org.apache.pulsar.common.protocol.schema.SchemaVersion;
+import org.apache.pulsar.utils.TestLogAppender;
 import org.awaitility.Awaitility;
 import org.testng.annotations.Test;
 
@@ -56,7 +58,7 @@ public class PersistentTopicPublishTxnTest extends SharedPulsarBaseTest {
         topic.getTransactionBuffer().checkIfTBRecoverCompletely().get(10, TimeUnit.SECONDS);
 
         EventLoopGroup eventLoops = new MultiThreadIoEventLoopGroup(1, LocalIoHandler.newFactory());
-        try {
+        try (var logs = TestLogAppender.create(Producer.class)) {
             LocalChannel channel = new LocalChannel();
             eventLoops.register(channel).sync();
             // Only bridge the connection to its channel; the executor, transaction buffer and ledger are real.
@@ -89,6 +91,9 @@ public class PersistentTopicPublishTxnTest extends SharedPulsarBaseTest {
             Producer producer = new Producer(topic, cnx, 1, "txn-producer", "role", false, null,
                     SchemaVersion.Latest, 0, false, ProducerAccessMode.Shared, Optional.empty(), false);
 
+            var rule = new PublishTraceRule(Scope.LOGICAL, 1, 0, 60, System.currentTimeMillis() + 60000, null);
+            assertThat(topic.startPublishTrace(rule).status()).isEqualTo("started");
+            producer.refreshPublishTraceRule();
             TxnID txnId = new TxnID(1, 2);
             MessageMetadata metadata = new MessageMetadata().setProducerName(producer.getProducerName())
                     .setSequenceId(0).setPublishTime(System.currentTimeMillis())
@@ -117,6 +122,8 @@ public class PersistentTopicPublishTxnTest extends SharedPulsarBaseTest {
                         assertThat(topic.getPendingWriteOps().get()).isZero());
                 assertThat(topic.getLastPublishedSequenceId(producer.getProducerName())).isZero();
                 assertThat(completionAttempts.get()).isEqualTo(1);
+                assertThat(logs.getEvents()).noneMatch(e ->
+                        e.getMessage().getFormattedMessage().startsWith("{\"event\":\"broker_publish_trace\""));
             } finally {
                 payload.release();
                 content.release();

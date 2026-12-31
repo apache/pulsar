@@ -31,6 +31,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
@@ -39,6 +40,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicIntegerFieldUpdater;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicLongFieldUpdater;
 import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReentrantLock;
@@ -86,6 +88,8 @@ public abstract class ConsumerBase<T> extends HandlerState implements Consumer<T
     @Getter
     protected final ConsumerConfigurationData<T> conf;
     protected final String consumerName;
+    private static final AtomicLong LAST_INSTANCE_TIMESTAMP = new AtomicLong();
+    protected final String consumerInstanceId;
     protected final CompletableFuture<Consumer<T>> subscribeFuture;
     protected final MessageListener<T> listener;
     protected final DecryptFailListener<T> decryptFailListener;
@@ -115,6 +119,8 @@ public abstract class ConsumerBase<T> extends HandlerState implements Consumer<T
     private final AtomicBoolean interceptorsClosed = new AtomicBoolean();
     protected final BatchReceivePolicy batchReceivePolicy;
     protected final ConcurrentLinkedQueue<OpBatchReceive<T>> pendingBatchReceives;
+    // Batch drains are serialized on the pinned executor. Permit credits can arrive on other threads.
+    protected volatile boolean drainingBatch;
     @SuppressWarnings("rawtypes")
     private static final AtomicLongFieldUpdater<ConsumerBase> INCOMING_MESSAGES_SIZE_UPDATER = AtomicLongFieldUpdater
             .newUpdater(ConsumerBase.class, "incomingMessagesSize");
@@ -138,10 +144,24 @@ public abstract class ConsumerBase<T> extends HandlerState implements Consumer<T
 
     protected final AtomicBoolean scaleReceiverQueueHint = new AtomicBoolean(false);
 
+    static String newConsumerInstanceId() {
+        // Monotonic within this JVM, including consumers created in the same millisecond or after a clock rollback.
+        long timestamp = LAST_INSTANCE_TIMESTAMP.updateAndGet(previous -> Math.max(previous + 1,
+                System.currentTimeMillis()));
+        return String.format("%016x%s", timestamp, UUID.randomUUID().toString().replace("-", "").substring(0, 20));
+    }
+
     protected ConsumerBase(PulsarClientImpl client, String topic, ConsumerConfigurationData<T> conf,
                            int receiverQueueSize, ExecutorProvider executorProvider,
                            CompletableFuture<Consumer<T>> subscribeFuture, Schema<T> schema,
                            ConsumerInterceptors<T> interceptors) {
+        this(client, topic, conf, receiverQueueSize, executorProvider, subscribeFuture, schema, interceptors, null);
+    }
+
+    protected ConsumerBase(PulsarClientImpl client, String topic, ConsumerConfigurationData<T> conf,
+                           int receiverQueueSize, ExecutorProvider executorProvider,
+                           CompletableFuture<Consumer<T>> subscribeFuture, Schema<T> schema,
+                           ConsumerInterceptors<T> interceptors, String parentConsumerInstanceId) {
         super(client, topic);
         this.maxReceiverQueueSize = receiverQueueSize;
         this.subscription = conf.getSubscriptionName();
@@ -149,6 +169,12 @@ public abstract class ConsumerBase<T> extends HandlerState implements Consumer<T
         this.consumerName =
                 conf.getConsumerName() == null ? RandomStringUtils.insecure().nextAlphanumeric(5)
                         : conf.getConsumerName();
+        if (conf.getSubscriptionType() == SubscriptionType.Failover) {
+            this.consumerInstanceId = parentConsumerInstanceId == null
+                    ? newConsumerInstanceId() : parentConsumerInstanceId;
+        } else {
+            this.consumerInstanceId = null;
+        }
         this.log = LOG.with()
                 .attr("topic", topic)
                 .attr("subscription", subscription)
@@ -177,12 +203,8 @@ public abstract class ConsumerBase<T> extends HandlerState implements Consumer<T
         if (conf.getBatchReceivePolicy() != null) {
             BatchReceivePolicy userBatchReceivePolicy = conf.getBatchReceivePolicy();
             if (userBatchReceivePolicy.getMaxNumMessages() > this.maxReceiverQueueSize) {
-                this.batchReceivePolicy = BatchReceivePolicy.builder()
-                        .maxNumMessages(this.maxReceiverQueueSize)
-                        .maxNumBytes(userBatchReceivePolicy.getMaxNumBytes())
-                        .messagesFromMultiTopicsEnabled(userBatchReceivePolicy.isMessagesFromMultiTopicsEnabled())
-                        .timeout((int) userBatchReceivePolicy.getTimeoutMs(), TimeUnit.MILLISECONDS)
-                        .build();
+                this.batchReceivePolicy = userBatchReceivePolicy.withMessageLimits(
+                        this.maxReceiverQueueSize, userBatchReceivePolicy.getMaxNumBytes());
                 log.warn().attr("maxnummessages", userBatchReceivePolicy.getMaxNumMessages())
                         .attr("maxreceiverqueuesize", this.maxReceiverQueueSize)
                         .attr("batchreceivepolicy", this.batchReceivePolicy.toString())
@@ -190,12 +212,9 @@ public abstract class ConsumerBase<T> extends HandlerState implements Consumer<T
                                 + " maxReceiverQueueSize, reset to maxReceiverQueueSize");
             } else if (userBatchReceivePolicy.getMaxNumMessages() <= 0
                     && userBatchReceivePolicy.getMaxNumBytes() <= 0) {
-                this.batchReceivePolicy = BatchReceivePolicy.builder()
-                        .maxNumMessages(BatchReceivePolicy.DEFAULT_POLICY.getMaxNumMessages())
-                        .maxNumBytes(BatchReceivePolicy.DEFAULT_POLICY.getMaxNumBytes())
-                        .messagesFromMultiTopicsEnabled(userBatchReceivePolicy.isMessagesFromMultiTopicsEnabled())
-                        .timeout((int) userBatchReceivePolicy.getTimeoutMs(), TimeUnit.MILLISECONDS)
-                        .build();
+                this.batchReceivePolicy = userBatchReceivePolicy.withMessageLimits(
+                        BatchReceivePolicy.DEFAULT_POLICY.getMaxNumMessages(),
+                        BatchReceivePolicy.DEFAULT_POLICY.getMaxNumBytes());
                 log.warn().attr("maxnummessages", userBatchReceivePolicy.getMaxNumMessages())
                         .attr("maxnumbytes", userBatchReceivePolicy.getMaxNumBytes())
                         .attr("batchreceivepolicy", this.batchReceivePolicy.toString())
@@ -674,9 +693,10 @@ public abstract class ConsumerBase<T> extends HandlerState implements Consumer<T
         if (!conf.isRetryEnable()) {
             return FutureUtil.failedFuture(new PulsarClientException(RECONSUME_LATER_ERROR_MSG));
         }
-        if (!isCumulativeAcknowledgementAllowed(conf.getSubscriptionType())) {
+        if (!isCumulativeAcknowledgementAllowed()) {
             return FutureUtil.failedFuture(new PulsarClientException.InvalidConfigurationException(
-                    "Cannot use cumulative acks on a non-exclusive subscription"));
+                    "Cumulative retries require Exclusive or Failover. Retry letter topics use Shared. "
+                            + "Use reconsumeLater() for individual messages."));
         }
         return doReconsumeLater(message, AckType.Cumulative, customProperties, delayTime, unit);
     }
@@ -721,9 +741,10 @@ public abstract class ConsumerBase<T> extends HandlerState implements Consumer<T
         } catch (PulsarClientException e) {
             return FutureUtil.failedFuture(e);
         }
-        if (!isCumulativeAcknowledgementAllowed(conf.getSubscriptionType())) {
+        if (!isCumulativeAcknowledgementAllowed()) {
             return FutureUtil.failedFuture(new PulsarClientException.InvalidConfigurationException(
-                    "Cannot use cumulative acks on a non-exclusive/non-failover subscription"));
+                    "Cumulative acknowledgments require Exclusive or Failover. Retry letter topics use Shared. "
+                            + "Use acknowledge() for individual messages."));
         }
 
         TransactionImpl txnImpl = null;
@@ -837,6 +858,11 @@ public abstract class ConsumerBase<T> extends HandlerState implements Consumer<T
     @Override
     public abstract CompletableFuture<Void> closeAsync();
 
+    @Override
+    protected void setState(State newState) {
+        getAndUpdateState(current -> current == State.Closed ? State.Closed : newState);
+    }
+
     /** Whether the consumer has reached a state it does not leave: closing, closed or failed. */
     protected boolean isTerminalState() {
         State state = getState();
@@ -872,8 +898,9 @@ public abstract class ConsumerBase<T> extends HandlerState implements Consumer<T
         }
     }
 
-    private boolean isCumulativeAcknowledgementAllowed(SubscriptionType type) {
-        return SubscriptionType.Shared != type && SubscriptionType.Key_Shared != type;
+    private boolean isCumulativeAcknowledgementAllowed() {
+        SubType type = getSubType();
+        return type != SubType.Shared && type != SubType.Key_Shared;
     }
 
     protected SubType getSubType() {
@@ -1016,6 +1043,10 @@ public abstract class ConsumerBase<T> extends HandlerState implements Consumer<T
         return true;
     }
 
+    protected boolean discardStaleMessage(Message<T> message) {
+        return false;
+    }
+
     protected boolean enqueueMessageAndCheckBatchReceive(Message<T> message) {
         int messageSize = message.size();
         // synchronize redeliverUnacknowledgedMessages().
@@ -1136,10 +1167,18 @@ public abstract class ConsumerBase<T> extends HandlerState implements Consumer<T
         // and released by a concurrent clear of the queue before poll(), and poll() could then return a different
         // message than the one that was checked.
         Message<T> msg;
-        while ((msg = incomingMessages.pollIf(m -> canAddToBatchReceive(messages, m))) != null) {
-            messageProcessed(msg);
-            Message<T> interceptMsg = beforeConsume(msg);
-            messages.add(interceptMsg);
+        drainingBatch = true;
+        try {
+            while ((msg = incomingMessages.pollIf(m -> canAddToBatchReceive(messages, m))) != null) {
+                if (discardStaleMessage(msg)) {
+                    continue;
+                }
+                messageProcessed(msg);
+                Message<T> interceptMsg = beforeConsume(msg);
+                messages.add(interceptMsg);
+            }
+        } finally {
+            drainingBatch = false;
         }
         completePendingBatchReceive(batchReceiveFuture, messages);
     }
@@ -1461,15 +1500,23 @@ public abstract class ConsumerBase<T> extends HandlerState implements Consumer<T
     // If message consumer epoch is smaller than consumer epoch present that
     // it has been sent to the client before the user calls redeliverUnacknowledgedMessages, this message is invalid.
     // so we should release this message and receive again
-    protected boolean isValidConsumerEpoch(MessageImpl<T> message) {
-        if ((getSubType() == CommandSubscribe.SubType.Failover
+    protected boolean isConsumerEpochValid(MessageImpl<T> message) {
+        return !((getSubType() == CommandSubscribe.SubType.Failover
                 || getSubType() == CommandSubscribe.SubType.Exclusive)
                 && message.getConsumerEpoch() != DEFAULT_CONSUMER_EPOCH
-                && message.getConsumerEpoch() < CONSUMER_EPOCH.get(this)) {
-            log.info().attr("messageId", message.getMessageId())
-                    .attr("messageConsumerEpoch", message.getConsumerEpoch())
-                    .attr("consumerEpoch", consumerEpoch)
-                    .log("Consumer filter old epoch message");
+                && message.getConsumerEpoch() < CONSUMER_EPOCH.get(this));
+    }
+
+    protected void logInvalidConsumerEpoch(MessageImpl<T> message) {
+        log.info().attr("messageId", message.getMessageId())
+                .attr("messageConsumerEpoch", message.getConsumerEpoch())
+                .attr("consumerEpoch", consumerEpoch)
+                .log("Consumer filter old epoch message");
+    }
+
+    protected boolean isValidConsumerEpoch(MessageImpl<T> message) {
+        if (!isConsumerEpochValid(message)) {
+            logInvalidConsumerEpoch(message);
             message.release();
             return false;
         }

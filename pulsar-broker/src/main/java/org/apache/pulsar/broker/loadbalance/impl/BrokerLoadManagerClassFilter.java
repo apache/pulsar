@@ -32,11 +32,11 @@ public class BrokerLoadManagerClassFilter implements BrokerFilter {
     public void filter(Set<String> brokers, BundleData bundleToAssign,
                        LoadData loadData,
                        ServiceConfiguration conf) throws BrokerFilterException {
-        loadData.getBrokerData().forEach((key, value) -> {
-            // The load manager class name can be null if the cluster has old version of broker.
-            if (!Objects.equals(value.getLocalData().getLoadManagerClassName(), conf.getLoadManagerClassName())) {
-                brokers.remove(key);
-            }
+        brokers.removeIf(broker -> {
+            var data = loadData.getBrokerData().get(broker);
+            // Older brokers may not report the load manager class name.
+            return data == null || data.getLocalData() == null
+                    || !Objects.equals(data.getLocalData().getLoadManagerClassName(), conf.getLoadManagerClassName());
         });
     }
 }

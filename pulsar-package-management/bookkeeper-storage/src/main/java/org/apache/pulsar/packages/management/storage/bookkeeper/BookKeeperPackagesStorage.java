@@ -19,6 +19,7 @@
 package org.apache.pulsar.packages.management.storage.bookkeeper;
 
 import com.google.common.base.Strings;
+import io.netty.util.concurrent.DefaultThreadFactory;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -26,6 +27,10 @@ import java.net.URI;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.function.Function;
 import lombok.CustomLog;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.distributedlog.DistributedLogConfiguration;
@@ -33,6 +38,7 @@ import org.apache.distributedlog.DistributedLogConstants;
 import org.apache.distributedlog.api.DistributedLogManager;
 import org.apache.distributedlog.api.namespace.Namespace;
 import org.apache.distributedlog.api.namespace.NamespaceBuilder;
+import org.apache.distributedlog.exceptions.LogNotFoundException;
 import org.apache.distributedlog.exceptions.ZKException;
 import org.apache.distributedlog.impl.metadata.BKDLConfig;
 import org.apache.distributedlog.metadata.DLMetadata;
@@ -53,6 +59,13 @@ public class BookKeeperPackagesStorage implements PackagesStorage {
     public static final String ZK_SCHEME_IDENTIFIER = "zk:";
     final BookKeeperPackagesStorageConfiguration configuration;
     private Namespace namespace;
+    // Runs the blocking calls: opening a log, writing the data read to the caller's output stream and closing the
+    // namespace. Not the common pool, which can have a single worker that these calls would hold up. The threads
+    // are started on demand, end when idle and are daemon threads, since the broker doesn't close the storage.
+    private final ExecutorService executor =
+            Executors.newCachedThreadPool(new DefaultThreadFactory("pulsar-packages-bookkeeper-storage", true));
+    // Guarded by this
+    private CompletableFuture<Void> closeFuture;
 
     BookKeeperPackagesStorage(PackagesStorageConfiguration configuration) {
         this.configuration = new BookKeeperPackagesStorageConfiguration(configuration);
@@ -130,13 +143,17 @@ public class BookKeeperPackagesStorage implements PackagesStorage {
 
     private CompletableFuture<DistributedLogManager> openLogManagerAsync(String path) {
         CompletableFuture<DistributedLogManager> logFuture = new CompletableFuture<>();
-        CompletableFuture.runAsync(() -> {
-            try {
-                logFuture.complete(namespace.openLog(path));
-            } catch (IOException e) {
-                logFuture.completeExceptionally(e);
-            }
-        });
+        try {
+            executor.execute(() -> {
+                try {
+                    logFuture.complete(namespace.openLog(path));
+                } catch (IOException e) {
+                    logFuture.completeExceptionally(e);
+                }
+            });
+        } catch (RejectedExecutionException e) {
+            logFuture.completeExceptionally(e);
+        }
         return logFuture;
     }
 
@@ -152,18 +169,50 @@ public class BookKeeperPackagesStorage implements PackagesStorage {
     public CompletableFuture<Void> readAsync(String path, OutputStream outputStream) {
         return openLogManagerAsync(path)
             .thenCompose(DLInputStream::openReaderAsync)
-            .thenCompose(dlInputStream -> dlInputStream.readAsync(outputStream))
+            .thenCompose(dlInputStream -> dlInputStream.readAsync(outputStream, executor))
             .thenCompose(DLInputStream::closeAsync);
     }
 
     @Override
     public CompletableFuture<Void> deleteAsync(String path) {
         return namespace.getNamespaceDriver().getLogMetadataStore().getLogLocation(path)
-            .thenCompose(uri -> uri.map(value -> namespace.getNamespaceDriver()
-                .getLogStreamMetadataStore(NamespaceDriver.Role.WRITER).deleteLog(value, path))
-                .orElse(null));
+            .thenCompose(uri -> uri.map(value -> deleteLog(value, path)).orElse(null));
     }
 
+    @Override
+    public CompletableFuture<Boolean> deleteIfExistsAsync(String path) {
+        return namespace.getNamespaceDriver().getLogMetadataStore().getLogLocation(path).thenComposeAsync(uri -> {
+            if (uri.isEmpty()) {
+                return CompletableFuture.completedFuture(false);
+            }
+            return deleteLog(uri.get(), path).<CompletableFuture<Boolean>>handle((ignored, error) -> {
+                if (error == null) {
+                    return CompletableFuture.completedFuture(true);
+                }
+                if (error instanceof ZKException zkError
+                        && zkError.getKeeperExceptionCode() == KeeperException.Code.NONODE) {
+                    // Recursive deletion can also report NONODE when one of the log's children has disappeared.
+                    return confirmLogMissing(uri.get(), path, error);
+                }
+                return CompletableFuture.failedFuture(error);
+            }).thenCompose(Function.identity());
+        }, executor);
+    }
+
+    private CompletableFuture<Void> deleteLog(URI uri, String path) {
+        return namespace.getNamespaceDriver().getLogStreamMetadataStore(NamespaceDriver.Role.WRITER)
+                .deleteLog(uri, path);
+    }
+
+    private CompletableFuture<Boolean> confirmLogMissing(URI uri, String path, Throwable deleteError) {
+        return namespace.getNamespaceDriver().getLogStreamMetadataStore(NamespaceDriver.Role.WRITER)
+            .logExists(uri, path).<CompletableFuture<Boolean>>handle((ignored, error) -> {
+                if (error instanceof LogNotFoundException) {
+                    return CompletableFuture.completedFuture(false);
+                }
+                return CompletableFuture.failedFuture(error == null ? deleteError : error);
+            }).thenCompose(Function.identity());
+    }
 
     @Override
     public CompletableFuture<List<String>> listAsync(String path) {
@@ -203,7 +252,17 @@ public class BookKeeperPackagesStorage implements PackagesStorage {
         return result;    }
 
     @Override
-    public CompletableFuture<Void> closeAsync() {
-        return CompletableFuture.runAsync(() -> this.namespace.close());
+    public synchronized CompletableFuture<Void> closeAsync() {
+        // Closing again returns the first close's future, since the executor no longer accepts tasks
+        if (closeFuture == null) {
+            try {
+                closeFuture = CompletableFuture.runAsync(() -> this.namespace.close(), executor);
+            } catch (RejectedExecutionException e) {
+                closeFuture = CompletableFuture.failedFuture(e);
+            }
+            // The task submitted above still runs
+            executor.shutdown();
+        }
+        return closeFuture;
     }
 }

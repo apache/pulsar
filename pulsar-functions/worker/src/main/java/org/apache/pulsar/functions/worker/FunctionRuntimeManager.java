@@ -40,6 +40,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 import lombok.CustomLog;
 import lombok.Getter;
@@ -58,6 +59,7 @@ import org.apache.pulsar.common.policies.data.FunctionInstanceStatsImpl;
 import org.apache.pulsar.common.policies.data.FunctionStatsImpl;
 import org.apache.pulsar.common.util.ObjectMapperFactory;
 import org.apache.pulsar.common.util.Reflections;
+import org.apache.pulsar.common.util.RestException;
 import org.apache.pulsar.functions.auth.FunctionAuthProvider;
 import org.apache.pulsar.functions.instance.AuthenticationConfig;
 import org.apache.pulsar.functions.proto.Assignment;
@@ -129,6 +131,9 @@ public class FunctionRuntimeManager implements AutoCloseable {
     // this manager's lock.
     private final ExecutorService terminatedFunctionCleanupExecutor =
             Executors.newSingleThreadExecutor(new DefaultThreadFactory("function-terminate-cleanup", true));
+
+    // How long close() waits for an interrupted cleanup to stop
+    private static final long TERMINATED_FUNCTION_CLEANUP_SHUTDOWN_TIMEOUT_MS = 5000;
 
     @Getter
     final WorkerConfig workerConfig;
@@ -573,6 +578,16 @@ public class FunctionRuntimeManager implements AutoCloseable {
      */
     public FunctionInstanceStatsDataImpl getFunctionInstanceStats(String tenant, String namespace,
                                                                   String functionName, int instanceId, URI uri) {
+        FunctionInstanceStatsDataImpl stats =
+                getFunctionInstanceStatsIfAvailable(tenant, namespace, functionName, instanceId, uri);
+        if (stats == null) {
+            throw new RestException(Status.SERVICE_UNAVAILABLE, "Metrics unavailable for instance " + instanceId);
+        }
+        return stats;
+    }
+
+    private FunctionInstanceStatsDataImpl getFunctionInstanceStatsIfAvailable(
+            String tenant, String namespace, String functionName, int instanceId, URI uri) {
         Assignment assignment;
         if (runtimeFactory.externallyManaged()) {
             assignment = this.findAssignment(tenant, namespace, functionName, -1);
@@ -649,12 +664,18 @@ public class FunctionRuntimeManager implements AutoCloseable {
                 for (int i = 0; i < parallelism; ++i) {
 
                     FunctionInstanceStatsDataImpl functionInstanceStatsData =
-                            getFunctionInstanceStats(tenant, namespace, functionName, i, null);
+                            getFunctionInstanceStatsIfAvailable(tenant, namespace, functionName, i, null);
+                    if (functionInstanceStatsData == null) {
+                        continue;
+                    }
 
                     FunctionInstanceStatsImpl functionInstanceStats = new FunctionInstanceStatsImpl();
                     functionInstanceStats.setInstanceId(i);
                     functionInstanceStats.setMetrics(functionInstanceStatsData);
                     functionStats.addInstance(functionInstanceStats);
+                }
+                if (parallelism > 0 && functionStats.getInstances().isEmpty()) {
+                    throw new RestException(Status.SERVICE_UNAVAILABLE, "Metrics unavailable for all instances");
                 }
             } else {
                 // find the hostname/port of the worker who is the owner
@@ -782,17 +803,14 @@ public class FunctionRuntimeManager implements AutoCloseable {
                     if (assignment.getWorkerId().equals(this.workerConfig.getWorkerId())) {
                         FunctionRuntimeInfo newFunctionRuntimeInfo = new FunctionRuntimeInfo();
                         newFunctionRuntimeInfo.setFunctionInstance(assignment.getInstance());
-                        RuntimeSpawner runtimeSpawner = functionActioner.getRuntimeSpawner(
-                                assignment.getInstance(),
-                                assignment.getInstance().getFunctionMetaData().getPackageLocation().getPackagePath(),
-                                assignment
-                                        .getInstance()
-                                        .getFunctionMetaData()
-                                        .getTransformFunctionPackageLocation()
-                                        .getPackagePath());
-                        // re-initialize if necessary
-                        runtimeSpawner.getRuntime().reinitialize();
-                        newFunctionRuntimeInfo.setRuntimeSpawner(runtimeSpawner);
+                        if (needsStart(assignment)) {
+                            FunctionMetaData metadata = assignment.getInstance().getFunctionMetaData();
+                            RuntimeSpawner runtimeSpawner = functionActioner.getRuntimeSpawner(
+                                    assignment.getInstance(), metadata.getPackageLocation().getPackagePath(),
+                                    metadata.getTransformFunctionPackageLocation().getPackagePath());
+                            runtimeSpawner.getRuntime().reinitialize();
+                            newFunctionRuntimeInfo.setRuntimeSpawner(runtimeSpawner);
+                        }
 
                         this.functionRuntimeInfos.put(fullyQualifiedInstanceId, newFunctionRuntimeInfo);
                     } else {
@@ -987,7 +1005,17 @@ public class FunctionRuntimeManager implements AutoCloseable {
 
         stopAllOwnedFunctions();
 
-        terminatedFunctionCleanupExecutor.shutdown();
+        // The cleanups retry their admin calls for a long time, which would outlive this worker and its admin client:
+        // interrupt them rather than wait for them
+        terminatedFunctionCleanupExecutor.shutdownNow();
+        try {
+            if (!terminatedFunctionCleanupExecutor.awaitTermination(TERMINATED_FUNCTION_CLEANUP_SHUTDOWN_TIMEOUT_MS,
+                    TimeUnit.MILLISECONDS)) {
+                log.warn().log("Timed out waiting for the cleanups of terminated functions to stop");
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
 
         if (runtimeFactory != null) {
             runtimeFactory.close();
@@ -1081,6 +1109,11 @@ public class FunctionRuntimeManager implements AutoCloseable {
                 try {
                     actioner.cleanupTerminatedFunction(details);
                 } catch (Exception e) {
+                    if (Thread.currentThread().isInterrupted()) {
+                        log.debug().attr("function", FunctionCommon.getFullyQualifiedName(details))
+                                .log("Stopped the cleanup of a terminated function since the worker is closing");
+                        return;
+                    }
                     log.error().attr("function", FunctionCommon.getFullyQualifiedName(details))
                             .exception(e)
                             .log("Failed to clean up the subscriptions of a terminated function");

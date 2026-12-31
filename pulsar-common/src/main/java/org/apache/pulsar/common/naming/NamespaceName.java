@@ -66,22 +66,19 @@ public class NamespaceName implements ServiceUnitId {
         }
     }
 
+    /**
+     * Returns the namespace, or an empty optional if {@link #get(String)} rejects the name.
+     */
     public static Optional<NamespaceName> getIfValid(String namespace) {
-        NamespaceName ns = cache.getIfPresent(namespace);
-        if (ns != null) {
-            return Optional.of(ns);
-        }
-
-        if (namespace.length() == 0) {
+        if (namespace == null || !namespace.contains("/")) {
             return Optional.empty();
         }
 
-        // Example: my-tenant/my-namespace
-        if (!namespace.contains("/")) {
+        try {
+            return Optional.of(get(namespace));
+        } catch (IllegalArgumentException e) {
             return Optional.empty();
         }
-
-        return Optional.of(get(namespace));
     }
 
     @SuppressFBWarnings("DCN_NULLPOINTER_EXCEPTION")

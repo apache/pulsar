@@ -207,6 +207,11 @@ class OpReadEntry implements ReadEntriesCallback {
         readEntriesFailedGuarded(Collections.emptyList(), exception, ctx);
     }
 
+    // A claimed wait that was never dispatched has no pending read to complete.
+    void failWaitingRead(ManagedLedgerException exception) {
+        fail(exception, ctx);
+    }
+
     void internalReadEntriesFailed(Collection<Entry> ret, ManagedLedgerException exception, Object ctx) {
         if (CollectionUtils.isNotEmpty(ret)) {
             entries.addAll(ret);
@@ -321,6 +326,10 @@ class OpReadEntry implements ReadEntriesCallback {
         }
     }
 
+    Position getNextReadPosition() {
+        return nextReadPosition;
+    }
+
     void updateReadPosition(Position newReadPosition) {
         nextReadPosition = newReadPosition;
         cursor.setReadPosition(nextReadPosition);
@@ -350,6 +359,10 @@ class OpReadEntry implements ReadEntriesCallback {
 
     public int getNumberOfEntriesToRead() {
         return count - entries.size();
+    }
+
+    boolean hasReadEntries() {
+        return !entries.isEmpty();
     }
 
     private final Handle<OpReadEntry> recyclerHandle;

@@ -481,6 +481,14 @@ public interface ConsumerBuilder<T> extends Cloneable {
      * <p>Consumer names are informative, and can be used to identify a particular consumer
      * instance from the topic stats.
      *
+     * <p>For a partitioned topic with a Failover subscription, the broker uses consumer names to order and assign
+     * consumers to partitions. The Java client sends an internal instance id shared across partitions. Supporting
+     * brokers use it to keep same-name consumers ordered after a partition reconnects in both modulo and
+     * consistent-hashing modes. IDs sort by client creation time, so later-created consumers normally follow
+     * earlier ones; clock differences between clients can affect this order.
+     * When using clients or brokers without this support, use a distinct name for each logical consumer in the
+     * subscription and the same name across its partitions to ensure balanced assignment.
+     *
      * @param consumerName
      * @return the consumer builder instance
      */
@@ -880,6 +888,13 @@ public interface ConsumerBuilder<T> extends Cloneable {
      *   <li>For <b>single messages</b>:
      *     <ul>
      *       <li>The payload processor will process messages normally</li>
+     *     </ul>
+     *   </li>
+     *   <li>For entries that are not marked as a batch in the metadata, but from which the payload processor creates
+     *   <b>more than one message</b> (for example, a batch in a custom format):
+     *     <ul>
+     *       <li>None of the messages will be delivered</li>
+     *       <li>The consumer will close itself and pending operations will fail, as for batch messages</li>
      *     </ul>
      *   </li>
      * </ul>

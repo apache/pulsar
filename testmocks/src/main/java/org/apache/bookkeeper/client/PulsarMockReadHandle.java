@@ -85,7 +85,7 @@ class PulsarMockReadHandle extends LedgerHandle {
                         ledgerEntries);
             }
             return FutureUtils.value(ledgerEntries);
-        });
+        }, bk.executor);
     }
 
     @Override

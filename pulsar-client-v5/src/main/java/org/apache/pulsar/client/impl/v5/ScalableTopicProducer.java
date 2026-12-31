@@ -27,6 +27,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.BitSet;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.LinkedHashSet;
@@ -37,6 +38,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
@@ -45,6 +47,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
+import java.util.function.LongFunction;
 import org.apache.pulsar.client.api.EncodeData;
 import org.apache.pulsar.client.api.ProducerAccessMode;
 import org.apache.pulsar.client.api.schema.KeyValueSchema;
@@ -62,7 +65,9 @@ import org.apache.pulsar.client.impl.TypedMessageBuilderImpl;
 import org.apache.pulsar.client.impl.conf.ProducerConfigurationData;
 import org.apache.pulsar.client.impl.schema.AutoProduceBytesSchema;
 import org.apache.pulsar.client.impl.v5.SegmentRouter.ActiveSegment;
+import org.apache.pulsar.common.scalable.HashRange;
 import org.apache.pulsar.common.scalable.ScalableTopicConstants;
+import org.apache.pulsar.common.util.FutureUtil;
 
 /**
  * V5 Producer implementation for scalable topics.
@@ -85,6 +90,18 @@ import org.apache.pulsar.common.scalable.ScalableTopicConstants;
  * owned are held until the sends that were pending on it have been re-sent, which takes until the new
  * layout reaches the client; sends of other keys, and sends without a key, are not held. Synchronous
  * and asynchronous sends share the same dispatch and recovery state.
+ *
+ * <p>Sequence IDs set by the application: a segment with deduplication drops a message whose ID isn't
+ * above the highest one it has stored from this producer, and reports it as sent. So a segment must
+ * not get a lower ID after a higher one because an earlier segment refused the lower one. Once a
+ * producer has used an ID of its own, new sends are held while any segment retires if they can meet
+ * one of its sends in a segment: those whose hash is in the range of the retiring segment, or of a
+ * segment that has overlapped it since (see {@link #heldHashes}). When all have retired, the sends to
+ * be re-sent and the held ones leave together, in call order. The other sends go on, so that a segment
+ * which doesn't answer doesn't stop new ones to segments that stay. A send without a key is routed by
+ * the hash of its ID, so that it is only ever re-sent to a successor of its segment; on a synthetic
+ * layout it stays round robin. This doesn't cover a send that has failed: later ones go on, so its
+ * message can be dropped as a duplicate when the application sends it again.
  */
 final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.LayoutChangeListener {
 
@@ -94,8 +111,6 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
     private static final int SEND_RETRY_MAX_ATTEMPTS = 10;
     /** Cap on the per-attempt backoff while waiting for the new layout. */
     private static final long SEND_RETRY_MAX_BACKOFF_MS = 500L;
-    /** Failure of a send routed on a layout that changed before its segment producer was created. */
-    private static final String SEGMENT_NOT_ACTIVE = "not found in active segments";
 
     // Per-key ordering states of a send (PendingSend.state).
     /** Not tracked: a send that is done or being re-routed. */
@@ -164,6 +179,11 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
     @VisibleForTesting
     volatile Consumer<AtomicReference<?>> queuedDispatchHook;
 
+    /** Runs a check of {@link #scheduleRetirementCheck} after a delay in milliseconds. Replaced by tests. */
+    @VisibleForTesting
+    volatile LongFunction<Executor> retirementCheckExecutor =
+            delayMs -> CompletableFuture.delayedExecutor(delayMs, TimeUnit.MILLISECONDS);
+
     /** Test hook: how many per-segment v4 producers have been created so far. */
     @VisibleForTesting
     final AtomicInteger segmentProducersCreated = new AtomicInteger();
@@ -180,6 +200,12 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
      * own lookup response, processed on the same IO thread).
      */
     private final ConcurrentHashMap<Long, SegmentProducerFuture<T>> segmentProducers = new ConcurrentHashMap<>();
+
+    /**
+     * The highest last sequence ID of the segment producers that are no longer in {@link #segmentProducers}, or that
+     * {@link #lastSequenceId()} has returned.
+     */
+    private final AtomicLong highestLastSequenceId = new AtomicLong(Long.MIN_VALUE);
 
     /**
      * Per-segment dispatch chain. Each head drains a removable ordered queue whose sole job
@@ -224,6 +250,9 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
      * caller-facing stage would both be dependents of that upstream future, and the JDK
      * fires dependents of a completing future in unspecified order — so flush() could
      * complete while a send future the caller holds is still not {@code isDone()}.
+     *
+     * <p>A send with a sequence ID is sent even if the caller completes its future, so a second future
+     * is tracked for it, which only this layer completes.
      */
     private final Set<CompletableFuture<MessageId>> inFlightSends =
             ConcurrentHashMap.newKeySet();
@@ -259,7 +288,7 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
     /**
      * Whether new async sends are held: set when a segment starts retiring, cleared once the held
      * sends have all been dispatched. Only the sends of a key that one of {@link #holdScopes} owns
-     * are held. Guarded by {@link #orderLock}.
+     * are held, or those of {@link #heldHashes} if the application sets sequence IDs. Guarded by {@link #orderLock}.
      */
     private boolean holdingSends;
 
@@ -270,6 +299,23 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
      * that a key's new sends keep queueing behind its held ones. Guarded by {@link #orderLock}.
      */
     private final List<HoldScope> holdScopes = new ArrayList<>();
+
+    /**
+     * The routing hashes whose new sends are held if the application sets sequence IDs: those of the
+     * segments that started retiring since {@link #holdingSends} was last set, and of every active segment
+     * of a layout since then that overlaps these. An earlier send that is still to be re-sent can reach any
+     * of these segments, and a later one must not get there before it. So the set only grows until the hold
+     * clears: a segment of a merge can split again before the earlier send leaves. Guarded by
+     * {@link #orderLock}.
+     */
+    private BitSet heldHashes = new BitSet();
+
+    /**
+     * Whether a send had a sequence ID set by the application. From then on the order of all sends that can
+     * meet in a segment is kept across layout changes, not only that of the sends of a key. Guarded by
+     * {@link #orderLock}.
+     */
+    private boolean sequenceIdsSet;
 
     /** How many sends were parked and held since the hold was set, for logging. Guarded by {@link #orderLock}. */
     private int parkedInHold;
@@ -309,7 +355,9 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
         this.producerConf = producerConf;
         this.sendTimeoutNanos = TimeUnit.MILLISECONDS.toNanos(producerConf.getSendTimeoutMs());
         this.dagWatch = dagWatch;
-        this.router = new SegmentRouter();
+        // ProducerBuilderV5 sets Murmur3_32Hash unless the application opted in to JavaStringHash,
+        // which is the default of a plain ProducerConfigurationData
+        this.router = new SegmentRouter(producerConf.getHashingScheme());
         this.topicName = dagWatch.topicName().toString();
         this.log = LOG.with().attr("topic", topicName).build();
         this.memoryLimit = client.v4Client().getMemoryLimitController();
@@ -351,7 +399,14 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
                 max = Math.max(max, future.join().getLastSequenceId());
             }
         }
-        return max;
+        // After the map: the ID of a segment producer is added here before the producer is removed from the map.
+        return highestLastSequenceId.accumulateAndGet(max, Math::max);
+    }
+
+    private void keepLastSequenceId(SegmentProducerFuture<T> producer) {
+        if (producer.isDone() && !producer.isCompletedExceptionally()) {
+            highestLastSequenceId.accumulateAndGet(producer.join().getLastSequenceId(), Math::max);
+        }
     }
 
     @Override
@@ -401,6 +456,11 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
          * separate from userFuture also keeps flush continuations off the dispatch and timer threads.
          */
         final CompletableFuture<MessageId> synchronousResult;
+        /**
+         * Completed when an async send with a sequence ID set by the application is over: it is still sent
+         * after the caller has completed {@link #userFuture}, and flush waits for that. Null for others.
+         */
+        final CompletableFuture<MessageId> settled;
         /** Cancelled on every terminal path, including close and successful acknowledgement. */
         final AtomicReference<Timeout> timeout = new AtomicReference<>();
         /** The current dispatch attempt, whose queued callbacks must not retain a finished send. */
@@ -445,6 +505,7 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
             this.txn = txn;
             this.userFuture = userFuture;
             this.synchronousResult = synchronous ? new CompletableFuture<>() : null;
+            this.settled = sequenceId != null && !synchronous ? new CompletableFuture<>() : null;
         }
     }
 
@@ -484,7 +545,9 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
                                      Consumer<Throwable> failure) {
     }
 
-    private record SendCompletion(CompletableFuture<MessageId> future, MessageId messageId, Throwable failure) {
+    /** @param settled {@link PendingSend#settled}, or null */
+    private record SendCompletion(CompletableFuture<MessageId> settled, CompletableFuture<MessageId> future,
+                                  MessageId messageId, Throwable failure) {
     }
 
     /** Guarded by dispatchLock. The head has one dispatch continuation, regardless of waiter count. */
@@ -520,8 +583,8 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
     /**
      * The async sends routed to one segment, guarded by {@link #orderLock}. A segment is retiring
      * once one of its sends failed because the segment is gone, or the layout dropped it while it
-     * had sends: from then on no new send is routed anywhere until its in-flight sends are resolved
-     * and the new layout is in, and its parked sends have been re-sent.
+     * had sends: from then on new sends that have to stay behind its own are held until its in-flight
+     * sends are resolved and the new layout is in, and its parked sends have been re-sent.
      */
     private static final class SegmentSends<V> {
         int inFlight;
@@ -682,32 +745,33 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
     }
 
     /**
-     * True if {@code t} (or one of its causes) signals that the target segment is gone —
-     * sealed by a split/merge or terminated by a regular-to-scalable migration — so the send
-     * should be retried once the new layout arrives. Handles both the v4 exceptions that fail an
-     * async send and the V5 exceptions, caused by them, that fail a blocking one.
+     * True if {@code failure} signals that the target segment is gone, sealed by a split/merge or terminated by a
+     * regular-to-scalable migration, so that the send should be retried once the new layout arrives.
+     *
+     * <p>Only the type counts, never the text: that can contain the names of the producer and the topic. The
+     * segment may have stored the message of any other failure, a timeout for example, and would have a duplicate in
+     * another segment. The broker reports a terminated topic with its own error code. The cause of an exception
+     * doesn't count either: a plain {@code PulsarClientException} can be a failure of its own, for example of a key
+     * reader that uses a closed client.
      */
-    private static boolean isSegmentGoneError(Throwable t) {
-        for (Throwable cause = t; cause != null; cause = cause.getCause()) {
-            if (cause instanceof org.apache.pulsar.client.api.PulsarClientException.TopicTerminatedException) {
-                return true;
-            }
-            if (cause instanceof org.apache.pulsar.client.api.PulsarClientException.AlreadyClosedException) {
-                return true;
-            }
-            // The per-segment producer-creation path can surface the broker's terminated /
-            // already-closed error as a plain (untyped) PulsarClientException whose message
-            // carries the server-side class name; match on that too. A send routed just before
-            // a layout change, whose segment is not in the layout by the time its producer is
-            // created, is gone the same way and lands on an active segment when re-routed.
-            String msg = cause.getMessage();
-            if (msg != null
-                    && (msg.contains("TopicTerminated") || msg.contains("already terminated")
-                        || msg.contains("AlreadyClosed") || msg.contains(SEGMENT_NOT_ACTIVE))) {
-                return true;
-            }
+    private static boolean isSegmentGoneError(Throwable failure) {
+        Throwable t = FutureUtil.unwrapCompletionException(failure);
+        return t instanceof org.apache.pulsar.client.api.PulsarClientException.TopicTerminatedException
+                || t instanceof org.apache.pulsar.client.api.PulsarClientException.AlreadyClosedException
+                || t instanceof SegmentNotActiveException;
+    }
+
+    /**
+     * Failure of a send routed on a layout that changed before its segment producer was created. The segment doesn't
+     * have the message. Not a {@link PulsarClientException}, so that {@link V5ExceptionMappings} gives a caller of
+     * the API a public type.
+     */
+    private static final class SegmentNotActiveException extends Exception {
+        private static final long serialVersionUID = 1L;
+
+        SegmentNotActiveException(long segmentId) {
+            super("Segment " + segmentId + " not found in active segments");
         }
-        return false;
     }
 
     /**
@@ -752,6 +816,11 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
         // Tracked until the caller-visible future is done, whichever side completes it. Registered
         // before the future is handed out, so it runs after the caller's own continuations.
         result.whenComplete((__, ___) -> inFlightSends.remove(result));
+        CompletableFuture<MessageId> settled = send.settled;
+        if (settled != null) {
+            inFlightSends.add(settled);
+            settled.whenComplete((__, ___) -> inFlightSends.remove(settled));
+        }
         send.order = sendOrder.getAndIncrement();
         scheduleSendTimeout(send);
         dispatchSend(send, NOT_RELEASED);
@@ -811,6 +880,10 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
      * fails there, or is held. Sends of other keys, and sends without a key, which have no order to
      * keep, are routed as usual meanwhile.
      *
+     * <p>Once the application has set a sequence ID, the sends of all {@link #heldHashes} are held, and none
+     * is released before all segments have retired: any of them can end up in the same segment, which
+     * wants their IDs in order.
+     *
      * @param releasedAt {@link #NOT_RELEASED} for a send from the caller, which is held while new
      *                   sends are held; for a send {@link #releaseSends} dispatches, the
      *                   {@link #layoutChanges} count its batch was taken at: such a send is routed
@@ -827,11 +900,14 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
             if (send.finished.get()) {
                 return true;
             }
+            if (send.sequenceId != null) {
+                sequenceIdsSet = true;
+            }
             // Checked under the lock: closeAsync fails the held sends under it after closing.
             if (isShuttingDown()) {
                 failure = new PulsarClientException.AlreadyClosedException("Producer already closed");
                 segmentId = -1;
-            } else if (releasedAt == NOT_RELEASED && holdingSends && isHeldKey(send.key)) {
+            } else if (releasedAt == NOT_RELEASED && holdingSends && isHeld(send)) {
                 send.state = SEND_HELD;
                 heldSends.add(send);
                 heldInHold++;
@@ -841,7 +917,7 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
                 return false;
             } else {
                 try {
-                    segmentId = routeMessage(send.key);
+                    segmentId = routeMessage(send);
                     segmentSends.computeIfAbsent(segmentId, __ -> new SegmentSends<>()).inFlight++;
                     send.state = SEND_IN_FLIGHT;
                     send.segmentId = segmentId;
@@ -1045,11 +1121,12 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
     }
 
     /**
-     * Re-send the parked sends of the segments that have retired, in call order, and once no
-     * segment is retiring any more, the held sends. A segment has retired when none of its sends
-     * is in flight and the layout has dropped it, or all its parked sends have ended. Runs on the
-     * dispatch executor, one at a time, and dispatches outside {@link #orderLock}: a send failing
-     * right away re-enters it.
+     * Re-send the parked sends of the segments that have retired, in call order, and once no segment is
+     * retiring any more, the held sends. If the application sets sequence IDs, the parked sends wait
+     * for that too, and leave together with the held ones, all in call order. A segment has retired
+     * when none of its sends is in flight and the layout has dropped it, or all its parked sends
+     * have ended. Runs on the dispatch executor, one at a time, and dispatches outside
+     * {@link #orderLock}: a send failing right away re-enters it.
      *
      * <p>A batch stops when a new layout is applied while it is dispatched: the rest of the batch
      * would be routed by it, possibly to the successors of a segment its first sends went to. The
@@ -1074,6 +1151,10 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
                         return;
                     }
                     batchLayout = layoutChanges;
+                    if (sequenceIdsSet && segmentSends.entrySet().stream()
+                            .anyMatch(entry -> entry.getValue().retiring && !hasRetired(entry))) {
+                        return;
+                    }
                     boolean retiring = false;
                     var it = segmentSends.entrySet().iterator();
                     while (it.hasNext()) {
@@ -1082,7 +1163,7 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
                         if (!sends.retiring) {
                             continue;
                         }
-                        if (sends.inFlight == 0 && (!isActive(entry.getKey()) || sends.parked.isEmpty())) {
+                        if (hasRetired(entry)) {
                             batch.addAll(sends.parked);
                             it.remove();
                         } else {
@@ -1090,6 +1171,11 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
                         }
                     }
                     parkedBatch = !batch.isEmpty();
+                    if (parkedBatch && sequenceIdsSet) {
+                        // Every segment has retired: the held ones go with them.
+                        batch.addAll(heldSends);
+                        heldSends.clear();
+                    }
                     if (!parkedBatch) {
                         if (retiring) {
                             return;
@@ -1142,6 +1228,12 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
         }
     }
 
+    /** Whether a retiring segment is done: see {@link #releaseSends}. Called under {@link #orderLock}. */
+    private boolean hasRetired(Map.Entry<Long, SegmentSends<T>> segment) {
+        SegmentSends<T> sends = segment.getValue();
+        return sends.inFlight == 0 && (!isActive(segment.getKey()) || sends.parked.isEmpty());
+    }
+
     /**
      * Bound waiting for a layout independently of the logical send timeout. In particular, zero
      * disables that timeout, not segment-gone retry exhaustion. Each check is bounded and the last
@@ -1149,8 +1241,7 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
      * unlike tasks queued on a client executor that shutdownNow can discard.
      */
     private void scheduleRetirementCheck(long segmentId, SegmentSends<T> retiring, int check) {
-        CompletableFuture.delayedExecutor(Math.min(100L * check, SEND_RETRY_MAX_BACKOFF_MS),
-                        TimeUnit.MILLISECONDS)
+        retirementCheckExecutor.apply(Math.min(100L * check, SEND_RETRY_MAX_BACKOFF_MS))
                 .execute(() -> checkRetirement(segmentId, retiring, check));
     }
 
@@ -1233,6 +1324,15 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
         boolean inLayout = layout.stream().anyMatch(segment -> segment.segmentId() == segmentId);
         // Without the layout it was active in, its keys are unknown: hold the sends of every key.
         holdScopes.add(new HoldScope(segmentId, inLayout ? layout : null));
+        if (!inLayout || SegmentRouter.allLegacy(layout)) {
+            holdAllHashes();
+        } else {
+            for (var segment : layout) {
+                if (segment.segmentId() == segmentId) {
+                    holdHashes(segment.hashRange());
+                }
+            }
+        }
         if (!holdingSends) {
             holdingSends = true;
             log.debug().attr("segmentId", segmentId)
@@ -1248,15 +1348,52 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
         }
         holdingSends = false;
         holdScopes.clear();
+        heldHashes = new BitSet();
         parkedInHold = 0;
         heldInHold = 0;
     }
 
     /**
-     * Whether a new send of {@code key} is held while sends are: whether one of {@link #holdScopes}
-     * owns the key. Sends without a key have no order to keep. Called under {@link #orderLock}.
+     * Extend {@link #heldHashes} by the segments of a new layout that overlap them. Called under
+     * {@link #orderLock}, together with the switch to the layout.
      */
-    private boolean isHeldKey(String key) {
+    private void extendHeldHashes(List<ActiveSegment> layout) {
+        if (SegmentRouter.allLegacy(layout)) {
+            holdAllHashes();
+            return;
+        }
+        for (var segment : layout) {
+            HashRange range = segment.hashRange();
+            int held = heldHashes.nextSetBit(range.start());
+            if (held >= 0 && held <= range.end()) {
+                holdHashes(range);
+            }
+        }
+    }
+
+    private void holdHashes(HashRange range) {
+        heldHashes.set(range.start(), range.end() + 1);
+    }
+
+    /** For a synthetic layout, which doesn't route by its hash ranges, or an unknown one. */
+    private void holdAllHashes() {
+        holdHashes(HashRange.full());
+    }
+
+    /**
+     * Whether a new send is held while sends are: whether one of {@link #holdScopes} owns its key, or
+     * {@link #heldHashes} has its hash if the application sets sequence IDs. Sends with neither a key nor
+     * such an ID have no order to keep. Called under {@link #orderLock}.
+     */
+    private boolean isHeld(PendingSend<T> send) {
+        String key = send.key;
+        if (sequenceIdsSet) {
+            if (key == null && send.sequenceId == null) {
+                return false;
+            }
+            return heldHashes.get(key != null ? SegmentRouter.hash(key)
+                    : SegmentRouter.sequenceIdHash(send.sequenceId));
+        }
         if (key == null) {
             return false;
         }
@@ -1361,7 +1498,8 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
             return;
         }
         CompletableFuture<MessageId> result = send.userFuture;
-        if (result.isDone()) {
+        CompletableFuture<MessageId> settled = send.settled;
+        if (settled == null && result.isDone()) {
             // Completed by the caller (cancelled, timed out): nothing left to deliver.
             return;
         }
@@ -1373,10 +1511,10 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
             // caller's future never complete. Closing the client closes this producer first, so a
             // completion queued while this producer closes could be lost the same way. Once the
             // executors are gone, the same happens below.
-            complete(result, messageId, failure);
+            complete(settled, result, messageId, failure);
             return;
         }
-        SendCompletion completion = new SendCompletion(result, messageId, failure);
+        SendCompletion completion = new SendCompletion(settled, result, messageId, failure);
         // Register before submission: execute() may accept a task just as close starts, and even
         // before execute() returns. Recheck closing after registration so close's snapshot cannot
         // miss a result that we then leave dependent on the executor.
@@ -1397,10 +1535,19 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
         try {
             // CompletableFuture publishes the result exactly once. Do not claim/remove our owner
             // before publication: close must be able to help a task paused immediately before it.
-            complete(completion.future(), completion.messageId(), completion.failure());
+            complete(completion.settled(), completion.future(), completion.messageId(), completion.failure());
         } finally {
             pendingCompletions.remove(completion);
         }
+    }
+
+    /** Both get the actual result: the caller can have completed {@code future} with another one. */
+    private static void complete(CompletableFuture<MessageId> settled, CompletableFuture<MessageId> future,
+                                 MessageId messageId, Throwable failure) {
+        if (settled != null) {
+            complete(settled, messageId, failure);
+        }
+        complete(future, messageId, failure);
     }
 
     private static void complete(CompletableFuture<MessageId> future, MessageId messageId, Throwable failure) {
@@ -1413,13 +1560,15 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
 
     /**
      * A caller that completed the future on its own (cancelled it, or timed it out) is no longer
-     * waiting for the send: drop it, and give the reservation back.
+     * waiting for the send: drop it, and give the reservation back. Not with a sequence ID set by the
+     * application, which may send it again: that needs this one to be stored in its place, before the
+     * later ones, as a v4 producer does.
      */
     private boolean abandonIfDone(PendingSend<T> send) {
         if (send.finished.get()) {
             return true;
         }
-        if (!send.userFuture.isDone()) {
+        if (!send.userFuture.isDone() || send.sequenceId != null) {
             return false;
         }
         finish(send, null, null);
@@ -1553,6 +1702,21 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
         var dispatched = warmStart && creation.isDone()
                 ? creation.thenAccept(drain) : creation.thenAcceptAsync(drain, dispatchExecutor);
         dispatched.exceptionally(failure -> {
+            if (creation.isCompletedExceptionally()) {
+                // The creation failed: evict it before the failure reaches any send, so that a send
+                // issued from a failure callback creates the segment producer anew instead of
+                // finding the failed one cached. The eviction in getOrCreateSegmentProducerAsync
+                // may still be pending, since dependents of a future run most recent first.
+                segmentProducers.remove(segmentId, creation);
+                // Let the next send start a new chain instead of keeping this chain failed.
+                // The failed head stays tracked until it completes, as for a dropped chain.
+                synchronized (dispatchLock) {
+                    if (dispatchChains.remove(segmentId, pending.head)) {
+                        droppedChainTails.add(pending.head);
+                        pending.head.whenComplete((__, ___) -> droppedChainTails.remove(pending.head));
+                    }
+                }
+            }
             pending.head.completeExceptionally(failure);
             return null;
         });
@@ -1625,8 +1789,8 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
     }
 
     /**
-     * Flush all in-flight sends. Each tracked send future completes
-     * on broker ack, so awaiting them is exactly the "all sends so far have
+     * Flush all in-flight sends. The tracked futures of a send complete
+     * on broker ack (see {@link #inFlightSends}), so awaiting them is exactly the "all sends so far have
      * landed" guarantee flush() owes the caller. Snapshotting the set means
      * sends issued *after* this call aren't waited on (matches v4 contract).
      */
@@ -1707,6 +1871,7 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
         }
         CompletableFuture.allOf(futures.toArray(CompletableFuture[]::new))
                 .whenComplete((__, ___) -> {
+                    segmentProducers.values().forEach(this::keepLastSequenceId);
                     segmentProducers.clear();
                     dispatchChains.clear();
                     client.deregisterProducer(this);
@@ -1756,12 +1921,23 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
         // until those are resolved and the failed ones re-sent (see dispatchSend). Done together
         // with the switch to the new layout, so no send is routed by it before the hold is on.
         boolean holding;
+        // With sequence IDs, retiring segments that the last layout had dropped and this one has again, as after
+        // an older layout that arrived late. No layout may drop them soon, so the wait for them, which can hold
+        // the sends to other segments too, needs its own end. Their sends aren't re-sent to them: the producers
+        // that refused them may still have others queued.
+        Map<Long, SegmentSends<T>> returned = new HashMap<>();
         synchronized (orderLock) {
             var it = segmentSends.entrySet().iterator();
             while (it.hasNext()) {
                 var entry = it.next();
                 SegmentSends<T> sends = entry.getValue();
-                if (newSegmentIds.contains(entry.getKey()) || sends.retiring) {
+                if (newSegmentIds.contains(entry.getKey())) {
+                    if (sequenceIdsSet && sends.retiring && !isActive(entry.getKey())) {
+                        returned.put(entry.getKey(), sends);
+                    }
+                    continue;
+                }
+                if (sends.retiring) {
                     continue;
                 }
                 if (sends.isIdle()) {
@@ -1773,7 +1949,11 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
             this.activeSegments = layout.activeSegments();
             layoutChanges++;
             holding = holdingSends;
+            if (holding) {
+                extendHeldHashes(activeSegments);
+            }
         }
+        returned.forEach((segmentId, sends) -> scheduleRetirementCheck(segmentId, sends, 1));
         if (holding) {
             scheduleRelease();
         }
@@ -1787,6 +1967,8 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
                 producerFuture
                         .thenCompose(producerFuture::closeProducer)
                         .whenComplete((__, ex) -> {
+                            // Acknowledgements could still arrive until now.
+                            keepLastSequenceId(producerFuture);
                             // A producer whose creation failed, the segment having been sealed
                             // before it attached, has nothing to close.
                             if (ex != null && !producerFuture.isCompletedExceptionally()) {
@@ -1794,6 +1976,8 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
                                         .exceptionMessage(ex).log("Error closing producer for segment");
                             }
                         });
+                // Before the removal, so that lastSequenceId() finds it in one of the two places.
+                keepLastSequenceId(producerFuture);
                 segmentProducers.remove(entry.getKey());
                 dropDispatchChain(entry.getKey());
             }
@@ -1832,10 +2016,12 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
 
     // --- Internal ---
 
-    private long routeMessage(String key) {
+    private long routeMessage(PendingSend<T> send) {
         List<ActiveSegment> segments = activeSegments;
-        if (key != null) {
-            return router.route(key, segments);
+        if (send.key != null) {
+            return router.route(send.key, segments);
+        } else if (send.sequenceId != null) {
+            return router.routeSequenceId(send.sequenceId, segments);
         } else {
             return router.routeRoundRobin(segments);
         }
@@ -1851,7 +2037,9 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
      */
     private CompletableFuture<org.apache.pulsar.client.api.Producer<T>> getOrCreateSegmentProducerAsync(
             long segmentId) {
+        boolean[] creating = new boolean[1];
         SegmentProducerFuture<T> future = segmentProducers.computeIfAbsent(segmentId, id -> {
+            creating[0] = true;
             SegmentProducerFuture<T> created = new SegmentProducerFuture<>();
             // Find the segment and the URI to attach the per-segment v4 producer to.
             // Regular segments use the computed segment:// URI; legacy segments (synthetic
@@ -1864,8 +2052,7 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
                 }
             }
             if (segment == null) {
-                created.completeExceptionally(
-                        new PulsarClientException("Segment " + id + " " + SEGMENT_NOT_ACTIVE));
+                created.completeExceptionally(new SegmentNotActiveException(id));
                 return created;
             }
 
@@ -1909,6 +2096,16 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
             });
             return created;
         });
+        if (creating[0]) {
+            // Do not cache a failed creation: evict it, so that the next attempt creates the segment
+            // producer anew. This cannot run inside the mapping function above, where the creation
+            // may already have failed, before the entry is inserted.
+            future.whenComplete((__, failure) -> {
+                if (failure != null) {
+                    segmentProducers.remove(segmentId, future);
+                }
+            });
+        }
         // Creation may complete inside computeIfAbsent, before map insertion. Either close sees
         // the inserted owner, or this post-insertion check closes it if close already took its snapshot.
         if (isShuttingDown()) {

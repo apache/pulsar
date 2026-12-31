@@ -27,6 +27,7 @@ import org.apache.pulsar.common.functions.FunctionConfig;
 public abstract class PulsarSourceConfig {
 
     private FunctionConfig.ProcessingGuarantees processingGuarantees;
+    private boolean orderFunctionResults;
     SubscriptionType subscriptionType;
     private String subscriptionName;
     private SubscriptionInitialPosition subscriptionPosition;

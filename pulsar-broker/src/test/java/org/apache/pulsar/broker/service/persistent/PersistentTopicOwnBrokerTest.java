@@ -249,6 +249,7 @@ public class PersistentTopicOwnBrokerTest extends BrokerTestBase {
             return brokerService;
         };
         restartBroker();
+        admin.lookups().lookupTopic(topicName);
         BrokerService brokerService = pulsar.getBrokerService();
         assertThat(brokerService).isSameAs(pulsarTestContext.getBrokerService());
         TopicPoliciesService policiesService = spy(pulsar.getTopicPoliciesService());
@@ -311,6 +312,7 @@ public class PersistentTopicOwnBrokerTest extends BrokerTestBase {
         restartBroker(configuration -> configuration.setTopicFactoryClassName(
                 InitializationTopicFactory.class.getName()));
         String topicName = "persistent://prop/ns-abc/delete-cache-removal-" + UUID.randomUUID();
+        admin.lookups().lookupTopic(topicName);
         TopicName parsedTopic = TopicName.get(topicName);
         BrokerService brokerService = pulsar.getBrokerService();
         assertThat(brokerService).isSameAs(pulsarTestContext.getBrokerService());
@@ -612,6 +614,7 @@ public class PersistentTopicOwnBrokerTest extends BrokerTestBase {
         restartBroker(configuration -> configuration.setTopicFactoryClassName(
                 InitializationTopicFactory.class.getName()));
         final String topicName = "persistent://prop/ns-abc/initialization-failure-" + UUID.randomUUID();
+        admin.lookups().lookupTopic(topicName);
         final TopicName parsedTopicName = TopicName.get(topicName);
         pulsar.getPulsarResources().getNamespaceResources()
                 .setPolicies(parsedTopicName.getNamespaceObject(), policies -> {
@@ -769,6 +772,7 @@ public class PersistentTopicOwnBrokerTest extends BrokerTestBase {
         @Cleanup
         PulsarClient client = PulsarClient.builder().serviceUrl(pulsar.getBrokerServiceUrl()).build();
         String topicName = "persistent://prop/ns-abc/pending-subscription-publication";
+        admin.lookups().lookupTopic(topicName);
         String subscriptionName = "mixed-subscription";
         CompletableFuture<ManagedCursor> cursorCached = new CompletableFuture<>();
         CompletableFuture<Void> nonDurableAdmissionChecked = new CompletableFuture<>();

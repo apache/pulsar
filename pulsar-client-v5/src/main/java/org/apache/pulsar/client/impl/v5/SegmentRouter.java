@@ -21,9 +21,12 @@ package org.apache.pulsar.client.impl.v5;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
+import org.apache.pulsar.client.api.HashingScheme;
+import org.apache.pulsar.client.impl.Hash;
+import org.apache.pulsar.client.impl.JavaStringHash;
+import org.apache.pulsar.client.impl.Murmur3Hash32;
 import org.apache.pulsar.common.scalable.HashRange;
 import org.apache.pulsar.common.scalable.ScalableTopicHashing;
-import org.apache.pulsar.common.util.Murmur3_32Hash;
 
 /**
  * Routes messages to the correct segment based on key hashing.
@@ -37,13 +40,31 @@ final class SegmentRouter {
 
     private final AtomicInteger roundRobinCounter = new AtomicInteger(0);
 
+    /** The hash of a key on a synthetic layout: a hashing scheme of the v4 partitioned producer. */
+    private final Hash legacyKeyHash;
+
+    SegmentRouter() {
+        this(HashingScheme.Murmur3_32Hash);
+    }
+
+    /**
+     * @param legacyHashingScheme the hash of the keys of a synthetic layout: {@code JavaStringHash},
+     *        the default of a v4 producer, or else {@code Murmur3_32}, the default of a V5 producer
+     */
+    SegmentRouter(HashingScheme legacyHashingScheme) {
+        this.legacyKeyHash = legacyHashingScheme == HashingScheme.JavaStringHash
+                ? JavaStringHash.getInstance() : Murmur3Hash32.getInstance();
+    }
+
     /**
      * Route a message key to the segment that owns its hash range.
      *
      * <p>If every active segment is a legacy segment (synthetic layout for a not-yet-migrated
-     * regular topic), the routing switches to {@code signSafeMod(murmurHash3_32(key), N)} over
-     * {@code segment_id} so V5 producers route the same way v4 partitioned-topic producers do
-     * — preserving per-key destinations while clients gradually upgrade.
+     * regular topic), the routing switches to {@code signSafeMod(hash(key), N)} over
+     * {@code segment_id}, the routing of a v4 partitioned-topic producer, which preserves per-key
+     * destinations while clients gradually upgrade. The hash is {@code Murmur3_32} by default and
+     * {@code JavaStringHash}, the default hashing scheme of a v4 producer, when the producer opted
+     * in with {@code useJavaStringHashForLegacyTopics(true)}.
      *
      * @param key the message key
      * @param activeSegments the currently active segments (sorted by hash range)
@@ -77,8 +98,25 @@ final class SegmentRouter {
         return activeSegments.get(idx).segmentId();
     }
 
+    /**
+     * Route a message without a key whose sequence ID the application set, by the hash of the ID through the
+     * hash ranges: what a segment refuses can then only be re-sent to its successors, never to a segment that
+     * has already stored a higher ID. While the segments stay the same, a message that is sent again follows
+     * the first one, so that no other segment takes it for a duplicate and confirms it while the first one can
+     * still fail. Round robin on a synthetic layout, whose segments never split.
+     */
+    long routeSequenceId(long sequenceId, List<ActiveSegment> activeSegments) {
+        return allLegacy(activeSegments) ? routeRoundRobin(activeSegments)
+                : route(String.valueOf(sequenceId), activeSegments);
+    }
+
+    /** The segment-routing hash of a sequence ID: see {@link #routeSequenceId}. */
+    static int sequenceIdHash(long sequenceId) {
+        return hash(String.valueOf(sequenceId));
+    }
+
     /** True iff every active segment is a legacy segment — signals a synthetic-layout topic. */
-    private static boolean allLegacy(List<ActiveSegment> activeSegments) {
+    static boolean allLegacy(List<ActiveSegment> activeSegments) {
         for (var s : activeSegments) {
             if (!s.isLegacy()) {
                 return false;
@@ -88,11 +126,11 @@ final class SegmentRouter {
     }
 
     /**
-     * Mod-N routing over {@code segment_id}, matching v4 partitioned-topic routing
-     * ({@code signSafeMod(murmurHash3_32(key), N)}).
+     * Mod-N routing over {@code segment_id}, matching v4 partitioned-topic routing with the same
+     * hashing scheme ({@code signSafeMod(hash(key), N)}).
      */
-    private static long routeModN(String key, List<ActiveSegment> activeSegments) {
-        int hash32 = Murmur3_32Hash.getInstance().makeHash(key.getBytes(StandardCharsets.UTF_8));
+    private long routeModN(String key, List<ActiveSegment> activeSegments) {
+        int hash32 = legacyKeyHash.makeHash(key);
         int n = activeSegments.size();
         int partition = signSafeMod(hash32, n);
         for (var segment : activeSegments) {

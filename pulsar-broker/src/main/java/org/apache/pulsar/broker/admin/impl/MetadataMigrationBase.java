@@ -120,16 +120,27 @@ public class MetadataMigrationBase extends AdminResource {
             // Create coordinator
             MigrationCoordinator coordinator = new MigrationCoordinator(pulsar().getLocalMetadataStore(), targetUrl);
 
-            // Start migration in background thread
-            pulsar().getExecutor().submit(() -> {
+            // Start migration in background thread. The coordinator owns an Oxia client, which is closed once the
+            // migration finishes or fails.
+            try {
+                pulsar().getExecutor().submit(() -> {
+                    try (coordinator) {
+                        log.info().attr("targetUrl", targetUrl).log("Starting metadata migration");
+                        coordinator.startMigration();
+                        log.info("Metadata migration completed successfully");
+                    } catch (Exception e) {
+                        log.error().exception(e).log("Metadata migration failed");
+                    }
+                });
+            } catch (RuntimeException e) {
+                // The task was not accepted, so it won't close the coordinator
                 try {
-                    log.info().attr("targetUrl", targetUrl).log("Starting metadata migration");
-                    coordinator.startMigration();
-                    log.info("Metadata migration completed successfully");
-                } catch (Exception e) {
-                    log.error().exception(e).log("Metadata migration failed");
+                    coordinator.close();
+                } catch (Exception closeException) {
+                    e.addSuppressed(closeException);
                 }
-            });
+                throw e;
+            }
 
             log.info().attr("targetUrl", targetUrl).log("Migration initiated");
 

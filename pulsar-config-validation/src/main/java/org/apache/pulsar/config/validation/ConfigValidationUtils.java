@@ -84,8 +84,9 @@ public class ConfigValidationUtils {
                     }
                 }
                 if (field instanceof Iterable) {
+                    String elementDescription = (pd == null ? "" : pd) + "Each element of the list ";
                     for (Object e : (Iterable) field) {
-                        validator.validateField(pd + "Each element of the list ", name, e);
+                        validator.validateField(elementDescription, name, e);
                     }
                     return;
                 }

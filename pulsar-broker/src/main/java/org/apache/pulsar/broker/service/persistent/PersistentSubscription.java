@@ -32,10 +32,13 @@ import java.util.Optional;
 import java.util.TreeMap;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicIntegerFieldUpdater;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Predicate;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import lombok.Getter;
 import org.apache.bookkeeper.mledger.AsyncCallbacks;
@@ -52,8 +55,10 @@ import org.apache.bookkeeper.mledger.ManagedLedgerException.ConcurrentFindCursor
 import org.apache.bookkeeper.mledger.ManagedLedgerException.InvalidCursorPositionException;
 import org.apache.bookkeeper.mledger.Position;
 import org.apache.bookkeeper.mledger.ScanOutcome;
+import org.apache.bookkeeper.mledger.impl.NonDurableCursorImpl;
 import org.apache.commons.lang3.tuple.MutablePair;
 import org.apache.pulsar.broker.ServiceConfiguration;
+import org.apache.pulsar.broker.delayed.BucketDelayedDeliveryTrackerFactory;
 import org.apache.pulsar.broker.intercept.BrokerInterceptor;
 import org.apache.pulsar.broker.loadbalance.extensions.ExtensibleLoadManagerImpl;
 import org.apache.pulsar.broker.loadbalance.extensions.data.BrokerLookupData;
@@ -66,6 +71,7 @@ import org.apache.pulsar.broker.service.BrokerServiceException.ServerMetadataExc
 import org.apache.pulsar.broker.service.BrokerServiceException.SubscriptionBusyException;
 import org.apache.pulsar.broker.service.BrokerServiceException.SubscriptionFencedException;
 import org.apache.pulsar.broker.service.BrokerServiceException.SubscriptionInvalidCursorPosition;
+import org.apache.pulsar.broker.service.BrokerServiceException.TopicFencedException;
 import org.apache.pulsar.broker.service.Consumer;
 import org.apache.pulsar.broker.service.Dispatcher;
 import org.apache.pulsar.broker.service.EntryFilterSupport;
@@ -228,10 +234,40 @@ public class PersistentSubscription extends AbstractSubscription {
         return replicatedSubscriptionSnapshotCache != null;
     }
 
+    /**
+     * Returns why this subscription cannot have the replicated status, or empty if it can.
+     *
+     * <p>A non-durable subscription cannot be replicated: the remote cluster would create a durable subscription for
+     * it, which stays after this one is gone.
+     */
+    public Optional<String> getReplicatedStatusRejectionReason() {
+        if (!config.isEnableReplicatedSubscriptions()) {
+            return Optional.of("Cannot enable replicated subscriptions because enableReplicatedSubscriptions is false "
+                    + "on the broker");
+        }
+        if (cursor != null && !cursor.isDurable()) {
+            return Optional.of("Cannot enable replicated subscriptions on non-durable subscriptions");
+        }
+        return Optional.empty();
+    }
+
+    /**
+     * Enables or disables the replicated status. Changes nothing and returns {@code false} if the status is enabled
+     * while there is a {@link #getReplicatedStatusRejectionReason() reason to reject it}.
+     *
+     * @return {@code false} if the status was rejected or the cursor property could not be updated
+     */
     public boolean setReplicated(boolean replicated) {
+        if (replicated) {
+            Optional<String> rejectionReason = getReplicatedStatusRejectionReason();
+            if (rejectionReason.isPresent()) {
+                log.warn().attr("reason", rejectionReason.get()).log("Rejected the replicated status");
+                return false;
+            }
+        }
         replicatedControlled = replicated;
 
-        if (!replicated || !config.isEnableReplicatedSubscriptions()) {
+        if (!replicated) {
             this.replicatedSubscriptionSnapshotCache = null;
         } else if (this.replicatedSubscriptionSnapshotCache == null) {
             this.replicatedSubscriptionSnapshotCache = new ReplicatedSubscriptionSnapshotCache(subName,
@@ -241,17 +277,10 @@ public class PersistentSubscription extends AbstractSubscription {
 
         if (this.cursor != null) {
             if (replicated) {
-                if (!config.isEnableReplicatedSubscriptions()) {
-                    log.warn()
-                            .attr("replicated", replicated)
-                            .log("Failed set replicated subscription status to, please enable the "
-                                    + "configuration enableReplicatedSubscriptions");
-                } else {
-                    return this.cursor.putProperty(REPLICATED_SUBSCRIPTION_PROPERTY, 1L);
-                }
-            } else {
-                return this.cursor.removeProperty(REPLICATED_SUBSCRIPTION_PROPERTY);
+                return this.cursor.putProperty(REPLICATED_SUBSCRIPTION_PROPERTY, 1L);
             }
+            // A non-durable cursor never has the property, and fails to remove it before its first mark-delete
+            return !this.cursor.isDurable() || this.cursor.removeProperty(REPLICATED_SUBSCRIPTION_PROPERTY);
         }
 
         return false;
@@ -460,7 +489,9 @@ public class PersistentSubscription extends AbstractSubscription {
 
         // invalid consumer remove will throw an exception
         // decrement usage is triggered only for valid consumer close
-        topic.decrementUsageCount();
+        if (consumer.releaseUsageCount()) {
+            topic.decrementUsageCount();
+        }
         log.debug()
                 .attr("consumerName", consumer.consumerName())
                 .attr("currentUsageCount", topic.currentUsageCount())
@@ -583,13 +614,7 @@ public class PersistentSubscription extends AbstractSubscription {
             }
         }
 
-        if (topic.getManagedLedger().isTerminated() && !cursor.hasBacklog(false)) {
-            // Notify all consumer that the end of topic was reached
-            if (dispatcher != null) {
-                checkAndApplyReachedEndOfTopicOrTopicMigration(topic, dispatcher.getConsumers());
-            }
-        }
-
+        checkEndOfTopic();
         return future;
     }
 
@@ -931,6 +956,7 @@ public class PersistentSubscription extends AbstractSubscription {
                                 if (ex != null) {
                                     future.completeExceptionally(ex);
                                 } else {
+                                    checkEndOfTopic();
                                     future.complete(null);
                                 }
                             });
@@ -1028,6 +1054,7 @@ public class PersistentSubscription extends AbstractSubscription {
                                 .attr("numMessagesToSkip", numMessagesToSkip)
                                 .attr("entriesInBacklog", cursor.getNumberOfEntriesInBacklog(false))
                                 .log("Skipped messages");
+                        checkEndOfTopic();
                         future.complete(null);
                         if (dispatcher != null) {
                             dispatcher.markDeletePositionMoveForward();
@@ -1051,189 +1078,259 @@ public class PersistentSubscription extends AbstractSubscription {
         return future;
     }
 
-    CompletableFuture<Void> getLastCursorResetFuture() {
+    /** The latest admitted reset, including after completion, or null if none was admitted. */
+    public CompletableFuture<Void> getLastCursorResetFuture() {
         return lastCursorResetFuture;
     }
 
     @Override
     public CompletableFuture<Void> resetCursor(long timestamp) {
-        final CompletableFuture<Void> future = new CompletableFuture<>();
-        synchronized (this) {
-            if (nonDurableCursorCleanupStarted
-                    || !IS_FENCED_UPDATER.compareAndSet(PersistentSubscription.this, FALSE, TRUE)) {
-                return CompletableFuture.failedFuture(new SubscriptionBusyException("Failed to fence subscription"));
-            }
-            inProgressResetCursorFuture = future;
-            lastCursorResetFuture = future;
-        }
-        PersistentMessageFinder persistentMessageFinder = new PersistentMessageFinder(topicName, cursor,
-                config.getManagedLedgerCursorResetLedgerCloseTimestampMaxClockSkewMillis(),
-                topic.getBrokerService().getPulsar().getOpenTelemetryMessageFinderStats(), FindReason.SEEK);
+        return resetCursor(() -> {
+            CompletableFuture<Position> found = new CompletableFuture<>();
+            PersistentMessageFinder finder = new PersistentMessageFinder(topicName, cursor,
+                    config.getManagedLedgerCursorResetLedgerCloseTimestampMaxClockSkewMillis(),
+                    topic.getBrokerService().getPulsar().getOpenTelemetryMessageFinderStats(), FindReason.SEEK);
 
-        log.debug()
-                .attr("timestamp", timestamp)
-                .log("Resetting subscription to timestamp");
-        persistentMessageFinder.findMessages(timestamp, new AsyncCallbacks.FindEntryCallback() {
-            @Override
-            public void findEntryComplete(Position position, Object ctx) {
-                final Position finalPosition;
-                if (position == null) {
-                    // this should not happen ideally unless a reset is requested for a time
-                    // that spans beyond the retention limits (time/size)
-                    finalPosition = cursor.getFirstPosition();
-                    if (finalPosition == null) {
-                        log.warn()
-                                .attr("timestamp", timestamp)
-                                .log("Unable to find position for timestamp."
-                                        + "Unable to reset cursor to first position");
-                        IS_FENCED_UPDATER.set(PersistentSubscription.this, FALSE);
-                        inProgressResetCursorFuture = null;
-                        future.completeExceptionally(
-                                new SubscriptionInvalidCursorPosition(
-                                        "Unable to find position for specified timestamp"));
-                        return;
+            log.debug().attr("timestamp", timestamp).log("Resetting subscription to timestamp");
+            finder.findMessages(timestamp, new AsyncCallbacks.FindEntryCallback() {
+                @Override
+                public void findEntryComplete(Position position, Object ctx) {
+                    found.complete(position);
+                }
+
+                @Override
+                public void findEntryFailed(ManagedLedgerException exception,
+                                            Optional<Position> failedReadPosition, Object ctx) {
+                    found.completeExceptionally(exception instanceof ConcurrentFindCursorPositionException
+                            ? new SubscriptionBusyException(exception.getMessage())
+                            : new BrokerServiceException(exception));
+                }
+            });
+            return found.thenCompose(position -> {
+                if (position != null) {
+                    return CompletableFuture.completedFuture(position.getNext());
+                }
+                // The requested timestamp can predate the retained messages.
+                Position first = cursor.getFirstPosition();
+                if (first == null) {
+                    throw new CompletionException(
+                            new SubscriptionInvalidCursorPosition("Unable to find position for specified timestamp"));
+                }
+                log.info().attr("timestamp", timestamp).attr("finalPosition", first)
+                        .log("Unable to find position for timestamp. Resetting cursor to first position in ledger");
+                // A search of the original ledgers cannot find messages retained only by compaction.
+                if (cursor instanceof NonDurableCursorImpl reader && reader.isReadCompacted()) {
+                    var service = topic.getTopicCompactionService();
+                    if (service != null) {
+                        // Never advance past a qualifying entry in the original ledger.
+                        return service.findEntryByTimestamp(timestamp)
+                                .thenApply(start -> start != null && start.compareTo(first) < 0 ? start : first);
                     }
-                    log.info()
-                            .attr("timestamp", timestamp)
-                            .attr("finalPosition", finalPosition)
-                            .log("Unable to find position for timestamp."
-                                    + "Resetting cursor to first position in ledger");
-                } else {
-                    finalPosition = position.getNext();
                 }
-                CompletableFuture<Void> resetCursorFuture = resetCursorInternal(finalPosition, future, true);
-                FutureUtil.completeAfter(future, resetCursorFuture);
-            }
-
-            @Override
-            public void findEntryFailed(ManagedLedgerException exception,
-                                        Optional<Position> failedReadPosition, Object ctx) {
-                // todo - what can go wrong here that needs to be retried?
-                IS_FENCED_UPDATER.set(PersistentSubscription.this, FALSE);
-                inProgressResetCursorFuture = null;
-                if (exception instanceof ConcurrentFindCursorPositionException) {
-                    future.completeExceptionally(new SubscriptionBusyException(exception.getMessage()));
-                } else {
-                    future.completeExceptionally(new BrokerServiceException(exception));
-                }
-            }
-        });
-
-        return future;
+                return CompletableFuture.completedFuture(first);
+            });
+        }, true);
     }
 
     @Override
     public CompletableFuture<Void> resetCursor(Position finalPosition) {
-        final CompletableFuture<Void> future = new CompletableFuture<>();
-        return resetCursorInternal(finalPosition, future, false);
+        return resetCursor(() -> CompletableFuture.completedFuture(finalPosition), false);
     }
 
-    private CompletableFuture<Void> resetCursorInternal(Position finalPosition, CompletableFuture<Void> future,
-                                                        boolean alreadyFenced) {
-        final CompletableFuture<Void> disconnectFuture;
-
-        // Lock the Subscription object before locking the Dispatcher object to avoid deadlocks.
+    private CompletableFuture<Void> resetCursor(Supplier<CompletableFuture<Position>> findPosition,
+                                                boolean byTimestamp) {
+        CompletableFuture<Void> future = new CompletableFuture<>();
         // Publish reset admission atomically with the terminal non-durable cleanup check.
         synchronized (this) {
-            if (!alreadyFenced && (nonDurableCursorCleanupStarted
-                    || !IS_FENCED_UPDATER.compareAndSet(PersistentSubscription.this, FALSE, TRUE))) {
+            if (nonDurableCursorCleanupStarted || inProgressResetCursorFuture != null
+                    || !IS_FENCED_UPDATER.compareAndSet(this, FALSE, TRUE)) {
                 return CompletableFuture.failedFuture(new SubscriptionBusyException("Failed to fence subscription"));
             }
             inProgressResetCursorFuture = future;
             lastCursorResetFuture = future;
-            if (dispatcher != null && dispatcher.isConsumerConnected()) {
-                disconnectFuture = dispatcher.disconnectActiveConsumers(true);
-            } else {
-                disconnectFuture = CompletableFuture.completedFuture(null);
-            }
         }
 
-        disconnectFuture.whenComplete((aVoid, throwable) -> {
-            if (dispatcher != null) {
-                dispatcher.resetCloseFuture();
-            }
-
-            if (throwable != null) {
-                log.error()
-                        .exception(throwable)
-                        .log("Failed to disconnect consumer from subscription");
-                IS_FENCED_UPDATER.set(PersistentSubscription.this, FALSE);
+        // Keep both asynchronous callbacks and their continuations on the same completion path.
+        CompletableFuture<Position> positionLookup = FutureUtil.supplySafely(findPosition);
+        CompletableFuture<Void> reset = positionLookup.thenCompose(position ->
+                resetCursorInternal(position, byTimestamp));
+        reset.whenComplete((ignore, error) -> {
+            synchronized (this) {
                 inProgressResetCursorFuture = null;
-                future.completeExceptionally(
-                        new SubscriptionBusyException("Failed to disconnect consumers from subscription"));
-                return;
+                // A concurrent close owns its own fence.
+                if (fenceFuture == null) {
+                    IS_FENCED_UPDATER.set(this, FALSE);
+                }
             }
-
-            log.info()
-                    .log("Successfully disconnected consumers from subscription, proceeding with cursor reset");
-
-            CompletableFuture<Boolean> forceReset = new CompletableFuture<>();
-            if (topic.getTopicCompactionService() == null) {
-                forceReset.complete(false);
+            if (error == null) {
+                future.complete(null);
             } else {
-                topic.getTopicCompactionService().getLastCompactedPosition().thenAccept(lastCompactedPosition -> {
-                    Position resetTo = finalPosition;
-                    if (lastCompactedPosition != null && resetTo.compareTo(lastCompactedPosition.getLedgerId(),
-                            lastCompactedPosition.getEntryId()) <= 0) {
-                        forceReset.complete(true);
-                    } else {
-                        forceReset.complete(false);
-                    }
-                }).exceptionally(ex -> {
-                    // Without readable compacted data, let the managed ledger validate the reset
-                    // against the original entries. Ordinary readers must still be able to seek;
-                    // compacted reads continue to surface the compaction failure independently.
-                    forceReset.complete(false);
-                    return null;
-                });
+                Throwable cause = FutureUtil.unwrapCompletionException(error);
+                String message = "Error while resetting cursor";
+                // ManagedCursorImpl also reports a failed cursor write as an invalid position.
+                // Only a missing position during lookup is an expected client error.
+                if (cause instanceof SubscriptionInvalidCursorPosition && positionLookup.isCompletedExceptionally()) {
+                    log.warn().exceptionMessage(cause).log(message);
+                } else if (cause instanceof SubscriptionBusyException) {
+                    log.debug().exceptionMessage(cause).log(message);
+                } else {
+                    log.error().exception(error).log(message);
+                }
+                future.completeExceptionally(cause instanceof BrokerServiceException exception
+                        ? exception : new BrokerServiceException(cause));
             }
+        });
+        // The caller may cancel or time out its wait while the cursor write is still in flight.
+        // Only the actual reset completion can admit replicated ACKs and retire a non-durable cursor.
+        CompletableFuture<Void> result = new CompletableFuture<>();
+        FutureUtil.completeAfter(result, future);
+        return result;
+    }
 
-            forceReset.thenAccept(forceResetValue -> {
-                cursor.asyncResetCursor(finalPosition, forceResetValue, new AsyncCallbacks.ResetCursorCallback() {
-                    @Override
-                    public void resetComplete(Object ctx) {
-                        log.debug()
-                                .attr("finalPosition", finalPosition)
-                                .log("Successfully reset subscription to position");
-                        if (dispatcher != null) {
-                            dispatcher.cursorIsReset();
-                            dispatcher.afterAckMessages(null, finalPosition);
-                        }
-                        IS_FENCED_UPDATER.set(PersistentSubscription.this, FALSE);
-                        inProgressResetCursorFuture = null;
-                        future.complete(null);
+    private CompletableFuture<Void> resetCursorInternal(Position finalPosition, boolean byTimestamp) {
+        final Consumer resetReader;
+        final CompletableFuture<Void> disconnectFuture;
+        // Lock the Subscription object before locking the Dispatcher object to avoid deadlocks.
+        synchronized (this) {
+            resetReader = dispatcher instanceof AbstractDispatcherSingleActiveConsumer single
+                    ? single.getActiveConsumer() : null;
+            disconnectFuture = FutureUtil.supplySafely(() -> dispatcher != null && dispatcher.isConsumerConnected()
+                    ? dispatcher.disconnectActiveConsumers(true) : CompletableFuture.completedFuture(null));
+        }
+        return disconnectFuture
+                .handle((ignore, throwable) -> {
+                    if (dispatcher != null) {
+                        dispatcher.resetCloseFuture();
                     }
 
-                    @Override
-                    public void resetFailed(ManagedLedgerException exception, Object ctx) {
+                    if (throwable != null) {
                         log.error()
-                                .attr("finalPosition", finalPosition)
-                                .exception(exception)
-                                .log("Failed to reset subscription to position");
-                        IS_FENCED_UPDATER.set(PersistentSubscription.this, FALSE);
-                        inProgressResetCursorFuture = null;
-                        // todo - retry on InvalidCursorPositionException
-                        // or should we just ask user to retry one more time?
-                        if (exception instanceof InvalidCursorPositionException) {
-                            future.completeExceptionally(new SubscriptionInvalidCursorPosition(exception.getMessage()));
-                        } else if (exception instanceof ConcurrentFindCursorPositionException) {
-                            future.completeExceptionally(new SubscriptionBusyException(exception.getMessage()));
-                        } else {
-                            future.completeExceptionally(new BrokerServiceException(exception));
+                                .exception(throwable)
+                                .log("Failed to disconnect consumer from subscription");
+
+                        throw new CompletionException(
+                                new SubscriptionBusyException(
+                                        "Failed to disconnect consumers from subscription"));
+                    }
+
+                    log.info()
+                            .log("Successfully disconnected consumers from subscription, proceeding with cursor reset");
+                    return null;
+                })
+                // Order cursor mutation after replay so historical COMMITs cannot undo a successful seek.
+                .thenCompose(__ -> pendingAckHandle.pendingAckHandleFuture())
+                .thenCompose(__ -> clearDelayedStateForReset())
+                .thenCompose(__ -> {
+                    CompletableFuture<Boolean> forceReset = new CompletableFuture<>();
+                    if (topic.getTopicCompactionService() == null) {
+                        forceReset.complete(false);
+                    } else {
+                        topic.getTopicCompactionService().getLastCompactedPosition()
+                                .thenAccept(lastCompactedPosition -> {
+                                    Position resetTo = finalPosition;
+                                    if (lastCompactedPosition != null
+                                            && resetTo.compareTo(lastCompactedPosition.getLedgerId(),
+                                            lastCompactedPosition.getEntryId()) <= 0) {
+                                        forceReset.complete(true);
+                                    } else {
+                                        forceReset.complete(false);
+                                    }
+                                }).exceptionally(ex -> {
+                                    // Without readable compacted data, let the managed ledger validate the reset
+                                    // against the original entries. Ordinary readers must still be able to seek;
+                                    // compacted reads continue to surface the compaction failure independently.
+                                    forceReset.complete(false);
+                                    return null;
+                                });
+                    }
+                    return forceReset;
+                })
+                .thenCompose(forceResetValue -> {
+                    CompletableFuture<Void> persisted = new CompletableFuture<>();
+                    cursor.asyncResetCursor(finalPosition, forceResetValue, new AsyncCallbacks.ResetCursorCallback() {
+                        @Override
+                        public void resetComplete(Object ctx) {
+                            persisted.complete(null);
                         }
+
+                        @Override
+                        public void resetFailed(ManagedLedgerException exception, Object ctx) {
+                            if (exception instanceof InvalidCursorPositionException) {
+                                persisted.completeExceptionally(
+                                        new SubscriptionInvalidCursorPosition(exception.getMessage()));
+                            } else if (exception instanceof ConcurrentFindCursorPositionException) {
+                                persisted.completeExceptionally(new SubscriptionBusyException(exception.getMessage()));
+                            } else {
+                                persisted.completeExceptionally(new BrokerServiceException(exception));
+                            }
+                        }
+                    });
+                    return persisted;
+                })
+                .thenRun(() -> {
+                    log.debug().attr("finalPosition", finalPosition).log("Successfully reset subscription to position");
+                    if (cursor instanceof NonDurableCursorImpl reader && reader.isReadCompacted()) {
+                        reader.recordReset(byTimestamp, resetReader == null ? null : resetReader.cnx(),
+                                resetReader == null ? -1 : resetReader.consumerId());
+                    }
+                    pendingAckHandle.rebuildIndividualAckPositionsAfterReset();
+                    if (dispatcher != null) {
+                        dispatcher.cursorIsReset(finalPosition);
+                        dispatcher.afterAckMessages(null, finalPosition);
                     }
                 });
-            }).exceptionally((e) -> {
-                log.error()
-                        .exception(e)
-                        .log("Error while resetting cursor");
-                IS_FENCED_UPDATER.set(PersistentSubscription.this, FALSE);
-                inProgressResetCursorFuture = null;
-                future.completeExceptionally(new BrokerServiceException(e));
-                return null;
-            });
-        });
-        return future;
+    }
+
+    /**
+     * Clears the delayed-delivery state before the cursor is reset, and always completes normally:
+     * the delayed state is a derived cache of the backlog, so a failed clear must not make the reset
+     * unusable. The clear futures only settle once every cursor-property write has completed, so
+     * continuing cannot race the reset persistence. A disconnect failure never reaches this method;
+     * it propagates to the caller as {@link SubscriptionBusyException}.
+     */
+    private CompletableFuture<Void> clearDelayedStateForReset() {
+        CompletableFuture<Void> clearFuture;
+        if (dispatcher != null) {
+            try {
+                clearFuture = dispatcher.clearDelayedMessagesAfterCursorReset();
+            } catch (RuntimeException e) {
+                // The cleanup failure policy below must not depend on the dispatcher not throwing
+                // synchronously; normalize it into the failed future that handler observes.
+                clearFuture = FutureUtil.failedFuture(e);
+            }
+        } else {
+            clearFuture = CompletableFuture.completedFuture(null);
+        }
+        return clearFuture
+                .handle((ignore, throwable) -> {
+                    if (throwable != null) {
+                        log.warn()
+                                .exception(throwable)
+                                .log("Failed to clear delayed delivery state before cursor reset, continuing");
+                    }
+                    return null;
+                })
+                .thenCompose(__ -> {
+                    // A dispatcher without a bucket tracker (subscription type switched to
+                    // Exclusive/Failover, or a tracker that fell back to the in-memory
+                    // implementation) leaves the bucket cursor properties behind even on a
+                    // successful clear, and a bucket tracker that already removed them makes this
+                    // a no-op. This is gated only on the factory type: the properties can predate a
+                    // delayed-delivery policy change, so a reset must clean them either way.
+                    if (topic.getBrokerService().getDelayedDeliveryTrackerFactory()
+                            instanceof BucketDelayedDeliveryTrackerFactory bucketDelayedDeliveryTrackerFactory) {
+                        return bucketDelayedDeliveryTrackerFactory.cleanResidualSnapshots(cursor)
+                                .handle((ignore, throwable) -> {
+                                    if (throwable != null) {
+                                        log.warn().exception(throwable).log(
+                                                "Failed to clean residual bucket snapshots before cursor reset,"
+                                                        + " continuing");
+                                    }
+                                    return null;
+                                });
+                    }
+                    return CompletableFuture.completedFuture(null);
+                });
     }
 
     @Override
@@ -1293,17 +1390,19 @@ public class PersistentSubscription extends AbstractSubscription {
      * Close the cursor ledger for this subscription. Optionally verifies that there are no active consumers on the
      * dispatcher.
      *
-     * @return CompletableFuture indicating the completion of close operation
+     * @return CompletableFuture indicating the completion of close operation, with whether it closed the fence, which
+     * another operation can hold already
      */
-    private synchronized CompletableFuture<Void> closeCursor(boolean checkActiveConsumers) {
+    private synchronized CompletableFuture<Boolean> closeCursor(boolean checkActiveConsumers) {
         if (checkActiveConsumers && dispatcher != null && dispatcher.isConsumerConnected()) {
             return FutureUtil.failedFuture(new SubscriptionBusyException("Subscription has active consumers"));
         }
-        return this.pendingAckHandle.closeAsync().thenAccept(v -> {
-            IS_FENCED_UPDATER.set(this, TRUE);
+        return this.pendingAckHandle.closeAsync().thenApply(v -> {
             log.info()
                     .attr("cursor", cursor)
-                    .log("Successfully closed subscription");
+                    .log("Closed the pending acks, fencing the subscription");
+            // Nothing may fail after this, or the caller wouldn't know that it has to open the fence
+            return IS_FENCED_UPDATER.compareAndSet(this, FALSE, TRUE);
         });
     }
 
@@ -1347,29 +1446,31 @@ public class PersistentSubscription extends AbstractSubscription {
             return fenceFuture;
         }
 
-        fenceFuture = new CompletableFuture<>();
+        // If the close fails immediately, resumeAfterFence() clears the field before this method returns.
+        CompletableFuture<Void> closeFuture = new CompletableFuture<>();
+        fenceFuture = closeFuture;
 
         // block any further consumers on this subscription
         IS_FENCED_UPDATER.set(this, TRUE);
 
         (dispatcher != null
-                ? dispatcher.close(disconnectConsumers, assignedBrokerLookupData)
+                ? FutureUtil.supplySafely(() -> dispatcher.close(disconnectConsumers, assignedBrokerLookupData))
                 : CompletableFuture.completedFuture(null))
                 // checkActiveConsumers is false since we just closed all of them if we wanted.
                 .thenCompose(__ -> closeCursor(false)).thenRun(() -> {
                     log.info()
                             .log("Successfully closed the subscription");
-                    fenceFuture.complete(null);
+                    closeFuture.complete(null);
                 }).exceptionally(exception -> {
                     log.error()
                             .exception(exception)
                             .log("Error closing the subscription");
-                    fenceFuture.completeExceptionally(exception);
+                    closeFuture.completeExceptionally(exception);
                     resumeAfterFence();
                     return null;
                 });
 
-        return fenceFuture;
+        return closeFuture;
     }
 
     /**
@@ -1433,24 +1534,23 @@ public class PersistentSubscription extends AbstractSubscription {
         log.info().log("Unsubscribing");
 
         CompletableFuture<Void> closeSubscriptionFuture = new CompletableFuture<>();
+        // Without force, a failure must not open a fence that a cursor reset or a close holds
+        AtomicBoolean unfenceOnFailure = new AtomicBoolean(closeIfConsumersConnected);
 
         if (closeIfConsumersConnected) {
             this.close(true, Optional.empty()).thenRun(() -> {
                 closeSubscriptionFuture.complete(null);
             }).exceptionally(ex -> {
-                log.error()
-                        .exception(ex)
-                        .log("Error disconnecting and closing subscription");
+                logDeleteFailure("Error disconnecting and closing subscription", ex, true);
                 closeSubscriptionFuture.completeExceptionally(ex);
                 return null;
             });
         } else {
-            this.closeCursor(true).thenRun(() -> {
+            this.closeCursor(true).thenAccept(fenced -> {
+                unfenceOnFailure.set(fenced);
                 closeSubscriptionFuture.complete(null);
             }).exceptionally(exception -> {
-                log.error()
-                        .exception(exception)
-                        .log("Error closing subscription");
+                logDeleteFailure("Error closing subscription", exception, true);
                 closeSubscriptionFuture.completeExceptionally(exception);
                 return null;
             });
@@ -1464,7 +1564,9 @@ public class PersistentSubscription extends AbstractSubscription {
                             .log("Successfully deleted subscription");
                     deleteFuture.complete(null);
                 }).exceptionally(ex -> {
-                    IS_FENCED_UPDATER.set(this, FALSE);
+                    if (unfenceOnFailure.get()) {
+                        IS_FENCED_UPDATER.set(this, FALSE);
+                    }
                     if (dispatcher != null) {
                         dispatcher.reset();
                     }
@@ -1476,15 +1578,44 @@ public class PersistentSubscription extends AbstractSubscription {
                 });
             }
         }).exceptionally(exception -> {
-            IS_FENCED_UPDATER.set(this, FALSE);
-            log.error()
-                    .exception(exception)
-                    .log("Error deleting subscription");
+            if (closeIfConsumersConnected) {
+                // The dispatcher was closed too, and it disconnects every new consumer until it is reset
+                resumeAfterFence();
+            }
+            if (unfenceOnFailure.get()) {
+                IS_FENCED_UPDATER.set(this, FALSE);
+            }
+            logDeleteFailure("Error deleting subscription", exception, false);
             deleteFuture.completeExceptionally(exception);
             return null;
         });
 
         return deleteFuture;
+    }
+
+    /**
+     * Log a failure of one of the stages of the subscription delete.
+     *
+     * <p>Deleting a subscription that still has connected consumers is an expected precondition failure: the
+     * request is rejected with {@code 412 Precondition Failed} and the caller either closes the consumers first
+     * or repeats the delete with {@code force}. It says nothing about the health of the broker, so it is logged
+     * as a warning without a stack trace rather than as an error, which would page on a client-side mistake.
+     *
+     * <p>{@code logSubscriptionBusy} is set by the stage where the {@link SubscriptionBusyException} originates,
+     * so that it is reported once; the terminal stage logs it at debug level only, since it merely forwards the
+     * same failure to the caller.
+     */
+    private void logDeleteFailure(String message, Throwable exception, boolean logSubscriptionBusy) {
+        Throwable cause = FutureUtil.unwrapCompletionException(exception);
+        if (cause instanceof SubscriptionBusyException) {
+            if (logSubscriptionBusy) {
+                log.warn().exceptionMessage(cause).log(message);
+            } else {
+                log.debug().exceptionMessage(cause).log(message);
+            }
+        } else {
+            log.error().exception(cause).log(message);
+        }
     }
 
     /**
@@ -1497,7 +1628,7 @@ public class PersistentSubscription extends AbstractSubscription {
      */
     private CompletableFuture<Void> unsubscribe() {
         if (!config.isTransactionCoordinatorEnabled() || !TopicName.get(topicName).isSegment()) {
-            return topic.unsubscribe(subName);
+            return topic.unsubscribe(subName, this);
         }
         TxnMetadataStore txnStore = new TxnMetadataStore(topic.getBrokerService().getPulsar().getLocalMetadataStore());
         return txnStore.collectAckOpsForSegmentSubscription(topicName, subName)
@@ -1506,7 +1637,7 @@ public class PersistentSubscription extends AbstractSubscription {
                             .log("Failed to collect the transaction ack records of the subscription to delete");
                     return List.of();
                 })
-                .thenCompose(ackOps -> topic.unsubscribe(subName)
+                .thenCompose(ackOps -> topic.unsubscribe(subName, this)
                         .thenCompose(__ -> txnAckRecordsDeleteGate)
                         .thenCompose(__ -> txnStore.deleteOps(ackOps)
                                 .exceptionally(ex -> {
@@ -1543,6 +1674,11 @@ public class PersistentSubscription extends AbstractSubscription {
      */
     @Override
     public CompletableFuture<Void> doUnsubscribe(Consumer consumer, boolean force) {
+        if (topic.isManagedLedgerClosed()) {
+            // The topic would refuse the delete. Keep the consumer until the topic disconnects it, in the second step
+            // of a transfer, so that its client connects to the topic again.
+            return FutureUtil.failedFuture(new TopicFencedException("Topic is closed"));
+        }
         CompletableFuture<Void> future = new CompletableFuture<>();
         try {
             if (force || dispatcher.canUnsubscribe(consumer)) {
@@ -1643,9 +1779,10 @@ public class PersistentSubscription extends AbstractSubscription {
             // Only the consumers' stats show the key hash ranges, which take a pass over the selector's hash ring
             Map<Consumer, List<Range>> consumerKeyHashRanges =
                     getType() == SubType.Key_Shared && !getStatsOptions.isExcludeConsumers()
+                            && !getStatsOptions.isSkipKeySharedConsumerDetails()
                     ? ((StickyKeyDispatcher) dispatcher).getConsumerKeyHashRanges() : null;
             dispatcher.getConsumers().forEach(consumer -> {
-                ConsumerStatsImpl consumerStats = consumer.getStats();
+                ConsumerStatsImpl consumerStats = collectConsumerStats(consumer, dispatcher, getStatsOptions, subStats);
                 if (!getStatsOptions.isExcludeConsumers()) {
                     subStats.consumers.add(consumerStats);
                 }
@@ -1666,9 +1803,6 @@ public class PersistentSubscription extends AbstractSubscription {
                             .map(range -> new int[]{range.getStart(), range.getEnd()})
                             .collect(Collectors.toList());
                 }
-                subStats.drainingHashesCount += consumerStats.drainingHashesCount;
-                subStats.drainingHashesClearedTotal += consumerStats.drainingHashesClearedTotal;
-                subStats.drainingHashesUnackedMessages += consumerStats.drainingHashesUnackedMessages;
             });
 
             subStats.filterProcessedMsgCount = dispatcher.getFilterProcessedMsgCount();
@@ -1747,14 +1881,36 @@ public class PersistentSubscription extends AbstractSubscription {
         if (subStats.msgBacklog > 0) {
             ManagedLedger managedLedger = cursor.getManagedLedger();
             Position markDeletedPosition = cursor.getMarkDeletedPosition();
-            return getEarliestMessagePublishTimeOfPos(managedLedger, markDeletedPosition).thenApply(v -> {
-                subStats.earliestMsgPublishTimeInBacklog = v;
+            return getEarliestMessagePublishTimeOfPos(managedLedger, markDeletedPosition).handle((v, ex) -> {
+                // A failed read, which is already logged, leaves only this field unset. The other stats are valid.
+                if (ex == null) {
+                    subStats.earliestMsgPublishTimeInBacklog = v;
+                }
                 return subStats;
             });
         } else {
             subStats.earliestMsgPublishTimeInBacklog = -1;
             return CompletableFuture.completedFuture(subStats);
         }
+    }
+
+    private static ConsumerStatsImpl collectConsumerStats(Consumer consumer, Dispatcher dispatcher,
+                                                         GetStatsOptions options, SubscriptionStatsImpl subStats) {
+        if (options.isSkipKeySharedConsumerDetails()) {
+            return consumer.getStatsWithoutDrainingHashes();
+        }
+        if (options.isExcludeConsumers()) {
+            if (dispatcher instanceof PersistentStickyKeyDispatcherMultipleConsumers stickyKeyDispatcher
+                    && stickyKeyDispatcher.getDrainingHashesTracker() != null) {
+                stickyKeyDispatcher.getDrainingHashesTracker().addToSubscriptionStats(consumer, subStats);
+            }
+            return consumer.getStatsWithoutDrainingHashes();
+        }
+        ConsumerStatsImpl stats = consumer.getStats();
+        subStats.drainingHashesCount += stats.drainingHashesCount;
+        subStats.drainingHashesClearedTotal += stats.drainingHashesClearedTotal;
+        subStats.drainingHashesUnackedMessages += stats.drainingHashesUnackedMessages;
+        return stats;
     }
 
     private CompletableFuture<Long> getEarliestMessagePublishTimeOfPos(ManagedLedger ml, Position pos) {
@@ -1842,13 +1998,18 @@ public class PersistentSubscription extends AbstractSubscription {
         topic.markBatchMessagePublished();
     }
 
+    public void checkEndOfTopic() {
+        if (topic.getManagedLedger().isTerminated()) {
+            topicTerminated();
+        }
+    }
+
     void topicTerminated() {
-        if (!cursor.hasBacklog(false)) {
-            // notify the consumers if there are consumers connected to this topic.
-            if (null != dispatcher) {
-                // Immediately notify the consumer that there are no more available messages
-                checkAndApplyReachedEndOfTopicOrTopicMigration(topic, dispatcher.getConsumers());
-            }
+        Dispatcher currentDispatcher = dispatcher;
+        // A compacted reader can still have unread snapshot entries after the original ledger was trimmed.
+        boolean preciseBacklog = !(cursor instanceof NonDurableCursorImpl nonDurable && nonDurable.isReadCompacted());
+        if (currentDispatcher != null && !cursor.hasBacklog(preciseBacklog)) {
+            checkAndApplyReachedEndOfTopicOrTopicMigration(topic, currentDispatcher.getConsumers());
         }
     }
 

@@ -23,6 +23,7 @@ import java.util.HashSet;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
+import org.apache.pulsar.client.api.HashingScheme;
 import org.apache.pulsar.client.api.v5.Producer;
 import org.apache.pulsar.client.api.v5.ProducerBuilder;
 import org.apache.pulsar.client.api.v5.PulsarClientException;
@@ -51,6 +52,9 @@ final class ProducerBuilderV5<T> implements ProducerBuilder<T> {
         // V5 default: a send blocks the caller when the client memory limit is reached (the v4
         // default is to fail the send). See ProducerBuilder#blockIfQueueFull.
         conf.setBlockIfQueueFull(true);
+        // V5 default: Murmur3_32 for the keys of a not-yet-migrated partitioned topic (the v4
+        // default is JavaStringHash). See ProducerBuilder#useJavaStringHashForLegacyTopics.
+        conf.setHashingScheme(HashingScheme.Murmur3_32Hash);
     }
 
     @Override
@@ -64,7 +68,10 @@ final class ProducerBuilderV5<T> implements ProducerBuilder<T> {
 
     @Override
     public CompletableFuture<Producer<T>> createAsync() {
-        String topicStr = conf.getTopicName();
+        // The producer reads its configuration for each new segment. With a copy, the builder can be changed and used
+        // again meanwhile.
+        ProducerConfigurationData producerConf = conf.clone();
+        String topicStr = producerConf.getTopicName();
         if (topicStr == null || topicStr.isEmpty()) {
             return CompletableFuture.failedFuture(
                     new PulsarClientException.InvalidConfigurationException("Topic name is required"));
@@ -78,7 +85,7 @@ final class ProducerBuilderV5<T> implements ProducerBuilder<T> {
         return dagWatch.start()
                 .thenCompose(initialLayout -> {
                     ScalableTopicProducer<T> producer = new ScalableTopicProducer<>(
-                            client, v5Schema, conf, dagWatch, initialLayout);
+                            client, v5Schema, producerConf, dagWatch, initialLayout);
                     client.registerProducer(producer);
                     // For exclusive access modes, claim every active segment up front so
                     // a collision surfaces here instead of being deferred to first send.
@@ -121,13 +128,19 @@ final class ProducerBuilderV5<T> implements ProducerBuilder<T> {
 
     @Override
     public ProducerBuilderV5<T> sendTimeout(Duration timeout) {
-        conf.setSendTimeoutMs(timeout.toMillis());
+        conf.setSendTimeoutMs(V5Utils.toMillisKeepingPositive(timeout));
         return this;
     }
 
     @Override
     public ProducerBuilderV5<T> blockIfQueueFull(boolean blockIfQueueFull) {
         conf.setBlockIfQueueFull(blockIfQueueFull);
+        return this;
+    }
+
+    @Override
+    public ProducerBuilderV5<T> useJavaStringHashForLegacyTopics(boolean useJavaStringHash) {
+        conf.setHashingScheme(useJavaStringHash ? HashingScheme.JavaStringHash : HashingScheme.Murmur3_32Hash);
         return this;
     }
 
@@ -184,5 +197,10 @@ final class ProducerBuilderV5<T> implements ProducerBuilder<T> {
     public ProducerBuilderV5<T> properties(Map<String, String> properties) {
         conf.getProperties().putAll(properties);
         return this;
+    }
+
+    /** @return the underlying v4 configuration data; for tests in this package only. */
+    ProducerConfigurationData getConfForTesting() {
+        return conf;
     }
 }

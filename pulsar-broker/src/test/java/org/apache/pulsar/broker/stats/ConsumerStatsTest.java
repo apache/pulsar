@@ -54,6 +54,7 @@ import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import lombok.Cleanup;
 import lombok.CustomLog;
 import lombok.SneakyThrows;
@@ -730,12 +731,37 @@ public class ConsumerStatsTest extends ProducerConsumerBase {
         assertThat(c2Stats.getDrainingHashes()).isEmpty();
 
         // Validate counters
+        assertThat(subscriptionStats.getDrainingHashesCount()).isEqualTo(c2HashesByStats.size());
+        assertThat(subscriptionStats.getDrainingHashesUnackedMessages()).isEqualTo(expectedDrainingHashesUnackMessages);
+        assertThat(subscriptionStats.getDrainingHashesClearedTotal()).isZero();
         assertThat(c1Stats.getDrainingHashesCount()).isEqualTo(c2HashesByStats.size());
         assertThat(c1Stats.getDrainingHashesClearedTotal()).isEqualTo(0);
         assertThat(c1Stats.getDrainingHashesUnackedMessages()).isEqualTo(expectedDrainingHashesUnackMessages);
         assertThat(c2Stats.getDrainingHashesCount()).isEqualTo(0);
         assertThat(c2Stats.getDrainingHashesClearedTotal()).isEqualTo(0);
         assertThat(c2Stats.getDrainingHashesUnackedMessages()).isEqualTo(0);
+
+        var brokerConsumer = dispatcher.getConsumers().get(0);
+        var scalarStats = brokerConsumer.getStatsWithoutDrainingHashes();
+        var initialFullStats = brokerConsumer.getStats();
+        assertThat(initialFullStats.getDrainingHashes()).isNotEmpty();
+        assertThat(scalarStats.getDrainingHashes()).as("draining hashes retained by the scalar cache").isNullOrEmpty();
+        var detailsUpdater = brokerConsumer.getDrainingHashesConsumerStatsUpdater();
+        AtomicInteger detailReads = new AtomicInteger();
+        brokerConsumer.setDrainingHashesConsumerStatsUpdater((consumer, stats) -> {
+            detailReads.incrementAndGet();
+            detailsUpdater.accept(consumer, stats);
+        });
+        assertThat(c1DrainingHashesExpected).isNotEmpty();
+        pulsar.getBrokerService().updateRates();
+        assertThat(detailReads.get()).as("periodic broker stats").isZero();
+        for (boolean includeConsumerMetrics : new boolean[]{false, true}) {
+            assertKeySharedPrometheusMetrics(topic, includeConsumerMetrics);
+            assertThat(detailReads.get()).as("scrape with consumer metrics %s", includeConsumerMetrics).isZero();
+        }
+        assertSubscriptionDrainingHashTotals(topic, subscriptionName, c1DrainingHashesExpected.size(),
+                expectedDrainingHashesUnackMessages, 0);
+        assertThat(detailReads.get()).as("subscription totals").isZero();
 
         // Send another 20 messages
         for (int i = 0; i < 20; i++) {
@@ -754,6 +780,8 @@ public class ConsumerStatsTest extends ProducerConsumerBase {
                         .isGreaterThan(0);
             });
         });
+        assertThat(detailReads.get()).as("full admin stats").isPositive();
+        brokerConsumer.setDrainingHashesConsumerStatsUpdater(detailsUpdater);
 
         // Acknowledge messages that were sent before c2 joined, to clear all draining hashes
         for (int i = 0; i < 20; i++) {
@@ -804,6 +832,38 @@ public class ConsumerStatsTest extends ProducerConsumerBase {
         assertThat(c2Stats.getDrainingHashesClearedTotal()).isEqualTo(0);
         assertThat(c2Stats.getDrainingHashesUnackedMessages()).isEqualTo(0);
 
+        assertSubscriptionDrainingHashTotals(topic, subscriptionName, 0, 0, c2HashesByStats.size());
+        assertThat(initialFullStats.getDrainingHashes()).extracting(DrainingHash::getHash)
+                .containsExactlyInAnyOrderElementsOf(c2HashesByStats);
+    }
+
+    private void assertSubscriptionDrainingHashTotals(String topic, String subscription, int count,
+                                                      int unackedMessages, long clearedTotal) throws Exception {
+        var options = GetStatsOptions.builder().excludeConsumers(true).build();
+        SubscriptionStats stats = admin.topics().getStats(topic, options).getSubscriptions().get(subscription);
+        assertThat(stats.getConsumers()).isEmpty();
+        assertThat(stats.getDrainingHashesCount()).isEqualTo(count);
+        assertThat(stats.getDrainingHashesUnackedMessages()).isEqualTo(unackedMessages);
+        assertThat(stats.getDrainingHashesClearedTotal()).isEqualTo(clearedTotal);
+    }
+
+    private void assertKeySharedPrometheusMetrics(String topic, boolean includeConsumers) throws Exception {
+        ByteArrayOutputStream output = new ByteArrayOutputStream();
+        PrometheusMetricsTestUtil.generate(pulsar, true, includeConsumers, false, output);
+        var metrics = parseMetrics(output.toString(StandardCharsets.UTF_8));
+        String topicName = TopicName.get(topic).toString();
+        assertThat(metrics.get("pulsar_subscription_consumers_count"))
+                .filteredOn(m -> topicName.equals(m.tags.get("topic"))).extracting(m -> m.value).containsExactly(2.0);
+        assertThat(metrics.get("pulsar_subscription_unacked_messages"))
+                .filteredOn(m -> topicName.equals(m.tags.get("topic"))).extracting(m -> m.value).containsExactly(20.0);
+        var consumerMetrics = metrics.get("pulsar_consumer_unacked_messages").stream()
+                .filter(m -> topicName.equals(m.tags.get("topic"))).toList();
+        if (includeConsumers) {
+            assertThat(consumerMetrics).extracting(m -> m.tags.get("consumer_name"), m -> m.value)
+                    .containsExactlyInAnyOrder(Tuple.tuple("c1", 20.0), Tuple.tuple("c2", 0.0));
+        } else {
+            assertThat(consumerMetrics).isEmpty();
+        }
     }
 
     @DataProvider(name = "subscriptionTypes")
@@ -814,10 +874,6 @@ public class ConsumerStatsTest extends ProducerConsumerBase {
         };
     }
 
-    /**
-     * Verify unacked count is correctly decremented when removeAllUpTo removes non-batch
-     * entries from pendingAcks after mark-delete advances via message expiry.
-     */
     @Test(dataProvider = "subscriptionTypes")
     public void testUnackedCountNonBatchAfterExpire(SubscriptionType subType) throws Exception {
         String topic = newTopicName();
@@ -837,15 +893,17 @@ public class ConsumerStatsTest extends ProducerConsumerBase {
 
         org.apache.pulsar.broker.service.Consumer svcConsumer =
                 getTheUniqueServiceConsumer(topic, sub);
+        List<Message<byte[]>> messages = new ArrayList<>();
         for (int i = 0; i < numMessages; i++) {
             Message<byte[]> msg = consumer.receive(2, TimeUnit.SECONDS);
             Assert.assertNotNull(msg, "Expected to receive message " + i);
+            messages.add(msg);
         }
 
         Awaitility.await().untilAsserted(() ->
                 assertEquals(numMessages, svcConsumer.getUnackedMessages()));
 
-        expireAndVerifyUnackedDrained(topic, sub, producer, consumer, svcConsumer);
+        expireAndVerifyPendingAcks(topic, sub, subType, consumer, svcConsumer, messages);
     }
 
     /**
@@ -908,16 +966,13 @@ public class ConsumerStatsTest extends ProducerConsumerBase {
         assertThat(cleanupThread.getLockedMonitors())
                 .as("monitors held by thread %s waiting for the dispatcher's lock", cleanupThread.getThreadName())
                 .noneMatch(monitor -> monitor.getClassName().equals(ArrayDeque.class.getName()));
-        Awaitility.await().atMost(5, TimeUnit.SECONDS).untilAsserted(() -> {
-            assertThat(svcConsumer.getPendingAcks().size()).isOne();
-            assertThat(svcConsumer.getUnackedMessages()).isOne();
-        });
+        verifyPendingAcksAfterExpiryFailure(subType, consumer, svcConsumer, numMessages);
     }
 
     /**
      * The cursor moves its mark-delete position in memory before persisting it and keeps that position when persisting
      * fails, and later expiry checks for the same position return early. The failure callback must therefore release
-     * the pending acks up to that position.
+     * Shared pending acks up to that position while preserving in-flight Key_Shared deliveries.
      */
     @Test(dataProvider = "subscriptionTypes")
     public void testPendingAcksReleasedWhenPersistingExpiryMarkDeleteFails(SubscriptionType subType) throws Exception {
@@ -955,18 +1010,11 @@ public class ConsumerStatsTest extends ProducerConsumerBase {
         subscription.getExpiryMonitor().findEntryComplete(expiredPosition, null);
 
         assertThat(subscription.getCursor().getMarkDeletedPosition()).isEqualTo(expiredPosition);
-        Awaitility.await().atMost(5, TimeUnit.SECONDS).untilAsserted(() -> {
-            assertThat(svcConsumer.getPendingAcks().size()).isOne();
-            assertThat(svcConsumer.getUnackedMessages()).isOne();
-        });
+        verifyPendingAcksAfterExpiryFailure(subType, consumer, svcConsumer, numMessages);
         // the success callback records expired messages, so this shows that the failure callback ran instead
         assertThat(subscription.getExpiryMonitor().getTotalMessageExpired()).isZero();
     }
 
-    /**
-     * Verify unacked count is correctly decremented when removeAllUpTo removes batch
-     * entries from pendingAcks after mark-delete advances via message expiry.
-     */
     @Test(dataProvider = "subscriptionTypes")
     public void testUnackedCountBatchAfterExpire(SubscriptionType subType) throws Exception {
         String topic = newTopicName();
@@ -989,9 +1037,11 @@ public class ConsumerStatsTest extends ProducerConsumerBase {
         }
         producer.flush();
 
+        List<Message<byte[]>> messages = new ArrayList<>();
         for (int i = 0; i < numMessages; i++) {
             Message<byte[]> msg = consumer.receive(2, TimeUnit.SECONDS);
             Assert.assertNotNull(msg, "Expected to receive message " + i);
+            messages.add(msg);
         }
 
         org.apache.pulsar.broker.service.Consumer svcConsumer =
@@ -1000,15 +1050,9 @@ public class ConsumerStatsTest extends ProducerConsumerBase {
         Awaitility.await().untilAsserted(() ->
                 assertEquals(numMessages, svcConsumer.getUnackedMessages()));
 
-        expireAndVerifyUnackedDrained(topic, sub, producer, consumer, svcConsumer);
+        expireAndVerifyPendingAcks(topic, sub, subType, consumer, svcConsumer, messages);
     }
 
-    /**
-     * Verify unacked count is correctly decremented when removeAllUpTo removes a partially-acked
-     * batch entry from pendingAcks after mark-delete advances via message expiry.
-     *
-     * <p>Flow: produce batch(batchSize=10) → consume all → ack 5 of 10 → expire → unacked should be 0.
-     */
     @Test(dataProvider = "subscriptionTypes")
     public void testUnackedCountBatchPartialAckAfterExpire(SubscriptionType subType) throws Exception {
         String topic = newTopicName();
@@ -1054,27 +1098,47 @@ public class ConsumerStatsTest extends ProducerConsumerBase {
         Awaitility.await().untilAsserted(() ->
                 assertEquals(numMessages - ackCount, svcConsumer.getUnackedMessages()));
 
-        expireAndVerifyUnackedDrained(topic, sub, producer, consumer, svcConsumer);
+        expireAndVerifyPendingAcks(topic, sub, subType, consumer, svcConsumer,
+                messages.subList(ackCount, numMessages));
     }
 
-    private void expireAndVerifyUnackedDrained(String topic, String sub,
-                                               Producer<byte[]> producer, Consumer<byte[]> consumer,
-                                               org.apache.pulsar.broker.service.Consumer svcConsumer)
-            throws Exception {
-        PersistentTopic pTopic = (PersistentTopic) pulsar.getBrokerService()
-                .getTopicReference(topic).get();
+    private void verifyPendingAcksAfterExpiryFailure(SubscriptionType subType, Consumer<byte[]> consumer,
+            org.apache.pulsar.broker.service.Consumer svcConsumer, int numMessages) throws Exception {
+        int expected = subType == SubscriptionType.Key_Shared ? numMessages : 1;
+        assertPendingAcks(svcConsumer, expected, expected);
+        if (subType == SubscriptionType.Key_Shared) {
+            for (int i = 0; i < numMessages; i++) {
+                consumer.acknowledge(consumer.receive(2, TimeUnit.SECONDS));
+            }
+            assertPendingAcks(svcConsumer, 0, 0);
+        }
+    }
 
+    private void expireAndVerifyPendingAcks(String topic, String sub, SubscriptionType subType,
+            Consumer<byte[]> consumer, org.apache.pulsar.broker.service.Consumer svcConsumer,
+            List<Message<byte[]>> outstanding) throws Exception {
+        PersistentTopic pTopic = (PersistentTopic) pulsar.getBrokerService().getTopicReference(topic).get();
+        PersistentSubscription subscription = pTopic.getSubscription(sub);
+        long entries = svcConsumer.getPendingAcks().size();
         Thread.sleep(1100);
-        pTopic.getSubscription(sub).expireMessagesAsync(1).get();
+        subscription.expireMessagesAsync(1).get();
+        Awaitility.await().untilAsserted(() ->
+                assertThat(subscription.getCursor().getNumberOfEntriesInBacklog(true)).isZero());
 
-        // Trigger readMoreEntries to invoke removeAllUpTo
-        producer.send("trigger".getBytes());
-        Message<byte[]> triggerMsg = consumer.receive(2, TimeUnit.SECONDS);
-        Assert.assertNotNull(triggerMsg);
-        consumer.acknowledge(triggerMsg);
+        if (subType == SubscriptionType.Key_Shared) {
+            assertPendingAcks(svcConsumer, entries, outstanding.size());
+            for (Message<byte[]> message : outstanding) {
+                consumer.acknowledge(message);
+            }
+        }
+        assertPendingAcks(svcConsumer, 0, 0);
+    }
 
-        Awaitility.await().atMost(5, TimeUnit.SECONDS).untilAsserted(() ->
-                assertEquals(0, svcConsumer.getUnackedMessages()));
+    private void assertPendingAcks(org.apache.pulsar.broker.service.Consumer consumer, long entries, int unacked) {
+        Awaitility.await().atMost(5, TimeUnit.SECONDS).untilAsserted(() -> {
+            assertThat(consumer.getPendingAcks().size()).isEqualTo(entries);
+            assertThat(consumer.getUnackedMessages()).isEqualTo(unacked);
+        });
     }
 
     private org.apache.pulsar.broker.service.Consumer getTheUniqueServiceConsumer(String topic, String sub) {
