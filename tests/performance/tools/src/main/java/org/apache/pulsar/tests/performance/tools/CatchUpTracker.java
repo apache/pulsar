@@ -28,7 +28,7 @@ import java.util.function.LongSupplier;
 /**
  * When an application that joined after the measurement started catches up: when each of its topics has delivered a
  * measured message received within the threshold of its publishing, after the application joined. An application
- * that joined at the start doesn't catch up.
+ * that joined at the start doesn't catch up. Of partitioned and scalable topics, each partition or segment counts.
  */
 final class CatchUpTracker {
     private final int topicCount;
@@ -42,9 +42,32 @@ final class CatchUpTracker {
     private record Result(long epochMs, long messages) {
     }
 
+    /**
+     * @param topicCount how many topics there are, or 0 when it isn't known, with which nothing is tracked
+     */
     CatchUpTracker(int topicCount, long thresholdMillis) {
         this.topicCount = topicCount;
         this.thresholdMillis = thresholdMillis;
+    }
+
+    /** How many topics, partitions or segments have to catch up, or 0 when it isn't known. */
+    int topics() {
+        return topicCount;
+    }
+
+    /** How many of them have caught up. */
+    int caughtUpTopics() {
+        return caughtUpTopics.size();
+    }
+
+    /** When the first of them caught up, or 0. */
+    long firstCaughtUpEpochMs() {
+        return caughtUpTopics.values().stream().mapToLong(Long::longValue).min().orElse(0);
+    }
+
+    /** Whether it can tell when the application has caught up. */
+    boolean tracks() {
+        return topicCount > 0;
     }
 
     void joined(long epochMs) {
@@ -57,11 +80,17 @@ final class CatchUpTracker {
      * @param messages the application's received messages, read when it has caught up
      */
     void received(String topic, long publishEpochMs, long receivedEpochMs, LongSupplier messages) {
-        if (joinEpochMs.get() == 0 || caughtUp.get() != null
+        if (joinEpochMs.get() == 0 || topicCount == 0 || caughtUp.get() != null
                 || receivedEpochMs - publishEpochMs > thresholdMillis) {
             return;
         }
-        if (caughtUpTopics.putIfAbsent(topic, receivedEpochMs) == null && caughtUpTopics.size() >= topicCount) {
+        // Another thread may have recorded a later receipt first
+        Long earliest = caughtUpTopics.get(topic);
+        if (earliest != null && earliest <= receivedEpochMs) {
+            return;
+        }
+        caughtUpTopics.merge(topic, receivedEpochMs, Math::min);
+        if (earliest == null && caughtUpTopics.size() >= topicCount) {
             // the last topic's receipt, which another listener may have recorded after this one
             caughtUp.compareAndSet(null, new Result(Collections.max(caughtUpTopics.values()), messages.getAsLong()));
         }

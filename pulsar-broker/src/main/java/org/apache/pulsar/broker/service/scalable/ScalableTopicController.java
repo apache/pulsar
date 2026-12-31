@@ -54,6 +54,7 @@ import lombok.Getter;
 import org.apache.pulsar.broker.PulsarServerException;
 import org.apache.pulsar.broker.PulsarService;
 import org.apache.pulsar.broker.ServiceConfiguration;
+import org.apache.pulsar.broker.admin.impl.PersistentTopicsBase;
 import org.apache.pulsar.broker.resources.ScalableTopicMetadata;
 import org.apache.pulsar.broker.resources.ScalableTopicMetadata.PendingLayoutTransition;
 import org.apache.pulsar.broker.resources.ScalableTopicResources;
@@ -2130,14 +2131,27 @@ public class ScalableTopicController {
     }
 
     /**
-     * Delete a subscription from the scalable topic. Unregisters any in-memory consumers on
+     * Delete a subscription from the scalable topic. Unregisters its disconnected consumers on
      * this leader, deletes the persisted {@code SubscriptionMetadata} (and all its consumer
      * registration children), and removes the subscription from every segment topic.
+     *
+     * <p>Refused with {@code 412 Precondition Failed} before anything is deleted if a registered consumer
+     * is connected: without its registration, it wouldn't be told about later changes of the layout. A QUEUE
+     * consumer doesn't register, but the segments refuse the delete while it is attached to them.
+     *
+     * <p>A segment that fails to delete its cursor fails the call once the other segments are done. As long
+     * as a cursor is left, the subscription still exists, and the delete can be repeated.
      */
     public CompletableFuture<Void> deleteSubscription(String subscription) {
         checkLeader();
         return serializeSubscriptionMutation(() -> requireSubscriptionExists(subscription, this.currentLayout)
                 .thenCompose(exists -> {
+                    SubscriptionCoordinator registered = subscriptions.get(subscription);
+                    if (registered != null
+                            && registered.getConsumers().stream().anyMatch(ConsumerSession::isInUse)) {
+                        return CompletableFuture.failedFuture(new RestException(Response.Status.PRECONDITION_FAILED,
+                                PersistentTopicsBase.SUBSCRIPTION_BUSY_MESSAGE));
+                    }
                     // Remove in-memory coordinator first so no new consumers attach during teardown.
                     SubscriptionCoordinator coordinator = subscriptions.remove(subscription);
                     CompletableFuture<Void> coordinatorClosed = coordinator == null
@@ -2432,7 +2446,11 @@ public class ScalableTopicController {
                         log.warn().attr("subscription", subscription)
                                 .attr("segment", segmentTopicName).exceptionMessage(cause)
                                 .log("Failed to delete subscription from segment");
-                        return null;
+                        if (cause instanceof PulsarAdminException.PreconditionFailedException) {
+                            // As a client error, which the REST endpoint doesn't log as an error of the broker.
+                            throw new RestException(Response.Status.PRECONDITION_FAILED, cause.getMessage());
+                        }
+                        throw FutureUtil.wrapToCompletionException(cause);
                     });
         } catch (PulsarServerException e) {
             return CompletableFuture.failedFuture(e);

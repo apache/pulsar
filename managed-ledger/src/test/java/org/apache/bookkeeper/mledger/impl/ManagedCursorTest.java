@@ -37,6 +37,7 @@ import static org.mockito.Mockito.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.timeout;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
@@ -120,6 +121,7 @@ import org.apache.bookkeeper.common.util.ThreadBoundExecutor;
 import org.apache.bookkeeper.mledger.AsyncCallbacks;
 import org.apache.bookkeeper.mledger.AsyncCallbacks.AddEntryCallback;
 import org.apache.bookkeeper.mledger.AsyncCallbacks.DeleteCallback;
+import org.apache.bookkeeper.mledger.AsyncCallbacks.DeleteCursorCallback;
 import org.apache.bookkeeper.mledger.AsyncCallbacks.MarkDeleteCallback;
 import org.apache.bookkeeper.mledger.AsyncCallbacks.ReadEntriesCallback;
 import org.apache.bookkeeper.mledger.Entry;
@@ -6953,6 +6955,7 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
         AtomicReference<Stat> committed = new AtomicReference<>();
         FaultInjectionMetadataStore spyStore = cursorStoreWithLostPutResponse(path, failNextPut, committed);
         CompletableFuture<Boolean> ownership = new CompletableFuture<>();
+        AtomicReference<CompletableFuture<Boolean>> nextOwnership = new AtomicReference<>();
         CountDownLatch ownershipEntered = new CountDownLatch(1);
         @Cleanup("shutdown")
         ManagedLedgerFactoryImpl isolatedFactory = new ManagedLedgerFactoryImpl(spyStore, bkc);
@@ -6968,13 +6971,18 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
                 opened.completeExceptionally(error);
             }
         }, () -> {
+            CompletableFuture<Boolean> next = nextOwnership.get();
+            if (next == null) {
+                return CompletableFuture.completedFuture(true);
+            }
             ownershipEntered.countDown();
-            return ownership;
+            return next;
         }, null);
         // Create the cursor through the spy so that its final ledger field also names the spy.
         ManagedLedgerImpl ledgerSpy = spy((ManagedLedgerImpl) opened.get(5, TimeUnit.SECONDS));
         ThreadBoundExecutor realExecutor = ledgerSpy.getExecutor();
         ManagedCursorImpl cursor = (ManagedCursorImpl) ledgerSpy.openCursor(cursorName);
+        nextOwnership.set(ownership);
         ThreadBoundExecutor rejectingExecutor = mock(ThreadBoundExecutor.class);
         Mockito.doThrow(new RejectedExecutionException("reconciliation executor stopped"))
                 .when(rejectingExecutor).execute(any(Runnable.class));
@@ -7105,6 +7113,85 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
                 .as("no cursor node is left to reference the retained ledger").isEmpty());
     }
 
+    @DataProvider
+    public Object[][] cursorDeletedDuringPublication() {
+        return new Object[][] {
+                {"while the metadata write is pending", true},
+                {"before the reconciliation read of a failed metadata write", false}
+        };
+    }
+
+    @Test(timeOut = 20000, dataProvider = "cursorDeletedDuringPublication")
+    public void testNewCursorLedgerIsDeletedWhenTheCursorIsDeletedDuringItsPublication(String description,
+            boolean holdWrite) throws Exception {
+        String ledgerName = "cursor_deleted_during_publication_" + holdWrite;
+        String cursorName = "c1";
+        String path = "/managed-ledgers/" + ledgerName + "/" + cursorName;
+        AtomicBoolean interceptNextPut = new AtomicBoolean();
+        AtomicBoolean holdNextGet = new AtomicBoolean();
+        CountDownLatch held = new CountDownLatch(1);
+        CompletableFuture<Void> release = new CompletableFuture<>();
+        FaultInjectionMetadataStore spyStore = spy(metadataStore);
+        doAnswer(invocation -> {
+            if (!interceptNextPut.compareAndSet(true, false)) {
+                return invocation.callRealMethod();
+            }
+            if (!holdWrite) {
+                holdNextGet.set(true);
+                return CompletableFuture.<Stat>failedFuture(new MetadataStoreException("write request timed out"));
+            }
+            byte[] value = invocation.getArgument(1);
+            Optional<Long> expectedVersion = invocation.getArgument(2);
+            held.countDown();
+            return release.thenCompose(ignored -> metadataStore.put(path, value, expectedVersion));
+        }).when(spyStore).put(eq(path), any(byte[].class), any(), anySet());
+        doAnswer(invocation -> {
+            if (!holdNextGet.compareAndSet(true, false)) {
+                return invocation.callRealMethod();
+            }
+            held.countDown();
+            return release.thenCompose(ignored -> metadataStore.get(path));
+        }).when(spyStore).get(eq(path));
+        @Cleanup("shutdown")
+        ManagedLedgerFactoryImpl isolatedFactory = new ManagedLedgerFactoryImpl(spyStore, bkc);
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) isolatedFactory.open(ledgerName, defaultConfig());
+        Set<Long> ledgersBefore = new HashSet<>(bkc.getLedgerMap().keySet());
+        ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor(cursorName);
+        createCursorMetadataLedger(cursor).get(5, TimeUnit.SECONDS);
+        long oldLedger = cursor.getCursorLedger();
+
+        interceptNextPut.set(true);
+        CompletableFuture<Void> publication = createCursorMetadataLedger(cursor);
+        assertThat(held.await(5, TimeUnit.SECONDS)).isTrue();
+        assertThat(ledgersCreatedSince(ledgersBefore)).as("the old and the new cursor ledger")
+                .hasSize(2).contains(oldLedger);
+
+        DeleteCursorCallback delete = mock(DeleteCursorCallback.class);
+        ledger.asyncDeleteCursor(cursorName, delete, null);
+        try {
+            if (holdWrite) {
+                // The deletion waits for the pending write before it removes the cursor node.
+                verify(spyStore, never()).delete(eq(path), any());
+            } else {
+                verify(delete, timeout(5000)).deleteCursorComplete(null);
+            }
+        } finally {
+            release.complete(null);
+        }
+        verify(delete, timeout(5000)).deleteCursorComplete(null);
+        verify(spyStore).delete(eq(path), any());
+        assertThat(metadataStore.exists(path).get(5, TimeUnit.SECONDS)).isFalse();
+        if (holdWrite) {
+            // The write is applied, but the publication can complete before or after the cursor is deleted.
+            publication.handle((ignored, error) -> null).get(5, TimeUnit.SECONDS);
+        } else {
+            assertThat(publicationFailure(publication)).isInstanceOf(MetaStoreException.class);
+        }
+
+        Awaitility.await().untilAsserted(() -> assertThat(ledgersCreatedSince(ledgersBefore))
+                .as("no ledger of the deleted cursor is left when it is deleted %s", description).isEmpty());
+    }
+
     @Test(timeOut = 20000)
     public void testCursorLedgerPublicationRecoversAfterTheCursorNodeCreationTimestampChanges() throws Exception {
         String ledgerName = "cursor_node_creation_timestamp_changed";
@@ -7233,16 +7320,22 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
         String cursorName = "c1";
         String path = "/managed-ledgers/" + ledgerName + "/" + cursorName;
         CompletableFuture<Boolean> ownership = new CompletableFuture<>();
+        AtomicReference<CompletableFuture<Boolean>> nextOwnership = new AtomicReference<>();
         CountDownLatch ownershipEntered = new CountDownLatch(1);
         @Cleanup("shutdown")
         ManagedLedgerFactoryImpl isolatedFactory = new ManagedLedgerFactoryImpl(metadataStore, bkc);
         // Create the cursor through the spy so that its final ledger field also names the spy.
         ManagedLedgerImpl ledgerSpy = spy(openWithOwnershipChecker(isolatedFactory, ledgerName, () -> {
+            CompletableFuture<Boolean> next = nextOwnership.get();
+            if (next == null) {
+                return CompletableFuture.completedFuture(true);
+            }
             ownershipEntered.countDown();
-            return ownership;
+            return next;
         }));
         ThreadBoundExecutor realExecutor = ledgerSpy.getExecutor();
         ManagedCursorImpl cursor = (ManagedCursorImpl) ledgerSpy.openCursor(cursorName);
+        nextOwnership.set(ownership);
         Set<Long> ledgersBefore = new HashSet<>(bkc.getLedgerMap().keySet());
         // Another writer advances the cursor node, so the next publication conflicts with it.
         addCursorPropertyInStore(ledgerSpy, path, "written-elsewhere", "kept");
@@ -7288,15 +7381,21 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
                     withCursorProperty(parser.get(), found.getValue(), "unknown", "writer"), found.getStat())));
         }).when(spyStore).get(eq(path));
         CompletableFuture<Boolean> ownership = new CompletableFuture<>();
+        AtomicReference<CompletableFuture<Boolean>> nextOwnership = new AtomicReference<>();
         CountDownLatch ownershipEntered = new CountDownLatch(1);
         @Cleanup("shutdown")
         ManagedLedgerFactoryImpl isolatedFactory = new ManagedLedgerFactoryImpl(spyStore, bkc);
         ManagedLedgerImpl ledger = openWithOwnershipChecker(isolatedFactory, ledgerName, () -> {
+            CompletableFuture<Boolean> next = nextOwnership.get();
+            if (next == null) {
+                return CompletableFuture.completedFuture(true);
+            }
             ownershipEntered.countDown();
-            return ownership;
+            return next;
         });
         parser.set((MetaStoreImpl) ledger.getStore());
         ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor(cursorName);
+        nextOwnership.set(ownership);
         long previousLedger = readCursorInfo(ledger, cursorName).getCursorsLedgerId();
         Set<Long> ledgersBefore = new HashSet<>(bkc.getLedgerMap().keySet());
 
