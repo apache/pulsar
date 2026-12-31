@@ -65,6 +65,28 @@ public class TimeConversionTest {
         assertEquals(secondsConverter.convert(input), Long.valueOf(expected));
     }
 
+    @DataProvider
+    public static Object[][] secondsConversionUnits() {
+        return new Object[][] {
+                {"m", TimeUnit.MINUTES.toSeconds(1)},
+                {"h", TimeUnit.HOURS.toSeconds(1)},
+                {"d", TimeUnit.DAYS.toSeconds(1)},
+                {"w", TimeUnit.DAYS.toSeconds(7)},
+                {"y", TimeUnit.DAYS.toSeconds(365)}
+        };
+    }
+
+    @Test(dataProvider = "secondsConversionUnits")
+    public void testTimeUnitToSecondsConverterBounds(String unit, long secondsPerUnit) throws Exception {
+        TimeUnitToSecondsConverter converter = new TimeUnitToSecondsConverter();
+        long max = Long.MAX_VALUE / secondsPerUnit;
+        long min = Long.MIN_VALUE / secondsPerUnit;
+        assertEquals(converter.convert(max + unit), Long.valueOf(max * secondsPerUnit));
+        assertEquals(converter.convert(min + unit), Long.valueOf(min * secondsPerUnit));
+        assertThrows(TypeConversionException.class, () -> converter.convert((max + 1) + unit));
+        assertThrows(TypeConversionException.class, () -> converter.convert((min - 1) + unit));
+    }
+
     @Test(dataProvider = "successfulRelativeTimeUtilTestCases")
     public void testSuccessfulTimeUnitToSecondsIntegerConverter(String input, long expected) throws Exception {
         TimeUnitToSecondsIntegerConverter converter = new TimeUnitToSecondsIntegerConverter();

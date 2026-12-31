@@ -205,6 +205,32 @@ final class ScalableTopicLayouts {
         }
     }
 
+    /** Whether the recorded layouts have every segment that the launcher's splits created. */
+    boolean hasSplits(List<SegmentSplits.Split> splits) {
+        return splits.stream().allMatch(split -> topics.stream().filter(topic -> topic.topic().equals(split.topic()))
+                .allMatch(topic -> topic.after().segments().stream().map(Segment::segmentId).toList()
+                        .containsAll(split.children())));
+    }
+
+    /** Fails when a layout has another change than the launcher's splits, or lost a sealed segment. */
+    void verifySplits(List<SegmentSplits.Split> splits) {
+        for (Topic topic : topics) {
+            Map<Long, String> expected = new TreeMap<>();
+            topic.before().segments().forEach(segment -> expected.put(segment.segmentId(), segment.state()));
+            splits.stream().filter(split -> split.topic().equals(topic.topic())).forEach(split -> {
+                expected.put(split.segmentId(), "SEALED");
+                split.children().forEach(child -> expected.put(child, "ACTIVE"));
+            });
+            Map<Long, String> states = new TreeMap<>();
+            topic.after().segments().forEach(segment -> states.put(segment.segmentId(), segment.state()));
+            if (!states.equals(expected)) {
+                throw new IllegalStateException("The segments of " + topic.topic() + " aren't those that the splits"
+                        + " made: " + describe(topic.after()) + ", expected " + expected + ". The broker removes a"
+                        + " sealed segment that every subscription has read when the namespace's retention ends");
+            }
+        }
+    }
+
     private static boolean changed(Topic topic) {
         return topic.after() != null && !topic.after().equals(topic.before());
     }
