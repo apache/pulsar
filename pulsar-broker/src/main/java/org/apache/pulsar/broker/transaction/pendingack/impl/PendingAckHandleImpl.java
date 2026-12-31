@@ -31,8 +31,10 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
@@ -45,6 +47,7 @@ import lombok.Getter;
 import org.apache.bookkeeper.client.api.BKException;
 import org.apache.bookkeeper.mledger.ManagedLedger;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
+import org.apache.bookkeeper.mledger.ManagedLedgerException.CursorResetInProgressException;
 import org.apache.bookkeeper.mledger.Position;
 import org.apache.bookkeeper.mledger.impl.AckSetState;
 import org.apache.bookkeeper.mledger.impl.AckSetStateUtil;
@@ -83,17 +86,17 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
     private final Logger log;
 
     /**
-     * The map is for transaction with position witch was individual acked by this transaction.
+     * Each open transaction keeps its own positions, ack sets and batch sizes. The merged mask in
+     * {@link #individualAckPositions} may be pruned before the transaction finishes. The position used as
+     * the key holds the transaction's ack set, which is updated in place for subsequent acks of the same batch.
      * <p>
-     *     If the position is no batch position, it will be added to the map.
-     * <p>
-     *     If the position is batch position and it does not exits the map, will be added to the map.
-     *     If the position is batch position and it exits the map, will do operation `and` for this
-     *     two positions bit set.
-     * <p>
-     *     Not thread safe: it is only modified on {@link #internalPinnedExecutor} while holding the handle's monitor.
+     * All mutations, including store replay on {@link #internalPinnedExecutor}, must hold the handle's
+     * monitor because the cursor reset callback iterates both maps on another thread.
      */
-    private LinkedMap<TxnID, HashMap<Position, Position>> individualAckOfTransaction;
+    private LinkedMap<TxnID, Map<Position, MutablePair<Position, Integer>>> individualAckOfTransaction;
+
+    // Historical COMMITs whose cursor callbacks have not yet removed the transaction. Guarded by this.
+    private Set<TxnID> replayedIndividualCommits;
 
     /**
      * The map is for individual ack of positions for transaction.
@@ -157,6 +160,9 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
 
     private final Timer transactionOpTimer;
 
+    // Whether the cursor keeps the acks of a part of a batch. The broker setting isn't dynamic, so it is read once.
+    private final boolean batchIndexAckEnabled;
+
     public PendingAckHandleImpl(PersistentSubscription persistentSubscription) {
         super(State.None);
         this.topicName = persistentSubscription.getTopicName();
@@ -174,6 +180,7 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
 
         this.pendingAckStoreProvider = pulsar.getTransactionPendingAckStoreProvider();
         transactionOpTimer = pulsar.getTransactionTimer();
+        this.batchIndexAckEnabled = pulsar.getConfig().isAcknowledgmentAtBatchIndexLevelEnabled();
         init();
     }
 
@@ -209,21 +216,40 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
         return null;
     }
 
+    /**
+     * A closed handle doesn't open or replay its store, so nothing else completes the handle future. The consumers that
+     * wait for it need the error to subscribe again once the topic is loaded. {@link #closeAsync()} must not fail the
+     * future itself: without a store, {@link #init()} still completes it, and the subscription needs that to accept
+     * consumers again if the close or the deletion fails afterwards.
+     */
+    private void failHandleFutureIfClosed() {
+        if (checkIfClose()) {
+            pendingAckHandleCompletableFuture.completeExceptionally(
+                    new ServiceUnitNotReadyException("PendingAckHandle have been closed!"));
+        }
+    }
+
     private void initPendingAckStore() {
-        CompletableFuture<PendingAckStore> storeFuture;
+        CompletableFuture<PendingAckStore> storeFuture = null;
         synchronized (this) {
-            if (!changeToInitializingState()) {
-                return;
+            if (changeToInitializingState()) {
+                // Publish ownership before calling the provider so closeAsync() also waits for a store
+                // whose creation has started but whose future has not yet been returned.
+                storeFuture = new CompletableFuture<>();
+                this.pendingAckStoreFuture = storeFuture;
             }
-            // Publish ownership before calling the provider so closeAsync() also waits for a store
-            // whose creation has started but whose future has not yet been returned.
-            storeFuture = new CompletableFuture<>();
-            this.pendingAckStoreFuture = storeFuture;
+        }
+        if (storeFuture == null) {
+            // Outside the lock, because this runs the callbacks of the waiting consumers.
+            failHandleFutureIfClosed();
+            return;
         }
         storeFuture.thenAccept(pendingAckStore -> {
             if (!checkIfClose()) {
                 recoverTime.setRecoverStartTime(System.currentTimeMillis());
                 pendingAckStore.replayAsync(this, internalPinnedExecutor);
+            } else {
+                failHandleFutureIfClosed();
             }
         }).exceptionallyAsync(e -> {
             exceptionHandleFuture(FutureUtil.unwrapCompletionException(e));
@@ -277,19 +303,9 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
 
                             long[] positionAckSet = getAckSetArrayOrNull(position);
                             if (positionAckSet != null) {
-                                //in order to jude the bit set is over lap, so set the covering
-                                // the batch size bit to 1,should know the two
-                                // bit set don't have the same point is 0
-                                BitSetRecyclable bitSetRecyclable =
-                                        BitSetRecyclable.valueOf(positionAckSet);
-                                if (positionIntegerMutablePair.right > bitSetRecyclable.size()) {
-                                    bitSetRecyclable.set(positionIntegerMutablePair.right);
-                                }
-                                bitSetRecyclable.set(positionIntegerMutablePair.right, bitSetRecyclable.size());
-                                long[] ackSetOverlap = bitSetRecyclable.toLongArray();
-                                bitSetRecyclable.recycle();
-                                if (isAckSetOverlap(ackSetOverlap, persistentSubscription.getCursor()
-                                                .getBatchPositionAckSet(position))) {
+                                int batchSize = positionIntegerMutablePair.right;
+                                if (isAckSetOverlap(positionAckSet, persistentSubscription.getCursor()
+                                                .getBatchPositionAckSet(position), batchSize)) {
                                     String errorMsg = "[" + topicName + "][" + subName + "] Transaction:"
                                             + txnID + " try to ack message:"
                                             + position + " already acked before.";
@@ -302,7 +318,7 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
                                 if (individualAckPositions != null
                                         && individualAckPositions.containsKey(position)
                                         && isAckSetOverlap(getAckSetArrayOrNull(individualAckPositions
-                                        .get(position).getLeft()), ackSetOverlap)) {
+                                        .get(position).getLeft()), positionAckSet, batchSize)) {
                                     String errorMsg = "[" + topicName + "][" + subName + "] Transaction:"
                                             + txnID + " try to ack batch message:"
                                             + position + " in pending ack status.";
@@ -506,48 +522,47 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
         acceptQueue.add(() -> internalCommitTxn(txnId, properties, lowWaterMark, completableFuture));
     }
 
+    private boolean holdsCumulativeAck(TxnID txnID) {
+        return cumulativeAckOfTransaction != null && cumulativeAckOfTransaction.getKey().equals(txnID);
+    }
+
     private void internalCommitTxn(TxnID txnID, Map<String, Long> properties, long lowWaterMark,
                                    CompletableFuture<Void> commitFuture) {
         // It's valid to create transaction then commit without doing any operation, which will cause
         // pendingAckMessagesMap to be null.
-        if (this.cumulativeAckOfTransaction != null) {
-            if (cumulativeAckOfTransaction.getKey().equals(txnID)) {
-                pendingAckStoreFuture.thenAccept(pendingAckStore -> pendingAckStore
-                        .appendCommitMark(txnID, AckType.Cumulative).thenAcceptAsync(v -> {
-                            log.debug()
-                                    .attr("txnId", txnID)
-                                    .log("Transaction pending ack store commit cumulative success");
-                            persistentSubscription.acknowledgeMessageAsync(
-                                            Collections.singletonList(cumulativeAckOfTransaction.getValue()),
-                                            AckType.Cumulative, properties)
-                                    .thenRunAsync(() -> {
-                                        cumulativeAckOfTransaction = null;
-                                        commitFuture.complete(null);
-                                    }, internalPinnedExecutor).exceptionally(ackError -> {
-                                        commitFuture.completeExceptionally(ackError);
-                                        return null;
-                                    });
-                        }, internalPinnedExecutor).exceptionally(e -> {
-                            log.error()
-                                    .attr("txnId", txnID)
-                                    .exception(e)
-                                    .log("Transaction pending ack store commit fail!");
-                            commitFuture.completeExceptionally(e);
-                            return null;
-                        })).exceptionally(e -> {
-                    commitFuture.completeExceptionally(e);
-                    return null;
-                });
-            } else {
-                commitFuture.complete(null);
-            }
+        if (holdsCumulativeAck(txnID)) {
+            pendingAckStoreFuture.thenAccept(pendingAckStore -> pendingAckStore
+                    .appendCommitMark(txnID, AckType.Cumulative).thenAcceptAsync(v -> {
+                        log.debug()
+                                .attr("txnId", txnID)
+                                .log("Transaction pending ack store commit cumulative success");
+                        persistentSubscription.acknowledgeMessageAsync(
+                                        Collections.singletonList(cumulativeAckOfTransaction.getValue()),
+                                        AckType.Cumulative, properties)
+                                .thenRunAsync(() -> {
+                                    cumulativeAckOfTransaction = null;
+                                    commitFuture.complete(null);
+                                }, internalPinnedExecutor).exceptionally(ackError -> {
+                                    commitFuture.completeExceptionally(ackError);
+                                    return null;
+                                });
+                    }, internalPinnedExecutor).exceptionally(e -> {
+                        log.error()
+                                .attr("txnId", txnID)
+                                .exception(e)
+                                .log("Transaction pending ack store commit fail!");
+                        commitFuture.completeExceptionally(e);
+                        return null;
+                    })).exceptionally(e -> {
+                commitFuture.completeExceptionally(e);
+                return null;
+            });
         } else {
             pendingAckStoreFuture.thenAccept(pendingAckStore ->
                     pendingAckStore.appendCommitMark(txnID, AckType.Individual).thenAcceptAsync(v -> {
                         synchronized (PendingAckHandleImpl.this) {
                             if (individualAckOfTransaction != null && individualAckOfTransaction.containsKey(txnID)) {
-                                HashMap<Position, Position> pendingAckMessageForCurrentTxn =
-                                        individualAckOfTransaction.get(txnID);
+                                var pendingAckMessageForCurrentTxn = individualAckOfTransaction.get(txnID);
                                     log.debug()
                                             .attr("txnId", txnID)
                                             .log("Transaction pending ack store commit individual success");
@@ -616,14 +631,14 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
 
     private CompletableFuture<Void> internalAbortTxn(TxnID txnId, Consumer consumer,
                                  long lowWaterMark, CompletableFuture<Void> abortFuture) {
-        if (this.cumulativeAckOfTransaction != null) {
+        if (holdsCumulativeAck(txnId)) {
             pendingAckStoreFuture.thenAccept(pendingAckStore ->
                     pendingAckStore.appendAbortMark(txnId, AckType.Cumulative).thenAcceptAsync(v -> {
                             log.debug()
                                     .attr("txnId", txnId)
                                     .log("Transaction pending ack store abort cumulative success");
                         // another commit or abort may have cleared it while the abort mark was being written
-                        if (cumulativeAckOfTransaction != null && cumulativeAckOfTransaction.getKey().equals(txnId)) {
+                        if (holdsCumulativeAck(txnId)) {
                             cumulativeAckOfTransaction = null;
                         }
                         abortFuture.complete(null);
@@ -642,12 +657,23 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
                 abortFuture.completeExceptionally(e);
                 return null;
             });
-        } else if (this.individualAckOfTransaction != null) {
-            pendingAckStoreFuture.thenAccept(pendingAckStore ->
-                    pendingAckStore.appendAbortMark(txnId, AckType.Individual).thenAcceptAsync(v -> {
+        } else {
+            // A conflicting cumulative ack is logged before it is rejected, so it still needs an abort mark.
+            // Older brokers only clear a rejected cumulative ack on a Cumulative abort mark, so an abort
+            // with individual acks writes an Individual mark followed by a Cumulative one.
+            boolean hasIndividualAck = individualAckOfTransaction != null
+                    && individualAckOfTransaction.containsKey(txnId);
+            pendingAckStoreFuture.thenAccept(pendingAckStore -> {
+                CompletableFuture<Void> abortMarkFuture = pendingAckStore.appendAbortMark(txnId,
+                        hasIndividualAck ? AckType.Individual : AckType.Cumulative);
+                if (hasIndividualAck) {
+                    abortMarkFuture = abortMarkFuture.thenCompose(v ->
+                            pendingAckStore.appendAbortMark(txnId, AckType.Cumulative));
+                }
+                abortMarkFuture.thenAcceptAsync(v -> {
                         synchronized (PendingAckHandleImpl.this) {
-                            HashMap<Position, Position> pendingAckMessageForCurrentTxn =
-                                    individualAckOfTransaction.get(txnId);
+                            var pendingAckMessageForCurrentTxn = individualAckOfTransaction == null
+                                    ? null : individualAckOfTransaction.get(txnId);
                             if (pendingAckMessageForCurrentTxn != null) {
                                     log.debug()
                                             .attr("txnId", txnId)
@@ -655,7 +681,7 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
                                                                 individualAckAbortCommon(txnId,
                                                                         pendingAckMessageForCurrentTxn);
                                 List<Position> positionsToRedeliver =
-                                        new ArrayList<>(pendingAckMessageForCurrentTxn.values());
+                                        new ArrayList<>(pendingAckMessageForCurrentTxn.keySet());
                                 releaseConsumersPendingAcks(positionsToRedeliver);
                                 persistentSubscription.redeliverUnacknowledgedMessages(consumer,
                                         positionsToRedeliver);
@@ -672,14 +698,12 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
                                 .log("Transaction pending ack store abort fail!");
                         abortFuture.completeExceptionally(e);
                         return null;
-                    })
-            ).exceptionally(e -> {
+                    });
+            }).exceptionally(e -> {
                 log.error().attr("txnId", txnId).exception(e).log("abortTxn");
                 abortFuture.completeExceptionally(e);
                 return null;
             });
-        } else {
-            abortFuture.complete(null);
         }
         return abortFuture.whenComplete((__, t) -> this.handleStats.recordAbortTxn(t == null));
     }
@@ -757,7 +781,11 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
         // sync don't carry the batch size
         // when one position is ack by transaction the batch size is for `and` operation.
         if (!individualAckPositions.containsKey(position)) {
-            this.individualAckPositions.put(position, new MutablePair<>(position, 0));
+            // The caller acknowledges the position in the cursor next, and that must not include the acks of
+            // transactions that are merged into this map meanwhile. Without batch index acks, the cursor ignores the
+            // acks of a part of a batch. Acks that overlap can only complete the batch there by sharing the position.
+            Position pending = batchIndexAckEnabled ? copyWithAckSet(position) : position;
+            this.individualAckPositions.put(position, new MutablePair<>(pending, 0));
         } else {
             andAckSet(this.individualAckPositions.get(position).left, position);
         }
@@ -785,16 +813,16 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
         }
     }
 
-    protected void handleAbort(TxnID txnID, AckType ackType) {
-        if (ackType == AckType.Cumulative) {
-            this.cumulativeAckOfTransaction = null;
-        } else {
-            if (this.individualAckOfTransaction != null) {
-                HashMap<Position, Position> pendingAckMessageForCurrentTxn =
-                        individualAckOfTransaction.get(txnID);
-                if (pendingAckMessageForCurrentTxn != null) {
-                    individualAckAbortCommon(txnID, pendingAckMessageForCurrentTxn);
-                }
+    protected synchronized void handleAbort(TxnID txnID, AckType ignored) {
+        // Older brokers could log a cumulative abort for individual acks. A rejected cumulative ack
+        // can also be recovered after the cursor advances past the ack it conflicted with.
+        if (holdsCumulativeAck(txnID)) {
+            cumulativeAckOfTransaction = null;
+        }
+        if (individualAckOfTransaction != null) {
+            var pendingAckMessageForCurrentTxn = individualAckOfTransaction.get(txnID);
+            if (pendingAckMessageForCurrentTxn != null) {
+                individualAckAbortCommon(txnID, pendingAckMessageForCurrentTxn);
             }
         }
     }
@@ -817,127 +845,164 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
         }
     }
 
-    private void individualAckAbortCommon(TxnID txnID, HashMap<Position, Position> currentTxn) {
-        for (Map.Entry<Position, Position> entry :
-                currentTxn.entrySet()) {
-            long[] entryValueAckSet = getAckSetArrayOrNull(entry.getValue());
-            if (entryValueAckSet != null
-                    && individualAckPositions.containsKey(entry.getValue())) {
+    private void individualAckAbortCommon(TxnID txnID, Map<Position, MutablePair<Position, Integer>> currentTxn) {
+        for (Position position : currentTxn.keySet()) {
+            long[] entryValueAckSet = getAckSetArrayOrNull(position);
+            MutablePair<Position, Integer> merged = individualAckPositions.get(position);
+            if (entryValueAckSet != null && merged != null) {
                 BitSetRecyclable thisBitSet =
                         BitSetRecyclable.valueOf(entryValueAckSet);
-                int batchSize = individualAckPositions.get(entry.getValue()).right;
+                int batchSize = merged.right;
                 thisBitSet.flip(0, batchSize);
                 AckSetState individualAckPositionAckSetState =
-                        AckSetStateUtil.getAckSetState(individualAckPositions.get(entry.getValue()).left);
+                        AckSetStateUtil.getAckSetState(merged.left);
                 BitSetRecyclable otherBitSet =
                         BitSetRecyclable.valueOf(individualAckPositionAckSetState.getAckSet());
                 otherBitSet.or(thisBitSet);
                 if (otherBitSet.cardinality() == batchSize) {
-                    individualAckPositions.remove(entry.getValue());
+                    individualAckPositions.remove(position);
                 } else {
                     individualAckPositionAckSetState.setAckSet(otherBitSet.toLongArray());
                 }
                 otherBitSet.recycle();
                 thisBitSet.recycle();
             } else {
-                individualAckPositions.remove(entry.getValue());
+                individualAckPositions.remove(position);
             }
         }
-        individualAckOfTransaction.remove(txnID);
+        removeIndividualTransaction(txnID);
     }
 
-    protected void handleCommit(TxnID txnID, AckType ackType, Map<String, Long> properties) {
+    private void removeIndividualTransaction(TxnID txnID) {
+        individualAckOfTransaction.remove(txnID);
+        if (replayedIndividualCommits != null && replayedIndividualCommits.remove(txnID)
+                && replayedIndividualCommits.isEmpty()) {
+            replayedIndividualCommits = null;
+        }
+    }
+
+    protected synchronized void handleCommit(TxnID txnID, AckType ackType, Map<String, Long> properties) {
         if (ackType == AckType.Cumulative) {
-            if (this.cumulativeAckOfTransaction != null) {
+            if (holdsCumulativeAck(txnID)) {
                 persistentSubscription.acknowledgeMessageAsync(
                         Collections.singletonList(this.cumulativeAckOfTransaction.getValue()),
                         AckType.Cumulative, properties);
+                cumulativeAckOfTransaction = null;
             }
-            this.cumulativeAckOfTransaction = null;
         } else {
-            if (this.individualAckOfTransaction != null) {
-                HashMap<Position, Position> pendingAckMessageForCurrentTxn =
-                        individualAckOfTransaction.get(txnID);
-                if (pendingAckMessageForCurrentTxn != null) {
-                    individualAckCommitCommon(txnID, pendingAckMessageForCurrentTxn, null);
+            if (individualAckOfTransaction != null) {
+                var currentTxn = individualAckOfTransaction.get(txnID);
+                if (currentTxn != null) {
+                    // Reset waits for replay. Submit the historical ACK now, even during a timestamp lookup.
+                    if (replayedIndividualCommits == null) {
+                        replayedIndividualCommits = new HashSet<>();
+                    }
+                    replayedIndividualCommits.add(txnID);
+                    applyIndividualAck(txnID, currentTxn, null);
                 }
             }
+            if (holdsCumulativeAck(txnID)) {
+                this.cumulativeAckOfTransaction = null;
+            }
         }
+    }
+
+    private CompletableFuture<Void> applyIndividualAck(TxnID txnID,
+                                                       Map<Position, MutablePair<Position, Integer>> currentTxn,
+                                                       Map<String, Long> properties) {
+        return persistentSubscription.acknowledgeMessageAsync(new ArrayList<>(currentTxn.keySet()),
+                AckType.Individual, properties).thenRunAsync(() -> {
+                    synchronized (PendingAckHandleImpl.this) {
+                        removeIndividualTransaction(txnID);
+                    }
+                }, internalPinnedExecutor);
     }
 
     private CompletableFuture<Void> individualAckCommitCommon(TxnID txnID,
-                                                              HashMap<Position, Position> currentTxn,
+                                                              Map<Position, MutablePair<Position, Integer>> currentTxn,
                                                               Map<String, Long> properties) {
-        if (currentTxn != null) {
-            // The cursor completes the ack on its own thread, while other transactions may be updating
-            // individualAckOfTransaction, so the removal must go back to the pinned executor and the lock.
-            return persistentSubscription.acknowledgeMessageAsync(new ArrayList<>(currentTxn.values()),
-                    AckType.Individual, properties).thenRunAsync(() -> {
-                        synchronized (PendingAckHandleImpl.this) {
-                            individualAckOfTransaction.remove(txnID);
-                        }
-                    }, internalPinnedExecutor);
-        } else {
+        if (currentTxn == null) {
             return CompletableFuture.completedFuture(null);
         }
+        // COMMIT is already in the pending-ack log. A reset rebuilds the masks of open transactions,
+        // so apply this ACK against the resulting cursor state, even if the reset fails.
+        CompletableFuture<Void> reset = persistentSubscription.getLastCursorResetFuture();
+        if (reset != null && !reset.isDone()) {
+            return commitIndividualAckAfterReset(txnID, properties, reset);
+        }
+        return applyIndividualAck(txnID, currentTxn, properties).exceptionallyCompose(error -> {
+            // A new reset can start between the check and cursor admission. Only retry a
+            // rejected ACK. A persistence failure may have already changed the cursor.
+            if (FutureUtil.unwrapCompletionException(error) instanceof CursorResetInProgressException) {
+                CompletableFuture<Void> latest = persistentSubscription.getLastCursorResetFuture();
+                if (latest != null && latest != reset) {
+                    return commitIndividualAckAfterReset(txnID, properties, latest);
+                }
+            }
+            return CompletableFuture.failedFuture(error);
+        });
+    }
+
+    private CompletableFuture<Void> commitIndividualAckAfterReset(TxnID txnID, Map<String, Long> properties,
+                                                                   CompletableFuture<Void> reset) {
+        return reset.handle((__, error) -> null).thenComposeAsync(__ -> {
+            synchronized (PendingAckHandleImpl.this) {
+                if (checkIfClose()) {
+                    return CompletableFuture.failedFuture(
+                            new ServiceUnitNotReadyException("Pending ack handle closed"));
+                }
+                // A duplicate commit may have finished, or another reset may have been admitted.
+                return individualAckCommitCommon(txnID, individualAckOfTransaction.get(txnID), properties);
+            }
+        }, internalPinnedExecutor);
     }
 
     private void handleIndividualAck(TxnID txnID, List<MutablePair<Position, Integer>> positions) {
-        for (int i = 0; i < positions.size(); i++) {
-                log.debug()
-                        .attr("txnId", txnID.toString())
-                        .attr("positions", positions)
-                        .log("Individual acks");
-                        if (individualAckOfTransaction == null) {
-                individualAckOfTransaction = new LinkedMap<>();
+        if (positions.isEmpty()) {
+            return;
+        }
+        log.debug()
+                .attr("txnId", txnID.toString())
+                .attr("positions", positions)
+                .log("Individual acks");
+        if (individualAckOfTransaction == null) {
+            individualAckOfTransaction = new LinkedMap<>();
+        }
+        if (individualAckPositions == null) {
+            individualAckPositions = new ConcurrentSkipListMap<>();
+        }
+
+        var txnAcks = individualAckOfTransaction.computeIfAbsent(txnID, txn -> new HashMap<>());
+        for (MutablePair<Position, Integer> ack : positions) {
+            MutablePair<Position, Integer> previous = txnAcks.putIfAbsent(ack.left, ack);
+            if (previous != null && getAckSetArrayOrNull(ack.left) != null) {
+                andAckSet(previous.left, ack.left);
             }
+            mergeIndividualAckPosition(individualAckPositions, ack);
+        }
+    }
 
-            if (individualAckPositions == null) {
-                individualAckPositions = new ConcurrentSkipListMap<>();
-            }
+    private static Position copyWithAckSet(Position position) {
+        long[] ackSet = getAckSetArrayOrNull(position);
+        return createPositionWithAckSet(position.getLedgerId(), position.getEntryId(),
+                ackSet == null ? null : Arrays.copyOf(ackSet, ackSet.length));
+    }
 
-            Position position = positions.get(i).left;
-            long[] positionAckSet = getAckSetArrayOrNull(position);
-            if (positionAckSet != null) {
-
-                HashMap<Position, Position> pendingAckMessageForCurrentTxn =
-                        individualAckOfTransaction.computeIfAbsent(txnID, txn -> new HashMap<>());
-
-                if (pendingAckMessageForCurrentTxn.containsKey(position)) {
-                    andAckSet(pendingAckMessageForCurrentTxn.get(position), position);
-                } else {
-                    pendingAckMessageForCurrentTxn.put(position, position);
-                }
-
-                if (!individualAckPositions.containsKey(position)) {
-                    /**
-                     *  if the position does not exist in individualAckPositions {@link individualAckPositions},
-                     *  should new the same position and put the new position into
-                     *  the individualAckPositions {@link individualAckPositions}
-                     *  because when another ack the same batch message will change the ackSet with the new transaction
-                     *  when the tc commits the first txn will ack all of the ackSet which has in pending ack status
-                     *  individualAckPositions{@link individualAckPositions} can't include the same position
-                     *  object on individualAckOfTransaction {@link individualAckOfTransaction}
-                     */
-                    MutablePair<Position, Integer> positionPair = positions.get(i);
-                    long[] positionPairLeftAckSet = getAckSetArrayOrNull(positionPair.left);
-                    positionPair.left = createPositionWithAckSet(positionPair.left.getLedgerId(),
-                            positionPair.left.getEntryId(),
-                            Arrays.copyOf(positionPairLeftAckSet, positionPairLeftAckSet.length));
-                    this.individualAckPositions.put(position, positionPair);
-                } else {
-                    MutablePair<Position, Integer> positionPair =
-                            this.individualAckPositions.get(position);
-                    positionPair.setRight(positions.get(i).right);
-                    andAckSet(positionPair.getLeft(), position);
-                }
-
-            } else {
-                HashMap<Position, Position> pendingAckMessageForCurrentTxn =
-                        individualAckOfTransaction.computeIfAbsent(txnID, txn -> new HashMap<>());
-                pendingAckMessageForCurrentTxn.put(position, position);
-                this.individualAckPositions.putIfAbsent(position, positions.get(i));
-            }
+    private static void mergeIndividualAckPosition(Map<Position, MutablePair<Position, Integer>> positions,
+                                                   MutablePair<Position, Integer> ack) {
+        Position position = ack.left;
+        long[] ackSet = getAckSetArrayOrNull(position);
+        if (ackSet == null) {
+            positions.putIfAbsent(position, ack);
+            return;
+        }
+        MutablePair<Position, Integer> merged = positions.get(position);
+        if (merged == null) {
+            // Merging another transaction's indexes must not change the mask this transaction commits.
+            positions.put(position, MutablePair.of(copyWithAckSet(position), ack.right));
+        } else {
+            merged.setRight(ack.right);
+            andAckSet(merged.left, position);
         }
     }
 
@@ -950,6 +1015,10 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
         }
     }
 
+    synchronized void clearRecoveredCumulativeAck() {
+        cumulativeAckOfTransaction = null;
+    }
+
     protected void handleCumulativeAckRecover(TxnID txnID, Position position) {
         if ((position.compareTo(persistentSubscription.getCursor()
                 .getMarkDeletedPosition()) > 0) && (cumulativeAckOfTransaction == null
@@ -959,7 +1028,8 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
         }
     }
 
-    protected void handleIndividualAckRecover(TxnID txnID, List<MutablePair<Position, Integer>> positions) {
+    protected synchronized void handleIndividualAckRecover(TxnID txnID,
+                                                           List<MutablePair<Position, Integer>> positions) {
         for (MutablePair<Position, Integer> positionIntegerMutablePair : positions) {
             Position position = positionIntegerMutablePair.left;
 
@@ -972,25 +1042,16 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
             long[] positionAckSet = getAckSetArrayOrNull(position);
 
             if (positionAckSet != null) {
-                //in order to jude the bit set is over lap, so set the covering
-                // the batch size bit to 1,should know the two
-                // bit set don't have the same point is 0
-                BitSetRecyclable bitSetRecyclable =
-                        BitSetRecyclable.valueOf(positionAckSet);
-                if (positionIntegerMutablePair.right > bitSetRecyclable.size()) {
-                    bitSetRecyclable.set(positionIntegerMutablePair.right);
-                }
-                bitSetRecyclable.set(positionIntegerMutablePair.right, bitSetRecyclable.size());
-                long[] ackSetOverlap = bitSetRecyclable.toLongArray();
-                bitSetRecyclable.recycle();
-                if (isAckSetOverlap(ackSetOverlap,
-                        persistentSubscription.getCursor().getBatchPositionAckSet(position))) {
+                int batchSize = positionIntegerMutablePair.right;
+                if (isAckSetOverlap(positionAckSet,
+                        persistentSubscription.getCursor().getBatchPositionAckSet(position), batchSize)) {
                     return;
                 }
 
                 if (individualAckPositions != null
                         && individualAckPositions.containsKey(position) && isAckSetOverlap(
-                        getAckSetArrayOrNull(individualAckPositions.get(position).getLeft()), ackSetOverlap)) {
+                        getAckSetArrayOrNull(individualAckPositions.get(position).getLeft()), positionAckSet,
+                        batchSize)) {
                     return;
                 }
             } else {
@@ -1027,6 +1088,39 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
                 break;
             }
         }
+    }
+
+    @Override
+    public synchronized void rebuildIndividualAckPositionsAfterReset() {
+        // A successful reset supersedes all ACKs submitted during replay. Their cursor callbacks
+        // may still be queued on the pinned executor, but these transactions are already committed.
+        if (replayedIndividualCommits != null) {
+            replayedIndividualCommits.forEach(individualAckOfTransaction::remove);
+            replayedIndividualCommits = null;
+        }
+        var previous = individualAckPositions;
+        if (previous == null) {
+            return;
+        }
+        // An individual ack can prune entries below mark-delete even while a transaction is open.
+        // Rebuild solely from open transactions, including entries missing from the old map.
+        ConcurrentSkipListMap<Position, MutablePair<Position, Integer>> rebuilt = new ConcurrentSkipListMap<>();
+        if (individualAckOfTransaction != null) {
+            for (var txnAcks : individualAckOfTransaction.values()) {
+                for (var ack : txnAcks.values()) {
+                    mergeIndividualAckPosition(rebuilt, ack);
+                }
+            }
+        }
+        individualAckPositions = rebuilt;
+        log.debug(e -> {
+            long retained = previous.keySet().stream().filter(rebuilt::containsKey).count();
+            e.attr("readPosition", persistentSubscription.getCursor().getReadPosition())
+                    .attr("droppedPositions", previous.size() - retained)
+                    .attr("retainedPositions", retained)
+                    .attr("restoredPositions", rebuilt.size() - retained)
+                    .log("Rebuilt individual pending acks after cursor reset");
+        });
     }
 
     @Override

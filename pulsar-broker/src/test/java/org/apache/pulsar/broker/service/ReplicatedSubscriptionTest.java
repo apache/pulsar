@@ -98,6 +98,8 @@ public class ReplicatedSubscriptionTest extends ReplicatorTestBase {
     @Override
     @BeforeClass(timeOut = 300000)
     public void setup() throws Exception {
+        config1.setEnableShadowTopics(true);
+        config2.setEnableShadowTopics(true);
         super.setup();
     }
 
@@ -933,8 +935,13 @@ public class ReplicatedSubscriptionTest extends ReplicatorTestBase {
                 .statsInterval(0, TimeUnit.SECONDS).build();
 
         Consumer<byte[]> consumer4 = client4.newConsumer().topic(topicName).subscriptionName(subName).subscribe();
-        Assert.expectThrows(PulsarAdminException.class, () ->
-                admin4.topics().setReplicatedSubscriptionStatus(topicName, subName, true));
+        for (String name : List.of(topicName, topicName + "-partition-0")) {
+            PulsarAdminException e = Assert.expectThrows(PulsarAdminException.class, () ->
+                    admin4.topics().setReplicatedSubscriptionStatus(name, subName, true));
+            assertThat(e.getStatusCode()).as("status code of: %s", e.getHttpError()).isEqualTo(405);
+            assertThat(e.getHttpError()).as("reason").contains("enableReplicatedSubscriptions");
+        }
+        admin4.topics().setReplicatedSubscriptionStatus(topicName, subName, false);
         consumer4.close();
     }
 
@@ -1518,6 +1525,52 @@ public class ReplicatedSubscriptionTest extends ReplicatorTestBase {
             }
         }
         return count;
+    }
+
+    @Test(timeOut = 60000)
+    public void testReplicatedSubscriptionOnShadowTopic() throws Exception {
+        String source = BrokerTestUtil.newUniqueName("persistent://pulsar/ns1/source");
+        String shadow = source + "-shadow";
+        admin1.topics().createNonPartitionedTopic(source);
+        admin1.topics().createShadowTopic(shadow, source);
+        admin1.topics().setShadowTopics(source, List.of(shadow));
+        // Keep the remote copy from publishing back into the read-only shadow topic.
+        Awaitility.await().until(() -> ns2.getTopicReference(shadow).isPresent());
+        admin2.topicPolicies().setReplicationClusters(shadow, List.of(cluster2)).get();
+
+        @Cleanup PulsarClient client = PulsarClient.builder().serviceUrl(url1.toString()).build();
+        createReplicatedSubscription(client, source, "sub", true);
+        PersistentTopic sourceTopic = (PersistentTopic) ns1.getTopicReference(source).orElseThrow();
+        Awaitility.await().untilAsserted(() -> assertThat(sourceTopic.getShadowReplicators().get(shadow))
+                .isNotNull().matches(Replicator::isConnected));
+        PersistentTopic shadowTopic = (PersistentTopic) ns1.getTopicReference(shadow).orElseThrow();
+        var shadowProducer = shadowTopic.getProducers().values().stream()
+                .filter(producer -> producer.getProducerName().contains(source)).findFirst().orElseThrow();
+        try (Consumer<byte[]> consumer = client.newConsumer().topic(shadow).subscriptionName("sub")
+                     .replicateSubscriptionState(true).subscribe();
+             Producer<byte[]> producer = client.newProducer().topic(source).create()) {
+            MessageId id = producer.send(new byte[] {1});
+            assertThat(consumer.receive(10, TimeUnit.SECONDS)).isNotNull().extracting(Message::getMessageId)
+                    .isEqualTo(id);
+            Awaitility.await().untilAsserted(() -> assertThat(sourceTopic.getReplicatedSubscriptionController()
+                    .orElseThrow().getLastCompletedSnapshotId()).isPresent());
+            // The shadow topic's geo-replicator must make progress past the source's snapshot markers.
+            Position position = sourceTopic.getLastPosition();
+            Awaitility.await().untilAsserted(() -> {
+                assertThat(shadowTopic.getLastPosition()).isGreaterThanOrEqualTo(position);
+                assertThat(shadowTopic.getReplicators().get(cluster2).getNumberOfEntriesInBacklog()).isZero();
+            });
+            assertThat(shadowTopic.getProducers()).containsValue(shadowProducer);
+            assertThat(shadowTopic.getReplicatedSubscriptionController()).isEmpty();
+        }
+
+        admin1.topics().unload(shadow);
+        PersistentTopic reloaded = (PersistentTopic) ns1.getTopicIfExists(shadow).get().orElseThrow();
+        assertThat(reloaded.getSubscription("sub").isReplicated()).isTrue();
+        assertThat(reloaded.getReplicatedSubscriptionController()).isEmpty();
+        admin1.topics().setReplicatedSubscriptionStatus(shadow, "sub", false);
+        admin1.topics().setReplicatedSubscriptionStatus(shadow, "sub", true);
+        assertThat(reloaded.getReplicatedSubscriptionController()).isEmpty();
     }
 
     @Test(timeOut = 60000)

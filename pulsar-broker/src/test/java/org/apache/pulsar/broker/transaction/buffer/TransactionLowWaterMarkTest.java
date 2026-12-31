@@ -26,14 +26,11 @@ import static org.testng.Assert.fail;
 import java.lang.reflect.Field;
 import java.util.HashMap;
 import java.util.Map;
-import java.util.Optional;
-import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import lombok.Cleanup;
 import lombok.CustomLog;
 import org.apache.bookkeeper.mledger.Position;
 import org.apache.commons.collections4.map.LinkedMap;
-import org.apache.pulsar.broker.service.Topic;
 import org.apache.pulsar.broker.service.persistent.PersistentSubscription;
 import org.apache.pulsar.broker.service.persistent.PersistentTopic;
 import org.apache.pulsar.broker.transaction.TransactionTestBase;
@@ -210,28 +207,13 @@ public class TransactionLowWaterMarkTest extends TransactionTestBase {
         Message<byte[]> message = consumer.receive(2, TimeUnit.SECONDS);
         assertEquals(new String(message.getData()), test1);
         consumer.acknowledgeAsync(message.getMessageId(), txn).get();
-        LinkedMap<TxnID, HashMap<Position, Position>> individualAckOfTransaction = null;
-
-        for (int i = 0; i < getPulsarServiceList().size(); i++) {
-            final var topics = getPulsarServiceList().get(i).getBrokerService().getTopics();
-            CompletableFuture<Optional<Topic>> completableFuture = topics.get(TOPIC);
-            if (completableFuture != null) {
-                Optional<Topic> topic = completableFuture.get();
-                if (topic.isPresent()) {
-                    PersistentSubscription persistentSubscription = (PersistentSubscription) topic.get()
-                            .getSubscription(subName);
-                    var field = PersistentSubscription.class.getDeclaredField("pendingAckHandle");
-                    field.setAccessible(true);
-                    PendingAckHandleImpl pendingAckHandle = (PendingAckHandleImpl) field.get(persistentSubscription);
-                    field = PendingAckHandleImpl.class.getDeclaredField("individualAckOfTransaction");
-                    field.setAccessible(true);
-                    @SuppressWarnings("unchecked")
-                    LinkedMap<TxnID, HashMap<Position, Position>> map =
-                            (LinkedMap<TxnID, HashMap<Position, Position>>) field.get(pendingAckHandle);
-                    individualAckOfTransaction = map;
-                }
-            }
-        }
+        PersistentTopic topic = (PersistentTopic) getPulsarServiceList().get(0).getBrokerService()
+                .getTopicIfExists(TOPIC).get().orElseThrow();
+        PendingAckHandleImpl pendingAckHandle = (PendingAckHandleImpl) topic.getSubscription(subName)
+                .getPendingAckHandle();
+        Field pendingAcksField = PendingAckHandleImpl.class.getDeclaredField("individualAckOfTransaction");
+        pendingAcksField.setAccessible(true);
+        Map<?, ?> individualAckOfTransaction = (Map<?, ?>) pendingAcksField.get(pendingAckHandle);
 
         assertTrue(individualAckOfTransaction.containsKey(new TxnID(((TransactionImpl) txn).getTxnIdMostBits(),
                 ((TransactionImpl) txn).getTxnIdLeastBits())));
@@ -279,12 +261,15 @@ public class TransactionLowWaterMarkTest extends TransactionTestBase {
                             ((TransactionImpl) lowWaterMarkTxn).getTxnIdLeastBits())));
             lowWaterMarkTxn.commit().get();
 
-            assertFalse(individualAckOfTransaction.containsKey(new TxnID(((TransactionImpl) txn).getTxnIdMostBits(),
-                    ((TransactionImpl) txn).getTxnIdLeastBits())));
-
-            assertFalse(individualAckOfTransaction
-                    .containsKey(new TxnID(((TransactionImpl) lowWaterMarkTxn).getTxnIdMostBits(),
-                            ((TransactionImpl) lowWaterMarkTxn).getTxnIdLeastBits())));
+            synchronized (pendingAckHandle) {
+                assertFalse(individualAckOfTransaction.containsKey(lowWaterMarkTxn.getTxnID()));
+            }
+            // Committing the newer transaction triggers a separate asynchronous abort of the stale transaction.
+            Awaitility.await().alias("pending ack cleanup for " + txn.getTxnID()).until(() -> {
+                synchronized (pendingAckHandle) {
+                    return !individualAckOfTransaction.containsKey(txn.getTxnID());
+                }
+            });
 
         } else {
             fail();
@@ -452,7 +437,9 @@ public class TransactionLowWaterMarkTest extends TransactionTestBase {
         @SuppressWarnings("unchecked")
         LinkedMap<TxnID, HashMap<Position, Position>> individualAckOfTransaction =
                 (LinkedMap<TxnID, HashMap<Position, Position>>) field2.get(pendingAckHandle);
-        return individualAckOfTransaction.containsKey(txnID);
+        synchronized (pendingAckHandle) {
+            return individualAckOfTransaction.containsKey(txnID);
+        }
     }
 
     private boolean checkTxnIsOngoingInTB(TxnID txnID) throws Exception {

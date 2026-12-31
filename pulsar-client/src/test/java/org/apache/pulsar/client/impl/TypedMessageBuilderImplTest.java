@@ -18,6 +18,7 @@
  */
 package org.apache.pulsar.client.impl;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.mock;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
@@ -27,6 +28,8 @@ import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.nio.ByteBuffer;
 import java.util.Base64;
+import org.apache.pulsar.client.api.EncodeData;
+import org.apache.pulsar.client.api.HashingScheme;
 import org.apache.pulsar.client.api.Schema;
 import org.apache.pulsar.client.api.schema.SchemaDefinition;
 import org.apache.pulsar.client.impl.schema.AvroSchema;
@@ -34,6 +37,7 @@ import org.apache.pulsar.client.impl.schema.SchemaTestUtils;
 import org.apache.pulsar.common.schema.KeyValue;
 import org.apache.pulsar.common.schema.KeyValueEncodingType;
 import org.mockito.Mock;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 /**
@@ -292,6 +296,58 @@ public class TypedMessageBuilderImplTest {
     }
 
     @Test
+    public void testClearedKeyUsesRoundRobinRouting() {
+        var builder = new TypedMessageBuilderImpl<byte[]>(null, Schema.BYTES);
+        builder.key("a").key(null).value(new byte[] {1});
+        var message = (MessageImpl<byte[]>) builder.getMessage();
+        try {
+            // "a" hashes to partition 1, whereas the first unkeyed message goes to partition 0.
+            var router = new RoundRobinPartitionMessageRouterImpl(HashingScheme.JavaStringHash, 0, false, 1);
+            assertThat(router.choosePartition(message, new TopicMetadataImpl(2))).isZero();
+            assertThat(message.hasKey()).isFalse();
+            assertThat(message.getKey()).isNull();
+            assertThat(message.getMessageBuilder().isNullPartitionKey()).isTrue();
+        } finally {
+            message.getDataBuffer().release();
+            message.recycle();
+        }
+    }
+
+    @Test
+    public void testReplaceNullKeyWithBytes() {
+        var builder = new TypedMessageBuilderImpl<byte[]>(null, Schema.BYTES);
+        builder.key(null).keyBytes(new byte[] {1, 2}).value(new byte[] {1});
+        var message = (MessageImpl<byte[]>) builder.getMessage();
+        try {
+            assertThat(message.getKey()).isEqualTo("AQI=");
+            assertThat(message.getKeyBytes()).containsExactly(1, 2);
+            assertThat(message.hasBase64EncodedKey()).isTrue();
+            assertThat(message.getMessageBuilder().hasNullPartitionKey()).isFalse();
+        } finally {
+            message.getDataBuffer().release();
+            message.recycle();
+        }
+    }
+
+    @Test
+    public void testClearBinaryKeyAndSetEmptyStringKey() {
+        var builder = new TypedMessageBuilderImpl<byte[]>(null, Schema.BYTES);
+        builder.orderingKey(new byte[] {3}).keyBytes(new byte[] {1, 2}).keyBytes(null);
+        var metadata = builder.getMetadataBuilder();
+        assertThat(metadata.hasPartitionKey()).isFalse();
+        assertThat(metadata.hasPartitionKeyB64Encoded()).isFalse();
+        assertThat(metadata.isNullPartitionKey()).isTrue();
+        assertThat(metadata.getOrderingKey()).containsExactly(3);
+
+        builder.key("");
+        assertThat(metadata.hasPartitionKey()).isTrue();
+        assertThat(metadata.getPartitionKey()).isEmpty();
+        assertThat(metadata.isPartitionKeyB64Encoded()).isFalse();
+        assertThat(metadata.hasNullPartitionKey()).isFalse();
+        assertThat(metadata.getOrderingKey()).containsExactly(3);
+    }
+
+    @Test
     public void testGetMessageWithNullProducer() {
         TypedMessageBuilderImpl<byte[]> builder = new TypedMessageBuilderImpl<>(null, Schema.BYTES);
         var data = "test".getBytes();
@@ -352,6 +408,93 @@ public class TypedMessageBuilderImplTest {
         } finally {
             message.getDataBuffer().release();
             message.recycle();
+        }
+    }
+
+    @DataProvider
+    public Object[][] valueTransitions() {
+        return new Object[][] {{null, "v"}, {"v", null}};
+    }
+
+    @Test(dataProvider = "valueTransitions")
+    public void testReuseBuilderWithNullableValue(String first, String second) {
+        var builder = new TypedMessageBuilderImpl<>(null, Schema.STRING);
+        builder.key("k").property("name", "value");
+        builder.value(first);
+        var firstMessage = (MessageImpl<String>) builder.getMessage();
+        firstMessage.getDataBuffer().release();
+        firstMessage.recycle();
+
+        builder.value(second);
+        var message = (MessageImpl<String>) builder.getMessage();
+        try {
+            assertThat(message.getValue()).isEqualTo(second);
+            assertThat(message.getDataBuffer().readableBytes()).isEqualTo(second == null ? 0 : 1);
+            assertThat(message.getKey()).isEqualTo("k");
+            assertThat(message.getProperty("name")).isEqualTo("value");
+        } finally {
+            message.getDataBuffer().release();
+            message.recycle();
+        }
+    }
+
+    @DataProvider
+    public Object[][] separatedKeyValueTransitions() {
+        var present = new KeyValue<>("k", "v");
+        var nullKey = new KeyValue<>(null, "v");
+        var nullValue = new KeyValue<>("k", null);
+        var empty = new KeyValue<>("", "");
+        var bothNull = new KeyValue<String, String>(null, null);
+        return new Object[][] {
+                {nullKey, present}, {present, nullKey}, {nullValue, present}, {present, nullValue},
+                {bothNull, empty}, {empty, bothNull},
+                {present, null}, {null, present}
+        };
+    }
+
+    @Test(dataProvider = "separatedKeyValueTransitions")
+    public void testReuseBuilderWithSeparatedKeyValue(KeyValue<String, String> first, KeyValue<String, String> second) {
+        var schema = Schema.KeyValue(Schema.STRING, Schema.STRING, KeyValueEncodingType.SEPARATED);
+        var builder = new TypedMessageBuilderImpl<>(null, schema);
+        builder.value(first);
+        var firstMessage = (MessageImpl<KeyValue<String, String>>) builder.getMessage();
+        firstMessage.getDataBuffer().release();
+        firstMessage.recycle();
+
+        builder.value(second);
+        var message = (MessageImpl<KeyValue<String, String>>) builder.getMessage();
+        try {
+            var expected = second == null ? new KeyValue<String, String>(null, null) : second;
+            assertThat(message.getValue()).isEqualTo(expected);
+            assertThat(message.hasKey()).isEqualTo(expected.getKey() != null);
+            assertThat(message.hasBase64EncodedKey()).isEqualTo(expected.getKey() != null);
+            int expectedSize = expected.getValue() == null ? 0 : Schema.STRING.encode(expected.getValue()).length;
+            assertThat(message.getDataBuffer().readableBytes()).isEqualTo(expectedSize);
+        } finally {
+            message.getDataBuffer().release();
+            message.recycle();
+        }
+    }
+
+    @Test
+    public void testReuseBuilderWithAndWithoutSchemaId() {
+        var builder = new TypedMessageBuilderImpl<>(null, Schema.BYTES);
+        builder.encodedValue(new EncodeData(new byte[] {1}, new byte[] {2}));
+        var first = (MessageImpl<byte[]>) builder.getMessage();
+        try {
+            assertThat(first.getSchemaId()).isPresent();
+        } finally {
+            first.getDataBuffer().release();
+            first.recycle();
+        }
+
+        builder.encodedValue(new EncodeData(new byte[] {3}));
+        var second = (MessageImpl<byte[]>) builder.getMessage();
+        try {
+            assertThat(second.getSchemaId()).isEmpty();
+        } finally {
+            second.getDataBuffer().release();
+            second.recycle();
         }
     }
 
