@@ -195,6 +195,20 @@ public class ScalableTopicLayoutsTest {
         assertThat(recorded().at("/topics/0/consumers/app-0/pod-0").toString()).isEqualTo("[0,1]");
     }
 
+    @Test
+    public void acceptsExactlyTheLaunchersSplits() throws Exception {
+        when(scalableTopics.getMetadata(TOPIC)).thenReturn(TWO_SEGMENTS, SPLIT);
+        ScalableTopicLayouts layouts = ScalableTopicLayouts.create(admin, scenario(false), run);
+        layouts.recordAfter(admin);
+
+        SegmentSplits.Split split = new SegmentSplits.Split(TOPIC, 0, List.of(2L, 3L), 1, 2);
+        assertThatCode(() -> layouts.verifySplits(List.of(split))).doesNotThrowAnyException();
+        assertThatThrownBy(() -> layouts.verifySplits(List.of())).hasMessageContaining("aren't those that the splits");
+        assertThatThrownBy(() -> layouts.verifySplits(List.of(split,
+                new SegmentSplits.Split(TOPIC, 1, List.of(4L, 5L), 1, 2))))
+                .hasMessageContaining("aren't those that the splits");
+    }
+
     private JsonNode recorded() throws IOException {
         return new ObjectMapper().readTree(run.resolve(ScalableTopicLayouts.FILE_NAME).toFile());
     }
