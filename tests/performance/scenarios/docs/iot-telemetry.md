@@ -630,9 +630,11 @@ application with `lateReceiveRate` receives on one thread of each pod instead, w
   has one listener thread per pod.
 
 - A pod with more than 64 receiving threads, as with many topics, uses `receiveAsync()` after all, and processes the
-  messages on `applications.client.listenerThreads` threads. Each of the threads would wake up 10 times a second, which
-  costs more than handing the messages over does. Its threads are named `<pod>-receive-<n>`. A pod with
-  `acknowledgmentBatch`, or of an application that joins later with `lateReceiveRate`, keeps a thread for each receiver.
+  messages in its callback, on the client's `applications.client.listenerThreads` threads, `pulsar-external-listener-*`,
+  where the v4 client calls its listener too. While the pod opens, the thread that opens it can process some of a
+  backlog. Each of the pod's own threads would wake up 10 times a second, which
+  costs more than handing the messages over does. A pod with `acknowledgmentBatch`, of an application that joins later
+  with `lateReceiveRate`, or that hangs with `behaviors.podStall` keeps a thread for each receiver.
 
 ### Restarting pods
 
@@ -693,9 +695,9 @@ interruptions with their times, and `network-events.jsonl` the time of the reset
 ### Many small topics
 
 `iot-scalable-telemetry-many-topics.yaml` and its control send to 1,000 topics of one segment or partition. Compare the
-brokers' and ZooKeeper's CPU use, not the applications': each message of the V5 applications passes through one more
-thread, since these pods receive with `receiveAsync()`, see [How the applications receive](#how-the-applications-receive).
-That's how the workload receives, not a cost of the V5 client in an application with few topics.
+brokers' and ZooKeeper's CPU use first. In the applications, both clients process the messages on their own threads, see
+[How the applications receive](#how-the-applications-receive), but a V5 pod has 1,000 consumers and a v4 pod one. Their
+CPU use compares that, not the cost of receiving in an application with few topics.
 
 - `--set workloads.iotTelemetry.rate=500` shows what the topics cost with hardly any messages.
 - The brokers' metrics and the topics' stats are read once a minute, which costs both sides the same. For the smallest
@@ -1123,6 +1125,11 @@ acknowledgment grouping and each client's 64 MB memory limit. These differences 
   previous message is drawn again, and how the threads' messages interleave varies, which both depend on the timing. The
   message streams match statistically, not message by message.
 - The V5 client has threads of its own besides the ones that the settings count.
+- A client's timer thread wakes up every millisecond, about 0.02 cores for each client, from the client's first timeout
+  on. The v4 clients set one when they create a partitioned producer or a multi-topics consumer. A V5 producer sets one
+  for each message, unless it has no send timeout, as here, so the workload starts the timers of the V5 gateways'
+  clients itself. The V5 applications' clients start theirs when a consumer first connects again or rejects a message,
+  as in an application, or from the start with transactions: their CPU use rises by that then.
 - The V5 producer counts 1,024 bytes besides the payload against the client's memory limit for each pending message, and
   the v4 one only the payload. With 64 MB and small payloads, the V5 producers may wait for memory at a
   `maxOutstanding` that the v4 ones don't. If so, the pending messages in the gateways' progress stay below
@@ -1147,7 +1154,7 @@ These limits are the workload's, for both clients:
   and `maxOutstanding`. Compare only runs with the same number of threads.
 - The checks of the received messages share state between an application's pods: the sequence per device, the counters and
   the latency histogram. When they're the limit, the receiving threads, `<pod>-topic-<n>-receive-<n>` for the V5 client,
-  or `<pod>-receive-<n>` where a pod uses `receiveAsync()`, and `pulsar-external-listener-*` for the v4 one,
+  and `pulsar-external-listener-*` for the v4 one and where a V5 pod uses `receiveAsync()`,
   use close to a whole CPU each or wait for each other's locks, and the backlog grows. With
   `--extends configs/profile-applications`, look for `TelemetryConsumer`'s `recordReceipt` and
   `DeviceSequenceTracker.received` in the CPU and off-CPU flame graphs. If throughput grows with more

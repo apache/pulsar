@@ -31,11 +31,14 @@ import static org.mockito.Mockito.timeout;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
+import static org.mockito.Mockito.withSettings;
+import com.google.common.util.concurrent.ThreadFactoryBuilder;
 import java.lang.reflect.Constructor;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Queue;
@@ -46,9 +49,14 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.BiConsumer;
+import java.util.function.Supplier;
 import org.apache.pulsar.client.api.Consumer;
 import org.apache.pulsar.client.api.v5.Message;
 import org.apache.pulsar.client.api.v5.MessageId;
@@ -252,9 +260,9 @@ public class ScalablePodTest {
         return Awaitility.await().pollInSameThread().pollDelay(Duration.ZERO).pollInterval(Duration.ofMillis(10));
     }
 
-    /** A pod of many topics receives without a thread for each, and closes as one with threads does. */
+    /** A pod of many topics processes on its client's threads, and closes as one with threads of its own does. */
     @Test
-    public void receivesFromManyTopicsWithFewThreads() throws Exception {
+    public void processesTheMessagesOfManyTopicsOnTheClientsThreads() throws Exception {
         int topics = ScalablePod.MAX_WAITING_THREADS + 1;
         IotScenario scenario = scenario(topics, 2, "stream");
         List<StreamConsumer<byte[]>> consumers = new ArrayList<>();
@@ -279,13 +287,21 @@ public class ScalablePodTest {
             when(builder.subscribeAsync()).thenReturn(CompletableFuture.completedFuture(subscribed.next()));
             return builder;
         });
-        Set<String> threads = ConcurrentHashMap.newKeySet();
+        ThreadFactory daemons = new ThreadFactoryBuilder().setDaemon(true).setNameFormat("client-%d").build();
+        // Each consumer's messages come on one of them
+        List<ExecutorService> callbacks = List.of(Executors.newSingleThreadExecutor(daemons),
+                Executors.newSingleThreadExecutor(daemons));
+        Set<Thread> clientThreads = new HashSet<>();
+        for (ExecutorService callback : callbacks) {
+            clientThreads.add(callback.submit(Thread::currentThread).get());
+        }
+        Set<Thread> threads = ConcurrentHashMap.newKeySet();
         CountDownLatch working = new CountDownLatch(1);
         CountDownLatch finish = new CountDownLatch(1);
         AtomicInteger processed = new AtomicInteger();
         List<Throwable> failures = new CopyOnWriteArrayList<>();
         ScalablePod pod = ScalablePod.open(client, scenario, 0, 0, (received, recent, receivedNanos) -> {
-            threads.add(Thread.currentThread().getName());
+            threads.add(Thread.currentThread());
             if (!received.getMessageId().equals(new MessageIdImpl(1, 2, -1))) {
                 processed.incrementAndGet();
                 return true;
@@ -298,35 +314,39 @@ public class ScalablePodTest {
             }
         }, new ReceiptGate(), null, details, failures::add);
         Message<byte[]> message = message();
-        for (Queue<CompletableFuture<Message<byte[]>>> waiting : receives) {
-            awaitQuickly().until(() -> waiting.size() == 1);
-            waiting.peek().complete(message);
+        for (int i = 0; i < topics; i++) {
+            Queue<CompletableFuture<Message<byte[]>>> waiting = receives.get(i);
+            assertThat(waiting).hasSize(1);
+            callbacks.get(i % 2).execute(() -> waiting.peek().complete(message));
         }
         // Each asks for its next message only after the last one
         for (Queue<CompletableFuture<Message<byte[]>>> waiting : receives) {
             awaitQuickly().until(() -> waiting.size() == 2);
         }
         assertThat(processed).hasValue(topics);
-        assertThat(threads).isSubsetOf("iot-application-0-pod-0-receive-0", "iot-application-0-pod-0-receive-1");
+        assertThat(threads).isEqualTo(clientThreads);
         for (StreamConsumer<byte[]> consumer : consumers) {
             verify(consumer).acknowledgeCumulative(message.id());
             verify(consumer, never()).receive(any());
         }
 
         Message<byte[]> second = message(2);
-        List.copyOf(receives.get(1)).get(1).complete(second);
+        callbacks.get(1).execute(() -> List.copyOf(receives.get(1)).get(1).complete(second));
         assertThat(working.await(10, TimeUnit.SECONDS)).isTrue();
-        // The other thread goes on, and the message in work isn't acknowledged yet
+        // The client's other thread goes on, and the message in work isn't acknowledged yet, nor the next one requested
         Message<byte[]> other = message(3);
-        List.copyOf(receives.get(2)).get(1).complete(other);
+        callbacks.get(0).execute(() -> List.copyOf(receives.get(2)).get(1).complete(other));
         verify(consumers.get(2), timeout(10_000)).acknowledgeCumulative(other.id());
         verify(consumers.get(1), never()).acknowledgeCumulative(second.id());
+        assertThat(receives.get(1)).hasSize(2);
         Awaitility.await().until(() -> receives.get(2).size() == 3);
         CompletableFuture<Void> closed = pod.closeAsync();
         // The others' receives are cancelled, and the message in work is finished before any consumer closes
         assertThat(List.copyOf(receives.get(0)).get(1)).isCancelled();
         assertThat(closed).isNotDone();
-        verify(async.get(1), never()).close();
+        for (AsyncStreamConsumer<byte[]> consumer : async) {
+            verify(consumer, never()).close();
+        }
         finish.countDown();
         closed.get(10, TimeUnit.SECONDS);
         InOrder inOrder = inOrder(consumers.get(1), async.get(1));
@@ -336,6 +356,96 @@ public class ScalablePodTest {
         // None received again
         assertThat(receives.stream().mapToInt(Queue::size).sum()).isEqualTo(topics * 2 + 1);
         assertThat(failures).isEmpty();
+        callbacks.forEach(ExecutorService::shutdown);
+    }
+
+    /** A receive whose message is there already runs its callback at once, which must not nest the next one. */
+    @Test
+    public void processesManyMessagesThatAreThereAlready() throws Exception {
+        int messages = 20_000;
+        Message<byte[]> message = message();
+        AtomicInteger received = new AtomicInteger();
+        List<CompletableFuture<Message<byte[]>>> waiting = new ArrayList<>();
+        PulsarClient client = clientOfManyTopics(() -> {
+            int number = received.incrementAndGet();
+            if (number > messages) {
+                waiting.add(new CompletableFuture<>());
+                return waiting.get(waiting.size() - 1);
+            }
+            // Every second one completes only while the callback is being attached
+            return number % 2 == 0 ? CompletableFuture.completedFuture(message) : new CompletableFuture<>() {
+                @Override
+                public CompletableFuture<Message<byte[]>> whenComplete(
+                        BiConsumer<? super Message<byte[]>, ? super Throwable> action) {
+                    complete(message);
+                    return super.whenComplete(action);
+                }
+            };
+        });
+        int topics = ScalablePod.MAX_WAITING_THREADS + 1;
+        AtomicInteger processed = new AtomicInteger();
+        List<Throwable> failures = new CopyOnWriteArrayList<>();
+        ScalablePod pod = ScalablePod.open(client, scenario(topics, 1, "stream"), 0, 0,
+                (next, recent, receivedNanos) -> {
+                    processed.incrementAndGet();
+                    return true;
+                }, new ReceiptGate(), null, details, failures::add);
+        assertThat(failures).isEmpty();
+        assertThat(processed).hasValue(messages);
+        // One more for each topic
+        assertThat(received).hasValue(messages + topics);
+        pod.closeAsync().get(10, TimeUnit.SECONDS);
+        assertThat(received).hasValue(messages + topics);
+        assertThat(waiting).allMatch(CompletableFuture::isCancelled);
+        assertThat(failures).isEmpty();
+    }
+
+    /** The pod that hangs would hold up a thread of its client. */
+    @Test
+    public void onlyThePodThatHangsKeepsAThreadForEachOfManyTopics() throws Exception {
+        IotScenario plain = scenario(ScalablePod.MAX_WAITING_THREADS + 1, 1, "stream");
+        IotScenario.Applications apps = plain.applications();
+        IotScenario scenario = new IotScenario(plain.serviceUrl(), plain.warmup(), plain.measurement(), plain.rate(),
+                plain.payload(), plain.devices(), plain.gateways(), plain.topics(),
+                new IotScenario.Applications(1, 2, "app-", apps.client(), null, null, null, null, false, null, null,
+                        null, 2, null, "stream", null),
+                new IotScenario.Behaviors(null, null, null, null, null, null, new IotScenario.PodStall(1, 1)), 300);
+        AtomicInteger asynchronous = new AtomicInteger();
+        List<Throwable> failures = new CopyOnWriteArrayList<>();
+        PulsarClient client = clientOfManyTopics(() -> {
+            asynchronous.incrementAndGet();
+            return new CompletableFuture<>();
+        });
+        ScalablePod hanging = ScalablePod.open(client, scenario, 0, 0, (message, recent, receivedNanos) -> true,
+                new ReceiptGate(), null, details, failures::add);
+        assertThat(asynchronous).hasValue(0);
+        assertThat(Thread.getAllStackTraces().keySet()).filteredOn(thread ->
+                thread.getName().startsWith("iot-application-0-pod-0-topic-")).hasSize(plain.topics().count());
+        ScalablePod other = ScalablePod.open(client, scenario, 0, 1, (message, recent, receivedNanos) -> true,
+                new ReceiptGate(), null, details, failures::add);
+        assertThat(asynchronous).hasValue(ScalablePod.MAX_WAITING_THREADS + 1);
+        CompletableFuture.allOf(hanging.closeAsync(), other.closeAsync()).get(10, TimeUnit.SECONDS);
+        assertThat(failures).isEmpty();
+    }
+
+    // Stub-only, since the mocks would keep every call
+    private static PulsarClient clientOfManyTopics(Supplier<CompletableFuture<Message<byte[]>>> receive) {
+        PulsarClient client = mock();
+        when(client.newStreamConsumer(any())).thenAnswer(call -> {
+            StreamConsumer<byte[]> consumer = mock(withSettings().stubOnly());
+            AsyncStreamConsumer<byte[]> async = mock(withSettings().stubOnly());
+            when(consumer.async()).thenReturn(async);
+            when(consumer.receive(any())).thenAnswer(waiting -> {
+                Thread.sleep(10);
+                return null;
+            });
+            when(async.receive()).thenAnswer(next -> receive.get());
+            when(async.close()).thenReturn(CompletableFuture.completedFuture(null));
+            StreamConsumerBuilder<byte[]> builder = mock(RETURNS_SELF);
+            when(builder.subscribeAsync()).thenReturn(CompletableFuture.completedFuture(consumer));
+            return builder;
+        });
+        return client;
     }
 
     @Test
@@ -384,17 +494,18 @@ public class ScalablePodTest {
     }
 
     @Test
-    public void endsTheThreadsOfACrashedPodOfManyTopics() throws Exception {
+    public void cancelsTheReceivesOfACrashedPodOfManyTopics() throws Exception {
         int topics = ScalablePod.MAX_WAITING_THREADS + 1;
         List<AsyncStreamConsumer<byte[]>> consumers = new ArrayList<>();
-        CountDownLatch receiving = new CountDownLatch(topics);
+        List<CompletableFuture<Message<byte[]>>> receives = new ArrayList<>();
         PulsarClient client = mock();
         when(client.newStreamConsumer(any())).thenAnswer(call -> {
             StreamConsumer<byte[]> consumer = mock();
             AsyncStreamConsumer<byte[]> async = closeable(consumer);
             when(async.receive()).thenAnswer(receive -> {
-                receiving.countDown();
-                return new CompletableFuture<>();
+                CompletableFuture<Message<byte[]>> next = new CompletableFuture<>();
+                receives.add(next);
+                return next;
             });
             consumers.add(async);
             StreamConsumerBuilder<byte[]> builder = mock(RETURNS_SELF);
@@ -404,16 +515,16 @@ public class ScalablePodTest {
         List<Throwable> failures = new CopyOnWriteArrayList<>();
         ScalablePod pod = ScalablePod.open(client, scenario(topics, 2, "stream"), 0, 77,
                 (message, recent, receivedNanos) -> true, new ReceiptGate(), null, details, failures::add);
-        assertThat(receiving.await(10, TimeUnit.SECONDS)).isTrue();
-        assertThat(receivingThreads()).hasSize(2);
-        pod.abandon();
-        for (Thread thread : receivingThreads()) {
-            thread.join(10_000);
-        }
+        assertThat(receives).hasSize(topics);
         assertThat(receivingThreads()).isEmpty();
+        pod.abandon();
+        // None asks for another message
+        assertThat(receives).hasSize(topics).allMatch(CompletableFuture::isCancelled);
         for (AsyncStreamConsumer<byte[]> consumer : consumers) {
             verify(consumer, never()).close();
         }
+        // Closing waits for the receivers, so they have ended
+        pod.closeAsync().get(10, TimeUnit.SECONDS);
         assertThat(failures).isEmpty();
     }
 
