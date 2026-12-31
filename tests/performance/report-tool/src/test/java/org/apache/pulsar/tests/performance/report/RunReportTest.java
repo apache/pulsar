@@ -120,6 +120,20 @@ public class RunReportTest {
     }
 
     @Test
+    public void showsHowManyPartitionsCaughtUp() throws Exception {
+        JsonNode workload = mapper.readTree("{\"applications\": {\"subscriptionPrefix\": \"app-\"}}");
+        ObjectNode behind = (ObjectNode) late(1, 60_000, 0, 1_000, 120_000);
+        behind.put("catchUpTopics", 16);
+        behind.put("caughtUpTopics", 15);
+        ObjectNode split = (ObjectNode) late(2, 60_000, 0, 1_000, 120_000);
+        split.put("tracksCatchUp", false);
+        StringBuilder report = new StringBuilder();
+        RunReport.appendCatchUp(report, workload, List.of(behind, split), null, 0, 120_000);
+        assertThat(report.toString()).contains("| `app-1` | 60.0 s | – | not caught up (15 of 16) |")
+                .contains("| `app-2` | 60.0 s | – | not tracked |");
+    }
+
+    @Test
     public void showsTheRestartedPodsOfEachApplication() throws Exception {
         JsonNode workload = mapper.readTree("{\"applications\": {\"subscriptionPrefix\": \"app-\"}}");
         String none = "\"podRestarts\": {\"restarted\": 0, \"scheduled\": 0}";
@@ -141,6 +155,43 @@ public class RunReportTest {
         RunReport.appendPodRestarts(without, workload, List.of(mapper.readTree("{\"applicationIndex\": 0}"),
                 mapper.readTree("{\"applicationIndex\": 1, " + none + "}")));
         assertThat(without.toString()).isEmpty();
+    }
+
+    @Test
+    public void showsTheBrokerRestarts() throws Exception {
+        StringBuilder report = new StringBuilder();
+        RunReport.appendBrokerRestarts(report, mapper.readTree("[{\"broker\": \"pulsar-broker-0\","
+                + " \"signalEpochMs\": 61000, \"stoppedEpochMs\": 64500, \"readyEpochMs\": 73000,"
+                + " \"recoveredEpochMs\": 66000, \"exit\": \"exit status 143\", \"unloadSeconds\": 2.25,"
+                + " \"bundles\": 64, \"loadedBundles\": 50, \"sources\": 97, \"gaps\": {\"count\": 768,"
+                + " \"medianMillis\": 120, \"p99Millis\": 2400, \"longestMillis\": 3100}, \"undisturbed\": null},"
+                + " {\"broker\": \"pulsar-broker-1\", \"bundles\": -1, \"unloadSeconds\": null}]"), 1_000);
+        assertThat(report.toString()).contains("## Broker restarts",
+                "| pulsar-broker-0 | 60.0 s | 97 | 50 of 64 | 3.5 s | exit status 143 | 2.3 s | 12.0 s | 5.0 s |",
+                "| pulsar-broker-0 | Restart | 120 ms | 2,400 ms | 3,100 ms |",
+                "| pulsar-broker-0 | Undisturbed | – | – | – |", "| pulsar-broker-1 | -1.0 s | – | – |");
+    }
+
+    @Test
+    public void showsWhatThePodBeforeDidWithADuplicate() throws Exception {
+        JsonNode workload = mapper.readTree("{\"applications\": {\"subscriptionPrefix\": \"app-\"}}");
+        List<JsonNode> consumers = List.of(mapper.readTree("{\"applicationIndex\": 0}"));
+        Path run = Files.createTempDirectory("delivery-details");
+        StringBuilder without = new StringBuilder();
+        RunReport.appendDeliveryDetails(without, run, workload, consumers);
+        assertThat(without).isEmpty();
+        Path application = Files.createDirectories(run.resolve("applications/app-0"));
+        String topic = ",\"t,1\",7,0,";
+        Files.write(application.resolve("delivery-details.csv"), List.of("kind,outcome,topic",
+                "DUPLICATE,WENT_ON" + topic, "DUPLICATE,WENT_ON" + topic, "DUPLICATE,CLOSED_LATER" + topic,
+                "DUPLICATE,CLOSING" + topic, "DUPLICATE,CLOSING" + topic, "DUPLICATE,CLOSING" + topic,
+                "DUPLICATE,ACKNOWLEDGING" + topic, "DUPLICATE,ACKNOWLEDGED_LATER" + topic,
+                "DUPLICATE,NEVER" + topic, "DUPLICATE,UNKNOWN" + topic,
+                "OUT_OF_ORDER,NEVER" + topic));
+        StringBuilder report = new StringBuilder();
+        RunReport.appendDeliveryDetails(report, run, workload, consumers);
+        assertThat(report.toString()).contains("| app-0 | Duplicates | 10 | 2 | 1 | 3 | 1 | 1 | 1 | 1 |",
+                "| app-0 | Out of order | 1 | 0 | 0 | 0 | 0 | 0 | 1 | 0 |");
     }
 
     @Test
