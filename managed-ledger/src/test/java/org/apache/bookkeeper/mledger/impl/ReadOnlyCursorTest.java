@@ -37,6 +37,7 @@ import org.apache.bookkeeper.mledger.Position;
 import org.apache.bookkeeper.mledger.PositionFactory;
 import org.apache.bookkeeper.mledger.ReadOnlyCursor;
 import org.apache.bookkeeper.test.MockedBookKeeperTestCase;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 public class ReadOnlyCursorTest extends MockedBookKeeperTestCase {
@@ -231,6 +232,85 @@ public class ReadOnlyCursorTest extends MockedBookKeeperTestCase {
 
         assertEquals(cursor.getNumberOfEntries(), num - 5);
         assertTrue(cursor.hasMoreEntries());
+    }
+
+    @DataProvider
+    Object[][] emptyReads() {
+        return new Object[][] {{0}, {1}, {2}};
+    }
+
+    @Test(dataProvider = "emptyReads")
+    void emptyReadKeepsPositionForNextAppend(int emptyReads) throws Exception {
+        String name = "empty-read-keeps-position-" + emptyReads;
+        ManagedLedger ledger = factory.open(name, defaultConfig().setMaxEntriesPerLedger(8)
+                .setRetentionTime(-1, TimeUnit.SECONDS).setRetentionSizeInMB(-1));
+        Position first = ledger.addEntry("entry-0".getBytes());
+
+        Position saved = readToEnd(name, PositionFactory.EARLIEST, 1, emptyReads);
+        assertThat(saved).isEqualTo(first.getNext());
+
+        Position second = ledger.addEntry("entry-1".getBytes());
+        assertThat(second).isEqualTo(saved);
+        assertThat(readPositions(name, saved)).containsExactly(second);
+    }
+
+    @Test(dataProvider = "emptyReads")
+    void emptyReadAtFullLedgerContinuesInNextLedger(int emptyReads) throws Exception {
+        String name = "empty-read-full-ledger-" + emptyReads;
+        ManagedLedger ledger = factory.open(name, defaultConfig().setMaxEntriesPerLedger(2)
+                .setRetentionTime(-1, TimeUnit.SECONDS).setRetentionSizeInMB(-1));
+        Position first = ledger.addEntry("entry-0".getBytes());
+        ledger.addEntry("entry-1".getBytes());
+
+        Position saved = readToEnd(name, PositionFactory.EARLIEST, 2, emptyReads);
+
+        Position third = ledger.addEntry("entry-2".getBytes());
+        assertThat(third.getLedgerId()).isGreaterThan(first.getLedgerId());
+        assertThat(readPositions(name, saved)).containsExactly(third);
+    }
+
+    @Test(dataProvider = "emptyReads")
+    void emptyReadAtEmptyLedgerKeepsPositionForNextAppend(int emptyReads) throws Exception {
+        String name = "empty-read-empty-ledger-" + emptyReads;
+        ManagedLedger ledger = factory.open(name, defaultConfig()
+                .setRetentionTime(-1, TimeUnit.SECONDS).setRetentionSizeInMB(-1));
+
+        Position saved = readToEnd(name, PositionFactory.EARLIEST, 0, emptyReads);
+
+        Position first = ledger.addEntry("entry-0".getBytes());
+        assertThat(readPositions(name, saved)).containsExactly(first);
+    }
+
+    /** Reads the expected entries, then the given number of empty reads, and returns the read position. */
+    private Position readToEnd(String name, Position start, int expectedEntries, int emptyReads) throws Exception {
+        ReadOnlyCursor cursor = factory.openReadOnlyCursor(name, start, defaultConfig());
+        try {
+            if (expectedEntries > 0) {
+                List<Entry> entries = cursor.readEntries(expectedEntries);
+                assertThat(entries).hasSize(expectedEntries);
+                entries.forEach(Entry::release);
+            }
+            for (int i = 0; i < emptyReads; i++) {
+                assertThat(cursor.readEntries(1)).isEmpty();
+            }
+            return cursor.getReadPosition();
+        } finally {
+            cursor.close();
+        }
+    }
+
+    private List<Position> readPositions(String name, Position start) throws Exception {
+        ReadOnlyCursor cursor = factory.openReadOnlyCursor(name, start, defaultConfig());
+        try {
+            List<Position> positions = new ArrayList<>();
+            for (Entry entry : cursor.readEntries(10)) {
+                positions.add(PositionFactory.create(entry.getLedgerId(), entry.getEntryId()));
+                entry.release();
+            }
+            return positions;
+        } finally {
+            cursor.close();
+        }
     }
 
     @Test

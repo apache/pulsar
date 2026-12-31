@@ -3407,7 +3407,11 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
             if (ledgerInfo == null || ledgerInfo.getEntries() == 0) {
                 // Cursor is pointing to an empty ledger, there's no need to try opening it. Skip this ledger and
                 // move to the next one
-                opReadEntry.updateReadPosition(PositionFactory.create(opReadEntry.readPosition.getLedgerId() + 1, 0));
+                if (isAtEndOfReadOnlySnapshot(ledgerId)) {
+                    opReadEntry.updateReadPosition(opReadEntry.readPosition);
+                } else {
+                    opReadEntry.updateReadPosition(PositionFactory.create(ledgerId + 1, 0));
+                }
                 opReadEntry.checkReadCompletion();
                 return;
             }
@@ -3874,7 +3878,9 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                     .attr("readEntry", firstEntry)
                     .log("No more messages to read from ledger");
 
-            if (currentLedger == null || ledger.getId() != currentLedger.getId()) {
+            if (isAtEndOfReadOnlySnapshot(ledger.getId())) {
+                opReadEntry.updateReadPosition(opReadEntry.readPosition);
+            } else if (currentLedger == null || ledger.getId() != currentLedger.getId()) {
                 // Cursor was placed past the end of one ledger, move it to the
                 // beginning of the next ledger
                 Long nextLedgerId = ledgers.ceilingKey(ledger.getId() + 1);
@@ -7347,6 +7353,15 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
     protected boolean isReadOnly() {
         // Default managed ledger implementation is read-write
         return false;
+    }
+
+    /**
+     * Returns whether a read-only managed ledger has no ledger after the given one. The writer can still append to
+     * that ledger, so the read position must stay where it is: a cursor opened later from a position in a ledger
+     * that doesn't exist yet would skip the entries appended in the meantime.
+     */
+    private boolean isAtEndOfReadOnlySnapshot(long ledgerId) {
+        return isReadOnly() && ledgers.higherKey(ledgerId) == null;
     }
 
     /**
