@@ -554,6 +554,9 @@ public interface ProducerBuilder<T> extends Cloneable {
      *
      * <p>Interceptors can be used to trace the publish and acknowledgments operations happening in a producer.
      *
+     * <p>For interceptor lifecycle and builder reuse, see
+     * {@link #intercept(org.apache.pulsar.client.api.interceptor.ProducerInterceptor...)}.
+     *
      * @param interceptors
      *            the list of interceptors to intercept the producer created by this builder.
      * @return the producer builder instance
@@ -565,6 +568,10 @@ public interface ProducerBuilder<T> extends Cloneable {
      * Add a set of {@link org.apache.pulsar.client.api.interceptor.ProducerInterceptor} to the producer.
      *
      * <p>Interceptors can be used to trace the publish and acknowledgments operation happening in a producer.
+     *
+     * <p>The client closes the interceptors when the producer closes or creation fails, even if the builder
+     * rejects the configuration. Reusing or cloning this builder retains the same interceptor instances.
+     * If an interceptor cannot be used after {@code close()}, retry with a new builder and a fresh instance.
      *
      * @param interceptors
      *            the list of interceptors to intercept the producer created by this builder.

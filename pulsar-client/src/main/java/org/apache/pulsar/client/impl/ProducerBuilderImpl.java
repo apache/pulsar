@@ -98,18 +98,17 @@ public class ProducerBuilderImpl<T> implements ProducerBuilder<T> {
     public CompletableFuture<Producer<T>> createAsync() {
         // config validation
         if (conf.isBatchingEnabled() && conf.isChunkingEnabled()) {
-            return FutureUtil.failedFuture(
+            return failedCreation(
                     new IllegalArgumentException("Batching and chunking of messages can't be enabled together"));
         }
         if (conf.getTopicName() == null) {
-            return FutureUtil
-                    .failedFuture(new IllegalArgumentException("Topic name must be set on the producer builder"));
+            return failedCreation(new IllegalArgumentException("Topic name must be set on the producer builder"));
         }
 
         try {
             setMessageRoutingMode();
         } catch (PulsarClientException pce) {
-            return FutureUtil.failedFuture(pce);
+            return failedCreation(pce);
         }
 
         ProducerConfigurationData producerConf = client.applyNoMemoryLimitProducerDefaults(conf);
@@ -117,6 +116,13 @@ public class ProducerBuilderImpl<T> implements ProducerBuilder<T> {
         return interceptorList == null || interceptorList.size() == 0
                 ? client.createProducerAsync(producerConf, schema, null)
                 : client.createProducerAsync(producerConf, schema, new ProducerInterceptors(interceptorList));
+    }
+
+    private CompletableFuture<Producer<T>> failedCreation(Throwable error) {
+        if (interceptorList != null) {
+            new ProducerInterceptors(new ArrayList<>(interceptorList)).close();
+        }
+        return FutureUtil.failedFuture(error);
     }
 
     @Override

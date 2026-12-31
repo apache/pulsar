@@ -22,6 +22,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.any;
 import static org.mockito.Mockito.eq;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
@@ -444,7 +445,9 @@ public class ProducerBuilderImplTest {
     @Test
     public void testCreateAsyncFailsWhenBatchingAndChunkingEnabled() {
         producerBuilderImpl = new ProducerBuilderImpl<>(client, Schema.BYTES);
+        ProducerInterceptor interceptor = mock();
         CompletableFuture<Producer<byte[]>> future = producerBuilderImpl.topic(TOPIC_NAME)
+                .intercept(interceptor)
                 .enableBatching(true)
                 .enableChunking(true)
                 .createAsync();
@@ -456,6 +459,7 @@ public class ProducerBuilderImplTest {
         } catch (CompletionException e) {
             assertTrue(e.getCause() instanceof IllegalArgumentException);
         }
+        verify(interceptor).close();
     }
 
     private class CustomMessageRouter implements MessageRouter {
