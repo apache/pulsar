@@ -173,8 +173,9 @@ public class ResourceGroup {
         return this.resourceGroupTenantRefs.size();
     }
 
-    protected ResourceGroupOpStatus registerUsage(String name, ResourceGroupRefTypes refType, boolean ref,
-                                                  ResourceUsageTransportManager transportManager) {
+    // Serialize tenant and namespace changes with the transport operations triggered by the first or last reference.
+    protected synchronized ResourceGroupOpStatus registerUsage(String name, ResourceGroupRefTypes refType, boolean ref,
+                                                               ResourceUsageTransportManager transportManager) {
         Set<String> set;
 
         switch (refType) {
