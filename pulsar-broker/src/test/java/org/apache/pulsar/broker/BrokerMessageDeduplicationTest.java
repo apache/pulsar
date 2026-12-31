@@ -35,6 +35,7 @@ import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.fail;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.UnpooledByteBufAllocator;
+import java.time.Clock;
 import java.time.Duration;
 import java.util.Map;
 import java.util.concurrent.ExecutionException;
@@ -75,6 +76,7 @@ public class BrokerMessageDeduplicationTest {
         final var configuration = new ServiceConfiguration();
         configuration.setBrokerDeduplicationEntriesInterval(10);
         doReturn(configuration).when(pulsarService).getConfiguration();
+        doReturn(Clock.systemUTC()).when(pulsarService).getClock();
         executor = Executors.newScheduledThreadPool(1, new ExecutorProvider.ExtendedThreadFactory("pulsar"));
         doReturn(executor).when(pulsarService).getExecutor();
         managedLedger = mock(ManagedLedger.class);

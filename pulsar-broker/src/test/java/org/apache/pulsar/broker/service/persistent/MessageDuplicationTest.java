@@ -41,6 +41,7 @@ import io.netty.buffer.Unpooled;
 import io.netty.channel.EventLoopGroup;
 import io.netty.util.concurrent.DefaultThreadFactory;
 import java.lang.reflect.Field;
+import java.time.Clock;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -235,6 +236,7 @@ public class MessageDuplicationTest extends BrokerTestBase {
             serviceConfiguration.setReplicatorPrefix(REPLICATOR_PREFIX);
             serviceConfiguration.setBrokerDeduplicationProducerInactivityTimeoutMinutes(1);
             doReturn(serviceConfiguration).when(pulsarService).getConfiguration();
+            doReturn(Clock.systemUTC()).when(pulsarService).getClock();
             MessageDeduplication messageDeduplication = spyWithClassAndConstructorArgs(MessageDeduplication.class,
                     pulsarService, mock(PersistentTopic.class), mock(ManagedLedger.class));
             doReturn(true).when(messageDeduplication).isEnabled();
@@ -365,6 +367,7 @@ public class MessageDuplicationTest extends BrokerTestBase {
         serviceConfiguration.setBrokerDeduplicationProducerInactivityTimeoutMinutes(1);
 
         doReturn(serviceConfiguration).when(pulsarService).getConfiguration();
+        doReturn(Clock.systemUTC()).when(pulsarService).getClock();
         MessageDeduplication messageDeduplication = spyWithClassAndConstructorArgs(MessageDeduplication.class,
                 pulsarService, topic, managedLedger);
         doReturn(true).when(messageDeduplication).isEnabled();

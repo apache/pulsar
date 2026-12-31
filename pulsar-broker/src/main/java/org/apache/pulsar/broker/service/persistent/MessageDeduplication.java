@@ -756,15 +756,17 @@ public class MessageDeduplication {
             return;
         }
 
-        // Producer is no-longer active
-        inactiveProducers.put(producerName, System.currentTimeMillis());
+        // Check inside computeIfAbsent so producerAdded cannot remove the entry between the check and the write.
+        // If the replacement has already disconnected, keep its inactivity timestamp.
+        inactiveProducers.computeIfAbsent(producerName,
+                name -> topic.getProducers().containsKey(name) ? null : pulsar.getClock().millis());
     }
 
     /**
      * Remove from hash maps all the producers that were inactive for more than the configured amount of time.
      */
     public synchronized void purgeInactiveProducers() {
-        long minimumActiveTimestamp = System.currentTimeMillis() - TimeUnit.MINUTES
+        long minimumActiveTimestamp = pulsar.getClock().millis() - TimeUnit.MINUTES
                 .toMillis(pulsar.getConfiguration().getBrokerDeduplicationProducerInactivityTimeoutMinutes());
 
         // if not enabled just clear all inactive producer record.
