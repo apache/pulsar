@@ -368,6 +368,10 @@ ready when either
   committer comments is unresolved, it isn't a draft, and it isn't stacked on top of another open PR, or
 - a committer has added the `ready-to-test` label to it.
 
+This also affects merging. Branch protection of `master` requires one approval, but it also requires the
+`Pulsar CI checks completed` check, which fails until the PR is ready. A PR with code changes therefore needs
+either 2 committer approvals or the `ready-to-test` label before it can be merged into `master`.
+
 Until a PR is ready, test the change with **Personal CI** (above) and link the PR in your fork in the PR
 description. The workflows don't restart on their own when the PR is approved, review threads are resolved
 or the label is added: comment `/pulsarbot rerun` on the PR to start them. GitHub doesn't allow re-running a
@@ -377,7 +381,8 @@ documentation-only changes aren't subject to this check. The number of approvals
 [`check-pr-ready-to-test`](.github/actions/check-pr-ready-to-test/action.yml) action.
 
 **Use the `ready-to-test` label only when you are sure that the PR needs a CI run in `apache/pulsar` before
-it has been reviewed.** It isn't meant to be added by default. AI agents and other automation must never add
+it has been reviewed, or when it has one committer approval and you consider it ready to be merged.** It
+isn't meant to be added by default. AI agents and other automation must never add
 it, regardless of whose credentials they use: the label loses its meaning unless a committer has made the
 decision and added it in the GitHub UI.
 

@@ -248,7 +248,11 @@ are expected to be tested`;
 }
 
 function renderSummary({ pullRequestUrl, blockers, config }) {
-  const { label } = config;
+  const { label, enforceReadyToTest, requiredApprovals } = config;
+  const mergeNote = enforceReadyToTest && requiredApprovals > 0
+    ? ` Merging into \`master\` requires that this CI passes, so a pull request that is ready to be merged `
+      + `with fewer than ${requiredApprovals} committer approval(s) needs the label too.`
+    : '';
   const steps = [
     ...blockers.map(blocker => blocker.remedy),
     `Test the change in your own fork in the meantime. The full CI pipeline runs in a fork without `
@@ -261,7 +265,7 @@ function renderSummary({ pullRequestUrl, blockers, config }) {
       + `https://github.com/apache/pulsar/issues after checking that the flaky test isn't already `
       + `reported.`,
     `An Apache Pulsar committer can add the \`${label}\` label to ${pullRequestUrl} to run the CI in `
-      + `apache/pulsar regardless of the checks above.`,
+      + `apache/pulsar regardless of the checks above.${mergeNote}`,
     `This workflow doesn't restart on its own when the pull request is approved or marked as ready `
       + `for review, when review feedback is resolved, when the \`${label}\` label is added or when `
       + `the pull request below this one in a stack is merged. Once the checks above are addressed, `
