@@ -39,14 +39,25 @@ import org.apache.pulsar.client.api.MessageIdAdv;
  */
 final class DeviceSequenceTracker {
     static final int STATE_VERSION = 1;
+
+    /** What a received message was: its first receipt, in order or ahead of an earlier one, or not. */
+    enum Receipt {
+        IN_ORDER, OUT_OF_ORDER, DUPLICATE, INVALID;
+
+        boolean first() {
+            return this == IN_ORDER || this == OUT_OF_ORDER;
+        }
+    }
+
     private static final int LOCK_COUNT = 1024;
     private static final int MAX_VIOLATION_SAMPLES = 100;
     // Whether a device's messages must arrive in order; without it, a message after a gap waits for the gap like an
     // ordering violation does, but isn't counted as one
     private final boolean checkOrdering;
     private final long[] nextExpected;
-    // Each device's latest in-order message: its sequence and its message ID's ledger, entry and batch index, to tell
-    // a redelivered duplicate, with the same message ID, from a message persisted twice, with another
+    // Each device's message with the highest sequence, also when it came ahead of others: its sequence and its message
+    // ID's ledger, entry and batch index, to tell a redelivered duplicate, with the same message ID, from a message
+    // persisted twice, with another
     private final long[] lastKeyedSequence;
     private final long[] lastLedgerId;
     private final long[] lastEntryId;
@@ -88,19 +99,18 @@ final class DeviceSequenceTracker {
     }
 
     boolean received(long deviceId, long sequence) {
-        return received(deviceId, sequence, null, 0, null, null, -1, 0);
+        return received(deviceId, sequence, null, 0, null, null, -1, 0).first();
     }
 
     /**
      * Counts a received message. The message's ID, send time, topic, receiving thread, redelivery count and receipt
-     * time go into the samples of ordering violations and republished duplicates. Returns whether it is the message's
-     * first receipt, rather than a duplicate or an invalid message.
+     * time go into the samples of ordering violations and republished duplicates.
      */
-    boolean received(long deviceId, long sequence, Object messageId, long sentNanos, String topic, String thread,
+    Receipt received(long deviceId, long sequence, Object messageId, long sentNanos, String topic, String thread,
                   int redeliveryCount, long receivedEpochMs) {
         if (deviceId < 0 || deviceId >= nextExpected.length || sequence < 0) {
             invalidMessages.incrementAndGet();
-            return false;
+            return Receipt.INVALID;
         }
         int index = Math.toIntExact(deviceId);
         synchronized (locks[index & (locks.length - 1)]) {
@@ -110,25 +120,17 @@ final class DeviceSequenceTracker {
             }
             long expected = nextExpected[index];
             if (sequence < expected) {
-                duplicates.incrementAndGet();
-                if (messageId instanceof MessageIdAdv id && sequence == lastKeyedSequence[index]) {
-                    if (id.getLedgerId() == lastLedgerId[index] && id.getEntryId() == lastEntryId[index]
-                            && id.getBatchIndex() == lastBatchIndex[index]) {
-                        redeliveredDuplicates.incrementAndGet();
-                    } else if (republishedDuplicates.incrementAndGet() <= MAX_VIOLATION_SAMPLES) {
-                        republishedSamples.add("device=" + deviceId + " sequence=" + sequence
-                                + formatContext(messageId, sentNanos, topic, thread, redeliveryCount, receivedEpochMs));
-                    }
-                }
-                return false;
+                countDuplicate(index, sequence, messageId, sentNanos, topic, thread, redeliveryCount, receivedEpochMs);
+                return Receipt.DUPLICATE;
             }
             if (sequence > expected) {
                 Set<Long> devicePending = pending.computeIfAbsent(index, ignored -> new HashSet<>());
                 boolean first = devicePending.add(sequence);
                 if (first) {
                     uniqueMessages.incrementAndGet();
+                    keepLatest(index, sequence, messageId);
                     if (!checkOrdering) {
-                        return true;
+                        return Receipt.IN_ORDER;
                     }
                     long violationNumber = orderingViolations.incrementAndGet();
                     if (violationNumber <= MAX_VIOLATION_SAMPLES) {
@@ -136,17 +138,13 @@ final class DeviceSequenceTracker {
                                 + formatContext(messageId, sentNanos, topic, thread, redeliveryCount, receivedEpochMs));
                     }
                 } else {
-                    duplicates.incrementAndGet();
+                    countDuplicate(index, sequence, messageId, sentNanos, topic, thread, redeliveryCount,
+                            receivedEpochMs);
                 }
-                return first;
+                return first ? Receipt.OUT_OF_ORDER : Receipt.DUPLICATE;
             }
             uniqueMessages.incrementAndGet();
-            if (messageId instanceof MessageIdAdv id) {
-                lastKeyedSequence[index] = sequence;
-                lastLedgerId[index] = id.getLedgerId();
-                lastEntryId[index] = id.getEntryId();
-                lastBatchIndex[index] = id.getBatchIndex();
-            }
+            keepLatest(index, sequence, messageId);
             Set<Long> devicePending = pending.get(index);
             if (checkOrdering && devicePending != null && violationSamples.size() < MAX_VIOLATION_SAMPLES * 2) {
                 violationSamples.add("device=" + deviceId + " recovered=" + sequence
@@ -160,7 +158,31 @@ final class DeviceSequenceTracker {
             if (devicePending != null && devicePending.isEmpty()) {
                 pending.remove(index, devicePending);
             }
-            return true;
+            return Receipt.IN_ORDER;
+        }
+    }
+
+    private void keepLatest(int index, long sequence, Object messageId) {
+        if (sequence > lastKeyedSequence[index] && messageId instanceof MessageIdAdv id) {
+            lastKeyedSequence[index] = sequence;
+            lastLedgerId[index] = id.getLedgerId();
+            lastEntryId[index] = id.getEntryId();
+            lastBatchIndex[index] = id.getBatchIndex();
+        }
+    }
+
+    // Tells the kind of a duplicate when it repeats the device's message with the highest sequence
+    private void countDuplicate(int index, long sequence, Object messageId, long sentNanos, String topic,
+                                String thread, int redeliveryCount, long receivedEpochMs) {
+        duplicates.incrementAndGet();
+        if (messageId instanceof MessageIdAdv id && sequence == lastKeyedSequence[index]) {
+            if (id.getLedgerId() == lastLedgerId[index] && id.getEntryId() == lastEntryId[index]
+                    && id.getBatchIndex() == lastBatchIndex[index]) {
+                redeliveredDuplicates.incrementAndGet();
+            } else if (republishedDuplicates.incrementAndGet() <= MAX_VIOLATION_SAMPLES) {
+                republishedSamples.add("device=" + index + " sequence=" + sequence
+                        + formatContext(messageId, sentNanos, topic, thread, redeliveryCount, receivedEpochMs));
+            }
         }
     }
 
@@ -222,8 +244,13 @@ final class DeviceSequenceTracker {
      */
     record Summary(long uniqueMessages, long duplicates, long orderingViolations, long invalidMessages,
                    long redeliveredDuplicates, long republishedDuplicates) {
-        boolean valid() {
-            return orderingViolations == 0 && invalidMessages == 0;
+        /**
+         * Whether the messages were in order and valid.
+         *
+         * @param persistedOnce whether a message that the broker persisted twice isn't valid either
+         */
+        boolean valid(boolean persistedOnce) {
+            return orderingViolations == 0 && invalidMessages == 0 && (!persistedOnce || republishedDuplicates == 0);
         }
     }
 }

@@ -44,6 +44,7 @@ import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import lombok.CustomLog;
 import org.apache.pulsar.broker.admin.AdminResource;
+import org.apache.pulsar.broker.admin.impl.PersistentTopicsBase;
 import org.apache.pulsar.broker.resources.ScalableTopicResources;
 import org.apache.pulsar.broker.service.persistent.PersistentTopic;
 import org.apache.pulsar.broker.transaction.metadata.TxnMetadataStore;
@@ -249,6 +250,7 @@ public class Segments extends AdminResource {
             @ApiResponse(responseCode = "204", description = "Subscription cursor deleted (or never existed)"),
             @ApiResponse(responseCode = "401", description = "This operation requires super-user access"),
             @ApiResponse(responseCode = "403", description = "This operation requires super-user access"),
+            @ApiResponse(responseCode = "412", description = "Subscription has active consumers"),
             @ApiResponse(responseCode = "500", description = "Internal server error")})
     public void deleteSubscription(
             @Suspended final AsyncResponse asyncResponse,
@@ -289,6 +291,12 @@ public class Segments extends AdminResource {
                     asyncResponse.resume(Response.noContent().build());
                 })
                 .exceptionally(ex -> {
+                    if (isSubscriptionBusyException(FutureUtil.unwrapCompletionException(ex))) {
+                        // As for a regular topic. The subscription has logged the rejection.
+                        asyncResponse.resume(new RestException(Response.Status.PRECONDITION_FAILED,
+                                PersistentTopicsBase.SUBSCRIPTION_BUSY_MESSAGE));
+                        return null;
+                    }
                     if (isNot307And4xxException(ex)) {
                         log.error().attr("clientAppId", clientAppId()).attr("segment", segmentTopic)
                                 .attr("subscription", subscription)

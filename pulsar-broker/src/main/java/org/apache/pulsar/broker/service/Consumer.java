@@ -172,6 +172,9 @@ public class Consumer {
     private static final double avgPercent = 0.9;
     private final String clientAddress; // IP address only, no port number included
     private final MessageId startMessageId;
+    @Getter
+    @Setter
+    private boolean rollbackRequested;
     private final boolean isAcknowledgmentAtBatchIndexLevelEnabled;
 
     @Getter
@@ -1248,8 +1251,20 @@ public class Consumer {
         return blockedConsumerOnUnackedMsgs;
     }
 
+    // A pending read and a cursor advance can both observe the end of the same subscription.
+    private static final AtomicIntegerFieldUpdater<Consumer> END_NOTIFIED =
+            AtomicIntegerFieldUpdater.newUpdater(Consumer.class, "endNotified");
+    private volatile int endNotified;
+
     public void reachedEndOfTopic() {
-        cnx.getCommandSender().sendReachedEndOfTopic(consumerId);
+        if (END_NOTIFIED.compareAndSet(this, 0, 1)) {
+            try {
+                cnx.getCommandSender().sendReachedEndOfTopic(consumerId);
+            } catch (RuntimeException e) {
+                END_NOTIFIED.set(this, 0);
+                throw e;
+            }
+        }
     }
 
     public void topicMigrated(Optional<ClusterUrl> clusterUrl) {

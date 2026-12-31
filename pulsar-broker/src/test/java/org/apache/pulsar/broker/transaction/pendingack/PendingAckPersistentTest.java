@@ -22,6 +22,7 @@ import static org.apache.pulsar.broker.stats.BrokerOpenTelemetryTestUtil.assertM
 import static org.apache.pulsar.broker.stats.prometheus.PrometheusMetricsClient.Metric;
 import static org.apache.pulsar.broker.stats.prometheus.PrometheusMetricsClient.parseMetrics;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assertions.catchThrowable;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doAnswer;
@@ -48,6 +49,7 @@ import java.util.concurrent.ConcurrentSkipListMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import lombok.Cleanup;
 import lombok.CustomLog;
 import org.apache.bookkeeper.client.api.BKException;
@@ -210,6 +212,251 @@ public class PendingAckPersistentTest extends TransactionTestBase {
         consumer3.close();
         pulsarClient.close();
         admin.topics().delete(topic, false);
+    }
+
+    @DataProvider
+    public Object[][] pendingAckReadFailures() {
+        return new Object[][]{
+                {BKException.Code.BookieHandleNotAvailableException},
+                {BKException.Code.NoSuchLedgerExistsException}
+        };
+    }
+
+    @Test(dataProvider = "pendingAckReadFailures")
+    public void testReloadSubscriptionWithUnreadablePendingAckLog(int readErrorCode) throws Exception {
+        String topic = BrokerTestUtil.newUniqueName(NAMESPACE1 + "/pending-ack-force-recovery");
+        String subscription = "sub";
+        PulsarService broker = pulsarServiceList.get(0);
+        var bookKeeper = pulsarTestContexts.get(0).getMockBookKeeper();
+        Transaction txn = pulsarClient.newTransaction()
+                .withTransactionTimeout(1, TimeUnit.MINUTES).build().get(10, TimeUnit.SECONDS);
+
+        MessageId messageId;
+        long pendingAckLedgerId;
+        try (Consumer<byte[]> consumer = pulsarClient.newConsumer().topic(topic)
+                .subscriptionName(subscription).subscriptionType(SubscriptionType.Shared).subscribe();
+             Producer<byte[]> producer = pulsarClient.newProducer().topic(topic).create()) {
+            messageId = producer.send(new byte[]{1});
+            Message<byte[]> message = consumer.receive(10, TimeUnit.SECONDS);
+            assertThat(message).isNotNull();
+            consumer.acknowledgeAsync(message.getMessageId(), txn).get(10, TimeUnit.SECONDS);
+            PersistentTopic loadedTopic = (PersistentTopic) broker.getBrokerService().getTopicIfExists(topic)
+                    .get(10, TimeUnit.SECONDS).orElseThrow();
+            pendingAckLedgerId = loadedTopic.getSubscription(subscription).getPendingAckManageLedger()
+                    .get(10, TimeUnit.SECONDS).getLastConfirmedEntry().getLedgerId();
+        }
+
+        admin.topics().unload(topic);
+        CompletableFuture<Void> readFailed = new CompletableFuture<>();
+        AtomicInteger failedReads = new AtomicInteger();
+        bookKeeper.setReadHandleInterceptor((ledgerId, firstEntry, lastEntry, entries) -> {
+            if (ledgerId == pendingAckLedgerId) {
+                entries.close();
+                failedReads.incrementAndGet();
+                readFailed.complete(null);
+                return CompletableFuture.failedFuture(new BKException(readErrorCode));
+            }
+            return CompletableFuture.completedFuture(entries);
+        });
+        broker.getConfiguration().setManagedLedgerForceRecovery(true);
+        try {
+            CompletableFuture<Consumer<byte[]>> resubscribe = pulsarClient.newConsumer().topic(topic)
+                    .subscriptionName(subscription).subscriptionType(SubscriptionType.Shared).subscribeAsync();
+            readFailed.get(10, TimeUnit.SECONDS);
+            try (Consumer<byte[]> consumer = resubscribe.get(10, TimeUnit.SECONDS)) {
+                Message<byte[]> message = consumer.receive(10, TimeUnit.SECONDS);
+                assertThat(message).isNotNull();
+                assertThat(message.getMessageId()).isEqualTo(messageId);
+                assertThat(failedReads.get()).isEqualTo(
+                        readErrorCode == BKException.Code.BookieHandleNotAvailableException ? 4 : 1);
+            }
+        } finally {
+            broker.getConfiguration().setManagedLedgerForceRecovery(false);
+            bookKeeper.setReadHandleInterceptor(null);
+        }
+    }
+
+    @Test
+    public void testForceRecoveryRetriesOneTimedOutRead() throws Exception {
+        String topic = BrokerTestUtil.newUniqueName(NAMESPACE1 + "/pending-ack-timeout");
+        String subscription = "sub";
+        PulsarService broker = pulsarServiceList.get(0);
+        var bookKeeper = pulsarTestContexts.get(0).getMockBookKeeper();
+        Transaction original = newPendingAckTransaction();
+        MessageId message;
+        long ledgerId;
+        try (var consumer = newPendingAckConsumer(topic, subscription, SubscriptionType.Shared);
+             var producer = pulsarClient.newProducer().topic(topic).create()) {
+            message = sendAndReceive(producer, consumer);
+            consumer.acknowledgeAsync(message, original).get(10, TimeUnit.SECONDS);
+            ledgerId = getPendingAckLedgerId(topic, subscription);
+        }
+
+        admin.topics().unload(topic);
+        AtomicInteger reads = new AtomicInteger();
+        bookKeeper.setReadHandleInterceptor((id, firstEntry, lastEntry, entries) -> {
+            if (id == ledgerId && reads.getAndIncrement() == 0) {
+                entries.close();
+                return CompletableFuture.failedFuture(new BKException(BKException.Code.TimeoutException));
+            }
+            return CompletableFuture.completedFuture(entries);
+        });
+        broker.getConfiguration().setManagedLedgerForceRecovery(true);
+        try (var consumer = newPendingAckConsumer(topic, subscription, SubscriptionType.Shared)) {
+            assertThat(reads.get()).isPositive();
+            Transaction other = newPendingAckTransaction();
+            assertThatThrownBy(() -> consumer.acknowledgeAsync(message, other).get(10, TimeUnit.SECONDS))
+                    .hasCauseInstanceOf(PulsarClientException.TransactionConflictException.class);
+            assertThat(reads.get()).isGreaterThan(1);
+        } finally {
+            bookKeeper.setReadHandleInterceptor(null);
+            broker.getConfiguration().setManagedLedgerForceRecovery(false);
+        }
+    }
+
+    @DataProvider
+    public Object[][] forceRecoveryAfterReload() {
+        return new Object[][]{{false}, {true}};
+    }
+
+    @Test(dataProvider = "forceRecoveryAfterReload")
+    public void testForceRecoveryKeepsReadablePrefixAndNewAcks(boolean forceRecoveryAfterReload) throws Exception {
+        String topic = BrokerTestUtil.newUniqueName(NAMESPACE1 + "/pending-ack-reload");
+        String subscription = "sub";
+        PulsarService broker = pulsarServiceList.get(0);
+        var bookKeeper = pulsarTestContexts.get(0).getMockBookKeeper();
+        MessageId prefix;
+        long prefixLedger;
+        try (var consumer = newPendingAckConsumer(topic, subscription, SubscriptionType.Shared);
+             var producer = pulsarClient.newProducer().topic(topic).create()) {
+            prefix = sendAndReceive(producer, consumer);
+            consumer.acknowledgeAsync(prefix, newPendingAckTransaction()).get(10, TimeUnit.SECONDS);
+            prefixLedger = getPendingAckLedgerId(topic, subscription);
+        }
+        admin.topics().unload(topic);
+
+        long unreadableLedger;
+        try (var consumer = newPendingAckConsumer(topic, subscription, SubscriptionType.Shared);
+             var producer = pulsarClient.newProducer().topic(topic).create()) {
+            MessageId message = sendAndReceive(producer, consumer);
+            consumer.acknowledgeAsync(message, newPendingAckTransaction()).get(10, TimeUnit.SECONDS);
+            unreadableLedger = getPendingAckLedgerId(topic, subscription);
+        }
+        assertThat(unreadableLedger).isGreaterThan(prefixLedger);
+        admin.topics().unload(topic);
+
+        try (var consumer = newPendingAckConsumer(topic, subscription, SubscriptionType.Shared);
+             var producer = pulsarClient.newProducer().topic(topic).create()) {
+            MessageId message = sendAndReceive(producer, consumer);
+            consumer.acknowledgeAsync(message, newPendingAckTransaction()).get(10, TimeUnit.SECONDS);
+            assertThat(getPendingAckLedgerId(topic, subscription)).isGreaterThan(unreadableLedger);
+        }
+        admin.topics().unload(topic);
+        // Delete an interior ledger so the next load encounters it during replay rather than during ledger recovery.
+        bookKeeper.newDeleteLedgerOp().withLedgerId(unreadableLedger).execute().get(10, TimeUnit.SECONDS);
+
+        broker.getConfiguration().setManagedLedgerForceRecovery(true);
+        broker.getConfiguration().setAutoSkipNonRecoverableData(forceRecoveryAfterReload);
+        try {
+            MessageId newAck;
+            try (var consumer = newPendingAckConsumer(topic, subscription, SubscriptionType.Shared);
+                 var producer = pulsarClient.newProducer().topic(topic).create()) {
+                Transaction afterRecovery = newPendingAckTransaction();
+                assertThatThrownBy(() -> consumer.acknowledgeAsync(prefix, afterRecovery).get(10, TimeUnit.SECONDS))
+                        .hasCauseInstanceOf(PulsarClientException.TransactionConflictException.class);
+                newAck = producer.send(new byte[]{2});
+                consumer.acknowledgeAsync(newAck, afterRecovery).get(10, TimeUnit.SECONDS);
+            }
+            admin.topics().unload(topic);
+            broker.getConfiguration().setManagedLedgerForceRecovery(forceRecoveryAfterReload);
+            try (var consumer = newPendingAckConsumer(topic, subscription, SubscriptionType.Shared)) {
+                Transaction other = newPendingAckTransaction();
+                assertThatThrownBy(() -> consumer.acknowledgeAsync(prefix, other).get(10, TimeUnit.SECONDS))
+                        .hasCauseInstanceOf(PulsarClientException.TransactionConflictException.class);
+                assertThatThrownBy(() -> consumer.acknowledgeAsync(newAck, other).get(10, TimeUnit.SECONDS))
+                        .hasCauseInstanceOf(PulsarClientException.TransactionConflictException.class);
+            }
+        } finally {
+            broker.getConfiguration().setManagedLedgerForceRecovery(false);
+            broker.getConfiguration().setAutoSkipNonRecoverableData(false);
+        }
+    }
+
+    @Test
+    public void testForceRecoveryClearsCumulativeAckAcrossReloads() throws Exception {
+        String topic = BrokerTestUtil.newUniqueName(NAMESPACE1 + "/pending-ack-cumulative-recovery");
+        String subscription = "sub";
+        PulsarService broker = pulsarServiceList.get(0);
+        var bookKeeper = pulsarTestContexts.get(0).getMockBookKeeper();
+        Transaction original = newPendingAckTransaction();
+        MessageId message;
+        long prefixLedger;
+        try (var consumer = newPendingAckConsumer(topic, subscription, SubscriptionType.Exclusive);
+             var producer = pulsarClient.newProducer().topic(topic).create()) {
+            message = sendAndReceive(producer, consumer);
+            consumer.acknowledgeCumulativeAsync(message, original).get(10, TimeUnit.SECONDS);
+            prefixLedger = getPendingAckLedgerId(topic, subscription);
+        }
+        admin.topics().unload(topic);
+        long abortLedger;
+        try (var ignored = newPendingAckConsumer(topic, subscription, SubscriptionType.Exclusive)) {
+            original.abort().get(10, TimeUnit.SECONDS);
+            abortLedger = getPendingAckLedgerId(topic, subscription);
+        }
+        assertThat(abortLedger).isGreaterThan(prefixLedger);
+        admin.topics().unload(topic);
+
+        bookKeeper.setReadHandleInterceptor((id, firstEntry, lastEntry, entries) -> {
+            if (id == abortLedger) {
+                entries.close();
+                return CompletableFuture.failedFuture(new BKException(BKException.Code.NoSuchLedgerExistsException));
+            }
+            return CompletableFuture.completedFuture(entries);
+        });
+        broker.getConfiguration().setManagedLedgerForceRecovery(true);
+        try {
+            Transaction afterRecovery = newPendingAckTransaction();
+            try (var consumer = newPendingAckConsumer(topic, subscription, SubscriptionType.Exclusive)) {
+                consumer.acknowledgeCumulativeAsync(message, afterRecovery).get(10, TimeUnit.SECONDS);
+            }
+            admin.topics().unload(topic);
+            broker.getConfiguration().setManagedLedgerForceRecovery(false);
+            try (var consumer = newPendingAckConsumer(topic, subscription, SubscriptionType.Exclusive);
+                 var producer = pulsarClient.newProducer().topic(topic).create()) {
+                MessageId next = producer.send(new byte[]{2});
+                // Only the new transaction should hold the cumulative acknowledgment after the reload.
+                consumer.acknowledgeCumulativeAsync(next, afterRecovery).get(10, TimeUnit.SECONDS);
+            }
+        } finally {
+            bookKeeper.setReadHandleInterceptor(null);
+            broker.getConfiguration().setManagedLedgerForceRecovery(false);
+        }
+    }
+
+    private Consumer<byte[]> newPendingAckConsumer(String topic, String subscription, SubscriptionType type)
+            throws Exception {
+        return pulsarClient.newConsumer().topic(topic).subscriptionName(subscription).subscriptionType(type)
+                .subscribeAsync().get(10, TimeUnit.SECONDS);
+    }
+
+    private Transaction newPendingAckTransaction() throws Exception {
+        return pulsarClient.newTransaction().withTransactionTimeout(1, TimeUnit.MINUTES)
+                .build().get(10, TimeUnit.SECONDS);
+    }
+
+    private MessageId sendAndReceive(Producer<byte[]> producer, Consumer<byte[]> consumer) throws Exception {
+        MessageId messageId = producer.send(new byte[]{1});
+        Message<byte[]> message = consumer.receive(10, TimeUnit.SECONDS);
+        assertThat(message).isNotNull();
+        assertThat(message.getMessageId()).isEqualTo(messageId);
+        return messageId;
+    }
+
+    private long getPendingAckLedgerId(String topic, String subscription) throws Exception {
+        PersistentTopic loadedTopic = (PersistentTopic) pulsarServiceList.get(0).getBrokerService()
+                .getTopicIfExists(topic).get(10, TimeUnit.SECONDS).orElseThrow();
+        return loadedTopic.getSubscription(subscription).getPendingAckManageLedger()
+                .get(10, TimeUnit.SECONDS).getLastConfirmedEntry().getLedgerId();
     }
 
     @Test
@@ -1187,5 +1434,67 @@ public class PendingAckPersistentTest extends TransactionTestBase {
                 .map(loaded -> (PersistentSubscription) loaded.getSubscription(subscription))
                 .map(loaded -> (PendingAckHandleImpl) loaded.getPendingAckHandle())
                 .orElse(null);
+    }
+
+    @DataProvider(name = "unloadBeforeCommit")
+    public Object[][] unloadBeforeCommit() {
+        return new Object[][] {{true}, {false}};
+    }
+
+    @Test(timeOut = 60000, dataProvider = "unloadBeforeCommit")
+    public void testCumulativeAckOfPartialBatchAfterUnload(boolean unloadBeforeCommit) throws Exception {
+        String topic = BrokerTestUtil.newUniqueName(NAMESPACE1 + "/tp");
+        String subName = "sub";
+        int batchSize = 10;
+        int ackedMessages = 4;
+
+        Consumer<Integer> consumer = subscribeWithBatchIndexAck(topic, subName);
+        @Cleanup
+        Producer<Integer> producer = pulsarClient.newProducer(Schema.INT32)
+                .topic(topic)
+                .batchingMaxMessages(batchSize)
+                .batchingMaxPublishDelay(1, TimeUnit.HOURS)
+                .create();
+        for (int i = 0; i < batchSize; i++) {
+            producer.sendAsync(i);
+        }
+        producer.flush();
+
+        Transaction txn = pulsarClient.newTransaction()
+                .withTransactionTimeout(1, TimeUnit.MINUTES).build().get();
+        for (int i = 0; i < ackedMessages; i++) {
+            Message<Integer> message = consumer.receive(10, TimeUnit.SECONDS);
+            assertThat(message).as("message %s", i).isNotNull();
+            assertThat(((BatchMessageIdImpl) message.getMessageId()).getBatchSize())
+                    .as("all messages must be in one batch").isEqualTo(batchSize);
+            consumer.acknowledgeCumulativeAsync(message.getMessageId(), txn).get();
+        }
+        consumer.close();
+
+        // The pending ack log is replayed when the topic is loaded again.
+        if (unloadBeforeCommit) {
+            admin.topics().unload(topic);
+            txn.commit().get();
+        } else {
+            txn.commit().get();
+            admin.topics().unload(topic);
+        }
+
+        @Cleanup
+        Consumer<Integer> newConsumer = subscribeWithBatchIndexAck(topic, subName);
+        for (int i = ackedMessages; i < batchSize; i++) {
+            Message<Integer> message = newConsumer.receive(10, TimeUnit.SECONDS);
+            assertThat(message).as("message %s was not acknowledged and must be delivered again", i).isNotNull();
+            assertThat(message.getValue()).isEqualTo(i);
+        }
+    }
+
+    private Consumer<Integer> subscribeWithBatchIndexAck(String topic, String subName) throws Exception {
+        return pulsarClient.newConsumer(Schema.INT32)
+                .topic(topic)
+                .subscriptionName(subName)
+                .subscriptionType(SubscriptionType.Exclusive)
+                .enableBatchIndexAcknowledgment(true)
+                .subscribe();
     }
 }
