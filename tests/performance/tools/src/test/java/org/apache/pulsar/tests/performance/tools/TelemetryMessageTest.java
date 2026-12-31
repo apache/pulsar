@@ -39,9 +39,31 @@ public class TelemetryMessageTest {
         assertThat(warmup.deviceId()).isEqualTo(3);
         assertThat(warmup.sequence()).isEqualTo(7);
         assertThat(warmup.measurement()).isFalse();
+        assertThat(warmup.phase()).isEqualTo(TelemetryMessage.WARMUP);
         assertThat(measurement.deviceId()).isEqualTo(3);
         assertThat(measurement.sequence()).isEqualTo(8);
         assertThat(measurement.measurement()).isTrue();
+        assertThat(measurement.phase()).isEqualTo(TelemetryMessage.MEASUREMENT);
+    }
+
+    @Test
+    public void marksAbortedMessagesAndTheEndOfASegment() {
+        int size = TelemetryMessage.HEADER_BYTES;
+        TelemetryMessage.Decoded ordinary = TelemetryMessage.decode(TelemetryMessage.encode(3, 7, true, size));
+        assertThat(ordinary.aborted()).isFalse();
+        assertThat(ordinary.endOfSegment()).isFalse();
+        for (boolean measurement : new boolean[] {false, true}) {
+            TelemetryMessage.Decoded aborted = TelemetryMessage.decode(
+                    TelemetryMessage.encodeAborted(3, 7, measurement, size));
+            assertThat(aborted.aborted()).isTrue();
+            assertThat(aborted.measurement()).isEqualTo(measurement);
+            assertThat(aborted.endOfSegment()).isFalse();
+            assertThat(aborted.sequence()).isEqualTo(7);
+        }
+        TelemetryMessage.Decoded end = TelemetryMessage.decode(TelemetryMessage.encodeEndOfSegment(3, 15, size));
+        assertThat(end.endOfSegment()).isTrue();
+        assertThat(end.aborted()).isFalse();
+        assertThat(end.sequence()).isEqualTo(15);
     }
 
     @Test

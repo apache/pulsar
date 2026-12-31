@@ -54,25 +54,26 @@ public class TableViewBuilderImpl<T> implements TableViewBuilder<T> {
 
     @Override
     public TableView<T> create() throws PulsarClientException {
-       try {
-           return createAsync().get();
-       } catch (Exception e) {
-           throw PulsarClientException.unwrap(e);
-       }
+        try {
+            return newTableView().start().get();
+        } catch (Exception e) {
+            throw PulsarClientException.unwrap(e);
+        }
     }
 
     @Override
     public CompletableFuture<TableView<T>> createAsync() {
-       return new TableViewImpl<>(client, schema, conf).start();
+        return FutureUtil.supplySafely(() -> newTableView().start());
+    }
+
+    private TableViewImpl<T> newTableView() {
+        return new TableViewImpl<>(client, schema, conf);
     }
 
     @Override
     public <V> TableView<V> createMapped(TableViewMessageMapper<T, V> mapper) throws PulsarClientException {
-        checkArgument(mapper != null, "mapper cannot be null");
-        checkArgument(conf.getTopicCompactionStrategyClassName() == null,
-                MappedTableViewImpl.COMPACTION_STRATEGY_UNSUPPORTED);
         try {
-            return createMappedAsync(mapper).get();
+            return newMappedTableView(mapper).start().get();
         } catch (Exception e) {
             throw PulsarClientException.unwrap(e);
         }
@@ -80,14 +81,14 @@ public class TableViewBuilderImpl<T> implements TableViewBuilder<T> {
 
     @Override
     public <V> CompletableFuture<TableView<V>> createMappedAsync(TableViewMessageMapper<T, V> mapper) {
-        if (mapper == null) {
-            return FutureUtil.failedFuture(new IllegalArgumentException("mapper cannot be null"));
-        }
-        if (conf.getTopicCompactionStrategyClassName() != null) {
-            return FutureUtil.failedFuture(
-                    new IllegalArgumentException(MappedTableViewImpl.COMPACTION_STRATEGY_UNSUPPORTED));
-        }
-        return new MappedTableViewImpl<>(client, schema, conf, mapper).start();
+        return FutureUtil.supplySafely(() -> newMappedTableView(mapper).start());
+    }
+
+    private <V> MappedTableViewImpl<T, V> newMappedTableView(TableViewMessageMapper<T, V> mapper) {
+        checkArgument(mapper != null, "mapper cannot be null");
+        checkArgument(conf.getTopicCompactionStrategyClassName() == null,
+                MappedTableViewImpl.COMPACTION_STRATEGY_UNSUPPORTED);
+        return new MappedTableViewImpl<>(client, schema, conf, mapper);
     }
 
     @Override

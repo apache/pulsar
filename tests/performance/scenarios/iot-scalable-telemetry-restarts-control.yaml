@@ -1,0 +1,36 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# The control of iot-scalable-telemetry-restarts.yaml: iot-scalable-telemetry-control.yaml's telemetry on partitioned
+# topics with Shared subscriptions, while the applications restart pods. iot-scalable-telemetry-restarts.yaml extends it
+# and changes only the topics' type and the client.
+extends: iot-scalable-telemetry-control.yaml
+workloads:
+  iotTelemetry:
+    applications:
+      # The pods stay open until every subscription is without a backlog, so that a message that is delivered again
+      # late counts, and one that is never acknowledged fails the run
+      drainCheckSeconds: 60
+      # A restart has a message delivered again, but nothing here may have it stored twice
+      failOnRepublishedDuplicates: true
+    behaviors:
+      # Each application closes 2 of its 20 pods, one after the other, and opens them again, 15, 45, 75 and 105 s into
+      # the measurement: the same pods at the same times in both scenarios
+      podRestarts:
+        startSeconds: 15
+        intervalSeconds: 30
+        fraction: 0.1
