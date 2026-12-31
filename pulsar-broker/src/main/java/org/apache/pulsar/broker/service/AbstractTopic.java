@@ -214,6 +214,9 @@ public abstract class AbstractTopic implements Topic, TopicPolicyListener {
     private List<EntryFilter> closedEntryFilters;
     protected volatile boolean transferring = false;
     private volatile List<PublishRateLimiter> activeRateLimiters;
+    // Policy updates and group notifications run on the topic's policy thread. Close can run on another thread.
+    private volatile CompletableFuture<Void> pendingResourceGroup;
+    private volatile boolean policyListenerClosed;
     protected final Clock clock;
 
     protected Set<String> additionalSystemCursorNames = new TreeSet<>();
@@ -438,6 +441,10 @@ public abstract class AbstractTopic implements Topic, TopicPolicyListener {
         topicPolicies.getDispatcherPauseOnAckStatePersistentEnabled().updateNamespaceValue(
                 namespacePolicies.dispatcherPauseOnAckStatePersistentEnabled);
 
+        // Non-persistent topics only bind the group on load. Invalidate a pending load on reassignment or removal.
+        if (pendingResourceGroup != null && !isPersistent()) {
+            updateResourceGroupLimiter(namespacePolicies);
+        }
         updateEntryFilters();
     }
 
@@ -628,6 +635,8 @@ public abstract class AbstractTopic implements Topic, TopicPolicyListener {
     }
 
     protected void unregisterTopicPolicyListener() {
+        policyListenerClosed = true;
+        cancelPendingResourceGroup();
         brokerService.getPulsar().getTopicPoliciesService()
                 .unregisterListener(topicPoliciesName, getTopicPolicyListener());
     }
@@ -1441,17 +1450,22 @@ public abstract class AbstractTopic implements Topic, TopicPolicyListener {
 
     public void updateResourceGroupLimiter(@NonNull Policies namespacePolicies) {
         requireNonNull(namespacePolicies);
-        // attach the resource-group level rate limiters, if set
-        String rgName = namespacePolicies.resource_group_name;
+        applyResourceGroupLimiter(namespacePolicies.resource_group_name);
+    }
+
+    private void applyResourceGroupLimiter(String rgName) {
+        cancelPendingResourceGroup();
         if (rgName != null) {
-            final ResourceGroup resourceGroup =
-                    brokerService.getPulsar().getResourceGroupServiceManager().resourceGroupGet(rgName);
+            var service = brokerService.getPulsar().getResourceGroupServiceManager();
+            ResourceGroup resourceGroup = service.resourceGroupGet(rgName);
             if (resourceGroup != null) {
                 this.resourceGroupRateLimitingEnabled = true;
                 this.resourceGroupPublishLimiter = resourceGroup.getResourceGroupPublishLimiter();
                 log.info()
                         .attr("resourceGroup", rgName)
                         .log("Using resource group rate limiter for topic");
+            } else {
+                waitForResourceGroup(rgName, service.whenResourceGroupAvailable(rgName));
             }
         } else {
             if (this.resourceGroupRateLimitingEnabled) {
@@ -1460,6 +1474,30 @@ public abstract class AbstractTopic implements Topic, TopicPolicyListener {
             }
         }
         updateActiveRateLimiters();
+    }
+
+    private void waitForResourceGroup(String name, CompletableFuture<Void> ready) {
+        pendingResourceGroup = ready;
+        // Close may have raced with registration.
+        if (policyListenerClosed) {
+            cancelPendingResourceGroup();
+            return;
+        }
+        ready.thenRunAsync(() -> {
+            // A notification may already be queued when the policy changes. Look up the group
+            // again since it may have been deleted or recreated in the meantime.
+            if (pendingResourceGroup == ready) {
+                applyResourceGroupLimiter(name);
+            }
+        }, getPoliciesNotifyThread());
+    }
+
+    private void cancelPendingResourceGroup() {
+        var pending = pendingResourceGroup;
+        if (pending != null) {
+            pendingResourceGroup = null;
+            pending.cancel(false);
+        }
     }
 
     private void updateBrokerEntryFilterNames() {

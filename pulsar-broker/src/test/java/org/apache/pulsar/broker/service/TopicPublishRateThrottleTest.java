@@ -18,13 +18,18 @@
  */
 package org.apache.pulsar.broker.service;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import org.apache.pulsar.broker.BrokerTestUtil;
 import org.apache.pulsar.client.admin.PulsarAdmin;
 import org.apache.pulsar.client.api.MessageId;
+import org.apache.pulsar.common.naming.NamespaceName;
 import org.apache.pulsar.common.policies.data.PublishRate;
+import org.apache.pulsar.common.policies.data.ResourceGroup;
+import org.apache.zookeeper.MockZooKeeper;
 import org.awaitility.Awaitility;
 import org.testng.Assert;
 import org.testng.annotations.AfterMethod;
@@ -43,6 +48,107 @@ public class TopicPublishRateThrottleTest extends BrokerTestBase{
     @Override
     protected void cleanup() throws Exception {
         super.internalCleanup();
+    }
+
+    private Runnable createDelayedGroup(String name) throws Exception {
+        var read = new CompletableFuture<Void>();
+        var delayReads = new AtomicBoolean(true);
+        // Each delay is one-shot. Hold all reads of the group until the topic has applied the assignment.
+        String groupPath = "/admin/resourcegroups/" + name;
+        for (int i = 0; i < 128; i++) {
+            mockZooKeeperGlobal.delayMulti(250, (op, path) -> {
+                if (delayReads.get() && op == MockZooKeeper.Op.GET && path.equals(groupPath)) {
+                    read.complete(null);
+                    return true;
+                }
+                return false;
+            });
+        }
+        ResourceGroup config = new ResourceGroup();
+        config.setPublishRateInMsgs(1);
+        var created = admin.resourcegroups().createResourceGroupAsync(name, config);
+        read.get(10, TimeUnit.SECONDS);
+        return () -> {
+            delayReads.set(false);
+            created.orTimeout(10, TimeUnit.SECONDS).join();
+        };
+    }
+
+    @Test
+    public void testDelayedResourceGroupOnTopicLoad() throws Exception {
+        super.baseSetup();
+        var service = pulsar.getResourceGroupServiceManager();
+        var release = createDelayedGroup("delayed");
+        admin.namespaces().setNamespaceResourceGroup("prop/ns-abc", "delayed");
+        try (var p = pulsarClient.newProducer().topic("persistent://" + newTopicName()).create();
+             var np = pulsarClient.newProducer().topic("non-persistent://" + newTopicName()).create()) {
+            var broker = pulsar.getBrokerService();
+            var persistent = (AbstractTopic) broker.getTopicReference(p.getTopic()).orElseThrow();
+            var nonPersistent = (AbstractTopic) broker.getTopicReference(np.getTopic()).orElseThrow();
+            assertThat(service.resourceGroupGet("delayed")).isNull();
+            release.run();
+            Awaitility.await().until(() -> service.resourceGroupGet("delayed") != null);
+            var limiter = service.resourceGroupGet("delayed").getResourceGroupPublishLimiter();
+            Awaitility.await().untilAsserted(() -> {
+                assertThat(persistent.resourceGroupPublishLimiter).isSameAs(limiter);
+                assertThat(nonPersistent.resourceGroupPublishLimiter).isSameAs(limiter);
+            });
+        }
+    }
+
+    @Test
+    public void testDelayedResourceGroupOnMove() throws Exception {
+        super.baseSetup();
+        var service = pulsar.getResourceGroupServiceManager();
+        admin.resourcegroups().createResourceGroup("first", new ResourceGroup());
+        Awaitility.await().until(() -> service.resourceGroupGet("first") != null);
+        admin.namespaces().setNamespaceResourceGroup("prop/ns-abc", "first");
+        try (var producer = pulsarClient.newProducer().topic("persistent://" + newTopicName()).create()) {
+            var topic = (AbstractTopic) pulsar.getBrokerService().getTopicReference(producer.getTopic()).orElseThrow();
+            assertThat(topic.resourceGroupPublishLimiter)
+                    .isSameAs(service.resourceGroupGet("first").getResourceGroupPublishLimiter());
+            var release = createDelayedGroup("second");
+            changeResourceGroup(topic, "second");
+            assertThat(service.resourceGroupGet("second")).isNull();
+            release.run();
+            Awaitility.await().until(() -> service.resourceGroupGet("second") != null);
+            var limiter = service.resourceGroupGet("second").getResourceGroupPublishLimiter();
+            Awaitility.await().untilAsserted(() -> assertThat(topic.resourceGroupPublishLimiter).isSameAs(limiter));
+        }
+    }
+
+    @Test
+    public void testDelayedResourceGroupAfterRemovalOrClose() throws Exception {
+        super.baseSetup();
+        var release = createDelayedGroup("delayed");
+        admin.namespaces().setNamespaceResourceGroup("prop/ns-abc", "delayed");
+        AbstractTopic closed;
+        try (var producer = pulsarClient.newProducer().topic("persistent://" + newTopicName()).create()) {
+            closed = (AbstractTopic) pulsar.getBrokerService().getTopicReference(producer.getTopic()).orElseThrow();
+        }
+        closed.close(false).get(10, TimeUnit.SECONDS);
+        try (var producer = pulsarClient.newProducer().topic("non-persistent://" + newTopicName()).create()) {
+            var topic = (AbstractTopic) pulsar.getBrokerService().getTopicReference(producer.getTopic()).orElseThrow();
+            changeResourceGroup(topic, null);
+            release.run();
+            Awaitility.await().until(() -> pulsar.getResourceGroupServiceManager().resourceGroupGet("delayed") != null);
+            closed.getPoliciesNotifyThread().submit(() -> { }).get(10, TimeUnit.SECONDS);
+            topic.getPoliciesNotifyThread().submit(() -> { }).get(10, TimeUnit.SECONDS);
+            assertThat(closed.resourceGroupPublishLimiter).isNull();
+            assertThat(topic.resourceGroupPublishLimiter).isNull();
+        }
+    }
+
+    private void changeResourceGroup(AbstractTopic topic, String name) throws Exception {
+        // Change the TTL in the same notification to observe when the topic has processed the assignment.
+        pulsar.getPulsarResources().getNamespaceResources().setPolicies(NamespaceName.get("prop/ns-abc"), p -> {
+            p.resource_group_name = name;
+            p.message_ttl_in_seconds = 123;
+            return p;
+        });
+        Awaitility.await().untilAsserted(() ->
+                assertThat(topic.getHierarchyTopicPolicies().getMessageTTLInSeconds().get()).isEqualTo(123));
+        topic.getPoliciesNotifyThread().submit(() -> { }).get(10, TimeUnit.SECONDS);
     }
 
     @Test
