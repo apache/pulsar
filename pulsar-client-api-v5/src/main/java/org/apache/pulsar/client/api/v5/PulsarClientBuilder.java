@@ -103,9 +103,13 @@ public interface PulsarClientBuilder {
      * Configure connection-level settings such as timeouts, pool size, threading,
      * keep-alive, and proxy configuration.
      *
-     * <p>The reconnection backoff's initial and max intervals are applied. A backoff whose
-     * multiplier is not 2, or whose jitter is not {@link BackoffPolicy#DEFAULT_JITTER_PERCENT},
-     * is rejected rather than ignored. The client doubles the delay on each attempt.
+     * <p>The client doubles the base reconnection delay on each retry up to the maximum interval.
+     * It rounds a positive maximum below 1 ms up to 1 ms and applies the cap before jitter, even
+     * on the first attempt. With a 100 ms initial interval and a 1 ns maximum, the base delay
+     * stays at 1 ms on every attempt.
+     *
+     * <p>The client rejects a backoff whose multiplier is not 2 or whose jitter is not
+     * {@link BackoffPolicy#DEFAULT_JITTER_PERCENT}.
      *
      * @param policy the connection policy
      * @return this builder instance for chaining
