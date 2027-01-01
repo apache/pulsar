@@ -147,17 +147,22 @@ public class BuilderChangedWhileCreatingTest {
         assertThat(consumerConfs.get(0).getSubscriptionName()).isEqualTo("a");
     }
 
-    /** The controller takes a later subscribe with the same name for a reconnect, for example after a failed one. */
+    /** The controller treats a second registration with the same name as a reconnect. */
     @Test
-    public void testGeneratedNameStaysInTheBuilder() {
+    public void testStreamConsumerNameIsGeneratedPerSubscribe() throws Exception {
         StreamConsumerBuilderV5<String> builder = new StreamConsumerBuilderV5<>(client, Schema.string());
         builder.topic(TOPIC).subscriptionName("a");
-        builder.subscribeAsync();
-        builder.subscribeAsync();
+        CompletableFuture<StreamConsumer<String>> first = builder.subscribeAsync();
+        CompletableFuture<StreamConsumer<String>> second = builder.subscribeAsync();
         sendLayout();
-        assertThat(registrations).hasSize(2);
-        assertThat(registrations.get(0).getConsumerName()).isNotEmpty();
-        assertThat(registrations.get(1).getConsumerName()).isEqualTo(registrations.get(0).getConsumerName());
+        assertThat(first).isCompleted();
+        assertThat(second).isCompleted();
+        try (StreamConsumer<String> a = first.join(); StreamConsumer<String> b = second.join()) {
+            assertThat(a.consumerName()).isNotEmpty();
+            assertThat(b.consumerName()).isNotEmpty().isNotEqualTo(a.consumerName());
+            assertThat(registrations).extracting(CommandScalableTopicSubscribe::getConsumerName)
+                    .containsExactly(a.consumerName(), b.consumerName());
+        }
     }
 
     /** The application changes its map while the consumer is being created. */
