@@ -323,6 +323,9 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
     @VisibleForTesting
     @Getter
     protected volatile LedgerHandle currentLedger;
+    // Guarded by this. Rollover removes an empty current ledger from the list, but cannot delete it from
+    // BookKeeper until the replacement is stored. Keep its metadata in case deletion or termination takes over.
+    private LedgerInfo pendingEmptyLedger;
     protected volatile long currentLedgerEntries = 0;
     protected volatile long currentLedgerSize = 0;
     protected volatile long lastLedgerCreatedTimestamp = 0;
@@ -368,6 +371,9 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
     protected final Supplier<CompletableFuture<Boolean>> mlOwnershipChecker;
 
     volatile Position lastConfirmedEntry;
+
+    @Getter
+    private volatile Position lastTrimmedPosition;
 
     protected ManagedLedgerInterceptor managedLedgerInterceptor;
 
@@ -2346,6 +2352,9 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                         finishMigration = properties.containsKey(MIGRATION_STATE_PROPERTY);
                         propertiesSnapshot = new ConcurrentHashMap<>(properties);
                     }
+                    if (pendingEmptyLedger != null) {
+                        info.addLedgerInfo().copyFrom(pendingEmptyLedger);
+                    }
                     position = lastConfirmedEntry;
                     setTerminatedPosition(info, position);
                     version = ledgersStat;
@@ -2381,6 +2390,8 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                     return;
                 }
                 ledgersStat = stat;
+                // Publish the same list for subsequent metadata updates only after termination succeeds.
+                restorePendingEmptyLedger();
                 persistedTerminationPosition = terminatedPosition;
                 if (committedProperties != null) {
                     propertiesMap = committedProperties;
@@ -2959,6 +2970,7 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
         long opened = System.nanoTime();
         // Delete original "currentLedger" if it has been removed from "ledgers".
         if (originalCurrentLedger != null && !ledgers.containsKey(originalCurrentLedger.getId())){
+            pendingEmptyLedger = null;
             asyncDeleteLedgerWithConcurrencyLimit(originalCurrentLedger.getId(), (rc, ctx) -> {
                 mbean.endDataLedgerDeleteOp();
                 log.info().attr("ledgerId", originalCurrentLedger.getId())
@@ -3185,6 +3197,8 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
         long entriesInLedger = lastAddConfirmed != null ? lastAddConfirmed + 1 : lh.getLastAddConfirmed() + 1;
         log.debug().attr("ledgerId", lh.getId()).attr("entries", entriesInLedger).log("Ledger has been closed");
         if (entriesInLedger > 0) {
+            // Recovery during termination may have found entries that the write handle did not confirm.
+            restorePendingEmptyLedger();
             ledgers.compute(lh.getId(), (ledgerId, oldInfo) -> {
                 LedgerInfo info = new LedgerInfo();
                 if (oldInfo != null) {
@@ -3195,9 +3209,16 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                 return info.setEntries(entriesInLedger).setSize(lh.getLength()).setTimestamp(clock.millis());
             });
         } else if (removeEmptyLedger) {
-            // The last ledger was empty, so we can discard it
-            ledgers.remove(lh.getId());
+            pendingEmptyLedger = ledgers.remove(lh.getId());
             mbean.startDataLedgerDeleteOp();
+        }
+    }
+
+    private synchronized void restorePendingEmptyLedger() {
+        if (pendingEmptyLedger != null) {
+            ledgers.put(pendingEmptyLedger.getLedgerId(), pendingEmptyLedger);
+            pendingEmptyLedger = null;
+            mbean.endDataLedgerDeleteOp();
         }
     }
 
@@ -5496,6 +5517,7 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                 throw e;
             }
 
+            final Position previousLastTrimmedPosition = lastTrimmedPosition;
             // After an asynchronous failure, only deletion excludes concurrent cursor creation.
             final boolean restoreOnAsyncFailure = currentState == State.FencedForDeletion;
             final AtomicBoolean callbackCompleted = new AtomicBoolean();
@@ -5534,7 +5556,8 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                         }
                         log.warn().exception(e).log("Failed to update the list of ledgers after trimming");
                         resolveTrimUpdateFailure(e, restoreOnAsyncFailure, ledgersToDelete,
-                                offloadedLedgersToDelete, promise, trimmedInfo, expectedStat);
+                                offloadedLedgersToDelete, promise, trimmedInfo, expectedStat,
+                                previousLastTrimmedPosition);
                     }
                 };
 
@@ -5544,6 +5567,7 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                 if (callbackCompleted.compareAndSet(false, true)) {
                     // Submission failed while we still hold the monitor. No new cursor has seen the trimmed list.
                     restoreLedgersAfterFailedTrim(ledgersToDelete, offloadedLedgersToDelete);
+                    lastTrimmedPosition = previousLastTrimmedPosition;
                     metadataMutex.unlock();
                     trimmerMutex.unlock();
                     submitFailure = t;
@@ -5622,7 +5646,7 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                                           List<LedgerInfo> ledgersToDelete,
                                           List<LedgerInfo> offloadedLedgersToDelete,
                                           CompletableFuture<?> promise, ManagedLedgerInfo attemptedInfo,
-                                          Stat expectedStat) {
+                                          Stat expectedStat, Position previousLastTrimmedPosition) {
         // The initial read and its one retry share a deadline while both trim mutexes are held.
         CompletableFuture<Stat> confirmation = new CompletableFuture<>();
         confirmation.whenComplete((stat, error) -> {
@@ -5634,7 +5658,8 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                 if (error != null) {
                     log.debug().exceptionMessage(error).log("Could not verify a failed trim update");
                 }
-                failTrimUpdate(failure, restoreOnAsyncFailure, ledgersToDelete, offloadedLedgersToDelete, promise);
+                failTrimUpdate(failure, restoreOnAsyncFailure, ledgersToDelete, offloadedLedgersToDelete, promise,
+                        previousLastTrimmedPosition);
             }
         });
         try {
@@ -5681,7 +5706,7 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
 
     private void failTrimUpdate(MetaStoreException e, boolean restoreOnAsyncFailure,
                                 List<LedgerInfo> ledgersToDelete, List<LedgerInfo> offloadedLedgersToDelete,
-                                CompletableFuture<?> promise) {
+                                CompletableFuture<?> promise, Position previousLastTrimmedPosition) {
         try {
             handleBadVersion(e);
         } catch (Throwable t) {
@@ -5690,6 +5715,7 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
             if (restoreOnAsyncFailure) {
                 synchronized (this) {
                     restoreLedgersAfterFailedTrim(ledgersToDelete, offloadedLedgersToDelete);
+                    lastTrimmedPosition = previousLastTrimmedPosition;
                 }
             }
             metadataMutex.unlock();
@@ -5750,6 +5776,13 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
 
             invalidateReadHandle(ls.getLedgerId());
 
+            // Publish the boundary before readers can observe the next ledger as the first retained one.
+            if (!ownsLedgerData()) {
+                // The source may have trimmed the ledger before the shadow observed its final entry count.
+                lastTrimmedPosition = PositionFactory.create(ls.getLedgerId(), Long.MAX_VALUE);
+            } else if (ls.getEntries() > 0) {
+                lastTrimmedPosition = PositionFactory.create(ls.getLedgerId(), ls.getEntries() - 1);
+            }
             ledgers.remove(ls.getLedgerId());
             NUMBER_OF_ENTRIES_UPDATER.addAndGet(this, -ls.getEntries());
             TOTAL_SIZE_UPDATER.addAndGet(this, -ls.getSize());
@@ -7212,6 +7245,7 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
     synchronized void setFencedForDeletion() {
         log.info().log("Moving to FencedForDeletion state");
         State prev = STATE_UPDATER.getAndSet(this, State.FencedForDeletion);
+        restorePendingEmptyLedger();
         if (cursorsRecoveredWhileFenced != null) {
             // Truncation and cursor deletion both need these cursors in the container.
             cursorsRecoveredWhileFenced.forEach(this::addCursor);

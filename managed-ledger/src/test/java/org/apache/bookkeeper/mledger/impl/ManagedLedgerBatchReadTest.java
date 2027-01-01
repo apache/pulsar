@@ -18,14 +18,17 @@
  */
 package org.apache.bookkeeper.mledger.impl;
 
+import static org.apache.bookkeeper.mledger.util.ManagedLedgerTestUtil.defaultConfig;
 import static org.assertj.core.api.Assertions.assertThat;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
+import lombok.Cleanup;
 import org.apache.bookkeeper.mledger.AsyncCallbacks.ReadEntriesCallback;
 import org.apache.bookkeeper.mledger.Entry;
 import org.apache.bookkeeper.mledger.ManagedCursor;
+import org.apache.bookkeeper.mledger.ManagedLedger;
 import org.apache.bookkeeper.mledger.ManagedLedgerConfig;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
 import org.apache.bookkeeper.mledger.PositionFactory;
@@ -34,6 +37,38 @@ import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 public class ManagedLedgerBatchReadTest extends MockedBookKeeperTestCase {
+    @DataProvider
+    public Object[] readCounts() {
+        return new Object[]{1, 2};
+    }
+
+    @Test(dataProvider = "readCounts", timeOut = 30000)
+    public void testMockBookKeeperReadDelay(int count) throws Exception {
+        factory.getEntryCacheManager().updateCacheSizeAndThreshold(0);
+        ManagedLedgerConfig config = defaultConfig();
+        config.setBatchReadEnabled(true);
+        config.setReadAheadEnabled(false);
+        @Cleanup
+        ManagedLedger ledger = factory.open("read-delay", config);
+        ManagedCursor cursor = ledger.openCursor("cursor");
+        ledger.addEntry(new byte[]{1});
+        ledger.addEntry(new byte[]{2});
+
+        // A single entry uses readUnconfirmedAsync, a range uses batchReadUnconfirmedAsync.
+        long delayMillis = 250;
+        bkc.setDefaultReadEntriesDelayMillis(delayMillis);
+        long start = System.nanoTime();
+        List<Entry> entries = cursor.readEntries(count);
+        try {
+            long elapsedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
+            assertThat(entries).hasSize(count);
+            assertThat(elapsedMillis).as("Mock BookKeeper read delay in ms (count=%d)", count)
+                    .isGreaterThanOrEqualTo(delayMillis);
+        } finally {
+            entries.forEach(Entry::release);
+        }
+    }
+
     @DataProvider
     public Object[][] readPaths() {
         return new Object[][]{{false, false}, {false, true}, {true, false}, {true, true}};

@@ -23,13 +23,17 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockConstruction;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertTrue;
 import com.google.common.util.concurrent.MoreExecutors;
+import io.netty.util.Timeout;
 import io.netty.util.Timer;
+import io.netty.util.TimerTask;
 import java.lang.reflect.Proxy;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -42,6 +46,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -52,18 +57,23 @@ import org.apache.pulsar.client.api.MessageId;
 import org.apache.pulsar.client.api.PulsarClientException.AlreadyClosedException;
 import org.apache.pulsar.client.api.PulsarClientException.ConsumerAssignException;
 import org.apache.pulsar.client.api.PulsarClientException.ConsumerBusyException;
+import org.apache.pulsar.client.api.transaction.Transaction;
+import org.apache.pulsar.client.api.transaction.TxnID;
 import org.apache.pulsar.client.api.v5.PulsarClientException;
 import org.apache.pulsar.client.api.v5.StreamConsumer;
 import org.apache.pulsar.client.api.v5.schema.Schema;
+import org.apache.pulsar.client.impl.MessageIdImpl;
 import org.apache.pulsar.client.impl.PulsarClientImpl;
 import org.apache.pulsar.client.impl.conf.ClientConfigurationData;
 import org.apache.pulsar.client.impl.conf.ConsumerConfigurationData;
 import org.apache.pulsar.client.impl.v5.SegmentRouter.ActiveSegment;
 import org.apache.pulsar.client.util.ExecutorProvider;
 import org.apache.pulsar.client.util.ScheduledExecutorProvider;
+import org.apache.pulsar.common.naming.NamespaceName;
 import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.scalable.HashRange;
 import org.apache.pulsar.common.scalable.SegmentTopicName;
+import org.mockito.ArgumentCaptor;
 import org.mockito.ArgumentMatchers;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
@@ -395,6 +405,141 @@ public class ScalableStreamConsumerReconcileTest {
             releaseSegment1Subscribe.countDown();
             closer.shutdownNow();
             consumer.close();
+        }
+    }
+
+    @DataProvider
+    public Object[][] transactionalAcks() {
+        return new Object[][]{{false}, {true}};
+    }
+
+    @Test(dataProvider = "transactionalAcks")
+    public void acknowledgesFirstMessageWhileAttachingNamespaceTopic(boolean transactional) throws Exception {
+        var subscription = new CompletableFuture<Consumer<byte[]>>();
+        subscribeSegments((segmentId, attempt) -> subscription);
+        MessageId position = new MessageIdImpl(1, 0, -1);
+        var segmentConsumer = segmentWithMessage(position);
+        Transaction txn = mock(Transaction.class);
+        when(txn.getTxnID()).thenReturn(new TxnID(1, 2));
+        when(segmentConsumer.acknowledgeCumulativeAsync(position, txn))
+                .thenReturn(CompletableFuture.completedFuture(null));
+
+        withAttachingTopic((consumer, topics) -> {
+            // The first message is ready when delivery starts. The direct executor runs the application's
+            // ack inline, before the call that starts delivery can return.
+            var ack = consumer.async().receive().thenAccept(msg -> {
+                if (transactional) {
+                    consumer.acknowledgeCumulative(msg.id(), new TransactionV5(txn));
+                } else {
+                    consumer.acknowledgeCumulative(msg.id());
+                }
+            });
+            subscription.complete(segmentConsumer);
+            ack.get(10, TimeUnit.SECONDS);
+            if (transactional) {
+                verify(segmentConsumer).acknowledgeCumulativeAsync(position, txn);
+            } else {
+                verify(segmentConsumer).acknowledgeCumulativeAsync(position);
+            }
+        });
+    }
+
+    @Test
+    public void skipsDeliveryIfNamespaceTopicLeavesWhileAttaching() throws Exception {
+        verifyCancelledAttach((consumer, topics) -> topics.onDiff(List.of(), List.of(TOPIC.toString())));
+    }
+
+    @Test
+    public void skipsDeliveryIfNamespaceClosesWhileAttaching() throws Exception {
+        verifyCancelledAttach((consumer, topics) -> consumer.close());
+    }
+
+    @SuppressWarnings("unchecked")
+    private void verifyCancelledAttach(TopicAction cancel) throws Exception {
+        var subscription = new CompletableFuture<Consumer<byte[]>>();
+        subscribeSegments((segmentId, attempt) -> subscription);
+        Consumer<byte[]> segmentConsumer = mock(Consumer.class);
+        when(segmentConsumer.receiveAsync()).thenReturn(new CompletableFuture<>());
+        when(segmentConsumer.closeAsync()).thenReturn(CompletableFuture.completedFuture(null));
+        withAttachingTopic((consumer, topics) -> {
+            cancel.run(consumer, topics);
+            subscription.complete(segmentConsumer);
+            verify(segmentConsumer).closeAsync();
+            verify(segmentConsumer, never()).receiveAsync();
+        });
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void retriesNamespaceTopicIfStartingDeliveryFails() throws Exception {
+        Consumer<byte[]> failed = mock(Consumer.class);
+        when(failed.receiveAsync()).thenThrow(new RejectedExecutionException());
+        when(failed.closeAsync()).thenReturn(CompletableFuture.completedFuture(null));
+        MessageId position = new MessageIdImpl(1, 0, -1);
+        var retried = segmentWithMessage(position);
+        subscribeSegments((segmentId, attempt) -> CompletableFuture.completedFuture(attempt == 1 ? failed : retried));
+        withAttachingTopic((consumer, topics) -> {
+            verify(failed).closeAsync();
+            var retry = ArgumentCaptor.forClass(TimerTask.class);
+            verify(v4.timer()).newTimeout(retry.capture(), anyLong(), any());
+            var ack = consumer.async().receive().thenAccept(msg -> consumer.acknowledgeCumulative(msg.id()));
+            retry.getValue().run(mock(Timeout.class));
+            ack.get(10, TimeUnit.SECONDS);
+            verify(retried).acknowledgeCumulativeAsync(position);
+        });
+    }
+
+    @Test
+    public void acknowledgesRejoinedTopicAfterPreviousAttachFails() throws Exception {
+        var first = new CompletableFuture<Consumer<byte[]>>();
+        MessageId position = new MessageIdImpl(1, 0, -1);
+        var rejoined = segmentWithMessage(position);
+        subscribeSegments((segmentId, attempt) -> attempt == 1 ? first : CompletableFuture.completedFuture(rejoined));
+        withAttachingTopic((consumer, topics) -> {
+            topics.onDiff(List.of(), List.of(TOPIC.toString()));
+            topics.onDiff(List.of(TOPIC.toString()), List.of());
+            var msg = consumer.async().receive().get(10, TimeUnit.SECONDS);
+
+            // The old attempt must not replace the consumer that delivered this message with a pending retry.
+            first.completeExceptionally(new AlreadyClosedException("topic removed"));
+            consumer.acknowledgeCumulative(msg.id());
+            verify(rejoined).acknowledgeCumulativeAsync(position);
+            verify(v4.timer(), never()).newTimeout(any(), anyLong(), any());
+        });
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Consumer<byte[]> segmentWithMessage(MessageId position) {
+        Consumer<byte[]> segmentConsumer = mock(Consumer.class);
+        Message<byte[]> first = mock(Message.class);
+        when(first.getMessageId()).thenReturn(position);
+        when(segmentConsumer.receiveAsync()).thenReturn(CompletableFuture.completedFuture(first))
+                .thenReturn(new CompletableFuture<>());
+        when(segmentConsumer.closeAsync()).thenReturn(CompletableFuture.completedFuture(null));
+        when(segmentConsumer.acknowledgeCumulativeAsync(position))
+                .thenReturn(CompletableFuture.completedFuture(null));
+        return segmentConsumer;
+    }
+
+    @FunctionalInterface
+    private interface TopicAction {
+        void run(StreamConsumer<byte[]> consumer, ScalableTopicsWatcher.Listener topics) throws Exception;
+    }
+
+    /** Keep session construction mocked while the test drives retries or re-adds the topic. */
+    private void withAttachingTopic(TopicAction action) throws Exception {
+        ConsumerConfigurationData<byte[]> conf = new ConsumerConfigurationData<>();
+        conf.setSubscriptionName("test");
+        try (var watchers = mockConstruction(ScalableTopicsWatcher.class, (watcher, context) ->
+                     when(watcher.start()).thenReturn(CompletableFuture.completedFuture(List.of())));
+             var sessions = mockConstruction(ScalableConsumerClient.class, (session, context) ->
+                     when(session.start()).thenReturn(CompletableFuture.completedFuture(List.of(segment(0)))));
+             var consumer = MultiTopicStreamConsumer.createAsync(client, Schema.bytes(), conf,
+                     NamespaceName.get("public/default"), Map.of()).join()) {
+            var captor = ArgumentCaptor.forClass(ScalableTopicsWatcher.Listener.class);
+            verify(watchers.constructed().get(0)).setListener(captor.capture());
+            captor.getValue().onDiff(List.of(TOPIC.toString()), List.of());
+            action.run(consumer, captor.getValue());
         }
     }
 
