@@ -18,6 +18,8 @@
  */
 package org.apache.pulsar.tests.performance.tools;
 
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -58,12 +60,52 @@ final class ReceiptGate {
         return true;
     }
 
-    /** Lets no further callback in and waits for those that are recording, so that nothing is recorded afterwards. */
-    void close(long timeoutMillis) throws InterruptedException, TimeoutException {
+    /** Lets no further callback in, without waiting for those that are recording. */
+    void stop() {
         closed = true;
-        if (!awaitIdle(timeoutMillis)) {
+    }
+
+    /**
+     * Lets no further callback in and waits for those that are recording, so that nothing is recorded afterwards. An
+     * interruption doesn't shorten the wait, since the caller closes what the callbacks use next; it is thrown then.
+     */
+    void close(long timeoutMillis) throws InterruptedException, TimeoutException {
+        stop();
+        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMillis);
+        InterruptedException interruption = null;
+        boolean idle = false;
+        while (!idle) {
+            long remaining = TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime());
+            try {
+                idle = awaitIdle(Math.max(0, remaining));
+                if (!idle) {
+                    break;
+                }
+            } catch (InterruptedException e) {
+                interruption = e;
+            }
+        }
+        if (interruption != null) {
+            throw interruption;
+        }
+        if (!idle) {
             throw new TimeoutException(inFlight.get() + " message listeners didn't return within " + timeoutMillis
                     + " ms, so that the application's results may change after they are written");
         }
+    }
+
+    /** As {@link #close}, without holding up the caller. */
+    CompletableFuture<Void> closeAsync(long timeoutMillis) {
+        stop();
+        if (inFlight.get() == 0) {
+            return CompletableFuture.completedFuture(null);
+        }
+        return CompletableFuture.runAsync(() -> {
+            try {
+                close(timeoutMillis);
+            } catch (InterruptedException | TimeoutException e) {
+                throw new CompletionException(e);
+            }
+        });
     }
 }

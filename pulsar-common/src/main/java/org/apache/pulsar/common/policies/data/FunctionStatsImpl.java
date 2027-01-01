@@ -78,6 +78,18 @@ public class FunctionStatsImpl implements FunctionStats {
 
     @Override
     public FunctionStatsImpl calculateOverall() {
+        receivedTotal = 0;
+        processedSuccessfullyTotal = 0;
+        systemExceptionsTotal = 0;
+        userExceptionsTotal = 0;
+        avgProcessLatency = null;
+        lastInvocation = null;
+
+        oneMin.setReceivedTotal(0);
+        oneMin.setProcessedSuccessfullyTotal(0);
+        oneMin.setSystemExceptionsTotal(0);
+        oneMin.setUserExceptionsTotal(0);
+        oneMin.setAvgProcessLatency(null);
 
         int nonNullInstances = 0;
         int nonNullInstancesOneMin = 0;

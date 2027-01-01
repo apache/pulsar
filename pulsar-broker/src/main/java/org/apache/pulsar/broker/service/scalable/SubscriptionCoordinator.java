@@ -294,7 +294,7 @@ public class SubscriptionCoordinator {
     /**
      * Explicit unregister (consumer asked to leave the subscription). Deletes the persisted
      * registration first, and only on success removes the in-memory session, cancels its
-     * grace timer, and rebalances. A failed delete therefore changes nothing: the session
+     * grace timer, and rebalances. After a failed delete, the session
      * stays registered and connected, so the channelInactive → grace-period fallback still
      * works, and a retried unregister actually retries the deletion instead of short-
      * circuiting on an already-removed session.
@@ -314,6 +314,7 @@ public class SubscriptionCoordinator {
         if (session == null || !session.isOwnedBy(expectedConsumerId, cnx)) {
             return CompletableFuture.completedFuture(snapshotAssignments());
         }
+        session.markLeaving();
         return resources.unregisterConsumerAsync(topicName, subscriptionName, consumerName)
                 .thenApply(__ -> {
                     synchronized (this) {

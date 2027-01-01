@@ -21,12 +21,14 @@ package org.apache.pulsar.metadata.impl;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.google.common.annotations.VisibleForTesting;
 import io.netty.util.concurrent.DefaultThreadFactory;
+import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.time.Duration;
 import java.util.Arrays;
 import java.util.EnumSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
@@ -45,6 +47,7 @@ import org.apache.pulsar.common.migration.MigrationPhase;
 import org.apache.pulsar.common.migration.MigrationState;
 import org.apache.pulsar.common.util.Backoff;
 import org.apache.pulsar.common.util.FutureUtil;
+import org.apache.pulsar.common.util.ObjectMapperFactory;
 import org.apache.pulsar.metadata.api.GetResult;
 import org.apache.pulsar.metadata.api.MetadataCache;
 import org.apache.pulsar.metadata.api.MetadataCacheConfig;
@@ -81,6 +84,10 @@ public class DualMetadataStore implements MetadataStoreExtended {
     @Getter
     final MetadataStoreExtended sourceStore;
     volatile MetadataStoreExtended targetStore = null;
+    private volatile String targetStoreUrl;
+    // Stays set if the state changes again: other processes may have written to the target store since then
+    private volatile boolean hasSeenCompleted;
+    private static final int CHECK_TIMEOUT_SECONDS = 30;
 
     private volatile MigrationState migrationState = MigrationState.NOT_STARTED;
     private final Object migrationLock = new Object();
@@ -103,6 +110,7 @@ public class DualMetadataStore implements MetadataStoreExtended {
 
     private final Set<ListenerRegistration<Notification>> listeners = ConcurrentHashMap.newKeySet();
     private final Set<ListenerRegistration<SessionEvent>> sessionListeners = ConcurrentHashMap.newKeySet();
+    private final Set<SequenceSubscription> pendingSequenceSubscriptions = ConcurrentHashMap.newKeySet();
 
     /**
      * A listener registered before the migration completed. It's registered with the source store, and with the
@@ -198,6 +206,7 @@ public class DualMetadataStore implements MetadataStoreExtended {
             initialState.ifPresent(state -> this.migrationState = state);
 
             if (migrationState.getPhase() == MigrationPhase.COMPLETED) {
+                hasSeenCompleted = true;
                 initializeTargetStore(migrationState.getTargetUrl());
             }
 
@@ -229,6 +238,7 @@ public class DualMetadataStore implements MetadataStoreExtended {
                     .thenAccept(state -> {
                         MigrationState newState = state.orElse(MigrationState.NOT_STARTED);
                         synchronized (migrationLock) {
+                            hasSeenCompleted |= newState.getPhase() == MigrationPhase.COMPLETED;
                             this.migrationState = newState;
                         }
 
@@ -303,8 +313,88 @@ public class DualMetadataStore implements MetadataStoreExtended {
         listeners.forEach(registration -> registration.registerWithTarget(targetStore::registerCancellableListener));
         sessionListeners.forEach(registration ->
                 registration.registerWithTarget(targetStore::registerCancellableSessionListener));
+        pendingSequenceSubscriptions.forEach(SequenceSubscription::switchToTarget);
 
         sessionListeners.forEach(registration -> registration.accept(SessionEvent.SessionReestablished));
+    }
+
+    /**
+     * Checks that the store that has given an answer was the one in use, so that something can be deleted because of
+     * this answer. This store can have missed the end of a migration, for example because it was disconnected. Then it
+     * still reads from the source store, which doesn't have what was created since then.
+     *
+     * <p>An answer from the source store is right if the migration isn't completed when the state is read afterwards,
+     * and if this store hasn't seen it completed before. The state is read from the source store itself, because the
+     * local phase can be outdated.
+     *
+     * @param fromTargetStore whether the target store gave the answer
+     * @return a future that fails if the answer can be outdated, or if that can't be found out
+     */
+    public CompletableFuture<Void> checkAnswerIsCurrent(boolean fromTargetStore) {
+        if (fromTargetStore) {
+            MigrationState state = migrationState;
+            if (state.getPhase() != MigrationPhase.COMPLETED) {
+                return FutureUtil.failedFuture(new MetadataStoreException("The metadata was read from the new metadata"
+                        + " store, but the state of the migration has changed to " + state.getPhase()));
+            }
+            // The target store of a failed migration is kept if another attempt uses a different one
+            return Objects.equals(targetStoreUrl, state.getTargetUrl())
+                    ? CompletableFuture.completedFuture(null)
+                    : FutureUtil.failedFuture(new MetadataStoreException("The metadata was migrated to "
+                    + state.getTargetUrl() + ", but this process still uses " + targetStoreUrl
+                    + ", the target of an earlier attempt. Restart it. A bookie deletes no ledgers and frees no disk"
+                    + " space until then."));
+        }
+        long sessionId = getSourceSessionId();
+        return sourceStore.sync(MigrationState.MIGRATION_FLAG_PATH)
+                .thenCompose(ignored -> sourceStore.get(MigrationState.MIGRATION_FLAG_PATH))
+                .thenCompose(flag -> {
+                    if (getSourceSessionId() != sessionId) {
+                        // The read isn't ordered after the sync
+                        return FutureUtil.failedFuture(new MetadataStoreException(
+                                "The metadata store session was replaced while the migration state was read"));
+                    }
+                    if (flag.isEmpty()) {
+                        // The state is kept after a migration. If it was deleted, the source store may be outdated
+                        return targetStore == null && !hasSeenCompleted ? CompletableFuture.completedFuture(null)
+                                : FutureUtil.failedFuture(new MetadataStoreException("The state of the migration was"
+                                + " deleted. A bookie deletes no ledgers and frees no disk space. If the migration had"
+                                + " completed, don't restart this process before it's configured with the new metadata"
+                                + " store: it would use the old one."));
+                    }
+                    MigrationPhase phase;
+                    try {
+                        phase = ObjectMapperFactory.getMapper().reader()
+                                .readValue(flag.get().getValue(), MigrationState.class).getPhase();
+                    } catch (IOException e) {
+                        return FutureUtil.failedFuture(new MetadataStoreException("Invalid migration state", e));
+                    }
+                    if (phase == null) {
+                        return FutureUtil.failedFuture(new MetadataStoreException("The migration state has no phase"));
+                    }
+                    if (phase == MigrationPhase.COMPLETED) {
+                        return FutureUtil.failedFuture(new MetadataStoreException(
+                                "The metadata migration has completed, but this process has read from the old metadata"
+                                        + " store. A bookie deletes no further ledgers in this pass of the garbage"
+                                        + " collection. If this is logged again, the process has missed the end of the"
+                                        + " migration: restart it, because no disk space is freed until then."));
+                    }
+                    if (hasSeenCompleted) {
+                        return FutureUtil.failedFuture(new MetadataStoreException(
+                                "The metadata migration had completed, but its state has changed to " + phase
+                                        + ". A bookie deletes no ledgers and frees no disk space. Don't restart this"
+                                        + " process, because it would use the old metadata store, and don't start the"
+                                        + " migration again, because it would overwrite newer metadata. The state has"
+                                        + " to be set back to COMPLETED with the same target."));
+                    }
+                    return CompletableFuture.<Void>completedFuture(null);
+                })
+                // ZooKeeper reads are repeated without a limit while the connection is lost
+                .orTimeout(CHECK_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+    }
+
+    private long getSourceSessionId() {
+        return sourceStore instanceof ZKMetadataStore zkStore ? zkStore.getZkSessionId() : 0;
     }
 
     private void handleMigrationFailed() {
@@ -329,6 +419,7 @@ public class DualMetadataStore implements MetadataStoreExtended {
                         .batchingMaxSizeKb(config.getBatchingMaxSizeKb())
                         .build()
         );
+        this.targetStoreUrl = targetUrl;
 
         log.info("Target store initialized successfully");
     }
@@ -455,12 +546,75 @@ public class DualMetadataStore implements MetadataStoreExtended {
     @Override
     public AutoCloseable subscribeSequence(String prefix, Consumer<String> listener, Set<Option> opts)
             throws MetadataStoreException {
-        return switch (migrationState.getPhase()) {
-            case NOT_STARTED, PREPARATION, COPYING, FAILED ->
-                    sourceStore.subscribeSequence(prefix, listener, opts);
-            case COMPLETED ->
-                    targetStore.subscribeSequence(prefix, listener, opts);
-        };
+        var phase = getMigrationPhase();
+        if (phase == MigrationPhase.COMPLETED && targetStore != null) {
+            return targetStore.subscribeSequence(prefix, listener, opts);
+        }
+
+        var subscription = new SequenceSubscription(prefix, listener, opts, phase);
+        pendingSequenceSubscriptions.add(subscription);
+        // Completion may have passed this subscription while it was being registered with the source.
+        // If the target isn't initialized yet, the completion handler will pick it up.
+        if (getMigrationPhase() == MigrationPhase.COMPLETED && targetStore != null) {
+            subscription.switchToTarget();
+        }
+        return subscription;
+    }
+
+    private final class SequenceSubscription implements AutoCloseable {
+        private final String prefix;
+        private final Consumer<String> listener;
+        private final Set<Option> opts;
+        private AutoCloseable handle;
+
+        private SequenceSubscription(String prefix, Consumer<String> listener, Set<Option> opts, MigrationPhase phase)
+                throws MetadataStoreException {
+            this.prefix = prefix;
+            this.listener = listener;
+            this.opts = opts == null ? Set.of() : Set.copyOf(opts);
+            if (phase != MigrationPhase.COMPLETED) {
+                handle = sourceStore.subscribeSequence(prefix, listener, this.opts);
+            }
+        }
+
+        private void switchToTarget() {
+            AutoCloseable previous;
+            synchronized (this) {
+                // A concurrent close or switch may have already removed this subscription.
+                if (!pendingSequenceSubscriptions.contains(this)) {
+                    return;
+                }
+                previous = handle;
+                try {
+                    // Oxia starts with the latest key, including a write made during the switch.
+                    handle = targetStore.subscribeSequence(prefix, listener, opts);
+                } catch (Exception e) {
+                    log.error().attr("prefix", prefix).exception(e).log("Failed to subscribe to sequence on target");
+                    return;
+                }
+                pendingSequenceSubscriptions.remove(this);
+            }
+            if (previous != null) {
+                try {
+                    previous.close();
+                } catch (Exception e) {
+                    log.warn().attr("prefix", prefix).exception(e).log("Failed to close source sequence subscription");
+                }
+            }
+        }
+
+        @Override
+        public void close() throws Exception {
+            AutoCloseable current;
+            synchronized (this) {
+                pendingSequenceSubscriptions.remove(this);
+                current = handle;
+                handle = null;
+            }
+            if (current != null) {
+                current.close();
+            }
+        }
     }
 
     @Override
