@@ -39,9 +39,11 @@ public class TelemetryMessageTest {
         assertThat(warmup.deviceId()).isEqualTo(3);
         assertThat(warmup.sequence()).isEqualTo(7);
         assertThat(warmup.measurement()).isFalse();
+        assertThat(warmup.phase()).isEqualTo(TelemetryMessage.WARMUP);
         assertThat(measurement.deviceId()).isEqualTo(3);
         assertThat(measurement.sequence()).isEqualTo(8);
         assertThat(measurement.measurement()).isTrue();
+        assertThat(measurement.phase()).isEqualTo(TelemetryMessage.MEASUREMENT);
     }
 
     @Test

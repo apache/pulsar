@@ -274,6 +274,7 @@ public class ResourceGroupService implements AutoCloseable{
             // If this was the last registration (tenant or namespace), stop schedulers.
             maybeStopSchedulersIfIdle();
         }
+        retryPendingDeleteIfUnused(rg);
     }
 
     /**
@@ -338,6 +339,13 @@ public class ResourceGroupService implements AutoCloseable{
 
             // If this was the last registration (tenant or namespace), stop schedulers.
             maybeStopSchedulersIfIdle();
+        }
+        retryPendingDeleteIfUnused(rg);
+    }
+
+    private void retryPendingDeleteIfUnused(ResourceGroup rg) {
+        if (rg.getResourceGroupNumOfNSRefs() == 0 && rg.getResourceGroupNumOfTenantRefs() == 0) {
+            rgConfigListener.retryPendingDelete(rg.resourceGroupName);
         }
     }
 
@@ -888,7 +896,6 @@ public class ResourceGroupService implements AutoCloseable{
     protected final ResourceQuotaCalculator quotaCalculator;
     private ResourceUsageTransportManager resourceUsageTransportManagerMgr;
 
-    // rgConfigListener is used only through its side effects in the ctors, to set up RG/NS loading in config-listeners.
     private final ResourceGroupConfigListener rgConfigListener;
 
     // Given a RG-name, get the resource-group

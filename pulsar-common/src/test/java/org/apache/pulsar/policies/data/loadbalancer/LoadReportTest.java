@@ -19,6 +19,8 @@
 package org.apache.pulsar.policies.data.loadbalancer;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertNotEquals;
 import com.fasterxml.jackson.databind.JsonNode;
 import java.io.IOException;
 import java.util.Map;
@@ -26,6 +28,28 @@ import org.apache.pulsar.common.util.ObjectMapperFactory;
 import org.testng.annotations.Test;
 
 public class LoadReportTest {
+
+    @Test
+    public void testEqualsComparesOnlyTheServiceUrls() {
+        LoadReport report = new LoadReport("http://b1:8080", "https://b1:8443", "pulsar://b1:6650",
+                "pulsar+ssl://b1:6651");
+
+        LoadReport otherLoad = new LoadReport("http://b1:8080", "https://b1:8443", "pulsar://b1:6650",
+                "pulsar+ssl://b1:6651");
+        otherLoad.setTimestamp(1);
+        otherLoad.setSystemResourceUsage(new SystemResourceUsage());
+        otherLoad.setBundleStats(Map.of("tenant/ns/0x00000000_0xffffffff", new NamespaceBundleStats()));
+        assertEquals(otherLoad, report);
+        assertEquals(otherLoad.hashCode(), report.hashCode());
+
+        assertNotEquals(new LoadReport("http://b2:8080", "https://b1:8443", "pulsar://b1:6650",
+                "pulsar+ssl://b1:6651"), report);
+        assertNotEquals(new LoadReport("http://b1:8080", "https://b2:8443", "pulsar://b1:6650",
+                "pulsar+ssl://b1:6651"), report);
+        assertNotEquals(new LoadReport("http://b1:8080", "https://b1:8443", "pulsar://b2:6650",
+                "pulsar+ssl://b1:6651"), report);
+        assertNotEquals(new LoadReport("http://b1:8080", "https://b1:8443", "pulsar://b1:6650", null), report);
+    }
 
     @Test
     public void testThroughputBeforeReadingMessageRates() {

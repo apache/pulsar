@@ -83,10 +83,8 @@ public class SinkStatsManager extends ComponentStatsManager {
     private CounterDataPoint statTotalSinkExceptionsChild1min;
     private CounterDataPoint statTotalWrittenChild1min;
 
-    private EvictingQueue<FunctionStatus.ExceptionInformation> latestSystemExceptions =
-            EvictingQueue.create(10);
-    private EvictingQueue<FunctionStatus.ExceptionInformation> latestSinkExceptions =
-            EvictingQueue.create(10);
+    private final ExceptionHistory latestSystemExceptions = new ExceptionHistory();
+    private final ExceptionHistory latestSinkExceptions = new ExceptionHistory();
 
     private final RateLimiter sysExceptionRateLimiter;
 
@@ -291,7 +289,7 @@ public class SinkStatsManager extends ComponentStatsManager {
 
     @Override
     public EvictingQueue<FunctionStatus.ExceptionInformation> getLatestSystemExceptions() {
-        return latestSystemExceptions;
+        return latestSystemExceptions.snapshot();
     }
 
     @Override
@@ -301,6 +299,6 @@ public class SinkStatsManager extends ComponentStatsManager {
 
     @Override
     public EvictingQueue<FunctionStatus.ExceptionInformation> getLatestSinkExceptions() {
-        return latestSinkExceptions;
+        return latestSinkExceptions.snapshot();
     }
 }

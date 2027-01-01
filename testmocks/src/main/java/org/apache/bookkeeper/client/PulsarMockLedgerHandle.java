@@ -148,6 +148,7 @@ public class PulsarMockLedgerHandle extends LedgerHandle {
 
                 log.debug().attr("entries", seq).log("Entries read");
 
+                // This legacy callback path blocks bk.executor. PulsarMockReadHandle.readAsync uses a timer.
                 long readEntriesDelay = bk.getReadEntriesDelayMillis();
                 if (readEntriesDelay > 0) {
                     try {
