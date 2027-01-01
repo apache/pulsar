@@ -131,6 +131,7 @@ public class OneWayReplicatorUsingGlobalZKTest extends OneWayReplicatorTest {
 
         admin1.topics().createNonPartitionedTopic(topic);
         waitReplicatorStarted(topic);
+        admin2.topicPolicies().setMessageTTL(topic, 60);
         admin1.topics().grantPermission(topic, role, permissions);
         Awaitility.await().untilAsserted(() -> {
             assertThat(admin1.topics().getPermissions(topic)).containsEntry(role, permissions);
@@ -142,6 +143,11 @@ public class OneWayReplicatorUsingGlobalZKTest extends OneWayReplicatorTest {
             assertFalse(admin2.topics().getList(replicatedNamespace).contains(topic));
             assertThat(admin1.topics().getPermissions(topic)).containsEntry(role, permissions);
         });
+        // The removed cluster must drop its local policies but keep the global rule that excludes it.
+        TopicName topicName = TopicName.get(topic);
+        assertThat(pulsar2.getTopicPoliciesService().getTopicPoliciesAsync(topicName, LOCAL_ONLY).join()).isEmpty();
+        assertThat(pulsar2.getTopicPoliciesService().getTopicPoliciesAsync(topicName, GLOBAL_ONLY).join())
+                .map(TopicPolicies::getReplicationClusters).contains(List.of(cluster1));
 
         admin1.topicPolicies(true).setReplicationClusters(topic, Arrays.asList(cluster1, cluster2));
         // The replicator recreates the topic on cluster2 asynchronously, and until then cluster2 answers the
@@ -158,8 +164,10 @@ public class OneWayReplicatorUsingGlobalZKTest extends OneWayReplicatorTest {
         Awaitility.await().untilAsserted(() -> {
             assertFalse(admin2.topics().getList(replicatedNamespace).contains(topic));
             assertThat(admin1.topics().getPermissions(topic)).containsEntry(role, permissions);
+            assertThat(broker1.getTopicReference(topic).orElseThrow().getReplicators()).isEmpty();
         });
         admin1.topics().delete(topic);
+        assertThat(pulsar1.getTopicPoliciesService().getTopicPoliciesAsync(topicName, GLOBAL_ONLY).join()).isEmpty();
     }
 
     @Override

@@ -2026,22 +2026,20 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                 });
 
                 closeClientFuture.thenAccept(__ -> {
-                    CompletableFuture<Void> deleteTopicAuthenticationFuture = new CompletableFuture<>();
-                    checkAllowedCluster(brokerService.getPulsar().getConfig().getClusterName()).thenAccept(allow -> {
-                        if (!allow) {
-                            deleteTopicAuthenticationFuture.complete(null);
+                    String localCluster = brokerService.getPulsar().getConfig().getClusterName();
+                    checkAllowedCluster(localCluster).thenCompose(allowed -> {
+                        CompletableFuture<Void> deletePermissions = new CompletableFuture<>();
+                        if (allowed) {
+                            brokerService.deleteTopicAuthenticationWithRetry(topic, deletePermissions, 5);
                         } else {
-                            brokerService.deleteTopicAuthenticationWithRetry(topic, deleteTopicAuthenticationFuture, 5);
+                            deletePermissions.complete(null);
                         }
-                    }).exceptionally(ex -> {
-                        deleteTopicAuthenticationFuture.completeExceptionally(ex);
-                        return null;
-                    });
-
-                        deleteTopicAuthenticationFuture.thenCompose(ignore -> deleteSchema())
-                                .thenCompose(ignore -> deleteTopicPolicies())
-                                .thenCompose(ignore -> transactionBufferCleanupAndClose())
-                                .whenComplete((v, ex) -> {
+                        // A removed cluster must keep the global policy that excludes it. Deleting it would
+                        // restore namespace replication on the remaining clusters and recreate this topic.
+                        return deletePermissions.thenCompose(ignore -> deleteSchema())
+                                .thenCompose(ignore -> deleteTopicPolicies(!allowed));
+                    }).thenCompose(ignore -> transactionBufferCleanupAndClose())
+                            .whenComplete((v, ex) -> {
                                     if (ex != null) {
                                         deleteFailureLogged.set(true);
                                         log.error().exception(ex).log("Error deleting topic");

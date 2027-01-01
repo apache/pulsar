@@ -1618,6 +1618,10 @@ public abstract class AbstractTopic implements Topic, TopicPolicyListener {
     }
 
     public CompletableFuture<Void> deleteTopicPolicies() {
+        return deleteTopicPolicies(false);
+    }
+
+    protected CompletableFuture<Void> deleteTopicPolicies(boolean keepGlobalPolicies) {
         if (TopicName.get(getName()).isPartitioned()) {
             return CompletableFuture.completedFuture(null);
         }
@@ -1625,7 +1629,8 @@ public abstract class AbstractTopic implements Topic, TopicPolicyListener {
             // a segment owns no policies; they belong to its parent topic://
             return CompletableFuture.completedFuture(null);
         }
-        return brokerService.pulsar().getTopicPoliciesService().deleteTopicPoliciesAsync(TopicName.get(topic));
+        return brokerService.pulsar().getTopicPoliciesService()
+                .deleteTopicPoliciesAsync(TopicName.get(topic), keepGlobalPolicies);
     }
 
     protected int getWaitingProducersCount() {
