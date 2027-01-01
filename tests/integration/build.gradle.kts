@@ -130,9 +130,9 @@ val skipDockerBuild = providers.gradleProperty("inttest.skipDockerBuild")
     .map { it.isEmpty() || it.toBoolean() }
     .getOrElse(false)
 val ideaActive = providers.systemProperty("idea.active").map { it.toBoolean() }.getOrElse(false)
-// When `--tests` is passed on the CLI, let TestNG discover tests directly from the classpath
-// instead of restricting discovery to the suite XML — unless -PintegrationTestSuiteFile was
-// set explicitly, in which case the user-selected suite still wins.
+// With `--tests`, let TestNG discover tests directly from the classpath unless
+// -PintegrationTestSuiteFile is set explicitly. In that case, `--tests` filters
+// the tests within the selected suite.
 val hasCliTestsFilter = gradle.startParameter.taskRequests
     .flatMap { it.args }
     .any { it == "--tests" }
