@@ -21,6 +21,7 @@ package pf
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -214,5 +215,48 @@ func TestInstanceControlMetrics(t *testing.T) {
 	for value, label := range testLabels {
 		assert.Containsf(t, metrics.UserMetrics, label, "user metrics should contain metric %s", label)
 		assert.EqualValuesf(t, value+1, metrics.UserMetrics[label], "user metric %s != %d", label, value+1)
+	}
+}
+
+func TestGetFunctionStatusWhileRecordingExceptions(t *testing.T) {
+	gi := newGoInstance()
+	t.Cleanup(gi.close)
+
+	userErr := errors.New("user error")
+	sysErr := errors.New("system error")
+	recordExceptions := func() {
+		gi.stats.addUserException(userErr)
+		gi.stats.addSysException(sysErr)
+	}
+
+	// Fill both histories so that every subsequent write evicts an entry.
+	for range 10 {
+		recordExceptions()
+	}
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			recordExceptions()
+			select {
+			case <-stop:
+				return
+			default:
+			}
+		}
+	}()
+
+	status := gi.getFunctionStatus()
+	close(stop)
+	<-done
+
+	assert.Len(t, status.LatestUserExceptions, 10)
+	for _, ex := range status.LatestUserExceptions {
+		assert.Equal(t, userErr.Error(), ex.ExceptionString)
+	}
+	assert.Len(t, status.LatestSystemExceptions, 10)
+	for _, ex := range status.LatestSystemExceptions {
+		assert.Equal(t, sysErr.Error(), ex.ExceptionString)
 	}
 }
