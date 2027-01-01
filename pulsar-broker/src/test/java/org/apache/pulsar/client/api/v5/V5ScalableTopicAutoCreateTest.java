@@ -18,6 +18,7 @@
  */
 package org.apache.pulsar.client.api.v5;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertThrows;
@@ -160,6 +161,41 @@ public class V5ScalableTopicAutoCreateTest extends V5ClientBaseTest {
         // The migration is what makes the regular topic a scalable one.
         admin.scalableTopics().migrateToScalable(regularTopic.substring("persistent://".length()), false);
         assertNotNull(admin.scalableTopics().getMetadata(topic));
+    }
+
+    @DataProvider
+    public Object[][] force() {
+        return new Object[][] {{false}, {true}};
+    }
+
+    @Test(dataProvider = "force")
+    public void testAutoCreateAfterDeletingTopicMigratedFromPartitionedTopic(boolean force) throws Exception {
+        String topic = freshTopic();
+        String regularTopic = topic.replace("topic://", "persistent://");
+        admin.topics().createPartitionedTopic(regularTopic, 2);
+        admin.scalableTopics().migrateToScalable(regularTopic.substring("persistent://".length()), false);
+
+        admin.scalableTopics().deleteScalableTopic(topic, force);
+
+        // Deleting the partitions also deletes the partitioned topic they were left from.
+        assertThat(admin.topics().getPartitionedTopicList(getNamespace())).doesNotContain(regularTopic);
+        @Cleanup
+        Producer<String> producer = v5Client.newProducer(Schema.string())
+                .topic(topic)
+                .create();
+        assertEquals(admin.scalableTopics().getMetadata(topic).getSegments().size(), 1);
+    }
+
+    @Test
+    public void testDeleteScalableTopicKeepsPartitionedTopicWithPartitions() throws Exception {
+        String topic = freshTopic();
+        String regularTopic = topic.replace("topic://", "persistent://");
+        admin.scalableTopics().createScalableTopic(topic, 1);
+        admin.topics().createPartitionedTopic(regularTopic, 2);
+
+        admin.scalableTopics().deleteScalableTopic(topic, true);
+
+        assertEquals(admin.topics().getPartitionedTopicMetadata(regularTopic).partitions, 2);
     }
 
     @Test
