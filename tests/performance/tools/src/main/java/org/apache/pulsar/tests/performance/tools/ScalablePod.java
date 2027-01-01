@@ -63,7 +63,6 @@ final class ScalablePod implements Pod {
     // Each completes when a receiving thread ends
     private final List<CompletableFuture<Void>> receiving = new ArrayList<>();
     private final DeliveryDetails.PodClose close = new DeliveryDetails.PodClose();
-    private volatile boolean abandoned;
 
     /**
      * Processes a message, which the client returned at the time of System.nanoTime(), and adds it to the thread's last
@@ -288,7 +287,7 @@ final class ScalablePod implements Pod {
 
     // Null when the pod closes, or when nothing closes it since it has crashed
     private Message<byte[]> receiveUntilClose(Receiver receiver) throws PulsarClientException {
-        while (!close.begun() && !abandoned) {
+        while (!close.begun() && !close.crashed()) {
             Message<byte[]> message = receiver.receive(RECEIVE_TIMEOUT);
             if (message != null) {
                 return message;
@@ -302,7 +301,7 @@ final class ScalablePod implements Pod {
         try {
             while (!close.begun()) {
                 if (pace != null) {
-                    pace.await(() -> close.begun() || abandoned);
+                    pace.await(() -> close.begun() || close.crashed());
                     if (close.begun()) {
                         return;
                     }
@@ -338,7 +337,7 @@ final class ScalablePod implements Pod {
             }
         } catch (Throwable error) {
             // What the consumer of a crashed pod does with its client gone isn't of interest
-            if (!abandoned) {
+            if (!close.crashed()) {
                 failed.accept(error);
             }
         }
@@ -471,7 +470,7 @@ final class ScalablePod implements Pod {
 
     @Override
     public void abandon() {
-        abandoned = true;
+        close.crash();
     }
 
     @Override

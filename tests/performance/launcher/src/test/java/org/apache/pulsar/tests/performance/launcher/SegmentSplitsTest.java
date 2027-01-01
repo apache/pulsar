@@ -248,6 +248,11 @@ public class SegmentSplitsTest {
     }
 
     private static void verify(List<SegmentSplits.Split> splits, String... receipts) throws Exception {
+        assertThat(warnings(splits, null, receipts)).isEmpty();
+    }
+
+    private static List<String> warnings(List<SegmentSplits.Split> splits, List<Integer> joinSeconds,
+                                         String... receipts) throws Exception {
         Path applications = Files.createTempDirectory("applications");
         Path application = Files.createDirectories(applications.resolve("app-0"));
         List<String> lines = new ArrayList<>(List.of("topic,segmentId,messages,firstReceivedEpochMs,"
@@ -256,8 +261,25 @@ public class SegmentSplitsTest {
             lines.add(TOPIC + "," + receipt);
         }
         Files.write(application.resolve(SegmentSplits.RECEIPTS_FILE), lines);
-        SegmentSplits.verifyReceipts(splits, scenario(new IotScenario.Splits(0, 1, 1, 0)), applications, ignored -> {
-                });
+        List<String> status = new ArrayList<>();
+        SegmentSplits.verifyReceipts(splits, scenario(new IotScenario.Splits(0, 1, 1, 0), joinSeconds), applications,
+                status::add);
+        return status;
+    }
+
+    @Test
+    public void warnsWhenALateApplicationHadLittleOrNoBacklogAtTheSplit() throws Exception {
+        List<SegmentSplits.Split> split = List.of(new SegmentSplits.Split(TOPIC, 0, List.of(2L, 3L), 1_000, 1_010, 1));
+        // It keeps up: the old segment's last message comes between the request and the answer
+        assertThat(warnings(split, List.of(5), "0,5,100,1005", "2,5,1010,3000", "3,5,1010,3000")).singleElement()
+                .asString().contains("app-0 received the last message of segment 0 of " + TOPIC
+                        + " -5 ms after its split");
+        // Within a second of the answer, not of the request
+        assertThat(warnings(split, List.of(5), "0,5,100,2005", "2,5,2010,3000", "3,5,2010,3000")).singleElement()
+                .asString().contains(" 995 ms after its split");
+        assertThat(warnings(split, List.of(5), "0,5,100,2010", "2,5,2010,3000", "3,5,2010,3000")).isEmpty();
+        // One that is there from the start needn't have one
+        assertThat(warnings(split, List.of(0), "0,5,100,1005", "2,5,1010,3000", "3,5,1010,3000")).isEmpty();
     }
 
     private static String segmentTopic(int topic, long id) {

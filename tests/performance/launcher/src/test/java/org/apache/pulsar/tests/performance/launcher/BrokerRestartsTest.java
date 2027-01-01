@@ -30,32 +30,20 @@ public class BrokerRestartsTest {
     private static final String CLOSED = "2026-12-28T20:00:02,000+0000 [shutdown] INFO "
             + " org.apache.pulsar.broker.PulsarService - %s\nother\n";
 
-    private static String outcome(String supervisorLog, String brokerLog) {
-        return BrokerRestarts.outcome(supervisorLog, brokerLog, 5_000, 60_000);
-    }
-
     @Test
     public void tellsAGracefulStopFromAKillAndAnError() {
-        assertThat(outcome(STOPPED.formatted(143), CLOSED.formatted("Closed"))).isEqualTo("graceful");
-        assertThat(outcome(STOPPED.formatted(143), CLOSED.formatted("Closed (shutdown timeout)")))
+        assertThat(BrokerRestarts.outcome(STOPPED.formatted(143), CLOSED.formatted("Closed"))).isEqualTo("graceful");
+        assertThat(BrokerRestarts.outcome(STOPPED.formatted(143), CLOSED.formatted("Closed (shutdown timeout)")))
                 .isEqualTo("Closed (shutdown timeout)");
-        assertThat(outcome(STOPPED.formatted(143), CLOSED.formatted("Closed with errors {a=b}")))
+        assertThat(BrokerRestarts.outcome(STOPPED.formatted(143), CLOSED.formatted("Closed with errors {a=b}")))
                 .isEqualTo("Closed with errors");
-        assertThat(BrokerRestarts.outcome(STOPPED.formatted(1), "", 60_100, 60_000))
-                .isEqualTo("halted at the broker's deadline");
-        // A short timeout has a shorter tolerance
-        assertThat(BrokerRestarts.outcome(STOPPED.formatted(1), "", 950, 1_000))
-                .isEqualTo("halted at the broker's deadline");
-        assertThat(BrokerRestarts.outcome(STOPPED.formatted(1), "", 100, 1_000)).isNull();
-        // A broker without a deadline doesn't end itself
-        assertThat(BrokerRestarts.outcome(STOPPED.formatted(1), "", 5_000, 0)).isNull();
-        // Something else ended it before its deadline
-        assertThat(BrokerRestarts.outcome(STOPPED.formatted(1), "", 20_000, 60_000)).isNull();
         // Not known to have closed, or an end that a stop doesn't have
-        assertThat(outcome(STOPPED.formatted(143), "Closed")).isNull();
-        assertThat(outcome(STOPPED.formatted(134), CLOSED.formatted("Closed"))).isNull();
-        assertThat(outcome("", CLOSED.formatted("Closed"))).isNull();
-        assertThat(outcome("""
+        assertThat(BrokerRestarts.outcome(STOPPED.formatted(143), "Closed")).isNull();
+        assertThat(BrokerRestarts.outcome(STOPPED.formatted(134), CLOSED.formatted("Closed"))).isNull();
+        assertThat(BrokerRestarts.outcome(STOPPED.formatted(1), CLOSED.formatted("Closed (shutdown timeout)")))
+                .isNull();
+        assertThat(BrokerRestarts.outcome("", CLOSED.formatted("Closed"))).isNull();
+        assertThat(BrokerRestarts.outcome("""
                 2026-12-28 20:01:30,000 WARN killing 'broker' (52) with SIGKILL
                 2026-12-28 20:01:30,010 WARN stopped: broker (terminated by SIGKILL)
                 """, CLOSED.formatted("Closed"))).isNull();

@@ -32,13 +32,17 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import java.lang.reflect.Constructor;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.List;
+import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import org.apache.pulsar.client.api.Consumer;
 import org.apache.pulsar.client.api.v5.Message;
@@ -329,11 +333,19 @@ public class ScalablePodTest {
 
     @Test
     public void endsTheThreadsOfACrashedPodThatReceivesNothing() throws Exception {
+        CountDownLatch receiving = new CountDownLatch(3);
         PulsarClient client = mock();
         when(client.newStreamConsumer(any())).thenAnswer(call -> {
             StreamConsumer<byte[]> consumer = mock();
             when(consumer.receive(any())).thenAnswer(receive -> {
+                receiving.countDown();
                 Thread.sleep(((Duration) receive.getArgument(0)).toMillis());
+                return null;
+            });
+            // A thread that waits without a limit wouldn't end
+            when(consumer.receive()).thenAnswer(receive -> {
+                receiving.countDown();
+                Thread.sleep(Long.MAX_VALUE);
                 return null;
             });
             StreamConsumerBuilder<byte[]> builder = mock(RETURNS_SELF);
@@ -344,12 +356,53 @@ public class ScalablePodTest {
         ScalablePod pod = ScalablePod.open(client, scenario(), 0, 77, (message, recent, receivedNanos) -> true,
                 new ReceiptGate(), null, details, error -> { });
         assertThat(receivingThreads()).hasSize(3);
+        assertThat(receiving.await(10, TimeUnit.SECONDS)).isTrue();
         // Nothing closes its consumers
         pod.abandon();
         for (Thread thread : receivingThreads()) {
             thread.join(10_000);
         }
         assertThat(receivingThreads()).isEmpty();
+    }
+
+    @Test
+    public void tellsThatThePodOfADuplicateCrashed() throws Exception {
+        String topic = "segment://public/default/iot-0/0000-7fff-0";
+        Message<byte[]> message = message();
+        Object id = new MessageIdImpl(1, 1, -1);
+        BlockingQueue<Message<byte[]>> messages = new LinkedBlockingQueue<>(List.of(message));
+        PulsarClient client = mock();
+        when(client.newStreamConsumer(any())).thenAnswer(call -> {
+            StreamConsumer<byte[]> consumer = mock();
+            when(consumer.receive(any())).thenAnswer(receive -> messages.poll(10, TimeUnit.MILLISECONDS));
+            StreamConsumerBuilder<byte[]> builder = mock(RETURNS_SELF);
+            when(builder.subscribeAsync()).thenReturn(CompletableFuture.completedFuture(consumer));
+            return builder;
+        });
+        CountDownLatch received = new CountDownLatch(1);
+        Path file = Files.createTempDirectory("delivery-details").resolve(DeliveryDetails.FILE_NAME);
+        try (DeliveryDetails crash = new DeliveryDetails(4)) {
+            ScalablePod pod = ScalablePod.open(client, scenario(), 0, 77, (first, recent, receivedNanos) -> {
+                recent.received(7, 1, id, receivedNanos);
+                received.countDown();
+                return true;
+            }, new ReceiptGate(), null, crash, error -> { });
+            assertThat(received.await(10, TimeUnit.SECONDS)).isTrue();
+            pod.abandon();
+            for (Thread thread : receivingThreads()) {
+                thread.join(10_000);
+            }
+            // Another pod gets the message
+            DeliveryDetails.Recent next = crash.thread(1, new DeliveryDetails.PodClose());
+            long nanos = System.nanoTime();
+            next.received(7, 1, id, nanos);
+            crash.add(DeliveryDetails.Kind.DUPLICATE, topic, 7, 1, id, 1, nanos, 1, next);
+            next.acknowledging();
+            next.acknowledged();
+            crash.close();
+            crash.write(file);
+        }
+        assertThat(Files.readAllLines(file)).hasSize(2).last().asString().startsWith("DUPLICATE,CRASHED,");
     }
 
     private static List<Thread> receivingThreads() {

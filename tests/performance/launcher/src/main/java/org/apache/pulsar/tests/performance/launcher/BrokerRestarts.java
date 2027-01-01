@@ -69,7 +69,6 @@ final class BrokerRestarts implements AutoCloseable {
     private static final long STEP_TIMEOUT_SECONDS = 90;
     // The windows go on for this long after the last source has delivered again
     private static final long AFTER_RECOVERY_MILLIS = 10_000;
-    private static final long DEADLINE_TOLERANCE_MILLIS = 1_000;
     private static final String SUPERVISOR_LOG = "/var/log/supervisord.log";
     private static final String BROKER_LOG = "/var/log/pulsar/broker.log";
     private static final Pattern UNLOADED = Pattern.compile("closeTopicsTimeSeconds\\W+([0-9.]+)");
@@ -126,7 +125,6 @@ final class BrokerRestarts implements AutoCloseable {
     private final String adminToken;
     private final IotScenario scenario;
     private final Set<String> sources;
-    private final long shutdownTimeoutMillis;
     private final Path runOutput;
     private final Path coordinationDirectory;
     private final String runId;
@@ -138,13 +136,11 @@ final class BrokerRestarts implements AutoCloseable {
     private Thread thread;
 
     BrokerRestarts(List<BrokerContainer> brokers, String adminToken, IotScenario scenario, Set<String> sources,
-                   long shutdownTimeoutMillis, Path runOutput, Path coordinationDirectory, String runId,
-                   Consumer<String> status) {
+                   Path runOutput, Path coordinationDirectory, String runId, Consumer<String> status) {
         this.brokers = brokers;
         this.adminToken = adminToken;
         this.scenario = scenario;
         this.sources = sources;
-        this.shutdownTimeoutMillis = shutdownTimeoutMillis;
         this.runOutput = runOutput;
         this.coordinationDirectory = coordinationDirectory;
         this.runId = runId;
@@ -173,7 +169,7 @@ final class BrokerRestarts implements AutoCloseable {
         return file;
     }
 
-    /** How long a broker lets its own stop take, before it ends itself. */
+    /** How long a broker waits for its services to close. */
     static long shutdownTimeoutMillis(ClusterSettings settings) {
         Map<String, String> env = settings.brokers().env();
         return Long.parseLong(env.getOrDefault("PULSAR_PREFIX_brokerShutdownTimeoutMs",
@@ -267,7 +263,7 @@ final class BrokerRestarts implements AutoCloseable {
         String supervisorLog = after(broker, SUPERVISOR_LOG, supervisorLines);
         String brokerLog = after(broker, BROKER_LOG, brokerLines);
         Files.writeString(runOutput.resolve("broker-stop-" + index + ".log.txt"), supervisorLog + "\n" + brokerLog);
-        String exit = outcome(supervisorLog, brokerLog, stopped - signal, shutdownTimeoutMillis);
+        String exit = outcome(supervisorLog, brokerLog);
         if (exit == null) {
             throw new IllegalStateException("The stop of " + name + " ended with a kill, or it isn't known how:"
                     + " see broker-stop-" + index + ".log.txt");
@@ -307,23 +303,14 @@ final class BrokerRestarts implements AutoCloseable {
      * How the broker's stop ended, or null when it was killed, ended in a way that isn't known, or the logs don't tell.
      * One that ran out of the broker's own time, or closed with errors, is a result of the run, not a failure.
      */
-    static String outcome(String supervisorLog, String brokerLog, long stopMillis, long shutdownTimeoutMillis) {
+    static String outcome(String supervisorLog, String brokerLog) {
         Matcher exit = EXIT.matcher(supervisorLog);
-        if (supervisorLog.contains("SIGKILL") || !exit.find()) {
+        Matcher closed = CLOSED.matcher(brokerLog);
+        // 143 is a JVM's status after SIGTERM
+        if (supervisorLog.contains("SIGKILL") || !exit.find() || !exit.group(1).equals("143") || !closed.find()) {
             return null;
         }
-        Matcher closed = CLOSED.matcher(brokerLog);
-        String close = closed.find() ? closed.group(1) : null;
-        return switch (exit.group(1)) {
-            // A JVM's status after SIGTERM
-            case "143" -> close == null ? null : close.equals("Closed") ? "graceful" : close;
-            // A broker that ends itself at its deadline has this status, and doesn't log why. So do other failures. A
-            // timeout of 0 is none
-            case "1" -> shutdownTimeoutMillis > 0 && stopMillis >= shutdownTimeoutMillis
-                    - Math.min(DEADLINE_TOLERANCE_MILLIS, shutdownTimeoutMillis / 10)
-                    && (close == null || close.contains("timeout")) ? "halted at the broker's deadline" : null;
-            default -> null;
-        };
+        return closed.group(1).equals("Closed") ? "graceful" : closed.group(1);
     }
 
     /** How long the broker unloaded its bundles by its log, or null when it doesn't tell. */
