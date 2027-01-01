@@ -21,6 +21,7 @@ package org.apache.bookkeeper.client;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Supplier;
 import lombok.extern.slf4j.Slf4j;
@@ -59,7 +60,14 @@ class PulsarMockReadHandle implements ReadHandle {
 
     @Override
     public CompletableFuture<LedgerEntries> readAsync(long firstEntry, long lastEntry) {
-        return bk.getProgrammedFailure().thenComposeAsync((res) -> {
+        CompletableFuture<Void> ready = bk.getProgrammedFailure();
+        long delayMillis = bk.getReadEntriesDelayMillis();
+        if (delayMillis > 0) {
+            // Wait before duplicating entry buffers, without blocking the mock executor.
+            ready = ready.thenCompose(ignored -> new CompletableFuture<Void>()
+                    .completeOnTimeout(null, delayMillis, TimeUnit.MILLISECONDS));
+        }
+        return ready.thenComposeAsync((res) -> {
             log.debug("readEntries: first={} last={} total={}", firstEntry, lastEntry, entries.size());
             List<LedgerEntry> seq = new ArrayList<>();
             long entryId = firstEntry;
