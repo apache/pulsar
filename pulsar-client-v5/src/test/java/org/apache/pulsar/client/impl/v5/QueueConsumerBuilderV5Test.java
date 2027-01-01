@@ -20,8 +20,12 @@ package org.apache.pulsar.client.impl.v5;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import java.time.Duration;
+import java.util.concurrent.CompletableFuture;
 import org.apache.pulsar.client.api.RedeliveryBackoff;
+import org.apache.pulsar.client.api.v5.auth.ConsumerCryptoFailureAction;
+import org.apache.pulsar.client.api.v5.auth.EncryptionKey;
 import org.apache.pulsar.client.api.v5.config.BackoffPolicy;
+import org.apache.pulsar.client.api.v5.config.ConsumerEncryptionPolicy;
 import org.apache.pulsar.client.api.v5.config.ProcessingTimeoutPolicy;
 import org.apache.pulsar.client.api.v5.schema.Schema;
 import org.testng.annotations.Test;
@@ -56,6 +60,26 @@ public class QueueConsumerBuilderV5Test {
 
         assertGrowsFromOneMillisecond(builder.getConfForTesting().getAckTimeoutRedeliveryBackoff());
         assertGrowsFromOneMillisecond(builder.getConfForTesting().getNegativeAckRedeliveryBackoff());
+    }
+
+    @Test
+    public void encryptionPolicyReplacementClearsUnsetKeyReader() {
+        QueueConsumerBuilderV5<byte[]> builder = new QueueConsumerBuilderV5<>(null, Schema.bytes());
+        builder.encryptionPolicy(ConsumerEncryptionPolicy.builder()
+                .privateKeyProvider((keyName, metadata) -> CompletableFuture.completedFuture(
+                        EncryptionKey.of(new byte[] {1})))
+                .build());
+
+        assertThat(builder.getConfForTesting().getCryptoKeyReader()).isNotNull();
+
+        builder.encryptionPolicy(ConsumerEncryptionPolicy.builder()
+                .failureAction(ConsumerCryptoFailureAction.DISCARD)
+                .build());
+        assertThat(builder.getConfForTesting().getCryptoKeyReader())
+                .as("a policy without a key reader must clear the previous one")
+                .isNull();
+        assertThat(builder.getConfForTesting().getCryptoFailureAction())
+                .isEqualTo(org.apache.pulsar.client.api.ConsumerCryptoFailureAction.DISCARD);
     }
 
     private static void assertGrowsFromOneMillisecond(RedeliveryBackoff backoff) {

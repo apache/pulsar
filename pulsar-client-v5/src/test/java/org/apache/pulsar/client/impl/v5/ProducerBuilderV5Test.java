@@ -20,6 +20,7 @@ package org.apache.pulsar.client.impl.v5;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import java.time.Duration;
+import org.apache.pulsar.client.api.v5.config.ChunkingPolicy;
 import org.apache.pulsar.client.api.v5.schema.Schema;
 import org.testng.annotations.Test;
 
@@ -36,5 +37,20 @@ public class ProducerBuilderV5Test {
 
         builder.sendTimeout(Duration.ZERO);
         assertThat(builder.getConfForTesting().getSendTimeoutMs()).as("explicitly disabled").isZero();
+    }
+
+    @Test
+    public void chunkingPolicyReplacementClearsUnsetChunkSize() {
+        ProducerBuilderV5<byte[]> builder = new ProducerBuilderV5<>(null, Schema.bytes());
+        builder.chunkingPolicy(ChunkingPolicy.builder().chunkSize(1024 * 1024).build());
+
+        assertThat(builder.getConfForTesting().isChunkingEnabled()).isTrue();
+        assertThat(builder.getConfForTesting().getChunkMaxMessageSize()).isEqualTo(1024 * 1024);
+
+        builder.chunkingPolicy(ChunkingPolicy.ofDisabled());
+        assertThat(builder.getConfForTesting().isChunkingEnabled()).isFalse();
+        assertThat(builder.getConfForTesting().getChunkMaxMessageSize())
+                .as("a policy without a chunk size must restore the default")
+                .isEqualTo(-1);
     }
 }

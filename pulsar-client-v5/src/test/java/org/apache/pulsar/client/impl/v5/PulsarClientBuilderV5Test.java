@@ -53,6 +53,7 @@ import org.apache.pulsar.client.api.v5.auth.Authentication;
 import org.apache.pulsar.client.api.v5.config.BackoffPolicy;
 import org.apache.pulsar.client.api.v5.config.ConnectionPolicy;
 import org.apache.pulsar.client.api.v5.config.MemorySize;
+import org.apache.pulsar.client.api.v5.config.ProxyProtocol;
 import org.apache.pulsar.client.impl.auth.v5.LegacyV4AuthenticationAdapter;
 import org.apache.pulsar.client.impl.conf.ClientConfigurationData;
 import org.apache.pulsar.tls.PulsarTlsFactory;
@@ -129,6 +130,22 @@ public class PulsarClientBuilderV5Test {
         IllegalArgumentException e = assertThrowsIAE(() -> builder.connectionPolicy(badProxy));
         assertTrue(e.getMessage().contains("proxyServiceUrl"),
                 "error must name the offending field: " + e.getMessage());
+    }
+
+    @Test
+    public void connectionPolicyReplacementClearsUnsetProxy() {
+        PulsarClientBuilderV5 builder = new PulsarClientBuilderV5();
+        builder.connectionPolicy(ConnectionPolicy.builder()
+                .proxy("pulsar://proxy:6650", ProxyProtocol.SNI)
+                .build());
+
+        ClientConfigurationData conf = builder.getConfForTesting();
+        assertEquals(conf.getProxyServiceUrl(), "pulsar://proxy:6650");
+        assertEquals(conf.getProxyProtocol(), org.apache.pulsar.client.api.ProxyProtocol.SNI);
+
+        builder.connectionPolicy(ConnectionPolicy.builder().build());
+        assertNull(conf.getProxyServiceUrl(), "a policy without a proxy must clear the previous proxy URL");
+        assertNull(conf.getProxyProtocol(), "a policy without a proxy must clear the previous proxy protocol");
     }
 
     @Test
