@@ -20,6 +20,7 @@ package org.apache.pulsar.broker.stats;
 
 import static org.apache.pulsar.broker.stats.prometheus.PrometheusMetricsClient.Metric;
 import static org.apache.pulsar.broker.stats.prometheus.PrometheusMetricsClient.parseMetrics;
+import static org.assertj.core.api.Assertions.assertThat;
 import com.google.common.collect.Multimap;
 import java.io.ByteArrayOutputStream;
 import java.lang.reflect.Field;
@@ -39,6 +40,7 @@ import org.apache.pulsar.broker.service.plugin.EntryFilter;
 import org.apache.pulsar.broker.service.plugin.EntryFilterTest;
 import org.apache.pulsar.client.api.Consumer;
 import org.apache.pulsar.client.api.Message;
+import org.apache.pulsar.client.api.MessageId;
 import org.apache.pulsar.client.api.Producer;
 import org.apache.pulsar.client.api.Schema;
 import org.apache.pulsar.client.api.SubscriptionType;
@@ -96,6 +98,54 @@ public class SubscriptionStatsTest extends SharedPulsarBaseTest {
             Assert.assertTrue(stats.getSubscriptions().get(subName)
                     .getNonContiguousDeletedMessagesRangesSerializedSize() > 0);
         });
+    }
+
+    @Test
+    public void testStatsSucceedWhenOldestUnackedMessageCannotBeRead() throws Exception {
+        // With this setting enabled, the broker may use a later message instead of the lost one
+        assertThat(getPulsarService().getConfiguration().isAutoSkipNonRecoverableData()).isFalse();
+        // Deduplication, which the shared cluster enables, reads the lost ledger when the topic is loaded
+        admin.namespaces().setDeduplicationStatus(getNamespace(), false);
+        final String topicName = newTopicName();
+        final String lostDataSub = "lost-data-sub";
+        final String readableDataSub = "readable-data-sub";
+        admin.topics().createNonPartitionedTopic(topicName);
+        admin.topics().createSubscription(topicName, lostDataSub, MessageId.earliest);
+
+        @Cleanup
+        Producer<byte[]> producer = pulsarClient.newProducer().topic(topicName).enableBatching(false).create();
+        for (int i = 0; i < 3; i++) {
+            producer.send(new byte[10]);
+        }
+        admin.topics().createSubscription(topicName, readableDataSub, MessageId.latest);
+        final long firstLedgerId = admin.topics().getInternalStats(topicName).ledgers.get(0).ledgerId;
+        // The messages after an unload go to a new ledger
+        admin.topics().unload(topicName);
+        for (int i = 0; i < 3; i++) {
+            producer.send(new byte[10]);
+        }
+        producer.close();
+        assertThat(admin.topics().getInternalStats(topicName).ledgers).hasSizeGreaterThanOrEqualTo(2);
+
+        // Lose the ledger with the oldest unacknowledged message, and drop what the broker has cached of it
+        admin.topics().unload(topicName);
+        getPulsarService().getBookKeeperClient().deleteLedger(firstLedgerId);
+
+        TopicStats stats = admin.topics().getStats(topicName, false, true, true);
+
+        assertThat(stats.getEarliestMsgPublishTimeInBacklogs())
+                .as("earliest publish time of the topic, whose oldest unacknowledged message is lost")
+                .isZero();
+        SubscriptionStats lostDataSubStats = stats.getSubscriptions().get(lostDataSub);
+        assertThat(lostDataSubStats.getEarliestMsgPublishTimeInBacklog())
+                .as("earliest publish time of the subscription whose oldest unacknowledged message is lost")
+                .isZero();
+        assertThat(lostDataSubStats.getMsgBacklog()).isEqualTo(6);
+        SubscriptionStats readableDataSubStats = stats.getSubscriptions().get(readableDataSub);
+        assertThat(readableDataSubStats.getEarliestMsgPublishTimeInBacklog())
+                .as("earliest publish time of the subscription whose oldest unacknowledged message can be read")
+                .isPositive();
+        assertThat(readableDataSubStats.getMsgBacklog()).isEqualTo(3);
     }
 
     @DataProvider(name = "testSubscriptionMetrics")

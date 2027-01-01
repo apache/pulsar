@@ -90,8 +90,9 @@ public class HdrLatencyRecorderTest {
         Path output = Files.createTempFile("warmup-latency", ".hdr");
         try {
             HdrLatencyRecorder recorder = new HdrLatencyRecorder(output, MAX_LATENCY_MICROS);
-            recorder.recordMillis(2, false);
-            recorder.recordMillis(4, true);
+            recorder.recordMillis(2, TelemetryMessage.WARMUP);
+            recorder.recordNanos(3_000_000, false);
+            recorder.recordMillis(4, TelemetryMessage.MEASUREMENT);
             recorder.close();
 
             List<Histogram> intervals = read(output);
