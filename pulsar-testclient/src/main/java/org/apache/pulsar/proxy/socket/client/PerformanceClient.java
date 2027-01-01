@@ -493,7 +493,7 @@ public class PerformanceClient extends CmdBase {
             if (PerfClientUtils.hasInterruptedException(e)) {
                 Thread.currentThread().interrupt();
             }
-            return null;
+            throw new IllegalArgumentException("Failed to load message formatter " + formatterClass, e);
         }
     }
 
@@ -506,8 +506,11 @@ public class PerformanceClient extends CmdBase {
             printAggregatedThroughput(start);
             printAggregatedStats();
         });
-        runPerformanceTest();
-        PerfClientUtils.removeAndRunShutdownHook(shutdownHookThread);
+        try {
+            runPerformanceTest();
+        } finally {
+            PerfClientUtils.removeAndRunShutdownHook(shutdownHookThread);
+        }
     }
 
     private class Tuple {

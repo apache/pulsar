@@ -282,7 +282,9 @@ Markdown. Read it from the top:
    throttled; such a run isn't comparable to one that didn't throttle.
 
 A run that fails, for example because an application didn't receive every message, stops with an error and writes no
-report. [When a run fails](docs/run-reports.md#when-a-run-fails) describes where to look for the cause.
+report. If the failure is found only after the report is written, as when a pod didn't find a new topic, the launcher
+still ends with an error, and the run isn't valid either. [When a run fails](docs/run-reports.md#when-a-run-fails)
+describes where to look for the cause.
 
 To browse the reports in a browser, serve the reports root over HTTP:
 
