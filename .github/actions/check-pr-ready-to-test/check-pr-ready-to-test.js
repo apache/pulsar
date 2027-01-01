@@ -50,11 +50,15 @@ const STACK_QUERY = `
     }
   }`;
 
-// The latest approving, change requesting or dismissed review of each reviewer with write access
+// The pull request author and the latest approving, change requesting or dismissed review of each
+// reviewer with write access
 const REVIEWS_QUERY = `
   query($owner: String!, $repo: String!, $number: Int!) {
     repository(owner: $owner, name: $repo) {
       pullRequest(number: $number) {
+        author {
+          login
+        }
         latestOpinionatedReviews(first: 100, writersOnly: true) {
           nodes {
             state
@@ -107,11 +111,12 @@ function normalizeLogin(login) {
  * Resolves the state of the committer reviews: the number of approvals, the number of reviewers who
  * request changes and the links to the committer comments in unresolved review threads. Approvals of
  * the ignored approvers aren't counted. Comments made by the pull request author aren't review
- * feedback, so they are ignored.
+ * feedback, so they are ignored. The author is read with GraphQL like the comments, since the REST API
+ * can return a different login for the same app: Copilot is copilot-swe-agent in GraphQL.
  */
-async function resolveReviews({ github, owner, repo, number, author, config }) {
+async function resolveReviews({ github, owner, repo, number, config }) {
   const response = await github.graphql(REVIEWS_QUERY, { owner, repo, number });
-  const reviews = response.repository.pullRequest.latestOpinionatedReviews.nodes;
+  const { author, latestOpinionatedReviews: { nodes: reviews } } = response.repository.pullRequest;
   const openComments = [];
   let cursor = null;
   while (config.checkUnresolvedComments) {
@@ -119,7 +124,7 @@ async function resolveReviews({ github, owner, repo, number, author, config }) {
     const threads = page.repository.pullRequest.reviewThreads;
     for (const thread of threads.nodes.filter(node => !node.isResolved)) {
       const comment = thread.comments.nodes.find(node =>
-        node.pullRequestReview?.authorCanPushToRepository && normalizeLogin(node.author?.login) !== normalizeLogin(author));
+        node.pullRequestReview?.authorCanPushToRepository && node.author?.login !== author?.login);
       if (comment) {
         openComments.push(comment.url);
       }
@@ -320,11 +325,11 @@ ${steps.map((step, index) => `${index + 1}. ${step}`).join('\n')}
  * Approvals replace the label, but unlike the label they don't override the draft and stack checks.
  * A failing query fails the check, which can be re-run.
  */
-async function findReviewBlockers({ github, core, owner, repo, number, pullRequest, config }) {
+async function findReviewBlockers({ github, core, owner, repo, number, config }) {
   const { label, requiredApprovals } = config;
   const blockers = [];
   const { approvals, changesRequested, openComments } = await resolveReviews(
-    { github, owner, repo, number, author: pullRequest.user?.login, config });
+    { github, owner, repo, number, config });
   const openCommentsText = config.checkUnresolvedComments
     ? `${openComments.length} unresolved review thread(s) with committer comments`
     : 'the unresolved comments check disabled';
@@ -386,7 +391,7 @@ module.exports = async ({ github, context, core }) => {
   const blockers = [];
 
   if (config.enforceReadyToTest) {
-    blockers.push(...await findReviewBlockers({ github, core, owner, repo, number, pullRequest, config }));
+    blockers.push(...await findReviewBlockers({ github, core, owner, repo, number, config }));
   } else {
     core.info('The ready-to-test enforcement is disabled, skipping the review checks.');
   }
