@@ -88,7 +88,7 @@ public class PackageUrlValidatorTest {
                     .allMatch(path -> validator.isValidPackageUrl(componentType, directoryUrl + path));
             assertThat(List.of("/../package.jar", "/linked/../package.jar", "/linked/%2e%2e/package.jar",
                     "/linked/.%2E/package.jar", "/linked/..%2Fpackage.jar", "/linked%2fpackage.jar",
-                    "/sub/../package.jar", "/linked/.."))
+                    "/linked%5cpackage.jar", "/sub/../package.jar", "/linked/.."))
                     .noneMatch(path -> validator.isValidPackageUrl(componentType, directoryUrl + path));
             assertThat(validator.isValidPackageUrl(componentType, baseUrl + "package.jar")).isFalse();
         }
