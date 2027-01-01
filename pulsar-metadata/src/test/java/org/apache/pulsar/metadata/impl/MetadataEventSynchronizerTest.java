@@ -18,20 +18,28 @@
  */
 package org.apache.pulsar.metadata.impl;
 
+import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.expectThrows;
 import java.nio.charset.StandardCharsets;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Optional;
+import java.util.Queue;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Function;
 import lombok.Cleanup;
+import org.apache.pulsar.common.migration.MigrationState;
+import org.apache.pulsar.common.util.ObjectMapperFactory;
 import org.apache.pulsar.metadata.api.GetResult;
 import org.apache.pulsar.metadata.api.MetadataEvent;
+import org.apache.pulsar.metadata.api.MetadataEventSynchronizer;
 import org.apache.pulsar.metadata.api.MetadataStore;
 import org.apache.pulsar.metadata.api.MetadataStoreConfig;
 import org.apache.pulsar.metadata.api.MetadataStoreException;
@@ -106,6 +114,51 @@ public class MetadataEventSynchronizerTest {
         ExecutionException ex = expectThrows(ExecutionException.class, () -> result.get(5, TimeUnit.SECONDS));
         assertTrue(ex.getCause() instanceof MetadataStoreException,
                 "expected MetadataStoreException cause but got: " + ex.getCause());
+    }
+
+    @Test
+    public void testMigrationStateIsNotPublished() throws Exception {
+        Queue<String> publishedPaths = new ConcurrentLinkedQueue<>();
+        MetadataEventSynchronizer synchronizer = new MetadataEventSynchronizer() {
+            @Override
+            public CompletableFuture<Void> notify(MetadataEvent event) {
+                publishedPaths.add(event.getPath());
+                return CompletableFuture.completedFuture(null);
+            }
+
+            @Override
+            public void registerSyncListener(Function<MetadataEvent, CompletableFuture<Void>> listener) {
+                // Nothing is received in this test
+            }
+
+            @Override
+            public String getClusterName() {
+                return "test-cluster";
+            }
+
+            @Override
+            public CompletableFuture<Void> closeAsync() {
+                return CompletableFuture.completedFuture(null);
+            }
+        };
+        MetadataStoreConfig config = MetadataStoreConfig.builder().synchronizer(synchronizer).build();
+        LocalMemoryMetadataStore source = new LocalMemoryMetadataStore("memory:local", config);
+        // Registers itself as a participant in migrations
+        @Cleanup
+        DualMetadataStore store = new DualMetadataStore(source, config);
+
+        List<String> participants = source.getChildren(MigrationState.PARTICIPANTS_PATH).get();
+        assertEquals(participants.size(), 1);
+        source.delete(MigrationState.PARTICIPANTS_PATH + "/" + participants.get(0), Optional.empty()).get();
+        source.put(MigrationState.MIGRATION_FLAG_PATH, ObjectMapperFactory.getMapper().writer()
+                .writeValueAsBytes(MigrationState.NOT_STARTED), Optional.empty()).get();
+        source.put(MigrationState.COORDINATOR_PATH, new byte[0], Optional.empty()).get();
+        assertTrue(publishedPaths.isEmpty(), "Unexpected events: " + publishedPaths);
+
+        String similarPath = MigrationState.COORDINATOR_PATH + "-other";
+        store.put(similarPath, new byte[0], Optional.empty()).get();
+        store.delete(similarPath, Optional.empty()).get();
+        assertEquals(List.copyOf(publishedPaths), List.of(similarPath, similarPath));
     }
 
     @Test
