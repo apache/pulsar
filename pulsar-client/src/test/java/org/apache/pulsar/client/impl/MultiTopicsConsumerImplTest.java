@@ -1031,6 +1031,39 @@ public class MultiTopicsConsumerImplTest {
     }
 
     @Test(timeOut = 10000)
+    public void testSeekKeepsFirstMessageFromPartitionThatFinishesEarly() throws Exception {
+        String fastTopic = "persistent://public/default/topic-partition-0";
+        String slowTopic = "persistent://public/default/topic-partition-1";
+        MultiTopicsConsumerImpl<byte[]> parent = createMultiTopicsConsumer();
+        ConsumerImpl<byte[]> fast = addPartitionConsumer(parent, fastTopic, null, 10);
+        ConsumerImpl<byte[]> slow = addPartitionConsumer(parent, slowTopic, null, 10);
+        List<CompletableFuture<?>> receives = recordReceives(fast);
+        CompletableFuture<Void> fastSeek = new CompletableFuture<>();
+        CompletableFuture<Void> slowSeek = new CompletableFuture<>();
+        when(fast.seekAsyncAtPosition(MessageId.earliest)).thenReturn(fastSeek);
+        when(slow.seekAsyncAtPosition(MessageId.earliest)).thenReturn(slowSeek);
+
+        parent.internalPinnedExecutor.submit(() -> parent.receiveMessageFromConsumer(fast, false)).get();
+        CompletableFuture<Void> seek = parent.seekAsync(MessageId.earliest);
+        // The broker confirms the first partition's seek. Its pending receive gets the first message
+        // from the new position while the other partition is still seeking.
+        when(fast.getSeekCount()).thenReturn(1L);
+        fastSeek.complete(null);
+        MessageImpl<byte[]> first = newMessage(fastTopic, 1, 0, 0);
+        first.setConsumerSeekCount(1L);
+        completeReceive(receives.get(0), first);
+        parent.internalPinnedExecutor.submit(() -> { }).get();
+        assertThat(seek).isNotDone();
+        slowSeek.complete(null);
+        seek.get();
+
+        @Cleanup("release")
+        Message<byte[]> received = parent.receive(0, TimeUnit.MILLISECONDS);
+        assertThat(received).as("first message after the fast partition's seek").isNotNull();
+        assertThat(received.getMessageId()).isEqualTo(first.getMessageId());
+    }
+
+    @Test(timeOut = 10000)
     public void testSeekKeepsOneReceiveLoopPerConsumer() throws Exception {
         String stoppedTopic = "persistent://public/default/topic-partition-0";
         String waitingTopic = "persistent://public/default/topic-partition-1";
@@ -1039,9 +1072,10 @@ public class MultiTopicsConsumerImplTest {
         ConsumerImpl<byte[]> waitingConsumer = addPartitionConsumer(impl, waitingTopic, null, 10);
         List<CompletableFuture<?>> stoppedReceives = recordReceives(stoppedConsumer);
         List<CompletableFuture<?>> waitingReceives = recordReceives(waitingConsumer);
-        CompletableFuture<Void> partitionSeeks = new CompletableFuture<>();
-        when(stoppedConsumer.seekAsyncAtPosition(MessageId.earliest)).thenReturn(partitionSeeks);
-        when(waitingConsumer.seekAsyncAtPosition(MessageId.earliest)).thenReturn(partitionSeeks);
+        CompletableFuture<Void> stoppedSeek = new CompletableFuture<>();
+        CompletableFuture<Void> waitingSeek = new CompletableFuture<>();
+        when(stoppedConsumer.seekAsyncAtPosition(MessageId.earliest)).thenReturn(stoppedSeek);
+        when(waitingConsumer.seekAsyncAtPosition(MessageId.earliest)).thenReturn(waitingSeek);
 
         // Both receive loops wait for the next message of their consumer
         impl.internalPinnedExecutor.submit(() -> {
@@ -1056,9 +1090,15 @@ public class MultiTopicsConsumerImplTest {
         assertEquals(impl.getTotalIncomingMessages(), 0);
         assertEquals(stoppedReceives.size(), 1);
 
-        partitionSeeks.complete(null);
+        // The stopped loop must restart as soon as its own seek finishes.
+        stoppedSeek.complete(null);
+        impl.internalPinnedExecutor.submit(() -> { }).get();
+        assertThat(seek).isNotDone();
+        assertThat(stoppedReceives).as("receives on the partition that finished seeking").hasSize(2);
+        assertThat(waitingReceives).hasSize(1);
+
+        waitingSeek.complete(null);
         seek.get();
-        // The restart of the stopped loop runs on the pinned executor before this task
         impl.internalPinnedExecutor.submit(() -> { }).get();
 
         // The seek restarted the stopped loop only. A second loop on the consumer whose loop still waits would race
@@ -1221,15 +1261,14 @@ public class MultiTopicsConsumerImplTest {
         ConsumerImpl<byte[]> replacedConsumer = addPartitionConsumer(impl, replacedTopic, cnx, receiverQueueSize);
         ConsumerImpl<byte[]> slowConsumer = addPartitionConsumer(impl, slowTopic, cnx, receiverQueueSize);
         List<CompletableFuture<?>> replacedReceives = recordReceives(replacedConsumer);
-        when(replacedConsumer.seekAsyncAtPosition(MessageId.earliest))
-                .thenReturn(CompletableFuture.completedFuture(null));
+        CompletableFuture<Void> replacedSeek = new CompletableFuture<>();
+        when(replacedConsumer.seekAsyncAtPosition(MessageId.earliest)).thenReturn(replacedSeek);
         CompletableFuture<Void> slowSeek = new CompletableFuture<>();
         when(slowConsumer.seekAsyncAtPosition(MessageId.earliest)).thenReturn(slowSeek);
 
         impl.internalPinnedExecutor.submit(() -> impl.receiveMessageFromConsumer(replacedConsumer, false)).get();
         CompletableFuture<Void> seek = impl.seekAsync(MessageId.earliest);
-        // The seek of one partition completed. Its loop dropped a message from before the seek, and stopped until the
-        // seek of the other partition completes too.
+        // The first partition drops a message from before its seek and pauses its loop until that seek completes.
         completeReceive(replacedReceives.get(0), newMessage(replacedTopic, 1, 0, 0));
         impl.internalPinnedExecutor.submit(() -> { }).get();
 
@@ -1244,6 +1283,7 @@ public class MultiTopicsConsumerImplTest {
         assertEquals(impl.getTotalIncomingMessages(), 1);
         assertEquals(replacementReceives.size(), 2);
 
+        replacedSeek.complete(null);
         slowSeek.complete(null);
         seek.get();
         impl.internalPinnedExecutor.submit(() -> { }).get();

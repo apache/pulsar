@@ -23,9 +23,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
-import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
-import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.spy;
 import java.nio.charset.StandardCharsets;
@@ -33,9 +31,9 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
-import org.apache.bookkeeper.common.util.OrderedScheduler;
 import org.apache.bookkeeper.mledger.AsyncCallbacks.ReadEntriesCallback;
 import org.apache.bookkeeper.mledger.Entry;
 import org.apache.bookkeeper.mledger.ManagedLedgerConfig;
@@ -70,12 +68,18 @@ public class ManagedCursorWaitingReadWakeupTest extends MockedBookKeeperTestCase
         ManagedLedgerConfig config = initManagedLedgerConfig(defaultConfig());
         config.setNewEntriesCheckDelayInMillis(1);
         ledger = spy((ManagedLedgerImpl) factory.open("waiting-read-wakeup", config));
-        OrderedScheduler scheduler = mock(OrderedScheduler.class);
+        ScheduledExecutorService scheduler = mock(ScheduledExecutorService.class);
         doAnswer(invocation -> {
             checks.add(invocation.getArgument(0));
             return mock(ScheduledFuture.class);
-        }).when(scheduler).schedule(any(Runnable.class), anyLong(), eq(TimeUnit.MILLISECONDS));
-        doReturn(scheduler).when(ledger).getScheduledExecutor();
+        }).when(scheduler).schedule(any(Runnable.class), anyLong(), any());
+        // The checks run from the task that a ledger's cursors share. The clock stands still, and a check with a delay
+        // of 1 ms is within the task's tolerance.
+        CoalescingDelayedTasks sharedTask = new CoalescingDelayedTasks(scheduler, () -> 0);
+        doAnswer(invocation -> {
+            sharedTask.schedule(invocation.getArgument(0), invocation.getArgument(1));
+            return null;
+        }).when(ledger).scheduleNewEntriesCheck(any(Runnable.class), anyLong());
         doAnswer(invocation -> {
             ManagedCursorImpl spied = spy((ManagedCursorImpl) invocation.callRealMethod());
             doAnswer(look -> {

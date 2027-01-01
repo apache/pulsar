@@ -297,7 +297,8 @@ public class DirectProxyHandler {
             if (config.isHaProxyProtocolEnabled()) {
                 writeHAProxyMessage();
             }
-            isTlsOutboundChannel = ProxyConnection.isTlsChannel(inboundChannel);
+            // The TLS handler of this channel is added exactly when the proxy uses TLS with the brokers.
+            isTlsOutboundChannel = tlsEnabledWithBroker;
 
             // Send the Connect command to broker. PIP-478: the credential is resolved through a v5 exchange
             // rather than by calling the v4 plugin here. This method runs on the Netty event loop, and the v4
