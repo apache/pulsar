@@ -27,6 +27,7 @@ import java.time.Duration;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
@@ -133,6 +134,11 @@ final class BrokerMetrics {
 
     private long operations(String typeAndStatus) {
         return metadataOperations.getOrDefault(typeAndStatus, 0L);
+    }
+
+    /** The topics that a broker has loaded, segments and partitions included. */
+    Set<String> topics() {
+        return messagesIn.keySet();
     }
 
     /** The bytes of the responses. */

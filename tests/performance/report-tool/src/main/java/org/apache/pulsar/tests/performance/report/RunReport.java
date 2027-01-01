@@ -77,6 +77,7 @@ public final class RunReport {
             "epochMillis,topic,subscription,msgBacklog,msgInCounter,msgOutCounter,msgInReplay";
     /** With scalable topics, each topic's epoch and segments before and after the workloads. */
     public static final String SCALABLE_TOPICS_FILE = "scalable-topics.json";
+    private static final String SEGMENT_SPLITS_FILE = "segment-splits.json";
     /** With Oxia as the cluster's metadata store, its version, settings and disk use. */
     public static final String METADATA_STORE_FILE = "metadata-store.json";
     /** The messages published to each partition of the partitioned topics, or segment of the scalable ones. */
@@ -166,6 +167,10 @@ public final class RunReport {
      * {@link #applicationDirectory}.
      */
     public static final String APPLICATIONS_DIRECTORY = "applications";
+    private static final String DELIVERY_DETAILS_FILE = "delivery-details.csv";
+    // The first one is for anything else too
+    private static final List<String> DELIVERY_OUTCOMES = List.of("UNKNOWN", "WENT_ON", "CLOSED_LATER", "CLOSING",
+            "ACKNOWLEDGING", "ACKNOWLEDGED_LATER", "NEVER", "CRASHED");
     /** The remote applications' outputs in a run with a remote cluster, laid out as the applications'. */
     public static final String REMOTE_APPLICATIONS_DIRECTORY = "remote-applications";
     /** The remote applications' configuration: the resolved one with their service URL and their settings. */
@@ -449,6 +454,7 @@ public final class RunReport {
         appendProfiles(report, runDirectory, mapper);
         NetworkReport.append(report, runDirectory, mapper, measurementStart);
         appendCorrectness(report, "Correctness", run.workload(), consumers);
+        appendDeliveryDetails(report, runDirectory, run.workload(), consumers);
         appendPodRestarts(report, run.workload(), consumers);
         appendPodCrashes(report, run.workload(), consumers, measurementStart);
         Path brokerRestarts = runDirectory.resolve(BROKER_RESTARTS_FILE);
@@ -456,6 +462,7 @@ public final class RunReport {
             appendBrokerRestarts(report, mapper.readTree(brokerRestarts.toFile()), measurementStart);
         }
         appendDeliveryGaps(report, run.workload(), consumers);
+        appendSlowMessages(report, "Slow messages", run.workload(), consumers);
         appendCommits(report, run.workload(), consumers, measurementStart);
         if (lastMeasuredCommit(consumers) > 0) {
             appendMetadataOperations(report, runDirectory, measurementStart, lastMeasuredCommit(consumers));
@@ -474,6 +481,7 @@ public final class RunReport {
         appendSeeks(report, runDirectory.resolve(SEEKS_FILE), storageRequests);
         appendLatency(report, runDirectory, run, consumerHistograms, measurementStart);
         appendRemoteApplications(report, runDirectory, run.workload(), mapper);
+        appendSegmentSplits(report, runDirectory, run.workload(), mapper, measurementStart);
         appendScalableTopics(report, runDirectory, mapper);
         appendMessagesPerPartition(report, runDirectory);
         if (samples != null) {
@@ -883,6 +891,52 @@ public final class RunReport {
     }
 
     /**
+     * For the first duplicates and messages out of order of each application, what the pod that had the delivery before
+     * had done with it. Nothing without any, or without the applications' files.
+     */
+    static void appendDeliveryDetails(StringBuilder report, Path runDirectory, JsonNode workload,
+                                      List<JsonNode> consumers) throws IOException {
+        StringBuilder rows = new StringBuilder();
+        for (JsonNode consumer : consumers) {
+            int application = consumer.path("applicationIndex").asInt();
+            Path file = applicationDirectory(runDirectory, workload, application).resolve(DELIVERY_DETAILS_FILE);
+            if (!Files.isRegularFile(file)) {
+                continue;
+            }
+            for (String kind : List.of("DUPLICATE", "OUT_OF_ORDER")) {
+                int[] counts = new int[DELIVERY_OUTCOMES.size()];
+                int recorded = 0;
+                for (String line : Files.readAllLines(file)) {
+                    if (line.startsWith(kind + ",")) {
+                        recorded++;
+                        // The outcome is before the topic, whose name can have a comma
+                        counts[Math.max(0, DELIVERY_OUTCOMES.indexOf(line.split(",", 3)[1]))]++;
+                    }
+                }
+                if (recorded > 0) {
+                    rows.append(String.format(Locale.ROOT, "| %s | %s | %d | %d | %d | %d | %d | %d | %d | %d | %d |%n",
+                            applicationName(workload, application),
+                            kind.equals("DUPLICATE") ? "Duplicates" : "Out of order", recorded, counts[1], counts[7],
+                            counts[2], counts[3], counts[4], counts[5], counts[6], counts[0]));
+                }
+            }
+        }
+        if (!rows.isEmpty()) {
+            report.append("\nUp to 100 of each application, by what the pod that got the delivery before had done"
+                    + " when this one came: the same message's, or for one out of order the device's last. It had"
+                    + " called the client to acknowledge it and went on, or crashed or closed afterwards; the call"
+                    + " ended when it had begun to close, which may be too late; the call was still going on or had"
+                    + " failed; it acknowledged it only later, or never. Whether an"
+                    + " acknowledgment succeeded isn't known. Only the pods of scalable topics keep their last"
+                    + " deliveries. Each application's `" + DELIVERY_DETAILS_FILE + "` has the messages, pods and"
+                    + " times.\n\n"
+                    + "| Application | Kind | Recorded | Pod went on | Pod crashed | Pod closed later |"
+                    + " Pod was closing | Acknowledging | Acknowledged later | Never acknowledged | Unknown |\n"
+                    + "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n").append(rows);
+        }
+    }
+
+    /**
      * With pod restarts: how many pods each application closed and opened again, and the longest that either took.
      * Nothing when none was restarted and none was scheduled.
      */
@@ -894,8 +948,9 @@ public final class RunReport {
             return;
         }
         report.append("\n## Pod restarts\n\nThe applications closed some of their pods' consumers and opened them"
-                + " again. A message that a pod had received but whose acknowledgment the broker didn't have yet is"
-                + " delivered again, so duplicates are expected here. The times are those of the client's calls, not"
+                + " again, after the pods had acknowledged what they worked on. A message whose acknowledgment the"
+                + " broker didn't have yet is delivered again, so duplicates can occur here. The times are those of the"
+                + " client's calls, not"
                 + " of the other pods taking over. The pods of a scheduled round restart one after the other;"
                 + " `pod-restarts.csv` of each application has every restart.\n\n"
                 + "| Application | Restarted pods | Scheduled | Latest after its time | Longest close"
@@ -958,6 +1013,9 @@ public final class RunReport {
                 + " every source, a partition or segment, delivers again when each application has received a message"
                 + " from it that was published after the process had ended. `broker-stop-<n>.log.txt` has what the"
                 + " supervisor and the broker logged for the n-th stop.\n\n"
+                + (restarts.path(0).path("exit").asText().equals("killed") ? "**The brokers' processes were killed**"
+                + " rather than stopped, as in a crash, and each was started again only when every source delivered"
+                + " without it. That isn't a lost host or network, where the connections stay open.\n\n" : "")
                 + "| Broker | Stopped at | Sources | Bundles with sources | Process ended | How | Unloading | Ready"
                 + " | Every source delivers |\n|---|---:|---:|---:|---:|---|---:|---:|---:|\n");
         for (JsonNode restart : restarts) {
@@ -1023,6 +1081,34 @@ public final class RunReport {
             report.append(String.format(Locale.ROOT, "%n**These gaps aren't reliable**, nor are the times after a pod's"
                     + " crash: %,d message(s) were recorded too late to be put in the order of their times"
                     + " (`lateReceipts`), and are left out of them.%n", late));
+        }
+    }
+
+    /** With {@code applications.slowMessageMillis}: each application's slow messages. Nothing without it. */
+    static void appendSlowMessages(StringBuilder report, String title, JsonNode workload,
+                                   List<JsonNode> consumers) {
+        List<JsonNode> recorded = consumers.stream().filter(consumer -> consumer.path("slowMessages").isObject())
+                .toList();
+        if (recorded.isEmpty()) {
+            return;
+        }
+        report.append(String.format(Locale.ROOT, "%n## %s%n%nThe measured messages whose end-to-end latency"
+                        + " was at least %,d ms. `slow-messages.csv` of each application lists them with their topic,"
+                        + " partition or segment, the pod that received them and the time.%n%n"
+                        + "| Application | Messages | Listed |%n|---|---:|---:|%n", title,
+                recorded.get(0).path("slowMessages").path("thresholdMillis").asInt()));
+        boolean cutOff = false;
+        for (JsonNode consumer : recorded) {
+            long messages = consumer.path("slowMessages").path("messages").asLong();
+            long listed = consumer.path("slowMessages").path("listed").asLong();
+            cutOff |= listed < messages;
+            report.append(String.format(Locale.ROOT, "| %s | %,d | %,d |%n",
+                    applicationName(workload, consumer.path("applicationIndex").asInt()), messages, listed));
+        }
+        if (cutOff) {
+            report.append(String.format(Locale.ROOT, "%n**A list is cut off** where fewer messages are listed than"
+                    + " there were: it has only the first ones recorded, so it doesn't show how the slow messages of"
+                    + " the whole run are spread over the topics, partitions or segments.%n"));
         }
     }
 
@@ -1145,6 +1231,7 @@ public final class RunReport {
                         HdrHistogramRenderer.readMerged(List.of(histogram))));
             }
         }
+        appendSlowMessages(report, "Slow messages of the remote applications", workload, consumers);
         List<String> links = new ArrayList<>();
         for (String name : REMOTE_FILES) {
             Path file = runDirectory.resolve(name);
@@ -1336,7 +1423,8 @@ public final class RunReport {
                 rate = caughtUp > joined ? String.format(Locale.ROOT, "%,.0f msg/s",
                         consumer.path("messagesWhenCaughtUp").asLong() * 1000.0 / (caughtUp - joined)) : "–";
             } else {
-                caughtUpAfter = "not caught up";
+                // With splits, the segments to catch up on aren't known. Older summaries don't have the field
+                caughtUpAfter = consumer.path("tracksCatchUp").asBoolean(true) ? "not caught up" : "not tracked";
                 int topics = consumer.path("catchUpTopics").asInt();
                 if (topics > 1) {
                     caughtUpAfter += String.format(Locale.ROOT, " (%d of %d)", consumer.path("caughtUpTopics").asInt(),
@@ -1651,6 +1739,96 @@ public final class RunReport {
                     .append(link(runDirectory, HdrHistogramRenderer.writePercentileDistribution(log))).append('\n');
         }
         report.append("\n</details>\n");
+    }
+
+    /**
+     * With {@code topics.scalable.splits}: how long the splits and merges of each round took, and how long the
+     * applications waited for the first message of the new segments.
+     */
+    static void appendSegmentSplits(StringBuilder report, Path runDirectory, JsonNode workload, ObjectMapper mapper,
+                                    long measurementStart) throws IOException {
+        Path file = runDirectory.resolve(SEGMENT_SPLITS_FILE);
+        if (!Files.isRegularFile(file)) {
+            return;
+        }
+        // Each application's first message from each segment
+        Map<Integer, Map<String, Long>> received = new TreeMap<>();
+        for (int application = 0; Files.isDirectory(applicationDirectory(runDirectory, workload, application));
+                application++) {
+            Path receipts = applicationDirectory(runDirectory, workload, application).resolve("segment-receipts.csv");
+            if (!Files.isRegularFile(receipts)) {
+                continue;
+            }
+            Map<String, Long> first = new HashMap<>();
+            for (String line : Files.readAllLines(receipts).stream().skip(1).toList()) {
+                // The topic, in quotes when it has a comma, and four numbers
+                String[] fields = line.split(",(?=\\d+(,\\d+){0,3}$)");
+                String topic = fields[0].startsWith("\"")
+                        ? fields[0].substring(1, fields[0].length() - 1).replace("\"\"", "\"") : fields[0];
+                first.put(topic + "," + fields[1], Long.parseLong(fields[3]));
+            }
+            received.put(application, first);
+        }
+        Map<String, List<JsonNode>> rounds = new LinkedHashMap<>();
+        Set<String> requests = new HashSet<>();
+        for (JsonNode change : mapper.readTree(file.toFile())) {
+            boolean merge = change.path("children").size() == 1;
+            // A merge is there twice, for each of its old segments
+            if (requests.add(change.path("topic").asText() + change.path("children"))) {
+                rounds.computeIfAbsent((merge ? "Merges" : "Splits") + ", round "
+                        + change.path("round").asInt(1), key -> new ArrayList<>())
+                        .add(change);
+            }
+        }
+        report.append("\n## Splits and merges\n\nThe launcher asked for one split or merge after the other. A")
+                .append(" request's time is until its answer. ([Every split")
+                .append(" and merge](").append(SEGMENT_SPLITS_FILE).append("))\n\n| Change | Started at | Requests |")
+                .append(" All answered after | Request, median | Longest |\n|---|---:|---:|---:|---:|---:|\n");
+        StringBuilder firstMessages = new StringBuilder();
+        rounds.forEach((name, changes) -> {
+            List<Long> answers = new ArrayList<>();
+            long end = 0;
+            for (JsonNode change : changes) {
+                long requested = change.path("requestedEpochMs").asLong();
+                end = Math.max(end, change.path("completedEpochMs").asLong());
+                answers.add(change.path("completedEpochMs").asLong() - requested);
+            }
+            long start = changes.get(0).path("requestedEpochMs").asLong();
+            report.append(String.format(Locale.ROOT, "| %s | %.1f s | %,d | %.1f s | %s |%n", name,
+                    (start - measurementStart) / 1000.0, changes.size(), (end - start) / 1000.0,
+                    medianAndLongest(answers)));
+            received.forEach((application, first) -> {
+                List<Long> waits = new ArrayList<>();
+                int segments = 0;
+                for (JsonNode change : changes) {
+                    for (JsonNode segment : change.path("children")) {
+                        segments++;
+                        Long epochMs = first.get(change.path("topic").asText() + "," + segment.asText());
+                        if (epochMs != null) {
+                            waits.add(epochMs - change.path("requestedEpochMs").asLong());
+                        }
+                    }
+                }
+                firstMessages.append(String.format(Locale.ROOT, "| %s | %d | %s | %,d of %,d |%n", name, application,
+                        medianAndLongest(waits), segments - waits.size(), segments));
+            });
+        });
+        if (!firstMessages.isEmpty()) {
+            report.append("\nHow long each application waited for the first message of a new segment, from the request")
+                    .append(" until it received a measured message from there that it hadn't received before. With")
+                    .append(" stream consumers, that includes reading the old segment to its end, so an application")
+                    .append(" with a backlog waits longer.\n\n")
+                    .append("| Change | Application | First message, median | Longest | Without a message |\n")
+                    .append("|---|---:|---:|---:|---:|\n").append(firstMessages);
+        }
+    }
+
+    private static String medianAndLongest(List<Long> millis) {
+        if (millis.isEmpty()) {
+            return "– | –";
+        }
+        List<Long> sorted = millis.stream().sorted().toList();
+        return String.format(Locale.ROOT, "%,d ms | %,d ms", percentile(sorted, 0.5), percentile(sorted, 1));
     }
 
     /** The scalable topics' epochs and segments before and after the workloads, as the launcher recorded them. */

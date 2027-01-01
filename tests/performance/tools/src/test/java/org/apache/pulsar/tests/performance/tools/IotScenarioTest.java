@@ -759,8 +759,8 @@ public class IotScenarioTest {
 
     @Test
     public void schedulesTheRestartsInAFractionalMeasurement() {
-        // 45.5 s
-        Object[] settings = {"rate", 100, "measurement", Map.of("messages", 4_550, "seconds", 1),
+        // 50.5 s
+        Object[] settings = {"rate", 100, "measurement", Map.of("messages", 5_050, "seconds", 1),
                 "timeoutSeconds", 600};
         IotScenario scenario = scalable(with(settings, "behaviors.podRestarts",
                 Map.of("startSeconds", 15, "intervalSeconds", 30, "fraction", 0.5)));
@@ -769,18 +769,112 @@ public class IotScenarioTest {
         assertThat(scenario.restartRoundMillis(0)).isEqualTo(15_000);
         assertThat(scenario.restartRoundEndMillis(0)).isEqualTo(45_000);
         assertThat(scenario.restartRoundMillis(1)).isEqualTo(45_000);
-        assertThat(scenario.restartRoundEndMillis(1)).isEqualTo(45_500);
+        assertThat(scenario.restartRoundEndMillis(1)).isEqualTo(50_500);
         assertThat(scalable(with(settings, "behaviors.podRestarts",
                 Map.of("startSeconds", 45, "intervalSeconds", 30, "fraction", 0.5))).scheduledRestartRounds())
                 .isEqualTo(1);
     }
 
     @Test
-    public void letsApplicationsJoinScalableTopicsLate() {
+    public void rejectsALastRestartRoundWithoutTimeForItsPods() {
+        Map<String, Object> restarts = Map.of("startSeconds", 15, "intervalSeconds", 30, "fraction", 0.5);
+        Object[] settings = {"rate", 5_000, "timeoutSeconds", 600, "behaviors.podRestarts", restarts};
+        // The second round, at 45 s, has 1 ms, 1 ms less than 5 s, and 5 s
+        assertThatThrownBy(() -> scalable(with(settings, "measurement", Map.of("messages", 225_001, "seconds", 1))))
+                .hasMessageContaining("last round 45 s after the measurement starts, 0.001 s before its end, but the"
+                        + " round needs 5 s");
+        assertThatThrownBy(() -> scalable(with(settings, "measurement", Map.of("messages", 249_995, "seconds", 1))))
+                .hasMessageContaining("the round needs 5 s");
+        Object[] enough = with(settings, "measurement", Map.of("messages", 250_000, "seconds", 1));
+        assertThat(scalable(enough).scheduledRestartRounds()).isEqualTo(2);
+        // 10 pods, one after the other
+        assertThatThrownBy(() -> scalable(with(enough, "applications.podsPerApplication", 20)))
+                .hasMessageContaining("the round needs 10 s");
+        // No other length of the measurement would do with these
+        for (int interval : new int[] {2, 4}) {
+            assertThatThrownBy(() -> scalable(with(enough, "behaviors.podRestarts",
+                    Map.of("startSeconds", 15, "intervalSeconds", interval, "fraction", 0.5))))
+                    .hasMessageContaining("intervalSeconds is " + interval + ", but with startSeconds it must be at"
+                            + " least 5");
+        }
+        assertThat(scalable(with(enough, "behaviors.podRestarts",
+                Map.of("startSeconds", 15, "intervalSeconds", 5, "fraction", 0.5))).scheduledRestartRounds())
+                .isEqualTo(7);
+    }
+
+    @Test
+    public void queueConsumersFailMessagesWithNegativeAcknowledgments() {
+        Map<String, Object> failures = Map.of("fraction", 0.1, "poisonFraction", 0.01);
+        IotScenario scenario = scalable("gateways.producer.batchingEnabled", false,
+                "applications.drainCheckSeconds", 60, "applications.failOnRepublishedDuplicates", true,
+                "behaviors.processingFailures", failures);
+        assertThat(scenario.handsOverFinalSequences()).isTrue();
+        assertThat(scenario.deadLetterTopicName(1)).isEqualTo("topic://public/default/iot-app-1-DLQ");
+        assertThatThrownBy(() -> scalable("gateways.producer.batchingEnabled", false,
+                "behaviors.processingFailures", Map.of("fraction", 0.1, "retry", "retryTopic")))
+                .hasMessageContaining("needs retry negativeAck and applications.scalableConsumer queue");
+        assertThatThrownBy(() -> scalable("gateways.producer.batchingEnabled", false,
+                "applications.scalableConsumer", "stream", "behaviors.processingFailures", failures))
+                .hasMessageContaining("needs retry negativeAck and applications.scalableConsumer queue");
+        assertThatThrownBy(() -> scalable("gateways.producer.batchingEnabled", false,
+                "applications.failOnRepublishedDuplicates", true,
+                "behaviors.processingFailures", Map.of("fraction", 0.1, "retry", "retryTopic")))
+                .hasMessageContaining("retryTopic, which publishes a message again");
+    }
+
+    @Test
+    public void aPodHangsWithinTheMeasurementWithAClientOfItsOwn() {
+        IotScenario scenario = scalable("behaviors.podStall", Map.of("startSeconds", 30, "seconds", 30));
+        assertThat(scenario.behaviors().podStall()).isEqualTo(new IotScenario.PodStall(30, 30));
+        assertThat(scenario.awaitsMeasurementStart()).isTrue();
+        assertThatThrownBy(() -> scalable("behaviors.podStall", Map.of("startSeconds", 90, "seconds", 30)))
+                .hasMessageContaining("behaviors.podStall needs a rate");
+        // The end doesn't overflow
+        assertThatThrownBy(() -> scalable("behaviors.podStall",
+                Map.of("startSeconds", 30, "seconds", Integer.MAX_VALUE)))
+                .hasMessageContaining("behaviors.podStall needs a rate");
+        assertThatThrownBy(() -> scalable("applications.podsPerApplication", 7,
+                "behaviors.podStall", Map.of("startSeconds", 30, "seconds", 30)))
+                .hasMessageContaining("a client for each pod");
+    }
+
+    @Test
+    public void splitsSegmentsWithALateApplication() {
+        Object[] valid = {"applications.joinSeconds", List.of(0, 60), "applications.lateReceiveRate", 6_000,
+                "topics.scalable.splits", Map.of("startSeconds", 70, "segmentsPerTopic", 1)};
+        IotScenario scenario = scalable(valid);
+        assertThat(scenario.splits()).isEqualTo(new IotScenario.Splits(70, 1, 1, 0));
+        assertThat(scenario.awaitsMeasurementStart()).isTrue();
+        assertThat(scenario.catchUpSources()).isZero();
+        assertThat(ReceivePace.of(scenario, 0)).isNull();
+        assertThat(ReceivePace.of(scenario, 1)).isNotNull();
+        assertThat(scalable().splits()).isNull();
         // each segment has to deliver a recent message
         IotScenario late = scalable("applications.joinSeconds", List.of(0, 60));
-        assertThat(late.awaitsMeasurementStart()).isTrue();
         assertThat(late.catchUpSources()).isEqualTo(late.topicCount() * late.topics().scalable().initialSegments());
+
+        IotScenario.Splits rounds = new IotScenario.Splits(10, null, 3, 20);
+        assertThat(rounds.roundSeconds(2)).isEqualTo(50);
+        assertThat(rounds.segments(16)).isEqualTo(16);
+        assertThat(new IotScenario.Splits(10, 4, 1, 0).segments(2)).isEqualTo(2);
+
+        assertThatThrownBy(() -> scalable(with(valid, "topics.scalable.splits", Map.of("startSeconds", 120))))
+                .hasMessageContaining("a last round, with its merges, before the measurement's end, 120 s");
+        assertThatThrownBy(() -> scalable(with(valid, "topics.scalable.splits",
+                Map.of("startSeconds", 10, "rounds", 2)))).hasMessageContaining("with several rounds");
+
+        IotScenario merges = scalable(with(valid, "topics.scalable.splits",
+                Map.of("startSeconds", 70, "mergeAfterSeconds", 49)));
+        assertThat(merges.splits().mergeAfterSeconds()).isEqualTo(49);
+        assertThat(merges.splits().lastSeconds()).isEqualTo(119);
+        for (Map<String, Integer> invalid : List.of(Map.of("startSeconds", 70, "mergeAfterSeconds", 50),
+                Map.of("startSeconds", 70, "mergeAfterSeconds", 0),
+                Map.of("startSeconds", 70, "rounds", 2, "intervalSeconds", 10, "mergeAfterSeconds", 10))) {
+            assertThatThrownBy(() -> scalable(with(valid, "topics.scalable.splits", invalid))).as("%s", invalid)
+                    .hasMessageContaining("a mergeAfterSeconds, if set, of at least 1 and below intervalSeconds");
+        }
+        assertThatThrownBy(() -> scalable("applications.lateReceiveRate", 100))
+                .hasMessageContaining("applications.lateReceiveRate must be at least 1, needs");
         assertThatThrownBy(() -> scalable("topics.scalable.autoScale", true, "applications.joinSeconds",
                 List.of(0, 60))).hasMessageContaining("needs topics.scalable.autoScale false");
     }
@@ -798,22 +892,43 @@ public class IotScenarioTest {
                 "timeoutSeconds", 600, "behaviors.brokerRestarts", Map.of("startSeconds", 60, "intervalSeconds", 60)};
         IotScenario restarts = scalable(with(valid, "applications.scalableConsumer", "queue"));
         assertThat(restarts.behaviors().brokerRestarts()).isEqualTo(new IotScenario.BrokerRestarts(60, 60, 90));
+        assertThat(scalable(with(valid, "behaviors.brokerRestarts",
+                Map.of("startSeconds", 60, "intervalSeconds", 60, "kill", true))).behaviors().brokerRestarts().kill())
+                .isTrue();
         assertThat(restarts.awaitsMeasurementStart()).isTrue();
-        assertThat(partitioned(with(valid, "applications.subscriptionType", "Shared")).topicNamespace())
-                .isEqualTo("public/default");
-        for (String unsupported : List.of("Failover", "Key_Shared")) {
-            assertThatThrownBy(() -> partitioned(with(valid, "applications.subscriptionType", unsupported)))
-                    .hasMessageContaining("queue consumers or Shared subscriptions");
+        assertThat(scalable(with(valid, "applications.scalableConsumer", "stream")).streamConsumers()).isTrue();
+        for (String type : List.of("Shared", "Failover")) {
+            assertThat(partitioned(with(valid, "applications.subscriptionType", type)).topicNamespace())
+                    .isEqualTo("public/default");
         }
-        assertThatThrownBy(() -> scalable(with(valid, "applications.scalableConsumer", "stream")))
-                .hasMessageContaining("queue consumers or Shared subscriptions");
+        assertThatThrownBy(() -> partitioned(with(valid, "applications.subscriptionType", "Key_Shared")))
+                .hasMessageContaining("topics.partitions with Shared or Failover subscriptions");
+        assertThatThrownBy(() -> scalable(with(valid, "topics.scalable.autoScale", true)))
+                .hasMessageContaining("topics.scalable without autoScale and splits");
+        assertThatThrownBy(() -> scalable(with(valid, "topics.scalable.splits",
+                Map.of("startSeconds", 70, "segmentsPerTopic", 1))))
+                .hasMessageContaining("topics.scalable without autoScale and splits");
         assertThatThrownBy(() -> scalable(with(valid, "behaviors.brokerRestarts",
                 Map.of("startSeconds", 240, "intervalSeconds", 60))))
                 .hasMessageContaining("startSeconds from 1 to before the measurement's end, 240 s");
         assertThatThrownBy(() -> scalable(with(valid, "applications.drainCheckSeconds", null)))
-                .hasMessageContaining("behaviors.brokerRestarts needs topics.partitions, or topics.scalable without");
+                .hasMessageContaining("behaviors.brokerRestarts needs topics.partitions with Shared or Failover");
         assertThatThrownBy(() -> scalable(with(valid, "topics.namespaceBundles", 0)))
                 .hasMessageContaining("topics.namespaceBundles must be at least 1");
+    }
+
+    @Test
+    public void listsSlowMessagesOnlyWhenAsked() {
+        assertThat(scalable().applications().slowMessageMillis()).isNull();
+        assertThat(scalable("applications.slowMessageMillis", 100).applications().slowMessageMillis()).isEqualTo(100);
+        assertThatThrownBy(() -> scalable("applications.slowMessageMillis", 0))
+                .hasMessageContaining("applications.slowMessageMillis must be between 1 and 3600000");
+        assertThat(scalable("applications.slowMessageMillis", 3_600_000).applications().slowMessageMillis())
+                .isEqualTo(3_600_000);
+        assertThatThrownBy(() -> scalable("applications.slowMessageMillis", 3_600_001))
+                .hasMessageContaining("must be between 1 and 3600000");
+        assertThatThrownBy(() -> partitioned("applications.slowMessageMillis", 100, "applications.mode",
+                "compactedReaders")).hasMessageContaining("needs applications.mode subscription");
     }
 
     @Test
@@ -973,6 +1088,9 @@ public class IotScenarioTest {
         Object[] late = {"applications.scalableConsumer", "stream", batch, valid, "applications.joinSeconds",
                 List.of(0, 60)};
         assertThat(scalable(late).joinSeconds(1)).isEqualTo(60);
+        assertThatThrownBy(() -> scalable("applications.scalableConsumer", "stream", batch,
+                Map.of("mode", "transaction", "messages", 10), "applications.joinSeconds", List.of(0, 60)))
+                .hasMessageContaining("mode transaction doesn't support applications.joinSeconds above 0");
         assertThatThrownBy(() -> scalable(with(late, "warmup", Map.of("seconds", 5))))
                 .hasMessageContaining("acknowledgmentBatch doesn't support a warmup together with");
         assertThatThrownBy(() -> scalable(with(late, "warmup", Map.of("messages", 500))))

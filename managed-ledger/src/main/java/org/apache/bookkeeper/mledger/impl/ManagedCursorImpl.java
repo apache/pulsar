@@ -679,7 +679,15 @@ public class ManagedCursorImpl implements ManagedCursor {
     }
 
     private void retainCursorLedger(LedgerHandle lh, long expectedVersion) {
-        retainedCursorLedgers.put(lh.getId(), new RetainedCursorLedger(lh, expectedVersion));
+        synchronized (this) {
+            if (!cursorMetadataDeleted) {
+                // Added under the monitor, so that asyncDeleteCursorLedger deletes it.
+                retainedCursorLedgers.put(lh.getId(), new RetainedCursorLedger(lh, expectedVersion));
+                return;
+            }
+        }
+        // The cursor z-node has been removed, so it cannot reference this ledger anymore.
+        asyncDeleteLedger(lh);
     }
 
     private void deleteUnreferencedRetainedCursorLedgers(ManagedCursorInfo cursorInfo, Stat stat) {

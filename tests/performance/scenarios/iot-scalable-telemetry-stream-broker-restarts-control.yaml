@@ -1,0 +1,41 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# The control of iot-scalable-telemetry-stream-broker-restarts.yaml: a rolling upgrade of the brokers under telemetry on
+# partitioned topics with Failover subscriptions, acknowledged cumulatively. The broker that gets a partition delivers
+# its messages after activeConsumerFailoverDelayTimeMillis, 1 s by default.
+# iot-scalable-telemetry-stream-broker-restarts.yaml extends it and changes only the topics' type and the client.
+# Recommended memory available to Docker: about 14 GB, as the brokers have less than the medium configuration's one.
+extends: iot-scalable-telemetry-broker-restarts-control.yaml
+workloads:
+  iotTelemetry:
+    rate: 5000
+    measurement:
+      # 15 s more, by which the first restart is later
+      seconds: 255
+    applications:
+      # Only one application: when several start together on new topics, a broker that doesn't lead a scalable topic's
+      # controller can refuse a stream consumer's first subscribe. The client doesn't repeat it, and the run fails.
+      count: 1
+      podsPerApplication: 16
+      subscriptionType: Failover
+      acknowledgment: cumulative
+    behaviors:
+      brokerRestarts:
+        # A restart can take longer than with queue consumers, about 65 s, and the report compares it with as long an
+        # undisturbed time before the first one
+        startSeconds: 75
