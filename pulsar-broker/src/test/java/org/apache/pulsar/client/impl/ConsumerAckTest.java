@@ -45,6 +45,7 @@ import org.apache.pulsar.client.api.Consumer;
 import org.apache.pulsar.client.api.ConsumerInterceptor;
 import org.apache.pulsar.client.api.Message;
 import org.apache.pulsar.client.api.MessageId;
+import org.apache.pulsar.client.api.MessagePayloadProcessor;
 import org.apache.pulsar.client.api.Messages;
 import org.apache.pulsar.client.api.Producer;
 import org.apache.pulsar.client.api.PulsarClient;
@@ -320,6 +321,126 @@ public class ConsumerAckTest extends SharedPulsarBaseTest {
 
         assertThat(receipt).failsWithin(10, TimeUnit.SECONDS).withThrowableOfType(ExecutionException.class)
                 .withCauseInstanceOf(PulsarClientException.AlreadyClosedException.class);
+    }
+
+    @DataProvider
+    public Object[][] seekAcknowledgments() {
+        return new Object[][] {
+                // Subscription type, batching, payload processor
+                {SubscriptionType.Exclusive, false, false},
+                {SubscriptionType.Shared, false, false},
+                {SubscriptionType.Shared, false, true},
+                {SubscriptionType.Exclusive, true, false},
+                {SubscriptionType.Shared, true, true}
+        };
+    }
+
+    @Test(timeOut = 60000, dataProvider = "seekAcknowledgments")
+    public void testIndividualAckAfterExclusiveSeek(SubscriptionType type, boolean batch, boolean processor)
+            throws Exception {
+        String topic = newTopicName();
+        var builder = pulsarClient.newConsumer(Schema.INT32).topic(topic).subscriptionName("sub")
+                .subscriptionType(type).isAckReceiptEnabled(true);
+        if (processor) {
+            builder.messagePayloadProcessor(MessagePayloadProcessor.DEFAULT);
+        }
+        @Cleanup
+        Consumer<Integer> consumer = builder.subscribe();
+        List<MessageId> ids = sendAndReceive(topic, consumer, batch);
+        consumer.acknowledge(ids);
+        assertThat(getBacklog(topic)).isZero();
+
+        consumer.seek(ids.get(1));
+        Message<Integer> last = consumer.receive(10, TimeUnit.SECONDS);
+        assertThat(last).isNotNull();
+        assertThat(last.getMessageId()).isEqualTo(ids.get(2));
+        assertThat(getBacklog(topic)).as("the last message still needs an application ack").isPositive();
+        consumer.acknowledge(last);
+
+        var stats = admin.topics().getStats(topic, true).getSubscriptions().get("sub");
+        assertThat(List.of(stats.getMsgBacklog(), stats.getUnackedMessages()))
+                .as("backlog and unacked messages after individually acknowledging the only replayed message")
+                .containsExactly(0L, 0L);
+    }
+
+    @Test(timeOut = 60000, dataProvider = "batchIndexAcks")
+    public void testSeekToLastBatchIndexAcknowledgesWholeEntry(boolean batchIndexAcks) throws Exception {
+        String topic = newTopicName();
+        @Cleanup
+        Consumer<Integer> consumer = subscribeWithReceipts(topic, batchIndexAcks);
+        List<MessageId> ids = sendAndReceive(topic, consumer, true);
+        assertThat(getBacklog(topic)).isOne();
+
+        // There is no later message for the application to acknowledge.
+        consumer.seek(ids.get(2));
+        Awaitility.await().untilAsserted(() -> assertThat(getBacklog(topic)).isZero());
+    }
+
+    @Test(timeOut = 60000)
+    public void testSeekLeavesMessageDispatchedToAnotherSharedConsumerUnacked() throws Exception {
+        String topic = newTopicName();
+        var builder = pulsarClient.newConsumer(Schema.INT32).topic(topic).subscriptionName("sub")
+                .subscriptionType(SubscriptionType.Shared).isAckReceiptEnabled(true);
+        @Cleanup
+        Consumer<Integer> seeker = builder.subscribe();
+        List<MessageId> ids = sendAndReceive(topic, seeker, false);
+        seeker.acknowledge(ids);
+        // Only the other consumer has permits after the seek.
+        seeker.pause();
+        seeker.seek(ids.get(1));
+
+        @Cleanup
+        Consumer<Integer> other = builder.subscribe();
+        Message<Integer> boundary = other.receive(10, TimeUnit.SECONDS);
+        assertThat(boundary).isNotNull();
+        assertThat(boundary.getMessageId()).isEqualTo(ids.get(1));
+        Message<Integer> last = other.receive(10, TimeUnit.SECONDS);
+        assertThat(last).isNotNull();
+        assertThat(last.getMessageId()).isEqualTo(ids.get(2));
+        other.acknowledge(last);
+        assertThat(getBacklog(topic)).as("the other consumer still holds the seek target").isOne();
+        other.acknowledge(boundary);
+        assertThat(getBacklog(topic)).isZero();
+    }
+
+    @DataProvider
+    public Object[][] batchIndexAcks() {
+        return new Object[][]{{true}, {false}};
+    }
+
+    private Consumer<Integer> subscribeWithReceipts(String topic, boolean batchIndexAcks) throws Exception {
+        return pulsarClient.newConsumer(Schema.INT32)
+                .topic(topic)
+                .subscriptionName("sub")
+                .enableBatchIndexAcknowledgment(batchIndexAcks)
+                .isAckReceiptEnabled(true)
+                .subscribe();
+    }
+
+    // Sends 3 messages, in one batch or without batches
+    private List<MessageId> sendAndReceive(String topic, Consumer<Integer> consumer, boolean batch) throws Exception {
+        @Cleanup
+        Producer<Integer> producer = pulsarClient.newProducer(Schema.INT32)
+                .topic(topic)
+                .enableBatching(batch)
+                .batchingMaxMessages(3)
+                .batchingMaxPublishDelay(1, TimeUnit.MINUTES)
+                .create();
+        for (int i = 0; i < 3; i++) {
+            producer.sendAsync(i);
+        }
+        producer.flush();
+        List<MessageId> ids = new ArrayList<>();
+        for (int i = 0; i < 3; i++) {
+            Message<Integer> message = consumer.receive(10, TimeUnit.SECONDS);
+            assertNotNull(message);
+            ids.add(message.getMessageId());
+        }
+        return ids;
+    }
+
+    private long getBacklog(String topic) throws Exception {
+        return admin.topics().getStats(topic, true).getSubscriptions().get("sub").getMsgBacklog();
     }
 
     // Send 1 non-batched message, then send N-1 messages that are in the same batch
