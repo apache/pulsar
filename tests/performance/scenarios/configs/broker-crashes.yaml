@@ -1,0 +1,44 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+
+# What the scenarios with crashing brokers add to those that restart brokers: each broker's process is killed instead of
+# stopped, and started again only when every application receives without it. That takes about a minute with the
+# defaults of clients and brokers, so the measurement is longer, and more messages can wait for their acknowledgment.
+workloads:
+  iotTelemetry:
+    rate: 5000
+    measurement:
+      seconds: 480
+    timeoutSeconds: 1200
+    gateways:
+      # Without room for the messages of the topics that stand still, the gateways would stop sending to the others too.
+      # The broker that is killed second can have every topic. A device has one message in flight, so more than the
+      # 300,000 devices has no effect
+      producer:
+        maxOutstanding: 300000
+        # A V5 client counts 1,024 bytes besides the payload for each of them. With the default of 64 MB, the clients
+        # would block the gateways at about 250,000
+        memoryLimitMb: 128
+      env:
+        PULSAR_MEM: -Xms1536m -Xmx1536m -XX:MaxDirectMemorySize=768m -XX:+UseTransparentHugePages -XX:+AlwaysPreTouch
+    behaviors:
+      brokerRestarts:
+        # The report compares a kill with as long an undisturbed time before the first one: until the broker is back and
+        # 10 s more, about 85 s
+        startSeconds: 120
+        kill: true

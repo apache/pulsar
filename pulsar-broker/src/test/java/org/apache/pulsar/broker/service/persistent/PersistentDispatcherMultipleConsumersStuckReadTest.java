@@ -246,8 +246,9 @@ public class PersistentDispatcherMultipleConsumersStuckReadTest extends MockedBo
 
         dispatcher.havePendingRead = true;
         dispatcher.readEntriesFailed(new ManagedLedgerException("read failed"), ReadType.Normal);
-        Assert.assertFalse(dispatcher.havePendingRead);
 
+        // Don't assert that havePendingRead is false here: the scheduled retry may already have set it again.
+        // If the failure didn't clear the flag, the retry is skipped and the cursor never waits for new entries.
         Awaitility.await("cursor should wait for new entries again")
                 .atMost(Duration.ofSeconds(TIMEOUT_SECONDS))
                 .until(() -> cursor.hasPendingReadRequest() && dispatcher.havePendingRead);

@@ -40,6 +40,8 @@ import org.apache.pulsar.client.admin.internal.data.AuthPoliciesImpl;
 import org.apache.pulsar.common.functions.FunctionConfig;
 import org.apache.pulsar.common.functions.FunctionState;
 import org.apache.pulsar.common.functions.JsonIgnorePropertiesMixIn;
+import org.apache.pulsar.common.functions.Resources;
+import org.apache.pulsar.common.functions.ResourcesMixIn;
 import org.apache.pulsar.common.policies.data.AuthPolicies;
 import org.apache.pulsar.common.policies.data.AutoFailoverPolicyData;
 import org.apache.pulsar.common.policies.data.AutoFailoverPolicyDataImpl;
@@ -301,6 +303,7 @@ public class ObjectMapperFactory {
         mapper.addMixIn(ResourceQuota.class, ResourceQuotaMixIn.class);
         mapper.addMixIn(FunctionConfig.class, JsonIgnorePropertiesMixIn.class);
         mapper.addMixIn(FunctionState.class, JsonIgnorePropertiesMixIn.class);
+        mapper.addMixIn(Resources.class, ResourcesMixIn.class);
         mapper.addMixIn(Metrics.class, MetricsMixIn.class);
 
         module.addDeserializer(LoadManagerReport.class, new LoadReportDeserializer());

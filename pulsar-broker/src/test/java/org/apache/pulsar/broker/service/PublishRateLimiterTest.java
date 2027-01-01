@@ -19,6 +19,7 @@
 
 package org.apache.pulsar.broker.service;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.doAnswer;
@@ -33,9 +34,14 @@ import io.netty.channel.EventLoop;
 import io.netty.channel.EventLoopGroup;
 import io.netty.util.concurrent.DefaultThreadFactory;
 import io.netty.util.concurrent.ScheduledFuture;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.List;
+import java.util.Queue;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import org.apache.pulsar.broker.qos.AsyncTokenBucket;
@@ -156,6 +162,56 @@ public class PublishRateLimiterTest {
             }
         });
         future.get(5, TimeUnit.SECONDS);
+    }
+
+    @Test
+    public void shouldRescheduleWhenTimerRunsBeforePreviousPassFinishes() {
+        EventLoop firstScheduler = mock(EventLoop.class);
+        EventLoop secondScheduler = mock(EventLoop.class);
+        when(serverCnx.getBrokerService().executor().next()).thenReturn(firstScheduler, secondScheduler);
+        Queue<Runnable> firstTimers = new ArrayDeque<>();
+        Queue<Runnable> secondTimers = new ArrayDeque<>();
+        doAnswer(invocation -> {
+            firstTimers.add(invocation.getArgument(0));
+            return null;
+        }).when(firstScheduler).schedule(any(Runnable.class), anyLong(), any());
+        doAnswer(invocation -> {
+            secondTimers.add(invocation.getArgument(0));
+            return null;
+        }).when(secondScheduler).schedule(any(Runnable.class), anyLong(), any());
+        doAnswer(invocation -> {
+            invocation.<Runnable>getArgument(0).run();
+            return null;
+        }).when(serverCnx).execute(any(Runnable.class));
+
+        Producer secondProducer = mock(Producer.class);
+        when(secondProducer.getCnx()).thenReturn(serverCnx);
+        List<Producer> released = new ArrayList<>();
+        AtomicBoolean firstPass = new AtomicBoolean(true);
+        PublishRateLimiterImpl limiter = new PublishRateLimiterImpl(manualClockSource::get, p -> { }, released::add) {
+            @Override
+            void resetProcessingQueuedProducers() {
+                if (firstPass.getAndSet(false)) {
+                    // A producer is throttled after the first pass drained the queue, while it still owns it.
+                    handlePublishThrottling(secondProducer, 1_100, 0);
+                    assertThat(secondTimers).hasSize(1);
+                    incrementSeconds(2);
+                    secondTimers.remove().run();
+                    assertThat(released).containsExactly(producer);
+                }
+                super.resetProcessingQueuedProducers();
+            }
+        };
+        limiter.update(new PublishRate(1_000, 0));
+        limiter.handlePublishThrottling(producer, 1_100, 0);
+        incrementSeconds(2);
+        firstTimers.remove().run();
+
+        assertThat(firstTimers).as("a retry for the producer left in the queue").hasSize(1);
+        firstTimers.remove().run();
+        assertThat(released).containsExactly(producer, secondProducer);
+        assertThat(firstTimers).isEmpty();
+        assertThat(secondTimers).isEmpty();
     }
 
     /**

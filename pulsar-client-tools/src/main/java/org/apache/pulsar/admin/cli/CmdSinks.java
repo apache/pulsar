@@ -548,24 +548,19 @@ public class CmdSinks extends CmdBase {
             }
 
             Resources resources = sinkConfig.getResources();
+            if (resources == null && (cpu != null || ram != null || disk != null)) {
+                // leave the omitted values null, so that an update keeps the existing ones
+                resources = new Resources(null, null, null);
+            }
             if (cpu != null) {
-                if (resources == null) {
-                    resources = new Resources();
-                }
                 resources.setCpu(cpu);
             }
 
             if (ram != null) {
-                if (resources == null) {
-                    resources = new Resources();
-                }
                 resources.setRam(ram);
             }
 
             if (disk != null) {
-                if (resources == null) {
-                    resources = new Resources();
-                }
                 resources.setDisk(disk);
             }
             if (resources != null) {
@@ -777,11 +772,11 @@ public class CmdSinks extends CmdBase {
 
         @Override
         void runCmd() throws Exception {
-            if (isNotBlank(instanceId)) {
+            if (instanceId != null) {
                 try {
                     getAdmin().sinks().restartSink(tenant, namespace, sinkName, Integer.parseInt(instanceId));
                 } catch (NumberFormatException e) {
-                    System.err.println("instance-id must be a number");
+                    throw new ParameterException("instance-id must be a number");
                 }
             } else {
                 getAdmin().sinks().restartSink(tenant, namespace, sinkName);
@@ -799,11 +794,11 @@ public class CmdSinks extends CmdBase {
 
         @Override
         void runCmd() throws Exception {
-            if (isNotBlank(instanceId)) {
+            if (instanceId != null) {
                 try {
                     getAdmin().sinks().stopSink(tenant, namespace, sinkName, Integer.parseInt(instanceId));
                 } catch (NumberFormatException e) {
-                    System.err.println("instance-id must be a number");
+                    throw new ParameterException("instance-id must be a number");
                 }
             } else {
                 getAdmin().sinks().stopSink(tenant, namespace, sinkName);
@@ -821,11 +816,11 @@ public class CmdSinks extends CmdBase {
 
         @Override
         void runCmd() throws Exception {
-            if (isNotBlank(instanceId)) {
+            if (instanceId != null) {
                 try {
                     getAdmin().sinks().startSink(tenant, namespace, sinkName, Integer.parseInt(instanceId));
                 } catch (NumberFormatException e) {
-                    System.err.println("instance-id must be a number");
+                    throw new ParameterException("instance-id must be a number");
                 }
             } else {
                 getAdmin().sinks().startSink(tenant, namespace, sinkName);
