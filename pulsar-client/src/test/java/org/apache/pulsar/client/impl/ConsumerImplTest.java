@@ -1950,7 +1950,6 @@ public class ConsumerImplTest {
     }
 
     @Test(timeOut = 30000)
-    @SuppressWarnings("unchecked")
     public void testStaleQueuedMessageIsDiscardedOnReceive() throws Exception {
         consumerConf.setReceiverQueueSize(10);
         createConsumer(consumerConf, PERSISTENT_TOPIC, null, Schema.BYTES);
@@ -1960,15 +1959,13 @@ public class ConsumerImplTest {
         consumer.setState(HandlerState.State.Ready);
         int initialPermits = consumer.getAvailablePermits();
 
-        // Advance the seek count, then queue a message stamped with the previous count, as a racy enqueue would.
+        // Advance the seek count, enqueue a message that appears fresh so batch check leaves it queued,
+        // then mark it stale before receive() dequeues it.
         assertThat(consumer.seekAsync(new MessageIdImpl(1, 1, -1))).isCompleted();
-        MessageImpl<byte[]> stale = mock(MessageImpl.class);
-        when(stale.getMessageId()).thenReturn(new MessageIdImpl(1, 0, -1));
-        when(stale.size()).thenReturn(100);
-        when(stale.getCnx()).thenReturn(cnx);
-        when(stale.getConsumerSeekCount()).thenReturn(0L);
-        when(stale.getConsumerEpoch()).thenReturn(DEFAULT_CONSUMER_EPOCH);
+        MessageImpl<byte[]> stale = mockQueuedMessage(cnx, 0L, 100, 1L, DEFAULT_CONSUMER_EPOCH);
         consumer.enqueueMessageAndCheckBatchReceive(stale);
+        assertThat(consumer.getTotalIncomingMessages()).isEqualTo(1);
+        when(stale.getConsumerSeekCount()).thenReturn(0L);
 
         assertThat(consumer.receive(100, TimeUnit.MILLISECONDS)).isNull();
         verify(stale).release();
@@ -1978,7 +1975,6 @@ public class ConsumerImplTest {
     }
 
     @Test(timeOut = 30000)
-    @SuppressWarnings("unchecked")
     public void testStaleQueuedMessageIsDiscardedOnReceiveAsync() throws Exception {
         consumerConf.setReceiverQueueSize(10);
         createConsumer(consumerConf, PERSISTENT_TOPIC, null, Schema.BYTES);
@@ -1989,13 +1985,10 @@ public class ConsumerImplTest {
         int initialPermits = consumer.getAvailablePermits();
 
         assertThat(consumer.seekAsync(new MessageIdImpl(1, 1, -1))).isCompleted();
-        MessageImpl<byte[]> stale = mock(MessageImpl.class);
-        when(stale.getMessageId()).thenReturn(new MessageIdImpl(1, 0, -1));
-        when(stale.size()).thenReturn(100);
-        when(stale.getCnx()).thenReturn(cnx);
-        when(stale.getConsumerSeekCount()).thenReturn(0L);
-        when(stale.getConsumerEpoch()).thenReturn(DEFAULT_CONSUMER_EPOCH);
+        MessageImpl<byte[]> stale = mockQueuedMessage(cnx, 0L, 100, 1L, DEFAULT_CONSUMER_EPOCH);
         consumer.enqueueMessageAndCheckBatchReceive(stale);
+        assertThat(consumer.getTotalIncomingMessages()).isEqualTo(1);
+        when(stale.getConsumerSeekCount()).thenReturn(0L);
 
         CompletableFuture<Message<byte[]>> future = consumer.receiveAsync();
         Awaitility.await().untilAsserted(() -> assertThat(consumer.hasNextPendingReceive()).isTrue());
@@ -2010,6 +2003,354 @@ public class ConsumerImplTest {
         }
         verify(stale).release();
         assertThat(consumer.getAvailablePermits()).isEqualTo(initialPermits + 2);
+    }
+
+    @Test(timeOut = 30000)
+    public void testStaleQueuedMessageIsDiscardedOnBlockingReceiveAndBatchReceive() throws Exception {
+        consumerConf.setReceiverQueueSize(20);
+        consumerConf.setBatchReceivePolicy(BatchReceivePolicy.builder()
+                .maxNumMessages(2)
+                .timeout(5, TimeUnit.SECONDS)
+                .build());
+        createConsumer(consumerConf, PERSISTENT_TOPIC, null, Schema.BYTES);
+        ClientCnx cnx = ClientTestFixtures.mockClientCnx();
+        doReturn(Commands.getCurrentProtocolVersion()).when(cnx).getRemoteEndpointProtocolVersion();
+        consumer.setClientCnx(cnx);
+        consumer.setState(HandlerState.State.Ready);
+
+        // Blocking receive() skips a stale queued message and returns the next valid one.
+        assertThat(consumer.seekAsync(new MessageIdImpl(1, 1, -1))).isCompleted();
+        MessageImpl<byte[]> staleForBlocking = mockQueuedMessage(cnx, 0L, 50, 1L, DEFAULT_CONSUMER_EPOCH);
+        consumer.enqueueMessageAndCheckBatchReceive(staleForBlocking);
+        assertThat(consumer.getTotalIncomingMessages()).isEqualTo(1);
+        when(staleForBlocking.getConsumerSeekCount()).thenReturn(0L);
+
+        CompletableFuture<Message<byte[]>> blockingReceive = CompletableFuture.supplyAsync(() -> {
+            try {
+                return consumer.receive();
+            } catch (PulsarClientException e) {
+                throw new RuntimeException(e);
+            }
+        });
+        Awaitility.await().atMost(5, TimeUnit.SECONDS).untilAsserted(() -> verify(staleForBlocking).release());
+        deliverSingleMessage(cnx, 2L);
+        Message<byte[]> received = blockingReceive.get(5, TimeUnit.SECONDS);
+        try {
+            assertThat(((MessageIdImpl) received.getMessageId()).getEntryId()).isEqualTo(2L);
+        } finally {
+            received.release();
+        }
+
+        // Batch receive discards a stale message sitting behind a valid head message.
+        int permitsBeforeBatch = consumer.getAvailablePermits();
+        MessageImpl<byte[]> validFirst = mockQueuedMessage(cnx, 3L, 10, 1L, DEFAULT_CONSUMER_EPOCH);
+        MessageImpl<byte[]> staleMiddle = mockQueuedMessage(cnx, 4L, 10, 1L, DEFAULT_CONSUMER_EPOCH);
+        MessageImpl<byte[]> validLast = mockQueuedMessage(cnx, 5L, 10, 1L, DEFAULT_CONSUMER_EPOCH);
+
+        consumer.enqueueMessageAndCheckBatchReceive(validFirst);
+        consumer.enqueueMessageAndCheckBatchReceive(staleMiddle);
+        consumer.enqueueMessageAndCheckBatchReceive(validLast);
+        assertThat(consumer.getTotalIncomingMessages()).isEqualTo(3);
+        when(staleMiddle.getConsumerSeekCount()).thenReturn(0L);
+
+        Messages<byte[]> batch = consumer.batchReceive();
+        assertThat(batch.size()).isEqualTo(2);
+        assertThat(batch).extracting(m -> ((MessageIdImpl) m.getMessageId()).getEntryId())
+                .containsExactly(3L, 5L);
+        verify(staleMiddle).release();
+        verify(validFirst, never()).release();
+        verify(validLast, never()).release();
+        assertThat(consumer.getTotalIncomingMessages()).isZero();
+        assertThat(consumer.getIncomingMessageSize()).isZero();
+        assertThat(consumer.getAvailablePermits()).isEqualTo(permitsBeforeBatch + 3);
+    }
+
+    @Test(timeOut = 30000)
+    public void testStaleMessageDiscardedInNotifyPendingReceivedCallback() throws Exception {
+        consumerConf.setReceiverQueueSize(10);
+        createConsumer(consumerConf, PERSISTENT_TOPIC, null, Schema.BYTES);
+        ClientCnx cnx = ClientTestFixtures.mockClientCnx();
+        doReturn(Commands.getCurrentProtocolVersion()).when(cnx).getRemoteEndpointProtocolVersion();
+        consumer.setClientCnx(cnx);
+        consumer.setState(HandlerState.State.Ready);
+        int initialPermits = consumer.getAvailablePermits();
+
+        assertThat(consumer.seekAsync(new MessageIdImpl(1, 1, -1))).isCompleted();
+        CompletableFuture<Message<byte[]>> pending = consumer.receiveAsync();
+        Awaitility.await().untilAsserted(() -> assertThat(consumer.hasNextPendingReceive()).isTrue());
+
+        MessageIdImpl msgId = new MessageIdImpl(1, 0, -1);
+        MessageIdImpl[] ownChunks = {new MessageIdImpl(1, 0, -1)};
+        consumer.unAckedChunkedMessageIdSequenceMap.put(msgId, ownChunks);
+
+        MessageImpl<byte[]> stale = mockQueuedMessage(cnx, 0L, 20, 0L, DEFAULT_CONSUMER_EPOCH);
+        when(stale.getChunkedMessageIds()).thenReturn(ownChunks);
+
+        consumer.notifyPendingReceivedCallback(stale, null);
+        verify(stale).release();
+        assertThat(pending).isNotDone();
+        assertThat(consumer.unAckedChunkedMessageIdSequenceMap).doesNotContainKey(msgId);
+        assertThat(consumer.getAvailablePermits()).isEqualTo(initialPermits + 1);
+
+        // If a redelivered copy has already replaced the chunk mapping, stale handoff discard keeps the new entry.
+        MessageIdImpl[] replacementChunks = {new MessageIdImpl(1, 0, -1)};
+        consumer.unAckedChunkedMessageIdSequenceMap.put(msgId, replacementChunks);
+        consumer.notifyPendingReceivedCallback(stale, null);
+        verify(stale, times(2)).release();
+        assertThat(consumer.unAckedChunkedMessageIdSequenceMap.get(msgId)).isSameAs(replacementChunks);
+        assertThat(consumer.getAvailablePermits()).isEqualTo(initialPermits + 2);
+        pending.cancel(false);
+    }
+
+    @Test(timeOut = 30000)
+    public void testStaleDropKeepsRedeliveredChunkMapping() throws Exception {
+        consumerConf.setReceiverQueueSize(10);
+        consumerConf.setExpireTimeOfIncompleteChunkedMessageMillis(0);
+        CountDownLatch arrivalStarted = new CountDownLatch(1);
+        CountDownLatch arrivalRelease = new CountDownLatch(1);
+        AtomicBoolean holdFirst = new AtomicBoolean(true);
+        ConsumerInterceptor<byte[]> interceptor = mock();
+        doAnswer(invocation -> {
+            Message<byte[]> message = invocation.getArgument(1);
+            if (holdFirst.compareAndSet(true, false)) {
+                arrivalStarted.countDown();
+                if (!arrivalRelease.await(5, TimeUnit.SECONDS)) {
+                    throw new AssertionError("timed out waiting to release onArrival");
+                }
+            }
+            return message;
+        }).when(interceptor).onArrival(any(), any());
+        when(interceptor.beforeConsume(any(), any())).thenAnswer(invocation -> invocation.getArgument(1));
+
+        createConsumer(consumerConf, PERSISTENT_TOPIC, interceptor, Schema.BYTES);
+        ClientCnx cnx = ClientTestFixtures.mockClientCnx();
+        doReturn(Commands.getCurrentProtocolVersion()).when(cnx).getRemoteEndpointProtocolVersion();
+        consumer.setClientCnx(cnx);
+        consumer.setState(HandlerState.State.Ready);
+        consumer.setConsumerEpoch(0L);
+
+        byte[] part0 = "ab".getBytes(StandardCharsets.UTF_8);
+        byte[] part1 = "cd".getBytes(StandardCharsets.UTF_8);
+        deliverChunkWithEpoch(cnx, "chunk-uuid-1", 0, 2, 4, part0, 0L);
+        deliverChunkWithEpoch(cnx, "chunk-uuid-1", 1, 2, 4, part1, 0L);
+        assertThat(arrivalStarted.await(5, TimeUnit.SECONDS)).isTrue();
+
+        ChunkMessageIdImpl chunkMsgId = new ChunkMessageIdImpl(
+                new MessageIdImpl(1L, 0L, -1), new MessageIdImpl(1L, 1L, -1));
+        MessageIdImpl[] firstChunks = consumer.unAckedChunkedMessageIdSequenceMap.get(chunkMsgId);
+        assertThat(firstChunks).isNotNull();
+
+        // Redeliver and deliver the replacement copy of the same chunked message before releasing the stale copy.
+        consumer.redeliverUnacknowledgedMessages();
+        deliverChunkWithEpoch(cnx, "chunk-uuid-1", 0, 2, 4, part0, 1L);
+        deliverChunkWithEpoch(cnx, "chunk-uuid-1", 1, 2, 4, part1, 1L);
+        MessageIdImpl[] secondChunks = consumer.unAckedChunkedMessageIdSequenceMap.get(chunkMsgId);
+        assertThat(secondChunks).isNotNull().isNotSameAs(firstChunks);
+
+        arrivalRelease.countDown();
+        consumer.internalPinnedExecutor.submit(() -> { }).get(5, TimeUnit.SECONDS);
+
+        assertThat(consumer.unAckedChunkedMessageIdSequenceMap.get(chunkMsgId))
+                .as("dropping the stale copy must not remove the redelivered copy's chunk mapping")
+                .isSameAs(secondChunks);
+
+        Message<byte[]> received = consumer.receive(5, TimeUnit.SECONDS);
+        assertThat(received).isNotNull();
+        try {
+            assertThat(received.getMessageId()).isEqualTo(chunkMsgId);
+            assertThat(((MessageImpl<byte[]>) received).getConsumerEpoch()).isEqualTo(1L);
+        } finally {
+            received.release();
+        }
+
+        // Pre-onArrival fast-path drop must also keep a replacement copy's chunk mapping.
+        CountDownLatch executorBlocked = new CountDownLatch(1);
+        CountDownLatch releaseExecutor = new CountDownLatch(1);
+        consumer.internalPinnedExecutor.execute(() -> {
+            executorBlocked.countDown();
+            try {
+                if (!releaseExecutor.await(5, TimeUnit.SECONDS)) {
+                    throw new AssertionError("timed out waiting to release executor");
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        });
+        assertThat(executorBlocked.await(5, TimeUnit.SECONDS)).isTrue();
+        deliverChunkWithEpoch(cnx, "chunk-uuid-fast", 0, 2, 4, part0, 1L);
+        deliverChunkWithEpoch(cnx, "chunk-uuid-fast", 1, 2, 4, part1, 1L);
+        MessageIdImpl[] fastStaleChunks = consumer.unAckedChunkedMessageIdSequenceMap.get(chunkMsgId);
+        consumer.redeliverUnacknowledgedMessages();
+        deliverChunkWithEpoch(cnx, "chunk-uuid-fast", 0, 2, 4, part0, 2L);
+        deliverChunkWithEpoch(cnx, "chunk-uuid-fast", 1, 2, 4, part1, 2L);
+        MessageIdImpl[] fastReplacementChunks = consumer.unAckedChunkedMessageIdSequenceMap.get(chunkMsgId);
+        assertThat(fastReplacementChunks).isNotNull().isNotSameAs(fastStaleChunks);
+        releaseExecutor.countDown();
+        consumer.internalPinnedExecutor.submit(() -> { }).get(5, TimeUnit.SECONDS);
+        assertThat(consumer.unAckedChunkedMessageIdSequenceMap.get(chunkMsgId))
+                .as("pre-onArrival stale drop must not remove the redelivered copy's chunk mapping")
+                .isSameAs(fastReplacementChunks);
+        Message<byte[]> fastReceived = consumer.receive(5, TimeUnit.SECONDS);
+        assertThat(fastReceived).isNotNull();
+        try {
+            assertThat(fastReceived.getMessageId()).isEqualTo(chunkMsgId);
+            assertThat(((MessageImpl<byte[]>) fastReceived).getConsumerEpoch()).isEqualTo(2L);
+        } finally {
+            fastReceived.release();
+        }
+
+        // Queued stale discard (discardKnownStaleQueuedMessage) must also keep a replacement chunk mapping.
+        MessageIdImpl queuedChunkId = new MessageIdImpl(1L, 9L, -1);
+        MessageIdImpl[] queuedOwnChunks = {queuedChunkId};
+        MessageIdImpl[] queuedReplacementChunks = {queuedChunkId};
+        consumer.unAckedChunkedMessageIdSequenceMap.put(queuedChunkId, queuedOwnChunks);
+        MessageImpl<byte[]> staleQueued = mockQueuedMessage(cnx, 9L, 10, consumer.getSeekCount(), 2L);
+        when(staleQueued.getChunkedMessageIds()).thenReturn(queuedOwnChunks);
+        consumer.enqueueMessageAndCheckBatchReceive(staleQueued);
+        assertThat(consumer.getTotalIncomingMessages()).isEqualTo(1);
+        consumer.unAckedChunkedMessageIdSequenceMap.put(queuedChunkId, queuedReplacementChunks);
+        when(staleQueued.getConsumerEpoch()).thenReturn(1L);
+        assertThat(consumer.receive(100, TimeUnit.MILLISECONDS)).isNull();
+        verify(staleQueued).release();
+        assertThat(consumer.unAckedChunkedMessageIdSequenceMap.get(queuedChunkId))
+                .as("queued stale discard must not remove the replacement copy's chunk mapping")
+                .isSameAs(queuedReplacementChunks);
+
+        // Without a replacement copy, dropping a stale chunked message removes its own mapping.
+        holdFirst.set(true);
+        CountDownLatch secondStarted = new CountDownLatch(1);
+        CountDownLatch secondRelease = new CountDownLatch(1);
+        doAnswer(invocation -> {
+            Message<byte[]> message = invocation.getArgument(1);
+            if (holdFirst.compareAndSet(true, false)) {
+                secondStarted.countDown();
+                if (!secondRelease.await(5, TimeUnit.SECONDS)) {
+                    throw new AssertionError("timed out waiting to release onArrival");
+                }
+            }
+            return message;
+        }).when(interceptor).onArrival(any(), any());
+        consumer.unAckedChunkedMessageIdSequenceMap.clear();
+        deliverChunkWithEpoch(cnx, "chunk-uuid-2", 0, 2, 4, part0, 2L);
+        deliverChunkWithEpoch(cnx, "chunk-uuid-2", 1, 2, 4, part1, 2L);
+        assertThat(secondStarted.await(5, TimeUnit.SECONDS)).isTrue();
+        consumer.redeliverUnacknowledgedMessages();
+        secondRelease.countDown();
+        consumer.internalPinnedExecutor.submit(() -> { }).get(5, TimeUnit.SECONDS);
+        assertThat(consumer.unAckedChunkedMessageIdSequenceMap).doesNotContainKey(chunkMsgId);
+    }
+
+    @Test(timeOut = 30000)
+    public void testParentConsumerWithListenerDoesNotReturnPermitOnSeekStaleDrop() throws Exception {
+        consumerConf.setReceiverQueueSize(10);
+        CountDownLatch arrivalStarted = new CountDownLatch(1);
+        CountDownLatch arrivalRelease = new CountDownLatch(1);
+        ConsumerInterceptor<byte[]> interceptor = blockingArrivalInterceptor(arrivalStarted, arrivalRelease);
+        consumer = ConsumerImpl.newConsumerImpl(consumer.client, PERSISTENT_TOPIC, consumerConf, executorProvider,
+                -1, true, true, new CompletableFuture<>(), null, Schema.BYTES,
+                new ConsumerInterceptors<>(Collections.singletonList(interceptor)), true, 0);
+        ClientCnx cnx = ClientTestFixtures.mockClientCnx();
+        doReturn(Commands.getCurrentProtocolVersion()).when(cnx).getRemoteEndpointProtocolVersion();
+        consumer.setClientCnx(cnx);
+        consumer.setState(HandlerState.State.Ready);
+        consumer.setConsumerEpoch(0L);
+        int initialPermits = consumer.getAvailablePermits();
+
+        // 1. Seek-stale drop after onArrival must not return a permit for a multi-topic listener child.
+        deliverSingleMessage(cnx, 0L, 0L);
+        assertThat(arrivalStarted.await(5, TimeUnit.SECONDS)).isTrue();
+        assertThat(consumer.seekAsync(new MessageIdImpl(1, 1, -1))).isCompleted();
+        arrivalRelease.countDown();
+        consumer.internalPinnedExecutor.submit(() -> { }).get(5, TimeUnit.SECONDS);
+        assertThat(consumer.getAvailablePermits()).isEqualTo(initialPermits);
+
+        // 2. Queued seek-stale discard must also not return a permit.
+        MessageImpl<byte[]> seekStale = mockQueuedMessage(cnx, 2L, 10, 1L, DEFAULT_CONSUMER_EPOCH);
+        consumer.enqueueMessageAndCheckBatchReceive(seekStale);
+        assertThat(consumer.getTotalIncomingMessages()).isEqualTo(1);
+        when(seekStale.getConsumerSeekCount()).thenReturn(0L);
+        assertThat(consumer.receive(100, TimeUnit.MILLISECONDS)).isNull();
+        verify(seekStale).release();
+        assertThat(consumer.getAvailablePermits()).isEqualTo(initialPermits);
+
+        // 3. Epoch-stale-only drop after onArrival must still return 1 permit on the same connection.
+        CountDownLatch epochStarted = new CountDownLatch(1);
+        CountDownLatch epochRelease = new CountDownLatch(1);
+        doAnswer(invocation -> {
+            Message<byte[]> message = invocation.getArgument(1);
+            epochStarted.countDown();
+            if (!epochRelease.await(5, TimeUnit.SECONDS)) {
+                throw new AssertionError("timed out waiting to release onArrival");
+            }
+            return message;
+        }).when(interceptor).onArrival(any(), any());
+        deliverSingleMessage(cnx, 3L, 0L);
+        assertThat(epochStarted.await(5, TimeUnit.SECONDS)).isTrue();
+        consumer.redeliverUnacknowledgedMessages();
+        epochRelease.countDown();
+        consumer.internalPinnedExecutor.submit(() -> { }).get(5, TimeUnit.SECONDS);
+        assertThat(consumer.getAvailablePermits()).isEqualTo(initialPermits + 1);
+
+        // 4. Queued epoch-stale-only discard must also return 1 permit on the same connection.
+        MessageImpl<byte[]> epochStale = mockQueuedMessage(
+                cnx, 4L, 10, consumer.getSeekCount(), 1L);
+        consumer.enqueueMessageAndCheckBatchReceive(epochStale);
+        assertThat(consumer.getTotalIncomingMessages()).isEqualTo(1);
+        when(epochStale.getConsumerEpoch()).thenReturn(0L);
+        assertThat(consumer.receive(100, TimeUnit.MILLISECONDS)).isNull();
+        verify(epochStale).release();
+        assertThat(consumer.getAvailablePermits()).isEqualTo(initialPermits + 2);
+
+        // 5. notifyPendingReceivedCallback seek-stale drop must not return a permit.
+        MessageImpl<byte[]> handoffSeekStale = mockQueuedMessage(cnx, 5L, 10, 0L, DEFAULT_CONSUMER_EPOCH);
+        consumer.notifyPendingReceivedCallback(handoffSeekStale, null);
+        verify(handoffSeekStale).release();
+        assertThat(consumer.getAvailablePermits()).isEqualTo(initialPermits + 2);
+
+        // 6. Pre-onArrival stale-epoch drop that is also seek-stale must not return a permit.
+        CountDownLatch executorBlocked = new CountDownLatch(1);
+        CountDownLatch releaseExecutor = new CountDownLatch(1);
+        consumer.internalPinnedExecutor.execute(() -> {
+            executorBlocked.countDown();
+            try {
+                if (!releaseExecutor.await(5, TimeUnit.SECONDS)) {
+                    throw new AssertionError("timed out waiting to release executor");
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        });
+        assertThat(executorBlocked.await(5, TimeUnit.SECONDS)).isTrue();
+        deliverSingleMessage(cnx, 6L, consumer.consumerEpoch);
+        assertThat(consumer.seekAsync(new MessageIdImpl(1, 7, -1))).isCompleted();
+        consumer.redeliverUnacknowledgedMessages();
+        releaseExecutor.countDown();
+        consumer.internalPinnedExecutor.submit(() -> { }).get(5, TimeUnit.SECONDS);
+        assertThat(consumer.getAvailablePermits()).isEqualTo(initialPermits + 2);
+    }
+
+    @SuppressWarnings("unchecked")
+    private static MessageImpl<byte[]> mockQueuedMessage(ClientCnx cnx, long entryId, int size,
+                                                         long seekCount, long epoch) {
+        MessageImpl<byte[]> message = mock(MessageImpl.class);
+        when(message.getMessageId()).thenReturn(new MessageIdImpl(1, entryId, -1));
+        when(message.size()).thenReturn(size);
+        when(message.getCnx()).thenReturn(cnx);
+        when(message.getConsumerSeekCount()).thenReturn(seekCount);
+        when(message.getConsumerEpoch()).thenReturn(epoch);
+        return message;
+    }
+
+    private void deliverChunkWithEpoch(ClientCnx cnx, String uuid, int chunkId, int numChunks, int totalChunkMsgSize,
+                                       byte[] chunkBytes, long consumerEpoch) {
+        ByteBuf headersAndPayload = frameChunk(uuid, chunkId, numChunks, totalChunkMsgSize, CompressionType.NONE,
+                totalChunkMsgSize, chunkBytes);
+        CommandMessage cmd = chunkCommand(chunkId).setConsumerEpoch(consumerEpoch);
+        try {
+            consumer.messageReceived(cmd, headersAndPayload, cnx);
+        } finally {
+            headersAndPayload.release();
+        }
     }
 
     @Test(invocationTimeOut = 1000)

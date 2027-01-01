@@ -1809,36 +1809,47 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
     }
 
     private void executeNotifyCallback(final MessageImpl<T> message) {
+        // Capture before the message can be released, recycled, or replaced by onArrival().
+        final int messageSize = message.size();
         messagesPrefetchedGauge.increment();
-        bytesPrefetchedGauge.add(message.size());
+        bytesPrefetchedGauge.add(messageSize);
 
         // Enqueue the message so that it can be retrieved when application calls receive()
         // if the conf.getReceiverQueueSize() is 0 then discard message if no one is waiting for it.
         // if asyncReceive is waiting then notify callback without adding to incomingMessages queue
         final long seekCountOnArrival = seekCount.get();
         internalPinnedExecutor.execute(() -> {
-            MessageId messageId = message.getMessageId();
+            final ClientCnx msgCnx = message.getCnx();
+            final long msgEpoch = message.getConsumerEpoch();
+            final MessageId messageId = message.getMessageId();
+            final MessageIdImpl[] chunkedMessageIds = message.getChunkedMessageIds();
             if (!isValidConsumerEpoch(message)) {
-                removeChunkMapping(messageId);
-                increaseAvailablePermits(cnx());
+                removeChunkMapping(messageId, chunkedMessageIds);
+                boolean seekStale = seekCount.get() != seekCountOnArrival;
+                onStaleMessageDropped(msgCnx, messageSize, !(seekStale && parentConsumerHasListener));
                 return;
             }
             Message<T> interceptMsg = onArrival(message);
             if (interceptMsg instanceof MessageImpl) {
-                ((MessageImpl<T>) interceptMsg).setConsumerSeekCount(seekCountOnArrival);
+                MessageImpl<T> interceptMessageImpl = (MessageImpl<T>) interceptMsg;
+                interceptMessageImpl.setConsumerSeekCount(seekCountOnArrival);
+                if (interceptMessageImpl != message && chunkedMessageIds != null) {
+                    interceptMessageImpl.setChunkedMessageIds(chunkedMessageIds);
+                }
             }
-            boolean epochValid = isConsumerEpochValid(message);
+            boolean epochValid = isConsumerEpochValid(msgEpoch);
             boolean seekStale = seekCount.get() != seekCountOnArrival;
             if (!epochValid || seekStale) {
                 if (!epochValid) {
-                    logInvalidConsumerEpoch(message);
+                    logInvalidConsumerEpoch(messageId, msgEpoch);
                 }
-                ClientCnx currentCnx = cnx();
-                removeChunkMapping(messageId);
-                if (currentCnx != null && message.getCnx() == currentCnx) {
-                    increaseAvailablePermits(currentCnx);
+                removeChunkMapping(messageId, chunkedMessageIds);
+                Message<T> discarded = interceptMsg != null ? interceptMsg : message;
+                try {
+                    discarded.release();
+                } finally {
+                    onStaleMessageDropped(msgCnx, messageSize, !(seekStale && parentConsumerHasListener));
                 }
-                message.release();
                 return;
             }
             if (hasNextPendingReceive()) {
@@ -1878,9 +1889,20 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         return message.getConsumerSeekCount() != seekCount.get();
     }
 
-    private void removeChunkMapping(MessageId messageId) {
-        if (messageId != null) {
-            unAckedChunkedMessageIdSequenceMap.remove(messageId);
+    private void removeChunkMapping(MessageId messageId, MessageIdImpl[] chunkedMessageIds) {
+        if (messageId != null && chunkedMessageIds != null) {
+            unAckedChunkedMessageIdSequenceMap.remove(messageId, chunkedMessageIds);
+        }
+    }
+
+    private synchronized void onStaleMessageDropped(ClientCnx msgCnx, int messageSize, boolean returnPermit) {
+        messagesPrefetchedGauge.decrement();
+        bytesPrefetchedGauge.subtract(messageSize);
+        if (returnPermit) {
+            ClientCnx currentCnx = cnx();
+            if (currentCnx != null && msgCnx == currentCnx) {
+                increaseAvailablePermits(currentCnx);
+            }
         }
     }
 
@@ -1897,13 +1919,24 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
     }
 
     private void discardKnownStaleQueuedMessage(MessageImpl<T> message) {
+        dropStaleMessage(message, true);
+    }
+
+    private void dropStaleMessage(MessageImpl<T> message, boolean queued) {
         MessageId messageId = message.getMessageId();
+        MessageIdImpl[] chunkedMessageIds = message.getChunkedMessageIds();
         ClientCnx msgCnx = message.getCnx();
-        removeChunkMapping(messageId);
-        discardIncomingMessage(message);
-        ClientCnx currentCnx = cnx();
-        if (currentCnx != null && msgCnx == currentCnx) {
-            increaseAvailablePermits(currentCnx);
+        int messageSize = message.size();
+        boolean seekStale = message.getConsumerSeekCount() != seekCount.get();
+        removeChunkMapping(messageId, chunkedMessageIds);
+        try {
+            if (queued) {
+                discardIncomingMessage(message);
+            } else {
+                message.release();
+            }
+        } finally {
+            onStaleMessageDropped(msgCnx, messageSize, !(seekStale && parentConsumerHasListener));
         }
     }
 
@@ -2167,6 +2200,9 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             final MessageImpl<T> message =
                     newMessage(msgId, brokerEntryMetadata, msgMetadata, uncompressedPayload,
                             schema, redeliveryCount, consumerEpoch, isMessageUndecryptable);
+            if (chunkedMessageIds != null) {
+                message.setChunkedMessageIds(chunkedMessageIds);
+            }
             uncompressedPayload.release();
 
             if (deadLetterPolicy != null && possibleSendToDeadLetterTopicMessages != null) {
@@ -2424,13 +2460,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         if (message instanceof MessageImpl) {
             MessageImpl<T> messageImpl = (MessageImpl<T>) message;
             if (isStaleMessage(messageImpl)) {
-                MessageId messageId = messageImpl.getMessageId();
-                ClientCnx currentCnx = cnx();
-                removeChunkMapping(messageId);
-                if (currentCnx != null && messageImpl.getCnx() == currentCnx) {
-                    increaseAvailablePermits(currentCnx);
-                }
-                messageImpl.release();
+                dropStaleMessage(messageImpl, false);
                 return;
             }
         }
