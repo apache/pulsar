@@ -51,6 +51,7 @@ public class MessagePayloadContextImpl implements MessagePayloadContext {
     private SingleMessageMetadata singleMessageMetadata;
     private MessageIdImpl messageId;
     private ConsumerImpl<?> consumer;
+    private ClientCnx deliveryCnx;
     private int redeliveryCount;
     private BitSet ackSetInMessageId;
     private boolean ackSetSizedByProcessor;
@@ -77,6 +78,7 @@ public class MessagePayloadContextImpl implements MessagePayloadContext {
         context.singleMessageMetadata = new SingleMessageMetadata();
         context.messageId = messageId;
         context.consumer = consumer;
+        context.deliveryCnx = consumer.cnx();
         context.redeliveryCount = redeliveryCount;
         context.ackSetInMessageId = BatchMessageIdImpl.newAckSet(context.getNumMessages());
         context.discardedBatchIndexes = (consumer.conf != null && consumer.conf.isBatchIndexAckEnabled())
@@ -98,6 +100,7 @@ public class MessagePayloadContextImpl implements MessagePayloadContext {
         singleMessageMetadata = null;
         messageId = null;
         consumer = null;
+        deliveryCnx = null;
         redeliveryCount = 0;
         consumerEpoch = DEFAULT_CONSUMER_EPOCH;
         ackSetInMessageId = null;
@@ -184,7 +187,8 @@ public class MessagePayloadContextImpl implements MessagePayloadContext {
                     discardedBatchIndexes,
                     redeliveryCount,
                     consumerEpoch,
-                    false);
+                    false,
+                    deliveryCnx);
             if (message == null && singleMessageMetadata.isCompactedOut()) {
                 if (compactedOutIndexes == null) {
                     compactedOutIndexes = new BitSet();
@@ -200,6 +204,8 @@ public class MessagePayloadContextImpl implements MessagePayloadContext {
     @Override
     public <T> Message<T> asSingleMessage(MessagePayload payload, Schema<T> schema) {
         if (consumer.isEntryBeforeStart(messageId)) {
+            consumer.acknowledgeSkippedEntry(messageId, deliveryCnx, null,
+                    getNumMessages() > 1 ? ackSetInMessageId : null);
             return null;
         }
         final ByteBuf payloadBuffer = MessagePayloadUtils.convertToByteBuf(payload);
