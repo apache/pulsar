@@ -41,6 +41,8 @@ import org.apache.pulsar.client.api.PulsarClient;
 import org.apache.pulsar.client.api.PulsarClientException;
 import org.apache.pulsar.client.api.Reader;
 import org.apache.pulsar.client.api.Schema;
+import org.apache.pulsar.client.impl.ClientCnx;
+import org.apache.pulsar.client.impl.ConsumerImpl;
 import org.apache.pulsar.common.policies.data.RetentionPolicies;
 import org.apache.pulsar.tests.integration.containers.PulsarContainer;
 import org.apache.pulsar.tests.integration.suites.PulsarTestSuite;
@@ -52,7 +54,17 @@ import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 /**
- * Process failures with the original container filesystem intact, not power-loss simulations.
+ * Verifies confirmed publishes and durable cursor state after a broker or bookie crashes or pauses.
+ * Restarting the same container preserves its storage. The test uses a single bookie with journal sync
+ * enabled and disables the broker ledger cache so that replicas and cached entries cannot mask data loss.
+ *
+ * <p>After recovery, an abrupt broker restart discards in-memory state. A fresh reader checks retained
+ * messages by ID and payload. One subscription keeps acknowledging during the fault, while a second
+ * stops before the fault so that later acknowledgments cannot repair a lost cursor update.
+ *
+ * <p>The strict cursor check relies on the broker's current {@code requirePersistedAck} behavior for
+ * unbatched messages with mark-delete throttling disabled. The public acknowledgment receipt API
+ * alone does not guarantee that a message will never be redelivered.
  */
 public class ProcessFailureDurabilityTest extends PulsarTestSuite {
     private static final String SUBSCRIPTION = "durable-sub";
@@ -76,9 +88,7 @@ public class ProcessFailureDurabilityTest extends PulsarTestSuite {
                         "managedLedgerDefaultWriteQuorum", "1",
                         "managedLedgerDefaultAckQuorum", "1",
                         "managedLedgerCacheSizeMB", "0",
-                        // Required by the strict ack check, together with enableBatching(false) below. Throttled
-                        // mark-deletes and partial batch-index acks can complete before cursor persistence. This
-                        // tests current requirePersistedAck behavior, not the public receipt/redelivery contract.
+                        // Throttled mark-deletes can complete before cursor persistence.
                         "managedLedgerDefaultMarkDeleteRateLimit", "0",
                         "metadataStoreSessionTimeoutMillis", "10000"));
     }
@@ -135,9 +145,9 @@ public class ProcessFailureDurabilityTest extends PulsarTestSuite {
         Set<MessageId> frozenAcks = new HashSet<>();
         MessageId end;
         try (PulsarClient client = newClient();
-             Consumer<Integer> consumer = newConsumer(client, topic);
+             ConsumerImpl<Integer> consumer = (ConsumerImpl<Integer>) newConsumer(client, topic);
              Producer<Integer> producer = client.newProducer(Schema.INT32).topic(topic)
-                     // Keep batching disabled for the strict ack check; see the mark-delete configuration above.
+                     // A partial batch-index ack can complete before cursor persistence.
                      .enableBatching(false).maxPendingMessages(16).sendTimeout(10, TimeUnit.SECONDS).create()) {
             // Freeze a second cursor before the fault. Later acknowledgments on the live subscription must not
             // repair lost bookie cursor records from the broker's in-memory delete ranges and hide data loss.
@@ -304,8 +314,8 @@ public class ProcessFailureDurabilityTest extends PulsarTestSuite {
         private final Future<?> publishing;
         private final Future<?> acknowledging;
 
-        private Workload(Producer<Integer> producer, Consumer<Integer> consumer, Map<MessageId, Integer> confirmed,
-                Set<MessageId> attemptedAcks, Set<MessageId> confirmedAcks) {
+        private Workload(Producer<Integer> producer, ConsumerImpl<Integer> consumer,
+                Map<MessageId, Integer> confirmed, Set<MessageId> attemptedAcks, Set<MessageId> confirmedAcks) {
             publishing = executor.submit(() -> {
                 RateLimiter rate = RateLimiter.create(50);
                 // Bound memory and traffic even if fault injection or recovery fails.
@@ -331,8 +341,9 @@ public class ProcessFailureDurabilityTest extends PulsarTestSuite {
                             // Leave holes in the cursor: recovery must restore acked entries and pending backlog.
                             if (message.getValue() % 2 == 0) {
                                 attemptedAcks.add(message.getMessageId());
-                                consumer.acknowledge(message);
-                                confirmedAcks.add(message.getMessageId());
+                                if (acknowledgeOnSameConnection(consumer, message)) {
+                                    confirmedAcks.add(message.getMessageId());
+                                }
                             }
                         }
                     } catch (PulsarClientException expectedDuringFault) {
@@ -340,6 +351,22 @@ public class ProcessFailureDurabilityTest extends PulsarTestSuite {
                     }
                 }
             });
+        }
+
+        private static boolean acknowledgeOnSameConnection(ConsumerImpl<Integer> consumer, Message<Integer> message)
+                throws PulsarClientException {
+            // During reconnect, acknowledge can return after queuing the ack locally without a broker receipt.
+            // A new subscription attempt can reuse the same pooled connection, so check the epoch too.
+            long epoch = consumer.getConnectionHandler().getEpoch();
+            ClientCnx connection = activeConnection(consumer);
+            consumer.acknowledge(message);
+            return connection != null && connection == activeConnection(consumer)
+                    && epoch == consumer.getConnectionHandler().getEpoch();
+        }
+
+        private static ClientCnx activeConnection(ConsumerImpl<?> consumer) {
+            ClientCnx cnx = consumer.getClientCnx();
+            return consumer.isConnected(cnx) && cnx.ctx().channel().isActive() ? cnx : null;
         }
 
         private void assertRunning() throws Exception {
