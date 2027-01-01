@@ -43,6 +43,7 @@ import io.netty.buffer.Unpooled;
 import io.netty.channel.ChannelFuture;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelPromise;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.BitSet;
@@ -1466,6 +1467,74 @@ public class ConsumerImplTest {
         assertThat(startPositions).as("start position of each subscribe").containsExactly("5:7", "6:2", "9:3");
     }
 
+    @DataProvider
+    public Object[][] multiConsumerSubscriptionTypes() {
+        return new Object[][] {{SubscriptionType.Shared}, {SubscriptionType.Key_Shared}, {SubscriptionType.Failover}};
+    }
+
+    @Test(dataProvider = "multiConsumerSubscriptionTypes", timeOut = 30000)
+    public void testNonDurableReconnectKeepsRedeliveryBeforeQueuedMessage(SubscriptionType type) throws Exception {
+        consumerConf.setSubscriptionType(type);
+        consumer = createNonDurableConsumer(mock(ScheduledExecutorService.class), null);
+        ClientCnx initial = ClientTestFixtures.mockClientCnx();
+        when(initial.getMaxMessageSize()).thenReturn(Commands.DEFAULT_MAX_MESSAGE_SIZE);
+        consumer.connectionOpened(initial).join();
+
+        // On Shared and Key_Shared a peer received entry 1. On Failover the active consumer read it without acking.
+        if (type == SubscriptionType.Failover) {
+            deliverValidMessage(initial, 1, 1, "unacked");
+            assertReceivesPayload("unacked", "before reconnect");
+        }
+        deliverValidMessage(initial, 1, 2, "queued");
+        Awaitility.await().untilAsserted(() -> assertThat(consumer.numMessagesInQueue()).isOne());
+        consumer.connectionClosed(initial, Optional.of(0L), Optional.empty());
+        List<String> startPositions = new ArrayList<>();
+        ClientCnx reconnected = mockSeekConnection(startPositions, new CompletableFuture<>());
+        when(reconnected.getMaxMessageSize()).thenReturn(Commands.DEFAULT_MAX_MESSAGE_SIZE);
+        consumer.connectionOpened(reconnected).join();
+
+        // A peer kept the cursor alive, so the broker can still redeliver entry 1.
+        if (type == SubscriptionType.Failover) {
+            deliverValidMessage(reconnected, 1, 1, "unacked");
+            deliverValidMessage(reconnected, 1, 2, "queued");
+        } else {
+            deliverValidMessage(reconnected, 1, 2, "queued");
+            deliverValidMessage(reconnected, 1, 1, "unacked");
+        }
+        deliverValidMessage(reconnected, 1, 3, "new");
+        assertReceivesPayload(type == SubscriptionType.Failover ? "unacked" : "queued", "first redelivery");
+        assertReceivesPayload(type == SubscriptionType.Failover ? "queued" : "unacked", "second redelivery");
+        assertReceivesPayload("new", "after reconnect");
+        assertThat(startPositions).as("a new cursor must start at the first unread entry").containsExactly("1:2");
+    }
+
+    @Test(timeOut = 30000)
+    public void testNonDurableReconnectWithEmptyQueueKeepsRedeliveryUntilSeek() throws Exception {
+        consumerConf.setSubscriptionType(SubscriptionType.Shared);
+        consumerConf.setPayloadProcessor(MessagePayloadProcessor.DEFAULT);
+        consumer = createNonDurableConsumer(mock(ScheduledExecutorService.class), null);
+        ClientCnx initial = ClientTestFixtures.mockClientCnx();
+        consumer.connectionOpened(initial).join();
+        deliverSingleMessage(initial, 1);
+        assertThat(consumer.receive(5, TimeUnit.SECONDS)).isNotNull();
+        consumer.connectionClosed(initial, Optional.of(0L), Optional.empty());
+
+        List<String> startPositions = new ArrayList<>();
+        ClientCnx reconnected = mockSeekConnection(startPositions, CompletableFuture.completedFuture(null));
+        consumer.connectionOpened(reconnected).join();
+        deliverSingleMessage(reconnected, 1);
+        deliverSingleMessage(reconnected, 2);
+        assertThat(consumer.receive(5, TimeUnit.SECONDS).getMessageId()).isEqualTo(new MessageIdImpl(1, 1, -1));
+        assertThat(consumer.receive(5, TimeUnit.SECONDS).getMessageId()).isEqualTo(new MessageIdImpl(1, 2, -1));
+        assertThat(startPositions).as("a new cursor must start after the last read entry").containsExactly("1:2");
+
+        consumer.seek(new MessageIdImpl(1, 1, -1));
+        deliverSingleMessage(reconnected, 1);
+        deliverSingleMessage(reconnected, 2);
+        assertThat(consumer.receive(5, TimeUnit.SECONDS).getMessageId())
+                .as("an explicit seek still excludes its start entry").isEqualTo(new MessageIdImpl(1, 2, -1));
+    }
+
     private ConsumerImpl<byte[]> createNonDurableConsumer(ScheduledExecutorService scheduler,
                                                           MessageId startMessageId) {
         when(consumer.getClient().getScheduledExecutorProvider().getExecutor()).thenReturn(scheduler);
@@ -2846,6 +2915,42 @@ public class ConsumerImplTest {
         assertThat(consumer.receive().getMessageId())
                 .as("the message at the start position should be delivered only if the start is inclusive")
                 .isEqualTo(new MessageIdImpl(1L, 3L, -1));
+    }
+
+    private void deliverValidMessage(ClientCnx cnx, long ledgerId, long entryId, String payloadText) {
+        MessageMetadata validMetadata = new MessageMetadata()
+                .setProducerName("test-producer")
+                .setSequenceId(entryId)
+                .setPublishTime(System.currentTimeMillis());
+        ByteBuf validPayload = Unpooled.copiedBuffer(payloadText, StandardCharsets.UTF_8);
+        ByteBuf validFrame;
+        try {
+            validFrame = Commands.serializeMetadataAndPayload(
+                    Commands.ChecksumType.Crc32c, validMetadata, validPayload);
+        } finally {
+            validPayload.release();
+        }
+        CommandMessage validCmd = new CommandMessage().setConsumerId(consumer.consumerId);
+        validCmd.setMessageId().setLedgerId(ledgerId).setEntryId(entryId);
+        try {
+            consumer.messageReceived(validCmd, validFrame, cnx);
+        } finally {
+            validFrame.release();
+        }
+    }
+
+    private Message<byte[]> receiveAndAssertPayload(String expectedPayload, String description) throws Exception {
+        Message<byte[]> msg = consumer.receive(5, TimeUnit.SECONDS);
+        assertThat(msg).as("received message (%s)", description).isNotNull();
+        assertThat(new String(msg.getData(), StandardCharsets.UTF_8))
+                .as("received message payload (%s)", description)
+                .isEqualTo(expectedPayload);
+        return msg;
+    }
+
+    private void assertReceivesPayload(String expectedPayload, String description) throws Exception {
+        Message<byte[]> msg = receiveAndAssertPayload(expectedPayload, description);
+        msg.release();
     }
 
     private void deliverSingleMessage(ClientCnx cnx, long entryId) {
