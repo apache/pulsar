@@ -160,7 +160,8 @@ final class ProducerBuilderV5<T> implements ProducerBuilder<T> {
     public ProducerBuilderV5<T> batchingPolicy(BatchingPolicy policy) {
         long maxBytes = policy.maxSize().bytes();
         if (maxBytes > Integer.MAX_VALUE) {
-            throw new IllegalArgumentException("BatchingPolicy.maxSize must be <= " + Integer.MAX_VALUE + " bytes");
+            throw new IllegalArgumentException("BatchingPolicy.maxSize must be <= " + Integer.MAX_VALUE
+                    + " bytes, got " + maxBytes + " bytes");
         }
         conf.setBatchingEnabled(policy.enabled());
         conf.setBatchingMaxPublishDelayMicros(

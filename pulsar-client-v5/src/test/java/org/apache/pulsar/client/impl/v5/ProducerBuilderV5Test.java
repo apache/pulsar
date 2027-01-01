@@ -72,11 +72,19 @@ public class ProducerBuilderV5Test {
     public void testRejectsOversizedBatchWithoutChangingPolicy(MemorySize size) {
         ProducerBuilderV5<byte[]> builder = new ProducerBuilderV5<>(null, Schema.bytes());
         builder.batchingPolicy(BatchingPolicy.builder()
-                .enabled(false).maxSize(MemorySize.ofBytes(Integer.MAX_VALUE)).build());
+                .enabled(false)
+                .maxPublishDelay(Duration.ofMillis(5))
+                .maxMessages(10)
+                .maxSize(MemorySize.ofBytes(Integer.MAX_VALUE))
+                .build());
         BatchingPolicy oversized = BatchingPolicy.builder().maxSize(size).build();
 
-        assertThatIllegalArgumentException().isThrownBy(() -> builder.batchingPolicy(oversized));
-        assertThat(builder.getConfForTesting().isBatchingEnabled()).isFalse();
-        assertThat(builder.getConfForTesting().getBatchingMaxBytes()).isEqualTo(Integer.MAX_VALUE);
+        assertThatIllegalArgumentException().isThrownBy(() -> builder.batchingPolicy(oversized))
+                .withMessageContaining(size.bytes() + " bytes");
+        var conf = builder.getConfForTesting();
+        assertThat(conf.isBatchingEnabled()).isFalse();
+        assertThat(conf.getBatchingMaxPublishDelayMicros()).isEqualTo(5_000);
+        assertThat(conf.getBatchingMaxMessages()).isEqualTo(10);
+        assertThat(conf.getBatchingMaxBytes()).isEqualTo(Integer.MAX_VALUE);
     }
 }
