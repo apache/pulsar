@@ -125,29 +125,19 @@ public class PersistentDispatcherSingleActiveConsumerTest extends ProducerConsum
 
         // Mock a consumer
         Consumer consumer = Mockito.mock(Consumer.class);
-        consumer.getAvailablePermits();
         Mockito.doReturn(10).when(consumer).getAvailablePermits();
         Mockito.doReturn(10).when(consumer).getAvgMessagesPerEntry();
         Mockito.doReturn("test").when(consumer).consumerName();
         Mockito.doReturn(true).when(consumer).isWritable();
         Mockito.doReturn(false).when(consumer).readCompacted();
 
-        // Make the consumer as the active consumer.
-        Mockito.doReturn(consumer).when(dispatcher).getActiveConsumer();
-
-        // Make the count + 1 when call the scheduleReadEntriesWithDelay(...).
-        AtomicInteger callScheduleReadEntriesWithDelayCnt = new AtomicInteger(0);
+        // Check for retries only after the failure handler has returned.
+        AtomicInteger completedFailures = new AtomicInteger();
         Mockito.doAnswer(inv -> {
-            callScheduleReadEntriesWithDelayCnt.getAndIncrement();
-            return inv.callRealMethod();
-        }).when(dispatcher).scheduleReadEntriesWithDelay(Mockito.eq(consumer), Mockito.anyLong());
-
-        // Make the count + 1 when call the readEntriesFailed(...).
-        AtomicInteger callReadEntriesFailed = new AtomicInteger(0);
-        Mockito.doAnswer(inv -> {
-            callReadEntriesFailed.getAndIncrement();
-            return inv.callRealMethod();
-        }).when(dispatcher).readEntriesFailed(Mockito.any(), Mockito.any(), Mockito.anyLong());
+            inv.callRealMethod();
+            completedFailures.incrementAndGet();
+            return null;
+        }).when(dispatcher).readEntriesFailed(any(), any(), anyLong());
 
         Mockito.doReturn(false).when(cursor).isClosed();
 
@@ -160,12 +150,11 @@ public class PersistentDispatcherSingleActiveConsumerTest extends ProducerConsum
         }).when(cursor).asyncReadEntriesWithSkipOrWait(Mockito.anyInt(), Mockito.anyLong(), Mockito.any(),
                 Mockito.any(), Mockito.any(), Mockito.any());
 
-        dispatcher.readMoreEntries(consumer);
+        // Registering the exclusive consumer makes it active and starts the read.
+        dispatcher.addConsumer(consumer).get();
 
-        // Verify: the readEntriesFailed should be called once and
-        // the scheduleReadEntriesWithDelay should not be called.
-        Awaitility.await().untilAsserted(() -> Assert.assertTrue(callReadEntriesFailed.get() == 1
-                && callScheduleReadEntriesWithDelayCnt.get() == 0));
+        Awaitility.await().untilAsserted(() -> Assert.assertEquals(completedFailures.get(), 1));
+        verify(dispatcher, Mockito.never()).scheduleReadEntriesWithDelay(any(), anyLong());
 
         // Verify: the topic can be deleted successfully.
         admin.topics().delete(topicName, false);
