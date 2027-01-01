@@ -22,6 +22,8 @@ package pf
 import (
 	"fmt"
 	"net/http"
+	"slices"
+	"sync"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus/promhttp"
@@ -183,6 +185,7 @@ type StatWithLabelValues struct {
 	statTotalSysExceptions1min         prometheus.Gauge
 	statTotalUserExceptions1min        prometheus.Gauge
 	statTotalReceived1min              prometheus.Gauge
+	exceptionsMu                       sync.Mutex
 	latestUserException                []LatestException
 	latestSysException                 []LatestException
 	processStartTime                   int64
@@ -203,7 +206,7 @@ func NewStatWithLabelValues(metricsLabels ...string) StatWithLabelValues {
 	//var _stat_process_latency_ms_1min = stat_process_latency_ms_1min.WithLabelValues(metrics_labels...)
 	var statTotalReceived1min = statTotalReceived1min.WithLabelValues(metricsLabels...)
 
-	statObj := StatWithLabelValues{
+	return StatWithLabelValues{
 		statTotalProcessedSuccessfully,
 		statTotalSysExceptions,
 		statTotalUserExceptions,
@@ -214,12 +217,12 @@ func NewStatWithLabelValues(metricsLabels ...string) StatWithLabelValues {
 		statTotalSysExceptions1min,
 		statTotalUserExceptions1min,
 		statTotalReceived1min,
+		sync.Mutex{},
 		[]LatestException{},
 		[]LatestException{},
 		0,
 		metricsLabels,
 	}
-	return statObj
 }
 
 func filter(
@@ -264,6 +267,12 @@ func (stat *StatWithLabelValues) processTimeEnd() {
 	}
 }
 
+func (stat *StatWithLabelValues) snapshotExceptions() (user, system []LatestException) {
+	stat.exceptionsMu.Lock()
+	defer stat.exceptionsMu.Unlock()
+	return slices.Clone(stat.latestUserException), slices.Clone(stat.latestSysException)
+}
+
 func (stat *StatWithLabelValues) incrTotalUserExceptions(err error) {
 	stat.statTotalUserExceptions.Inc()
 	stat.statTotalUserExceptions1min.Inc()
@@ -274,10 +283,12 @@ func (stat *StatWithLabelValues) addUserException(err error) {
 	now := time.Now()
 	ts := now.UnixNano()
 	errorTS := LatestException{err, ts}
+	stat.exceptionsMu.Lock()
 	stat.latestUserException = append(stat.latestUserException, errorTS)
 	if len(stat.latestUserException) > 10 {
 		stat.latestUserException = stat.latestUserException[1:]
 	}
+	stat.exceptionsMu.Unlock()
 	// report exception via prometheus
 	stat.reportUserExceptionPrometheus(err)
 }
@@ -304,10 +315,12 @@ func (stat *StatWithLabelValues) addSysException(exception error) {
 	now := time.Now()
 	ts := now.UnixNano()
 	errorTS := LatestException{exception, ts}
+	stat.exceptionsMu.Lock()
 	stat.latestSysException = append(stat.latestSysException, errorTS)
 	if len(stat.latestSysException) > 10 {
 		stat.latestSysException = stat.latestSysException[1:]
 	}
+	stat.exceptionsMu.Unlock()
 	// report exception via prometheus
 	stat.reportSystemExceptionPrometheus(exception)
 }
