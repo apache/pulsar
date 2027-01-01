@@ -21,6 +21,9 @@
 # 2 s apart, at 20, 22 and 24 s, and the last one alone at 60 s. The scenario extends this one and changes only the topic's
 # type and the client.
 extends: iot-scalable-telemetry-max-rate-control.yaml
+# Every second rather than every 5, so that each application that joins has a backlog of its own in the report
+topicStats:
+  intervalSeconds: 1
 workloads:
   iotTelemetry:
     rate: 30000
