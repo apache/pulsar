@@ -349,21 +349,16 @@ public class RangeSetWrapperTest {
         // delete only (0,100)
         set.remove(Range.open(new LongPair(0, 99), new LongPair(0, 105)));
 
-        /**
-         * delete all keys from [2,27]->[4,15] : remaining [2,25..26,28], [4,16..20]
-         */
+        // The closed range includes the last entry of key 2, (2, 28).
         set.remove(Range.closed(new LongPair(2, 27), new LongPair(4, 15)));
 
-        List<Range<LongPair>> ranges = new ArrayList<>(set.asRanges());
-        int count = 0;
-        assertEquals(ranges.get(count++), (Range.openClosed(new LongPair(0, 97), new LongPair(0, 99))));
-        assertEquals(ranges.get(count++), (Range.openClosed(new LongPair(1, -1), new LongPair(1, 5))));
-        assertEquals(ranges.get(count++), (Range.openClosed(new LongPair(1, 9), new LongPair(1, 15))));
-        assertEquals(ranges.get(count++), (Range.openClosed(new LongPair(2, -1), new LongPair(2, 10))));
-
-        assertEquals(ranges.get(count++), (Range.openClosed(new LongPair(2, 24), new LongPair(2, 26))));
-        assertEquals(ranges.get(count++), (Range.openClosed(new LongPair(2, 27), new LongPair(2, 28))));
-        assertEquals(ranges.get(count++), (Range.openClosed(new LongPair(4, 15), new LongPair(4, 20))));
+        assertEquals(set.asRanges(), List.of(
+                Range.openClosed(new LongPair(0, 97), new LongPair(0, 99)),
+                Range.openClosed(new LongPair(1, -1), new LongPair(1, 5)),
+                Range.openClosed(new LongPair(1, 9), new LongPair(1, 15)),
+                Range.openClosed(new LongPair(2, -1), new LongPair(2, 10)),
+                Range.openClosed(new LongPair(2, 24), new LongPair(2, 26)),
+                Range.openClosed(new LongPair(4, 15), new LongPair(4, 20))));
     }
 
     @Test

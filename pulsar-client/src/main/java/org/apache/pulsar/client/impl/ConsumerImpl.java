@@ -1281,7 +1281,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
 
     /** Discard queued messages and, on reconnect, save the position to request on the next subscribe. */
     @VisibleForTesting
-    void clearReceiverQueue(boolean updateStartMessageId) {
+    synchronized void clearReceiverQueue(boolean updateStartMessageId) {
         List<Message<?>> currentMessageQueue = new ArrayList<>(incomingMessages.size());
         incomingMessages.drainTo(currentMessageQueue);
         MessageIdAdv nextMessageInQueue =
