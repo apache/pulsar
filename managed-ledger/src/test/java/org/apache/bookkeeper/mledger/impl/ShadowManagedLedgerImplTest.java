@@ -27,6 +27,7 @@ import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.timeout;
 import static org.mockito.Mockito.verify;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
@@ -45,10 +46,13 @@ import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 import lombok.Cleanup;
 import lombok.CustomLog;
 import org.apache.bookkeeper.client.BKException;
+import org.apache.bookkeeper.client.BookKeeper;
+import org.apache.bookkeeper.client.api.OpenBuilder;
 import org.apache.bookkeeper.client.api.ReadHandle;
 import org.apache.bookkeeper.mledger.AsyncCallbacks;
 import org.apache.bookkeeper.mledger.Entry;
@@ -304,6 +308,18 @@ public class ShadowManagedLedgerImplTest extends MockedBookKeeperTestCase {
     }
 
     @Test(timeOut = 20000)
+    public void testShadowTrimDoesNotTrustTheOpenLedgerEntryCount() throws Exception {
+        ManagedLedgerImpl source = openSourceManagedLedgerWithClosedLedgers("source_trim_count");
+        ShadowManagedLedgerImpl shadow = openShadowManagedLedger("shadow_trim_count", source.getName());
+        // The shadow missed the source's close notification before receiving the removal.
+        for (long count : List.of(0L, 1L)) {
+            long id = shadow.ledgers.firstKey();
+            shadow.doDeleteLedgers(List.of(new LedgerInfo().setLedgerId(id).setEntries(count)));
+            assertEquals(shadow.getLastTrimmedPosition(), PositionFactory.create(id, Long.MAX_VALUE));
+        }
+    }
+
+    @Test(timeOut = 20000)
     public void testShadowTrimSkipsMissingCandidates() throws Exception {
         ManagedLedgerImpl source = openSourceManagedLedgerWithClosedLedgers("source_trim_missing");
         ShadowManagedLedgerImpl shadow = spy(openShadowManagedLedger("shadow_trim_missing", source.getName()));
@@ -501,6 +517,55 @@ public class ShadowManagedLedgerImplTest extends MockedBookKeeperTestCase {
             }
         }
         assertEquals(readPositions, positions.subList(storedEntries, positions.size()));
+    }
+
+    @DataProvider(name = "shadowLoaded")
+    public Object[][] shadowLoaded() {
+        return new Object[][] {{false}, {true}};
+    }
+
+    @Test(timeOut = 30000, dataProvider = "shadowLoaded")
+    public void testReopenedShadowSkipsLedgersDeletedBySource(boolean shadowLoaded) throws Exception {
+        String suffix = shadowLoaded ? "_loaded" : "_unloaded";
+        ManagedLedgerImpl source = openSourceManagedLedgerWithClosedLedgers("source_deleted" + suffix);
+        ShadowManagedLedgerImpl shadow = openShadowManagedLedger("shadow_deleted" + suffix, source.getName());
+        shadow.openCursor("unread", InitialPosition.Earliest);
+        // This cursor has acknowledged an entry in each of the ledgers that the source deletes
+        long firstLedgerId = source.ledgers.firstKey();
+        ManagedCursor partlyAcked = shadow.openCursor("partly_acked", InitialPosition.Earliest);
+        partlyAcked.markDelete(PositionFactory.create(firstLedgerId, 0));
+        partlyAcked.delete(PositionFactory.create(source.ledgers.higherKey(firstLedgerId), 0));
+        if (!shadowLoaded) {
+            shadow.close();
+        }
+
+        // The source deletes its closed ledgers and keeps the current one, which has one entry
+        source.asyncTruncate().get(5, TimeUnit.SECONDS);
+        assertEquals(source.ledgers.size(), 1);
+        if (shadowLoaded) {
+            Awaitility.await().untilAsserted(() -> assertEquals(ledgerIds(shadow), ledgerIds(source)));
+            shadow.close();
+        }
+
+        ShadowManagedLedgerImpl reopened = openShadowManagedLedger(shadow.getName(), source.getName());
+        assertEquals(ledgerIds(reopened), ledgerIds(source));
+        assertEquals(reopened.getNumberOfEntries(), 1);
+        if (!shadowLoaded) {
+            // Compacted reads must distinguish a recovered acknowledgment from an unread subscription.
+            assertTrue(reopened.openCursor("partly_acked").getMarkDeletedPosition().isAcknowledgedLedgerBoundary());
+            assertFalse(reopened.openCursor("unread").getMarkDeletedPosition().isAcknowledgedLedgerBoundary());
+        }
+        for (String cursorName : List.of("unread", "partly_acked", "new")) {
+            ManagedCursor cursor = reopened.openCursor(cursorName, InitialPosition.Earliest);
+            assertEquals(cursor.getNumberOfEntriesInBacklog(false), 1, cursorName);
+            // A consumer can still acknowledge a deleted entry that it received before the shadow was reopened
+            cursor.delete(PositionFactory.create(firstLedgerId, 1));
+            assertEquals(cursor.getNumberOfEntriesInBacklog(false), 1, cursorName);
+            List<Entry> entries = cursor.readEntries(10);
+            List<Position> positions = entries.stream().map(Entry::getPosition).toList();
+            entries.forEach(Entry::release);
+            assertEquals(positions, List.of(source.getLastConfirmedEntry()), cursorName);
+        }
     }
 
     @Test
@@ -904,47 +969,165 @@ public class ShadowManagedLedgerImplTest extends MockedBookKeeperTestCase {
         });
     }
 
-    @DataProvider(name = "shadowLoaded")
-    public Object[][] shadowLoaded() {
-        return new Object[][] {{false}, {true}};
+    private ManagedLedgerImpl openSourceWithTwoEntriesPerLedger(String name) throws Exception {
+        return (ManagedLedgerImpl) factory.open(name, defaultConfig()
+                .setMaxEntriesPerLedger(2)
+                .setRetentionTime(-1, TimeUnit.DAYS)
+                .setRetentionSizeInMB(-1));
     }
 
-    @Test(timeOut = 30000, dataProvider = "shadowLoaded")
-    public void testReopenedShadowSkipsLedgersDeletedBySource(boolean shadowLoaded) throws Exception {
-        String suffix = shadowLoaded ? "_loaded" : "_unloaded";
-        ManagedLedgerImpl source = openSourceManagedLedgerWithClosedLedgers("source_deleted" + suffix);
-        ShadowManagedLedgerImpl shadow = openShadowManagedLedger("shadow_deleted" + suffix, source.getName());
-        shadow.openCursor("unread", InitialPosition.Earliest);
-        // This cursor has acknowledged an entry in each of the ledgers that the source deletes
-        long firstLedgerId = source.ledgers.firstKey();
-        ManagedCursor partlyAcked = shadow.openCursor("partly_acked", InitialPosition.Earliest);
-        partlyAcked.markDelete(PositionFactory.create(firstLedgerId, 0));
-        partlyAcked.delete(PositionFactory.create(source.ledgers.higherKey(firstLedgerId), 0));
-        if (!shadowLoaded) {
-            shadow.close();
+    private static CompletableFuture<Position> replicate(ShadowManagedLedgerImpl shadow, byte[] data,
+                                                         Position position) {
+        CompletableFuture<Position> added = new CompletableFuture<>();
+        shadow.asyncAddEntry(data, new AsyncCallbacks.AddEntryCallback() {
+            @Override
+            public void addComplete(Position position, ByteBuf entryData, Object ctx) {
+                added.complete(position);
+            }
+
+            @Override
+            public void addFailed(ManagedLedgerException exception, Object ctx) {
+                added.completeExceptionally(exception);
+            }
+        }, position);
+        return added;
+    }
+
+    /**
+     * The load of a shadow that is waiting for its first open of a source ledger.
+     */
+    private final class ShadowLoad {
+        private final String sourceName;
+        private final ShadowManagedLedgerImpl shadow;
+        private final CompletableFuture<ReadHandle> firstOpen = new CompletableFuture<>();
+        private final CompletableFuture<MetaStore.UpdateCallback<ManagedLedgerInfo>> sourceWatch =
+                new CompletableFuture<>();
+        private final CompletableFuture<Void> loaded = new CompletableFuture<>();
+
+        /**
+         * @param completeOtherOpens whether other opens complete, at once, while the first one is in progress
+         */
+        ShadowLoad(String name, String sourceName, boolean completeOtherOpens) {
+            this.sourceName = sourceName;
+            BookKeeper bookKeeper = spy(bkc);
+            AtomicInteger opens = new AtomicInteger();
+            doAnswer(newOpen -> {
+                OpenBuilder builder = spy((OpenBuilder) newOpen.callRealMethod());
+                if (opens.getAndIncrement() == 0) {
+                    doReturn(firstOpen).when(builder).execute();
+                } else if (!firstOpen.isDone()) {
+                    doAnswer(execute -> {
+                        CompletableFuture<?> open = (CompletableFuture<?>) execute.callRealMethod();
+                        open.get(5, TimeUnit.SECONDS);
+                        return completeOtherOpens ? open : new CompletableFuture<>();
+                    }).when(builder).execute();
+                }
+                return builder;
+            }).when(bookKeeper).newOpenLedgerOp();
+            // The test passes the updates of the source to the shadow
+            MetaStore store = spy(factory.getMetaStore());
+            doAnswer(watch -> sourceWatch.complete(watch.getArgument(1))).when(store)
+                    .watchManagedLedgerInfo(eq(sourceName), any());
+
+            ManagedLedgerConfig config = defaultConfig();
+            config.setShadowSourceName(sourceName);
+            config.setProperties(Map.of(ManagedLedgerConfig.PROPERTY_SOURCE_TOPIC_KEY, "source_topic"));
+            shadow = new ShadowManagedLedgerImpl(factory, bookKeeper, store, config, factory.scheduledExecutor, name,
+                    null);
+            shadow.initialize(new ManagedLedgerImpl.ManagedLedgerInitializeLedgerCallback() {
+                @Override
+                public void initializeComplete() {
+                    loaded.complete(null);
+                }
+
+                @Override
+                public void initializeFailed(ManagedLedgerException e) {
+                    loaded.completeExceptionally(e);
+                }
+            }, null);
+            verify(bookKeeper, timeout(5000)).newOpenLedgerOp();
         }
 
-        // The source deletes its closed ledgers and keeps the current one, which has one entry
-        source.asyncTruncate().get(5, TimeUnit.SECONDS);
-        assertEquals(source.ledgers.size(), 1);
-        if (shadowLoaded) {
-            Awaitility.await().untilAsserted(() -> assertEquals(ledgerIds(shadow), ledgerIds(source)));
-            shadow.close();
+        void updateSource() throws Exception {
+            SourceInfo source = readSourceInfo(sourceName);
+            sourceWatch.get(5, TimeUnit.SECONDS).onUpdate(source.info(), source.stat());
+            // Wait for the update, and then for the callback of an open that it started
+            awaitExecutorTasks(shadow);
+            awaitExecutorTasks(shadow);
         }
 
-        ShadowManagedLedgerImpl reopened = openShadowManagedLedger(shadow.getName(), source.getName());
-        assertEquals(ledgerIds(reopened), ledgerIds(source));
-        assertEquals(reopened.getNumberOfEntries(), 1);
-        for (String cursorName : List.of("unread", "partly_acked", "new")) {
-            ManagedCursor cursor = reopened.openCursor(cursorName, InitialPosition.Earliest);
-            assertEquals(cursor.getNumberOfEntriesInBacklog(false), 1, cursorName);
-            // A consumer can still acknowledge a deleted entry that it received before the shadow was reopened
-            cursor.delete(PositionFactory.create(firstLedgerId, 1));
-            assertEquals(cursor.getNumberOfEntriesInBacklog(false), 1, cursorName);
-            List<Entry> entries = cursor.readEntries(10);
-            List<Position> positions = entries.stream().map(Entry::getPosition).toList();
-            entries.forEach(Entry::release);
-            assertEquals(positions, List.of(source.getLastConfirmedEntry()), cursorName);
+        void completeFirstOpen(long ledgerId) {
+            bkc.newOpenLedgerOp()
+                    .withRecovery(false)
+                    .withLedgerId(ledgerId)
+                    .withDigestType(shadow.getConfig().getDigestType())
+                    .withPassword(shadow.getConfig().getPassword())
+                    .execute()
+                    .whenComplete((handle, ex) -> {
+                        if (ex != null) {
+                            firstOpen.completeExceptionally(ex);
+                        } else {
+                            firstOpen.complete(handle);
+                        }
+                    });
         }
+    }
+
+    @Test(timeOut = 30000)
+    public void testSourceRollsOverDuringShadowLoad() throws Exception {
+        ManagedLedgerImpl source = openSourceWithTwoEntriesPerLedger("source_rollover_during_load");
+        byte[] data = new byte[10];
+        long firstLedgerId = source.addEntry(data).getLedgerId();
+        ShadowLoad load = new ShadowLoad("shadow_rollover_during_load", source.getName(), true);
+        @Cleanup ShadowManagedLedgerImpl shadow = load.shadow;
+
+        source.addEntry(data);
+        Position position = source.addEntry(data);
+        assertThat(position.getLedgerId()).isGreaterThan(firstLedgerId);
+        load.updateSource();
+        load.completeFirstOpen(firstLedgerId);
+        assertThat(load.loaded).succeedsWithin(Duration.ofSeconds(10));
+
+        // No other update of the source follows
+        assertThat(replicate(shadow, data, position)).succeedsWithin(Duration.ofSeconds(10)).isEqualTo(position);
+        assertEquals(shadow.currentLedger.getId(), position.getLedgerId());
+        assertEquals(shadow.getLastConfirmedEntry(), position);
+        assertEquals(ledgerIds(shadow), ledgerIds(source));
+    }
+
+    @DataProvider
+    public Object[][] updateArrivesDuringLoad() {
+        return new Object[][]{{true}, {false}};
+    }
+
+    @Test(timeOut = 30000, dataProvider = "updateArrivesDuringLoad")
+    public void testSourceDeletesLastLedgerDuringShadowLoad(boolean updateArrivesDuringLoad) throws Exception {
+        String sourceName = "source_delete_during_load_" + updateArrivesDuringLoad;
+        String shadowName = "shadow_delete_during_load_" + updateArrivesDuringLoad;
+        byte[] data = new byte[10];
+        ManagedLedgerImpl source = openSourceWithTwoEntriesPerLedger(sourceName);
+        long firstLedgerId = source.addEntry(data).getLedgerId();
+        // The shadow has been loaded before and has a cursor
+        ShadowManagedLedgerImpl earlierShadow = openShadowManagedLedger(shadowName, sourceName);
+        earlierShadow.openCursor("cursor");
+        earlierShadow.close();
+        ShadowLoad load = new ShadowLoad(shadowName, sourceName, false);
+        @Cleanup ShadowManagedLedgerImpl shadow = load.shadow;
+
+        // A reload of the source creates an empty ledger, so that the first ledger can be deleted
+        source.close();
+        source = openSourceWithTwoEntriesPerLedger(sourceName);
+        source.asyncTruncate().get(10, TimeUnit.SECONDS);
+        Awaitility.await().until(() -> !bkc.getLedgers().contains(firstLedgerId));
+        if (updateArrivesDuringLoad) {
+            load.updateSource();
+        }
+        load.completeFirstOpen(firstLedgerId);
+        assertThat(load.loaded).succeedsWithin(Duration.ofSeconds(10));
+
+        assertEquals(shadow.currentLedger.getId(), source.currentLedger.getId());
+        Position position = source.addEntry(data);
+        assertThat(replicate(shadow, data, position)).succeedsWithin(Duration.ofSeconds(10)).isEqualTo(position);
+        assertEquals(shadow.getLastConfirmedEntry(), position);
     }
 }

@@ -1,0 +1,50 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# The control of iot-scalable-telemetry-stream-crash.yaml: the partitioned topics with Failover subscriptions,
+# acknowledged cumulatively. The broker gives a crashed consumer's partitions to others when its connection closes, and
+# they get messages after activeConsumerFailoverDelayTimeMillis, 1 s by default. iot-scalable-telemetry-stream-crash.yaml
+# extends it and changes only the topics' type and the client.
+extends: iot-scalable-telemetry-control.yaml
+workloads:
+  iotTelemetry:
+    # 60 s before the crash, and long enough after it to see what the 60 s of a scalable topic's grace period do
+    measurement:
+      seconds: 180
+    timeoutSeconds: 400
+    applications:
+      count: 4
+      podsPerApplication: 4
+      subscriptionType: Failover
+      acknowledgment: cumulative
+      # A client for each pod, since the pod's client goes down with it
+      clientCount: 16
+      client:
+        ioThreads: 1
+        listenerThreads: 1
+      # The pods stay open until every subscription is without a backlog
+      drainCheckSeconds: 60
+      # A crash has messages delivered again, but nothing here may have one stored twice
+      failOnRepublishedDuplicates: true
+      # A partition gets about 100 messages per second, so without a cause such a gap is rare
+      deliveryGapMillis: 100
+    behaviors:
+      # One pod of each application, the same in both scenarios, is gone from here until the end, without closing its
+      # consumers. With reconnect true, its client stays and connects again by itself.
+      podCrash:
+        startSeconds: 60
+        reconnect: false

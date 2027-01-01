@@ -24,6 +24,8 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import io.netty.channel.EventLoopGroup;
 import io.netty.util.concurrent.DefaultThreadFactory;
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -37,12 +39,19 @@ import lombok.Cleanup;
 import lombok.CustomLog;
 import org.apache.pulsar.client.admin.PulsarAdminException;
 import org.apache.pulsar.client.api.Consumer;
+import org.apache.pulsar.client.api.MessageIdAdv;
 import org.apache.pulsar.client.api.PulsarClientException;
 import org.apache.pulsar.client.api.v5.Message;
 import org.apache.pulsar.client.api.v5.Producer;
 import org.apache.pulsar.client.api.v5.QueueConsumer;
+import org.apache.pulsar.client.api.v5.QueueConsumerBuilder;
 import org.apache.pulsar.client.api.v5.StreamConsumer;
+import org.apache.pulsar.client.api.v5.Transaction;
 import org.apache.pulsar.client.api.v5.V5ClientBaseTest;
+import org.apache.pulsar.client.api.v5.config.BackoffPolicy;
+import org.apache.pulsar.client.api.v5.config.BatchingPolicy;
+import org.apache.pulsar.client.api.v5.config.ChunkingPolicy;
+import org.apache.pulsar.client.api.v5.config.ProcessingTimeoutPolicy;
 import org.apache.pulsar.client.api.v5.config.SubscriptionInitialPosition;
 import org.apache.pulsar.client.api.v5.schema.Schema;
 import org.apache.pulsar.client.impl.ClientCnx;
@@ -52,6 +61,7 @@ import org.apache.pulsar.client.impl.ScalableTopicsWatcherSession;
 import org.apache.pulsar.client.impl.conf.ClientConfigurationData;
 import org.apache.pulsar.client.impl.conf.ConsumerConfigurationData;
 import org.apache.pulsar.client.impl.metrics.InstrumentProvider;
+import org.apache.pulsar.client.impl.transaction.TransactionImpl;
 import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.scalable.SegmentTopicName;
 import org.apache.pulsar.common.util.netty.EventLoopUtil;
@@ -66,7 +76,8 @@ import org.testng.annotations.Test;
  *       including a topic of the initial snapshot;</li>
  *   <li>a topic that leaves the matching set while it is being attached, because its properties stop
  *       matching the filter or because it is deleted, is not attached once the attach completes, and is
- *       not retried.</li>
+ *       not retried;</li>
+ *   <li>messages of a topic that is still being attached can be acknowledged.</li>
  * </ul>
  *
  * <p>The tests inject the faults into the segment subscriptions of the v4 client the consumer runs on.
@@ -84,14 +95,16 @@ public class V5NamespaceConsumerTopicAttachTest extends V5ClientBaseTest {
         private final List<ScalableTopicsWatcher> watchers;
         private final Set<String> failingTopics = ConcurrentHashMap.newKeySet();
         private final Set<String> heldTopics = ConcurrentHashMap.newKeySet();
-        private final CompletableFuture<Void> attachAllowed = new CompletableFuture<>();
+        private final Set<String> topicsWithHeldSegment = ConcurrentHashMap.newKeySet();
+        private volatile CompletableFuture<Void> attachAllowed = new CompletableFuture<>();
         private final Map<String, AtomicInteger> attachRequests = new ConcurrentHashMap<>();
         private final Map<String, AtomicInteger> settledAttaches = new ConcurrentHashMap<>();
         private final Map<String, List<Consumer<?>>> segmentConsumers = new ConcurrentHashMap<>();
         private final Map<String, AtomicInteger> lookups = new ConcurrentHashMap<>();
 
-        static FaultyClient create(String serviceUrl) throws Exception {
+        static FaultyClient create(String serviceUrl, boolean transactions) throws Exception {
             ClientConfigurationData conf = new ClientConfigurationData();
+            conf.setEnableTransaction(transactions);
             conf.setServiceUrl(serviceUrl);
             conf.setStatsIntervalSeconds(0);
             EventLoopGroup eventLoopGroup =
@@ -124,6 +137,11 @@ public class V5NamespaceConsumerTopicAttachTest extends V5ClientBaseTest {
             heldTopics.add(topic);
         }
 
+        /** Hold back only the subscription to segment 1 of the topic. */
+        void holdSegment1(String topic) {
+            topicsWithHeldSegment.add(topic);
+        }
+
         void allowAttach() {
             attachAllowed.complete(null);
         }
@@ -132,6 +150,19 @@ public class V5NamespaceConsumerTopicAttachTest extends V5ClientBaseTest {
         void failHeldAttaches() {
             attachAllowed.completeExceptionally(
                     new PulsarClientException.ConnectException("Injected segment subscribe failure"));
+        }
+
+        /** Fail the segment subscriptions held back so far, and hold back later ones. */
+        void failHeldAttachesOnce() {
+            CompletableFuture<Void> held = attachAllowed;
+            attachAllowed = new CompletableFuture<>();
+            held.completeExceptionally(
+                    new PulsarClientException.ConnectException("Injected segment subscribe failure"));
+        }
+
+        /** Close the consumer of segment 0 only, as when a failed attempt is about to close its consumers. */
+        void closeSegment0(String topic) throws Exception {
+            segmentConsumers.get(topic).get(0).close();
         }
 
         /** How many segment subscriptions to the topic were requested, whether held, failed or not. */
@@ -186,8 +217,9 @@ public class V5NamespaceConsumerTopicAttachTest extends V5ClientBaseTest {
                 attach = CompletableFuture.failedFuture(
                         new PulsarClientException.ConnectException("Injected segment subscribe failure"));
             } else {
-                CompletableFuture<Void> allowed =
-                        heldTopics.contains(topic) ? attachAllowed : CompletableFuture.completedFuture(null);
+                boolean held = heldTopics.contains(topic)
+                        || topicsWithHeldSegment.contains(topic) && conf.getSingleTopic().endsWith("-1");
+                CompletableFuture<Void> allowed = held ? attachAllowed : CompletableFuture.completedFuture(null);
                 attach = allowed.thenCompose(__ -> super.subscribeSegmentAsync(conf, schema))
                         .thenApply(consumer -> {
                             segmentConsumers.computeIfAbsent(topic, __ -> new CopyOnWriteArrayList<>())
@@ -385,10 +417,408 @@ public class V5NamespaceConsumerTopicAttachTest extends V5ClientBaseTest {
         });
     }
 
+    /** The messages of a segment are delivered while another segment of the topic is still being subscribed. */
+    @Test
+    public void testQueueConsumerAcknowledgesWhileTheTopicIsBeingAttached() throws Exception {
+        PulsarClientV5 client = newFaultyClient();
+        FaultyClient faulty = (FaultyClient) client.v4Client();
+        QueueConsumer<String> consumer = newNamespaceQueueConsumer(client);
+        String topic = newTopicWithHeldSegment1(faulty);
+        List<Set<String>> sent = sendToBothSegments(topic);
+
+        for (Message<String> msg : receiveExactly(consumer, sent.get(0))) {
+            consumer.acknowledge(msg.id());
+        }
+        assertNotAttached(consumer, topic);
+        faulty.allowAttach();
+        // Not acknowledged.
+        receiveExactly(consumer, sent.get(1));
+        awaitAttached(consumer, topic);
+        consumer.close();
+
+        assertRedeliveredToNewConsumer(topic, sent.get(1));
+    }
+
+    @Test
+    public void testQueueConsumerNegativelyAcknowledgesWhileTheTopicIsBeingAttached() throws Exception {
+        PulsarClientV5 client = newFaultyClient();
+        FaultyClient faulty = (FaultyClient) client.v4Client();
+        QueueConsumer<String> consumer = newNamespaceQueueConsumer(client);
+        String topic = newTopicWithHeldSegment1(faulty);
+        List<Set<String>> sent = sendToBothSegments(topic);
+
+        for (Message<String> msg : receiveExactly(consumer, sent.get(0))) {
+            consumer.negativeAcknowledge(msg.id());
+        }
+        // Only passed on once the topic is attached: the consumer of a failed attempt must not get it.
+        assertThat(consumer.receive(Duration.ofSeconds(1))).isNull();
+        assertNotAttached(consumer, topic);
+        faulty.allowAttach();
+
+        Set<String> all = new HashSet<>(sent.get(0));
+        all.addAll(sent.get(1));
+        receiveExactly(consumer, all);
+    }
+
+    /** A message can be redelivered while the topic is being attached, after the processing timeout. */
+    @Test
+    public void testQueueConsumerKeepsOneNegativeAckForAMessageRedeliveredWhileTheTopicIsBeingAttached()
+            throws Exception {
+        PulsarClientV5 client = newFaultyClient();
+        FaultyClient faulty = (FaultyClient) client.v4Client();
+        QueueConsumer<String> consumer = track(newNamespaceQueueConsumerBuilder(client, Duration.ofMillis(100))
+                .processingTimeout(ProcessingTimeoutPolicy.of(Duration.ofSeconds(1)))
+                .subscribe());
+        String topic = newTopicWithHeldSegment1(faulty);
+        List<Set<String>> sent = sendToBothSegments(topic);
+
+        Map<String, Integer> deliveries = new HashMap<>();
+        while (deliveries.size() < sent.get(0).size() || deliveries.containsValue(1)) {
+            Message<String> msg = consumer.receive(Duration.ofSeconds(10));
+            assertThat(msg).as("message, after %s", deliveries).isNotNull();
+            deliveries.merge(msg.value(), 1, Integer::sum);
+            consumer.negativeAcknowledge(msg.id());
+        }
+        assertThat(deliveries.keySet()).isEqualTo(sent.get(0));
+        var attempt = ((MultiTopicQueueConsumer<String>) consumer).attachAttemptForTesting(topic);
+        assertThat(attempt.waitingNegativeAcks()).as("negative acks kept").isEqualTo(sent.get(0).size());
+
+        faulty.allowAttach();
+        awaitAttached(consumer, topic);
+        Awaitility.await().untilAsserted(() ->
+                assertThat(attempt.waitingNegativeAcks()).as("negative acks kept").isZero());
+    }
+
+    /** The messages are redelivered because the failed attempt closes its consumer, and only once. */
+    @Test
+    public void testQueueConsumerDropsNegativeAcksOfAFailedAttachAttempt() throws Exception {
+        PulsarClientV5 client = newFaultyClient();
+        FaultyClient faulty = (FaultyClient) client.v4Client();
+        QueueConsumer<String> consumer = newNamespaceQueueConsumer(client);
+        String topic = newTopicWithHeldSegment1(faulty);
+        List<Set<String>> sent = sendToBothSegments(topic);
+        for (Message<String> msg : receiveExactly(consumer, sent.get(0))) {
+            consumer.negativeAcknowledge(msg.id());
+        }
+        var attempt = ((MultiTopicQueueConsumer<String>) consumer).attachAttemptForTesting(topic);
+        assertThat(attempt.waitingNegativeAcks()).as("negative acks kept").isEqualTo(sent.get(0).size());
+
+        faulty.failHeldAttachesOnce();
+        receiveExactly(consumer, sent.get(0));
+        assertNotAttached(consumer, topic);
+        assertThat(attempt.waitingNegativeAcks()).as("negative acks kept for the failed attempt").isZero();
+        assertThat(((MultiTopicQueueConsumer<String>) consumer).attachAttemptForTesting(topic))
+                .as("the next attempt")
+                .isNotSameAs(attempt)
+                .satisfies(next -> assertThat(next.waitingNegativeAcks()).as("negative acks kept").isZero());
+        faulty.allowAttach();
+        receiveExactly(consumer, sent.get(1));
+        awaitAttached(consumer, topic);
+    }
+
+    /**
+     * An attempt closes its consumer when it fails. The acks sent before that count, and the next attempt takes the
+     * ack of a message that the failed one delivered.
+     */
+    @Test
+    public void testQueueConsumerAcknowledgesMessagesOfAFailedAttachAttempt() throws Exception {
+        PulsarClientV5 client = newFaultyClient();
+        FaultyClient faulty = (FaultyClient) client.v4Client();
+        QueueConsumer<String> consumer = newNamespaceQueueConsumer(client);
+        String topic = newTopicWithHeldSegment1(faulty);
+        List<Set<String>> sent = sendToBothSegments(topic);
+        List<Message<String>> received = receiveExactly(consumer, sent.get(0));
+        Message<String> first = received.get(0);
+        received.stream().skip(1).forEach(msg -> consumer.acknowledge(msg.id()));
+
+        faulty.failHeldAttachesOnce();
+        receiveExactly(consumer, Set.of(first.value()));
+        assertThat(faulty.attachRequests(topic)).as("segment subscriptions of two attempts").isEqualTo(4);
+        assertNotAttached(consumer, topic);
+        consumer.acknowledge(first.id());
+
+        faulty.allowAttach();
+        receiveExactly(consumer, sent.get(1));
+        awaitAttached(consumer, topic);
+        consumer.close();
+        assertRedeliveredToNewConsumer(topic, sent.get(1));
+    }
+
+    /**
+     * The next attempt's consumer doesn't know the chunks of a message that the failed one delivered. Acknowledging
+     * only the last chunk would leave a message that can't be assembled again.
+     */
+    @Test
+    public void testQueueConsumerDoesNotAcknowledgeAPartOfAChunkedMessageOfAFailedAttachAttempt() throws Exception {
+        PulsarClientV5 client = newFaultyClient();
+        FaultyClient faulty = (FaultyClient) client.v4Client();
+        // Without grouping, so that an ack would get to the broker before the next attempt has the whole message.
+        QueueConsumer<String> consumer = newNamespaceQueueConsumer(client, Duration.ZERO);
+        String topic = newTopicWithHeldSegment1(faulty);
+        String value = sendChunkedMessageToSegment0(topic);
+        Message<String> msg = receiveExactly(consumer, Set.of(value)).get(0);
+        assertThat(((MessageIdAdv) ((MessageIdV5) msg.id()).v4MessageId()).getFirstChunkMessageId())
+                .as("first chunk")
+                .isNotNull();
+
+        // The next attempt doesn't get the message before the ack.
+        faulty.hold(topic);
+        faulty.failHeldAttachesOnce();
+        Awaitility.await().until(() -> faulty.attachRequests(topic) == 4);
+        consumer.acknowledge(msg.id());
+        consumer.negativeAcknowledge(msg.id());
+        faulty.allowAttach();
+
+        // Dropped, so the whole message comes again, and can be acknowledged.
+        Message<String> redelivered = receiveExactly(consumer, Set.of(value)).get(0);
+        awaitAttached(consumer, topic);
+        consumer.acknowledge(redelivered.id());
+        // Every chunk of it.
+        Awaitility.await().untilAsserted(() ->
+                assertThat(admin.scalableTopics().getStats(topic).getSubscriptions().get("sub").getMsgBacklog())
+                        .as("backlog of the subscription")
+                        .isZero());
+    }
+
+    @Test
+    public void testQueueConsumerClosedWhileTheTopicIsBeingAttachedClosesAllSegments() throws Exception {
+        PulsarClientV5 client = newFaultyClient();
+        FaultyClient faulty = (FaultyClient) client.v4Client();
+        QueueConsumer<String> consumer = newNamespaceQueueConsumer(client);
+        String topic = newTopicWithHeldSegment1(faulty);
+        List<Set<String>> sent = sendToBothSegments(topic);
+        for (Message<String> msg : receiveExactly(consumer, sent.get(0))) {
+            consumer.acknowledge(msg.id());
+        }
+        assertNotAttached(consumer, topic);
+
+        consumer.close();
+        faulty.allowAttach();
+        Awaitility.await().until(() -> faulty.settledAttaches(topic) == 2);
+
+        Awaitility.await().atMost(15, SECONDS).during(3, SECONDS).untilAsserted(() ->
+                assertThat(faulty.attachedTopics()).as("topics with a segment subscription open").isEmpty());
+        assertRedeliveredToNewConsumer(topic, sent.get(1));
+    }
+
+    /** The acks count although the attempt that delivered the messages closes its consumer before the commit. */
+    @Test
+    public void testQueueConsumerAcknowledgesInACommittedTransactionDuringAFailedAttachAttempt() throws Exception {
+        PulsarClientV5 client = newFaultyClient(true);
+        FaultyClient faulty = (FaultyClient) client.v4Client();
+        QueueConsumer<String> consumer = newNamespaceQueueConsumer(client);
+        String topic = newTopicWithHeldSegment1(faulty);
+        List<Set<String>> sent = sendToBothSegments(topic);
+        Transaction txn = client.newTransaction();
+        for (Message<String> msg : receiveExactly(consumer, sent.get(0))) {
+            consumer.acknowledge(msg.id(), txn);
+        }
+        awaitAcknowledged(txn);
+
+        faulty.failHeldAttachesOnce();
+        Awaitility.await().until(() -> faulty.attachRequests(topic) == 4);
+        txn.commit();
+        faulty.allowAttach();
+        receiveExactly(consumer, sent.get(1));
+        awaitAttached(consumer, topic);
+        consumer.close();
+        assertRedeliveredToNewConsumer(topic, sent.get(1));
+    }
+
+    /** The messages come again although the consumer that acknowledged them is closed. */
+    @Test
+    public void testQueueConsumerAcknowledgesInAnAbortedTransactionDuringAFailedAttachAttempt() throws Exception {
+        PulsarClientV5 client = newFaultyClient(true);
+        FaultyClient faulty = (FaultyClient) client.v4Client();
+        QueueConsumer<String> consumer = newNamespaceQueueConsumer(client);
+        String topic = newTopicWithHeldSegment1(faulty);
+        List<Set<String>> sent = sendToBothSegments(topic);
+        Transaction txn = client.newTransaction();
+        for (Message<String> msg : receiveExactly(consumer, sent.get(0))) {
+            consumer.acknowledge(msg.id(), txn);
+        }
+        awaitAcknowledged(txn);
+
+        // The next attempt subscribes only after the abort.
+        faulty.hold(topic);
+        faulty.failHeldAttachesOnce();
+        Awaitility.await().until(() -> faulty.attachRequests(topic) == 4);
+        txn.abort();
+        faulty.allowAttach();
+
+        Set<String> all = new HashSet<>(sent.get(0));
+        all.addAll(sent.get(1));
+        receiveExactly(consumer, all);
+    }
+
+    /**
+     * An ack in a transaction isn't kept for a segment that the next attempt has yet to subscribe to: the transaction
+     * could end before. The message comes again, and can be acknowledged in the same transaction.
+     */
+    @Test
+    public void testQueueConsumerDropsAcksInATransactionBeforeTheNextAttachAttemptSubscribed() throws Exception {
+        PulsarClientV5 client = newFaultyClient(true);
+        FaultyClient faulty = (FaultyClient) client.v4Client();
+        QueueConsumer<String> consumer = newNamespaceQueueConsumer(client);
+        String topic = newTopicWithHeldSegment1(faulty);
+        List<Set<String>> sent = sendToBothSegments(topic);
+        List<Message<String>> received = receiveExactly(consumer, sent.get(0));
+        Transaction txn = client.newTransaction();
+
+        faulty.hold(topic);
+        faulty.failHeldAttachesOnce();
+        Awaitility.await().until(() -> faulty.attachRequests(topic) == 4);
+        received.forEach(msg -> consumer.acknowledge(msg.id(), txn));
+        faulty.allowAttach();
+
+        Set<String> all = new HashSet<>(sent.get(0));
+        all.addAll(sent.get(1));
+        List<Message<String>> receivedAgain = receiveExactly(consumer, all);
+        awaitAttached(consumer, topic);
+        receivedAgain.forEach(msg -> consumer.acknowledge(msg.id(), txn));
+        txn.commit();
+        consumer.close();
+        assertRedeliveredToNewConsumer(topic, Set.of());
+    }
+
+    /** The commit must not succeed without an ack that the segment's consumer refused. */
+    @Test
+    public void testQueueConsumerFailsTheCommitIfTheFailedAttachAttemptClosedTheSegmentBeforeTheAck()
+            throws Exception {
+        PulsarClientV5 client = newFaultyClient(true);
+        FaultyClient faulty = (FaultyClient) client.v4Client();
+        QueueConsumer<String> consumer = newNamespaceQueueConsumer(client);
+        String topic = newTopicWithHeldSegment1(faulty);
+        List<Set<String>> sent = sendToBothSegments(topic);
+        List<Message<String>> received = receiveExactly(consumer, sent.get(0));
+        Transaction txn = client.newTransaction();
+        consumer.acknowledge(received.get(0).id(), txn);
+        awaitAcknowledged(txn);
+
+        faulty.closeSegment0(topic);
+        received.stream().skip(1).forEach(msg -> consumer.acknowledge(msg.id(), txn));
+        assertThatThrownBy(() -> txn.async().commit().get(10, SECONDS))
+                .hasRootCauseInstanceOf(PulsarClientException.TransactionHasOperationFailedException.class);
+
+        // Aborted as a whole: every message comes again.
+        faulty.failHeldAttachesOnce();
+        receiveExactly(consumer, sent.get(0));
+        faulty.allowAttach();
+        receiveExactly(consumer, sent.get(1));
+        awaitAttached(consumer, topic);
+    }
+
     // --- Helpers ---
 
+    private QueueConsumer<String> newNamespaceQueueConsumer(PulsarClientV5 client) throws Exception {
+        return newNamespaceQueueConsumer(client, Duration.ofMillis(100));
+    }
+
+    private QueueConsumer<String> newNamespaceQueueConsumer(PulsarClientV5 client, Duration ackGroupTime)
+            throws Exception {
+        return track(newNamespaceQueueConsumerBuilder(client, ackGroupTime).subscribe());
+    }
+
+    private QueueConsumerBuilder<String> newNamespaceQueueConsumerBuilder(PulsarClientV5 client,
+                                                                          Duration ackGroupTime) {
+        return client.newQueueConsumer(Schema.string())
+                .namespace(getNamespace())
+                .subscriptionName("sub")
+                .subscriptionInitialPosition(SubscriptionInitialPosition.EARLIEST)
+                .acknowledgmentGroupTime(ackGroupTime)
+                .negativeAckRedeliveryBackoff(BackoffPolicy.exponential(
+                        Duration.ofMillis(200), Duration.ofMillis(200)));
+    }
+
+    /**
+     * Create a topic with two segments in the consumer's matching set, and wait until the consumer has subscribed to
+     * segment 0 and is held back at segment 1.
+     */
+    private String newTopicWithHeldSegment1(FaultyClient faulty) throws Exception {
+        String topic = newScalableTopicName();
+        faulty.holdSegment1(topic);
+        admin.scalableTopics().createScalableTopic(topic, 2);
+        Awaitility.await().until(() -> faulty.attachRequests(topic) == 2 && faulty.attachedTopics().contains(topic));
+        return topic;
+    }
+
+    /** Send messages to a topic with two segments. Returns the values that each segment got. */
+    private List<Set<String>> sendToBothSegments(String topic) throws Exception {
+        @Cleanup
+        Producer<String> producer = v5Client.newProducer(Schema.string()).topic(topic).create();
+        List<Set<String>> sent = List.of(new HashSet<>(), new HashSet<>());
+        for (int i = 0; i < 20; i++) {
+            MessageIdV5 id = (MessageIdV5) producer.newMessage().key("key-" + i).value("value-" + i).send();
+            sent.get((int) id.segmentId()).add("value-" + i);
+        }
+        assertThat(sent).allSatisfy(values -> assertThat(values).hasSizeGreaterThan(1));
+        return sent;
+    }
+
+    /** Send a message of several chunks to segment 0 of a topic with two segments. */
+    private String sendChunkedMessageToSegment0(String topic) throws Exception {
+        @Cleanup
+        Producer<String> producer = v5Client.newProducer(Schema.string())
+                .topic(topic)
+                .batchingPolicy(BatchingPolicy.ofDisabled())
+                .chunkingPolicy(ChunkingPolicy.builder().enabled(true).chunkSize(100).build())
+                .create();
+        String value = "x".repeat(1000);
+        MessageIdV5 id = (MessageIdV5) producer.newMessage().key("key-3").value(value).send();
+        assertThat(id.segmentId()).isZero();
+        return value;
+    }
+
+    /** Receive one message for each of these values, and check that no other message comes. */
+    private static List<Message<String>> receiveExactly(QueueConsumer<String> consumer, Set<String> values)
+            throws Exception {
+        List<Message<String>> received = new ArrayList<>();
+        for (int i = 0; i < values.size(); i++) {
+            Message<String> msg = consumer.receive(Duration.ofSeconds(10));
+            assertThat(msg).as("message %s of %s", i + 1, values.size()).isNotNull();
+            received.add(msg);
+        }
+        Message<String> other = consumer.receive(Duration.ofSeconds(1));
+        assertThat(other == null ? null : other.value()).as("another message").isNull();
+        assertThat(received.stream().map(Message::value)).containsExactlyInAnyOrderElementsOf(values);
+        return received;
+    }
+
+    private static void assertNotAttached(QueueConsumer<String> consumer, String topic) {
+        assertThat(((MultiTopicQueueConsumer<String>) consumer).attachedTopicsForTesting())
+                .as("topics the consumer is attached to")
+                .doesNotContain(topic);
+    }
+
+    private static void awaitAttached(QueueConsumer<String> consumer, String topic) {
+        Awaitility.await().untilAsserted(() ->
+                assertThat(((MultiTopicQueueConsumer<String>) consumer).attachedTopicsForTesting())
+                        .as("topics the consumer is attached to")
+                        .contains(topic));
+    }
+
+    /** A new consumer of the subscription gets the messages that weren't acknowledged. */
+    private void assertRedeliveredToNewConsumer(String topic, Set<String> values) throws Exception {
+        @Cleanup
+        QueueConsumer<String> next = v5Client.newQueueConsumer(Schema.string())
+                .topic(topic)
+                .subscriptionName("sub")
+                .subscribe();
+        receiveExactly(next, values);
+    }
+
     private PulsarClientV5 newFaultyClient() throws Exception {
-        return track(new PulsarClientV5(FaultyClient.create(getBrokerServiceUrl()), "faulty-client", null));
+        return newFaultyClient(false);
+    }
+
+    private PulsarClientV5 newFaultyClient(boolean transactions) throws Exception {
+        return track(new PulsarClientV5(FaultyClient.create(getBrokerServiceUrl(), transactions), "faulty-client",
+                transactions ? Duration.ofMinutes(2) : null));
+    }
+
+    /** Wait for the broker's answer to the acks in the transaction. */
+    private static void awaitAcknowledged(Transaction txn) throws Exception {
+        ((TransactionImpl) ((TransactionV5) txn).v4Transaction()).getOpFuture().get(30, SECONDS);
     }
 
     private String newScalableTopicName() {

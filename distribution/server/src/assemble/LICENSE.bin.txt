@@ -505,15 +505,15 @@ The Apache Software License, Version 2.0
     - org.jctools-jctools-core-4.0.7.jar
     - org.jctools-jctools-core-jdk11-4.0.7.jar
   * Vertx
-    - io.vertx-vertx-auth-common-4.5.37.jar
-    - io.vertx-vertx-bridge-common-4.5.37.jar
-    - io.vertx-vertx-core-4.5.37.jar
-    - io.vertx-vertx-web-4.5.37.jar
-    - io.vertx-vertx-web-common-4.5.37.jar
+    - io.vertx-vertx-auth-common-4.5.38.jar
+    - io.vertx-vertx-bridge-common-4.5.38.jar
+    - io.vertx-vertx-core-4.5.38.jar
+    - io.vertx-vertx-web-4.5.38.jar
+    - io.vertx-vertx-web-common-4.5.38.jar
   * Apache ZooKeeper
     - org.apache.zookeeper-zookeeper-jute-3.9.7.jar
   * Snappy Java
-    - org.xerial.snappy-snappy-java-1.1.10.12.jar
+    - org.xerial.snappy-snappy-java-1.1.10.13.jar
   * Google HTTP Client
     - com.google.http-client-google-http-client-gson-2.1.0.jar
     - com.google.http-client-google-http-client-2.1.0.jar
@@ -581,7 +581,7 @@ MIT License
     - com.github.oshi-oshi-common-6.12.0.jar
  * Auth0, Inc.
     - com.auth0-java-jwt-4.6.2.jar
-    - com.auth0-jwks-rsa-0.24.1.jar
+    - com.auth0-jwks-rsa-0.24.3.jar
 Protocol Buffers License
  * Protocol Buffers
    - com.google.protobuf-protobuf-java-4.36.2.jar -- ../licenses/LICENSE-protobuf.txt

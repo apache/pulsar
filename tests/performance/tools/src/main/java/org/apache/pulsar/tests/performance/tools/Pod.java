@@ -32,4 +32,9 @@ interface Pod extends AutoCloseable {
     void pause();
 
     void resume();
+
+    /** Before the pod's client goes down as in a crash: the failures that its consumers then have don't count, and it
+     * never closes. */
+    default void abandon() {
+    }
 }
