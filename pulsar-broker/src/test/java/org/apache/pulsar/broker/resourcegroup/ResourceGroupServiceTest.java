@@ -38,6 +38,7 @@ import org.apache.pulsar.common.naming.NamespaceName;
 import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.policies.data.ClusterData;
 import org.apache.pulsar.utils.TestLogAppender;
+import org.awaitility.Awaitility;
 import org.testng.Assert;
 import org.testng.annotations.AfterClass;
 import org.testng.annotations.BeforeClass;
@@ -78,6 +79,7 @@ public class ResourceGroupServiceTest extends MockedPulsarServiceBaseTest {
         // Somehow, pulsar.resourceUsageTransportManager is null here; work around for now.
         ResourceUsageTopicTransportManager transportMgr = new ResourceUsageTopicTransportManager(pulsar);
         this.rgs = new ResourceGroupService(pulsar, TimeUnit.MILLISECONDS, transportMgr, dummyQuotaCalc);
+        awaitInitialLoad(rgs);
     }
 
     @AfterClass(alwaysRun = true)
@@ -353,7 +355,14 @@ public class ResourceGroupServiceTest extends MockedPulsarServiceBaseTest {
      * Each test should create its own instance to ensure isolation.
      */
     private ResourceGroupService createResourceGroupService() {
-        return new ResourceGroupService(pulsar);
+        ResourceGroupService service = new ResourceGroupService(pulsar);
+        awaitInitialLoad(service);
+        return service;
+    }
+
+    private static void awaitInitialLoad(ResourceGroupService service) {
+        // These tests create groups only in memory. The initial metadata load would delete them as stale.
+        Awaitility.await().until(service::isInitialResourceGroupLoadComplete);
     }
 
     /**
