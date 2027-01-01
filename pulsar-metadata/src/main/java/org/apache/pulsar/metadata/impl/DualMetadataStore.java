@@ -110,6 +110,7 @@ public class DualMetadataStore implements MetadataStoreExtended {
 
     private final Set<ListenerRegistration<Notification>> listeners = ConcurrentHashMap.newKeySet();
     private final Set<ListenerRegistration<SessionEvent>> sessionListeners = ConcurrentHashMap.newKeySet();
+    private final Set<SequenceSubscription> pendingSequenceSubscriptions = ConcurrentHashMap.newKeySet();
 
     /**
      * A listener registered before the migration completed. It's registered with the source store, and with the
@@ -312,6 +313,7 @@ public class DualMetadataStore implements MetadataStoreExtended {
         listeners.forEach(registration -> registration.registerWithTarget(targetStore::registerCancellableListener));
         sessionListeners.forEach(registration ->
                 registration.registerWithTarget(targetStore::registerCancellableSessionListener));
+        pendingSequenceSubscriptions.forEach(SequenceSubscription::switchToTarget);
 
         sessionListeners.forEach(registration -> registration.accept(SessionEvent.SessionReestablished));
     }
@@ -546,12 +548,75 @@ public class DualMetadataStore implements MetadataStoreExtended {
     @Override
     public AutoCloseable subscribeSequence(String prefix, Consumer<String> listener, Set<Option> opts)
             throws MetadataStoreException {
-        return switch (migrationState.getPhase()) {
-            case NOT_STARTED, PREPARATION, COPYING, FAILED ->
-                    sourceStore.subscribeSequence(prefix, listener, opts);
-            case COMPLETED ->
-                    targetStore.subscribeSequence(prefix, listener, opts);
-        };
+        var phase = getMigrationPhase();
+        if (phase == MigrationPhase.COMPLETED && targetStore != null) {
+            return targetStore.subscribeSequence(prefix, listener, opts);
+        }
+
+        var subscription = new SequenceSubscription(prefix, listener, opts, phase);
+        pendingSequenceSubscriptions.add(subscription);
+        // Completion may have passed this subscription while it was being registered with the source.
+        // If the target isn't initialized yet, the completion handler will pick it up.
+        if (getMigrationPhase() == MigrationPhase.COMPLETED && targetStore != null) {
+            subscription.switchToTarget();
+        }
+        return subscription;
+    }
+
+    private final class SequenceSubscription implements AutoCloseable {
+        private final String prefix;
+        private final Consumer<String> listener;
+        private final Set<Option> opts;
+        private AutoCloseable handle;
+
+        private SequenceSubscription(String prefix, Consumer<String> listener, Set<Option> opts, MigrationPhase phase)
+                throws MetadataStoreException {
+            this.prefix = prefix;
+            this.listener = listener;
+            this.opts = opts == null ? Set.of() : Set.copyOf(opts);
+            if (phase != MigrationPhase.COMPLETED) {
+                handle = sourceStore.subscribeSequence(prefix, listener, this.opts);
+            }
+        }
+
+        private void switchToTarget() {
+            AutoCloseable previous;
+            synchronized (this) {
+                // A concurrent close or switch may have already removed this subscription.
+                if (!pendingSequenceSubscriptions.contains(this)) {
+                    return;
+                }
+                previous = handle;
+                try {
+                    // Oxia starts with the latest key, including a write made during the switch.
+                    handle = targetStore.subscribeSequence(prefix, listener, opts);
+                } catch (Exception e) {
+                    log.error().attr("prefix", prefix).exception(e).log("Failed to subscribe to sequence on target");
+                    return;
+                }
+                pendingSequenceSubscriptions.remove(this);
+            }
+            if (previous != null) {
+                try {
+                    previous.close();
+                } catch (Exception e) {
+                    log.warn().attr("prefix", prefix).exception(e).log("Failed to close source sequence subscription");
+                }
+            }
+        }
+
+        @Override
+        public void close() throws Exception {
+            AutoCloseable current;
+            synchronized (this) {
+                pendingSequenceSubscriptions.remove(this);
+                current = handle;
+                handle = null;
+            }
+            if (current != null) {
+                current.close();
+            }
+        }
     }
 
     @Override

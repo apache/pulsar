@@ -1132,11 +1132,14 @@ public abstract class ConsumerBase<T> extends HandlerState implements Consumer<T
     }
 
     protected void notifyPendingBatchReceivedCallBack() {
-        OpBatchReceive<T> opBatchReceive = nextBatchReceive();
-        if (opBatchReceive == null) {
-            return;
-        }
-        notifyPendingBatchReceivedCallBack(opBatchReceive.future);
+        // A message that didn't fit in one batch can already fill the next one.
+        do {
+            OpBatchReceive<T> opBatchReceive = nextBatchReceive();
+            if (opBatchReceive == null) {
+                return;
+            }
+            notifyPendingBatchReceivedCallBack(opBatchReceive.future);
+        } while (hasNextBatchReceive() && !incomingMessages.isEmpty() && hasEnoughMessagesForBatchReceive());
     }
 
     private boolean hasNextBatchReceive() {
