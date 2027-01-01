@@ -1654,6 +1654,44 @@ public class KubernetesRuntimeTest {
     }
 
     @DataProvider
+    public static Object[][] metadataTenants() {
+        return new Object[][] {{"a", true}, {"a-b", false}};
+    }
+
+    @Test(dataProvider = "metadataTenants")
+    public void testExistingResourcesWithoutIdentitySelectorAreCheckedByMetadata(String metadataTenant,
+                                                                                 boolean reused) throws Exception {
+        factory = createKubernetesRuntimeFactory(null, 10, 1.0, 1.0);
+        KubernetesResources resources = new KubernetesResources();
+        KubernetesRuntime runtime = createRuntime(resources, "a", "b-c", "fn");
+        // a manifest customizer can replace the selector with one that has none of the identity labels
+        Map<String, String> selector = Map.of("app", SHARED_RESOURCE_NAME);
+        Map<String, String> metadataLabels = Map.of("tenant", metadataTenant, "namespace", "b-c", "name", "fn");
+        V1Service service = runtime.createService();
+        service.getSpec().selector(selector);
+        service.getMetadata().labels(metadataLabels);
+        V1StatefulSet statefulSet = runtime.createStatefulSet();
+        statefulSet.getSpec().getSelector().matchLabels(selector);
+        statefulSet.getMetadata().labels(metadataLabels);
+        resources.services.put(SHARED_RESOURCE_NAME, service);
+        resources.statefulSets.put(SHARED_RESOURCE_NAME, statefulSet);
+
+        if (reused) {
+            runtime.start();
+            assertThat(resources.services).containsOnly(Map.entry(SHARED_RESOURCE_NAME, service));
+            assertThat(resources.statefulSets).containsOnly(Map.entry(SHARED_RESOURCE_NAME, statefulSet));
+            runtime.stop();
+            assertThat(resources.services).isEmpty();
+            assertThat(resources.statefulSets).isEmpty();
+        } else {
+            assertThatThrownBy(runtime::start).hasMessageContaining("Failed to create service for function a/b-c/fn");
+            runtime.stop();
+            assertThat(resources.services).containsOnly(Map.entry(SHARED_RESOURCE_NAME, service));
+            assertThat(resources.statefulSets).containsOnly(Map.entry(SHARED_RESOURCE_NAME, statefulSet));
+        }
+    }
+
+    @DataProvider
     public static Object[][] convertedLabels() {
         // older versions didn't convert the label values
         return new Object[][] {{true}, {false}};

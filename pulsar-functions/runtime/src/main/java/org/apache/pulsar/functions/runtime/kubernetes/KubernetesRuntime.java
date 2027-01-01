@@ -489,7 +489,7 @@ public class KubernetesRuntime implements Runtime {
                         if (e.getCode() == HTTP_CONFLICT) {
                             log.warn().attr("function", fqfn)
                                     .log("Service already present for function");
-                            return checkExistingResource("Service", () -> getSelectorLabels(
+                            return checkExistingResource("Service", () -> getOwnerLabels(
                                     coreClient.readNamespacedService(serviceName, jobNamespace).execute()));
                         }
 
@@ -581,7 +581,7 @@ public class KubernetesRuntime implements Runtime {
                         if (e.getCode() == HTTP_CONFLICT) {
                             log.warn().attr("function", fqfn)
                                     .log("Statefulset already present for function");
-                            return checkExistingResource("StatefulSet", () -> getSelectorLabels(
+                            return checkExistingResource("StatefulSet", () -> getOwnerLabels(
                                     appsClient.readNamespacedStatefulSet(statefulSetName, jobNamespace).execute()));
                         }
 
@@ -622,10 +622,10 @@ public class KubernetesRuntime implements Runtime {
                     try {
                         V1StatefulSet existing =
                                 appsClient.readNamespacedStatefulSet(statefulSetName, jobNamespace).execute();
-                        if (!hasLabelsOfFunction(getSelectorLabels(existing))) {
+                        if (!hasLabelsOfFunction(getOwnerLabels(existing))) {
                             log.warn().attr("function", fqfn)
                                     .attr("statefulSet", statefulSetName)
-                                    .log("StatefulSet selector does not match the function, not deleting it");
+                                    .log("StatefulSet labels do not match the function, not deleting it");
                             return Actions.ActionResult.builder().success(true).build();
                         }
                         appsClient.deleteNamespacedStatefulSet(
@@ -676,7 +676,7 @@ public class KubernetesRuntime implements Runtime {
                                 .build();
                     }
                     // the resource of this function is gone if another function uses the name
-                    if (!hasLabelsOfFunction(getSelectorLabels(response))) {
+                    if (!hasLabelsOfFunction(getOwnerLabels(response))) {
                         return Actions.ActionResult.builder().success(true).build();
                     }
                     return Actions.ActionResult.builder()
@@ -761,10 +761,10 @@ public class KubernetesRuntime implements Runtime {
                 .supplier(() -> {
                     try {
                         V1Service existing = coreClient.readNamespacedService(serviceName, jobNamespace).execute();
-                        if (!hasLabelsOfFunction(getSelectorLabels(existing))) {
+                        if (!hasLabelsOfFunction(getOwnerLabels(existing))) {
                             log.warn().attr("function", fqfn)
                                     .attr("service", serviceName)
-                                    .log("Service selector does not match the function, not deleting it");
+                                    .log("Service labels do not match the function, not deleting it");
                             return Actions.ActionResult.builder().success(true).build();
                         }
                         coreClient.deleteNamespacedService(serviceName, jobNamespace)
@@ -811,7 +811,7 @@ public class KubernetesRuntime implements Runtime {
                                 .build();
                     }
                     // the resource of this function is gone if another function uses the name
-                    if (!hasLabelsOfFunction(getSelectorLabels(response))) {
+                    if (!hasLabelsOfFunction(getOwnerLabels(response))) {
                         return Actions.ActionResult.builder().success(true).build();
                     }
                     return Actions.ActionResult.builder()
@@ -1013,27 +1013,40 @@ public class KubernetesRuntime implements Runtime {
         return labels;
     }
 
-    private static Map<String, String> getSelectorLabels(V1Service service) {
-        return service.getSpec() != null ? service.getSpec().getSelector() : null;
+    private static Map<String, String> getOwnerLabels(V1Service service) {
+        return getOwnerLabels(service.getSpec() != null ? service.getSpec().getSelector() : null,
+                service.getMetadata());
     }
 
-    private static Map<String, String> getSelectorLabels(V1StatefulSet statefulSet) {
-        return statefulSet.getSpec() != null && statefulSet.getSpec().getSelector() != null
-                ? statefulSet.getSpec().getSelector().getMatchLabels() : null;
+    private static Map<String, String> getOwnerLabels(V1StatefulSet statefulSet) {
+        return getOwnerLabels(statefulSet.getSpec() != null && statefulSet.getSpec().getSelector() != null
+                ? statefulSet.getSpec().getSelector().getMatchLabels() : null, statefulSet.getMetadata());
     }
 
     /**
-     * Checks whether the selector labels of an existing service or statefulset are the ones of this function.
-     * The resource name alone isn't enough to tell, since it isn't always unique to a function. The selector is
-     * checked instead of the metadata, since a manifest customizer can add extra labels to the metadata.
+     * Returns the labels that tell which function a service or statefulset belongs to: the selector labels, or the
+     * metadata labels when a manifest customizer has replaced the selector with one that has none of the tenant,
+     * namespace and name labels. The selector is preferred, since a manifest customizer can add extra labels to the
+     * metadata.
      */
-    private boolean hasLabelsOfFunction(Map<String, String> selectorLabels) {
-        if (selectorLabels == null) {
+    private static Map<String, String> getOwnerLabels(Map<String, String> selectorLabels, V1ObjectMeta metadata) {
+        if (selectorLabels != null && IDENTITY_LABELS.stream().anyMatch(selectorLabels::containsKey)) {
+            return selectorLabels;
+        }
+        return metadata != null ? metadata.getLabels() : null;
+    }
+
+    /**
+     * Checks whether the owner labels of an existing service or statefulset are the ones of this function.
+     * The resource name alone isn't enough to tell, since it isn't always unique to a function.
+     */
+    private boolean hasLabelsOfFunction(Map<String, String> ownerLabels) {
+        if (ownerLabels == null) {
             return false;
         }
         Map<String, String> functionLabels = getLabels(instanceConfig.getFunctionDetails());
         return IDENTITY_LABELS.stream().allMatch(key -> {
-            String value = selectorLabels.get(key);
+            String value = ownerLabels.get(key);
             // resources created by older versions can have label values that aren't converted
             return value != null && toValidLabelName(value).equals(functionLabels.get(key));
         });
@@ -1043,14 +1056,14 @@ public class KubernetesRuntime implements Runtime {
      * Handles a resource that already exists when creating it: it can be used only when it's for this function.
      */
     private Actions.ActionResult checkExistingResource(String resourceType,
-                                                       Callable<Map<String, String>> selectorLabelsSupplier) {
+                                                       Callable<Map<String, String>> ownerLabelsSupplier) {
         String errorMsg;
         existingResourceUnknown = false;
         try {
-            if (hasLabelsOfFunction(selectorLabelsSupplier.call())) {
+            if (hasLabelsOfFunction(ownerLabelsSupplier.call())) {
                 return Actions.ActionResult.builder().success(true).build();
             }
-            errorMsg = resourceType + " already present with a selector that does not match the function";
+            errorMsg = resourceType + " already present with labels that do not match the function";
         } catch (ApiException e) {
             existingResourceUnknown = e.getCode() != HTTP_NOT_FOUND;
             errorMsg = e.getResponseBody() != null ? e.getResponseBody() : e.getMessage();
