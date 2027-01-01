@@ -227,6 +227,27 @@ public class OffloadedDataChunkCacheTest extends BlobStoreTestBase {
     }
 
     @Test
+    public void aPrefetchThatCannotBeStartedLeavesNoPendingFetch() throws Exception {
+        AtomicInteger threads = new AtomicInteger();
+        @Cleanup
+        OffloadedDataChunkCache cache = new OffloadedDataChunkCache(1024, 60, 1, 1, task -> {
+            if (threads.getAndIncrement() == 0) {
+                // execute() throws it, as it does when the thread can't be started
+                throw new OutOfMemoryError("unable to create native thread");
+            }
+            return new Thread(task);
+        });
+        cache.prefetch(KEY, OffloadedDataChunkCacheTest::bytes);
+        assertThat(threads.get()).isEqualTo(1);
+        // no read can join a fetch that never runs
+        assertThat(cache.waiters(KEY)).isEqualTo(-1);
+        assertThat(cache.fetches()).isZero();
+        // the only prefetch slot is free again
+        cache.prefetch(KEY, OffloadedDataChunkCacheTest::bytes);
+        Awaitility.await().untilAsserted(() -> assertThat(cache.cachedBytes()).isEqualTo(16));
+    }
+
+    @Test
     public void doesNotPrefetchAChunkLargerThanTheBudget() throws Exception {
         @Cleanup
         OffloadedDataChunkCache cache = new OffloadedDataChunkCache(8, 60, 1, 1);

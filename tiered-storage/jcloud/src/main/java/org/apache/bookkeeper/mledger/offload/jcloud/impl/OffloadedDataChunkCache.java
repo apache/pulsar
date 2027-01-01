@@ -33,6 +33,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.LongAdder;
@@ -161,6 +162,13 @@ public class OffloadedDataChunkCache implements AutoCloseable {
 
     @VisibleForTesting
     OffloadedDataChunkCache(long maxSizeBytes, int ttlSeconds, int prefetchChunks, int prefetchThreads) {
+        this(maxSizeBytes, ttlSeconds, prefetchChunks, prefetchThreads,
+                new ThreadFactoryBuilder().setNameFormat("offloader-chunk-prefetch-%d").setDaemon(true).build());
+    }
+
+    @VisibleForTesting
+    OffloadedDataChunkCache(long maxSizeBytes, int ttlSeconds, int prefetchChunks, int prefetchThreads,
+                            ThreadFactory prefetchThreadFactory) {
         this.maxSizeBytes = Math.max(0, maxSizeBytes);
         // Prefetched chunks are only kept by the cache
         this.prefetchChunks = this.maxSizeBytes > 0 ? Math.max(0, prefetchChunks) : 0;
@@ -174,8 +182,7 @@ public class OffloadedDataChunkCache implements AutoCloseable {
                 .removalListener((RemovalListener<Key, Chunk>) notification -> notification.getValue().release())
                 .build();
         this.prefetchThreads = Math.max(1, prefetchThreads);
-        this.prefetchExecutor = Executors.newFixedThreadPool(this.prefetchThreads,
-                new ThreadFactoryBuilder().setNameFormat("offloader-chunk-prefetch-%d").setDaemon(true).build());
+        this.prefetchExecutor = Executors.newFixedThreadPool(this.prefetchThreads, prefetchThreadFactory);
         this.cleanupExecutor = Executors.newSingleThreadScheduledExecutor(
                 new ThreadFactoryBuilder().setNameFormat("offloader-chunk-cache-cleanup").setDaemon(true).build());
         int period = Math.max(1, ttlSeconds / 2);
@@ -260,6 +267,11 @@ public class OffloadedDataChunkCache implements AutoCloseable {
             prefetchesInProgress.decrementAndGet();
             // After close: a read that joined it fails as the reads of a closed cache do
             complete(key, created, null, new IOException(CLOSED_MESSAGE, e), false);
+        } catch (Throwable e) {
+            // Such as an OutOfMemoryError when a prefetch thread can't be started. The prefetch won't run, so a read
+            // that joined it would wait forever. Not rethrown: the calling read has its own chunk already
+            prefetchesInProgress.decrementAndGet();
+            complete(key, created, null, e, false);
         }
     }
 
