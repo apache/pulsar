@@ -175,6 +175,9 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
     @SuppressWarnings("unused")
     private volatile int availablePermits = 0;
 
+    // Guarded by this. A redelivery during unsubscribe can discard zero messages and still need a broker command.
+    private int pendingRedeliveryPermits = -1;
+
     private final AtomicBoolean parentReceiveLoopStarted = new AtomicBoolean();
 
     // Never acquire this or incomingQueueLock while holding receiverQueuePermitLock: memory-triggered resizes
@@ -617,12 +620,19 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                     .log("Failed to unsubscribe");
             synchronized (ConsumerImpl.this) {
                 if (getState() == State.Closing) {
+                    int discarded = pendingRedeliveryPermits;
+                    pendingRedeliveryPermits = -1;
                     setState(State.Ready);
-                    // This subscription remains usable after a broker rejection. Return credits deferred
-                    // by listener completion or resume(), unless a new connection attempt has replaced it, or
-                    // a close that waits for this answer has terminated the queue.
+                    // A waiting close may have terminated the queue, or a new connection may have replaced this one.
                     if (!incomingMessages.isTerminated()
                             && !connectionHandler.isSupersededAttempt(cnx, cnxEpoch)) {
+                        // No resubscribe will send the current epoch. Request redelivery before returning permits.
+                        if (discarded >= 0) {
+                            cnx.ctx().writeAndFlush(Commands.newRedeliverUnacknowledgedMessages(
+                                    consumerId, CONSUMER_EPOCH.get(this)), cnx.ctx().voidPromise());
+                            addAvailablePermits(discarded);
+                        }
+                        // Also return credits deferred by listener completion or resume().
                         flushAvailablePermitsToBroker(cnx);
                     }
                 }
@@ -3322,8 +3332,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                 incomingQueueLock.unlock();
             }
 
-            // is channel is connected, we should send redeliver command to broker
-            // otherwise, the reconnection sends the new epoch once it has subscribed
+            // A reconnect sends the new epoch once it has subscribed.
             if (cnx != null && isConnected(cnx)) {
                 cnx.ctx().writeAndFlush(Commands.newRedeliverUnacknowledgedMessages(
                         consumerId, CONSUMER_EPOCH.get(this)), cnx.ctx().voidPromise());
@@ -3332,6 +3341,10 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                 }
                 log.debug().attr("send", currentSize)
                         .log("Redeliver unacked messages and send permits");
+            } else if (getState() == State.Closing) {
+                // Only a rejected unsubscribe can restore this subscription. Shared consumers also need
+                // redelivery even though their epoch does not change.
+                pendingRedeliveryPermits = Math.max(0, pendingRedeliveryPermits) + currentSize;
             } else {
                 log.warn("Send redeliver messages command but the"
                                 + " client is reconnect or close, so don't"
