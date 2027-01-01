@@ -48,6 +48,9 @@ public final class BackoffPolicy {
     private BackoffPolicy(Duration initialInterval, Duration maxInterval, double multiplier, double jitterPercent) {
         Objects.requireNonNull(initialInterval, "initialInterval must not be null");
         Objects.requireNonNull(maxInterval, "maxInterval must not be null");
+        if (initialInterval.isZero() || initialInterval.isNegative()) {
+            throw new IllegalArgumentException("initialInterval must be > 0");
+        }
         if (multiplier < 1.0) {
             throw new IllegalArgumentException("multiplier must be >= 1.0");
         }
