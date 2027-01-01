@@ -18,8 +18,10 @@
  */
 package org.apache.pulsar.client.impl.v5;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertTrue;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
@@ -29,6 +31,8 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.LockSupport;
+import org.apache.pulsar.client.api.ProducerAccessMode;
+import org.apache.pulsar.client.api.PulsarClientException.TopicTerminatedException;
 import org.apache.pulsar.client.api.v5.MessageId;
 import org.apache.pulsar.client.api.v5.Producer;
 import org.apache.pulsar.client.api.v5.PulsarClient;
@@ -36,10 +40,12 @@ import org.apache.pulsar.client.api.v5.V5ClientBaseTest;
 import org.apache.pulsar.client.api.v5.config.BatchingPolicy;
 import org.apache.pulsar.client.api.v5.config.MemorySize;
 import org.apache.pulsar.client.api.v5.schema.Schema;
+import org.apache.pulsar.client.impl.conf.ProducerConfigurationData;
 import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.scalable.HashRange;
 import org.apache.pulsar.common.scalable.SegmentTopicName;
 import org.awaitility.Awaitility;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 /**
@@ -147,7 +153,12 @@ public class V5ProducerSegmentGoneTest extends V5ClientBaseTest {
         PulsarClient client = newClient();
         String topic = newScalableTopic(1);
         long segmentId = singleActiveSegmentId(topic);
-        ScalableTopicProducer<byte[]> producer = newProducer(client, topic);
+        ScalableTopicProducer<byte[]> producer = (ScalableTopicProducer<byte[]>) track(
+                client.newProducer(Schema.bytes())
+                        .topic(topic)
+                        .batchingPolicy(BatchingPolicy.ofDisabled())
+                        .sendTimeout(Duration.ofSeconds(5))
+                        .create());
 
         Sends sends = new Sends();
         Thread sender = startSender(producer, sends);
@@ -155,7 +166,7 @@ public class V5ProducerSegmentGoneTest extends V5ClientBaseTest {
             Awaitility.await().until(() -> sends.segmentsAcked.contains(segmentId));
             // Terminate the segment topic underneath the layout: the state a split leaves the
             // producer in until the DAG watch delivers the new layout, held here until the sends'
-            // retry budget runs out. Terminated while quiet, so that no write fails on the closing
+            // retry budget or deadline expires. Terminated while quiet, so no write fails on the closing
             // ledger and fences the topic instead; then the sends flow again, and on past the first
             // failure.
             sends.pause.set(true);
@@ -170,8 +181,31 @@ public class V5ProducerSegmentGoneTest extends V5ClientBaseTest {
         }
         allSettled(sends).get(60, TimeUnit.SECONDS);
 
-        // Every send that found the segment gone failed fast on its one producer: none created another.
+        // Sends that found the segment gone failed on their one producer: none created another.
         assertEquals(producer.segmentProducersCreated.get(), 1);
+    }
+
+    @DataProvider
+    public static Object[] accessModes() {
+        return ProducerAccessMode.values();
+    }
+
+    /** The V5 producer recognizes a gone segment by the type of the failure, so it must not get lost on the way. */
+    @Test(dataProvider = "accessModes")
+    public void aProducerThatAttachesToASealedSegmentFailsWithTopicTerminated(ProducerAccessMode accessMode)
+            throws Exception {
+        PulsarClient client = newClient();
+        String topic = newScalableTopic(1);
+        String segmentTopic = segmentTopic(topic, singleActiveSegmentId(topic));
+        admin.scalableTopics().terminateSegment(segmentTopic);
+
+        ProducerConfigurationData conf = new ProducerConfigurationData();
+        conf.setTopicName(segmentTopic);
+        conf.setAccessMode(accessMode);
+        var creation = ((PulsarClientV5) client).v4Client().createSegmentProducerAsync(conf,
+                org.apache.pulsar.client.api.Schema.BYTES);
+        assertThat(creation).failsWithin(20, TimeUnit.SECONDS).withThrowableThat().havingCause()
+                .isExactlyInstanceOf(TopicTerminatedException.class);
     }
 
     @Test

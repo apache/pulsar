@@ -33,6 +33,7 @@ import io.netty.util.Timeout;
 import io.netty.util.Timer;
 import io.netty.util.TimerTask;
 import io.netty.util.concurrent.DefaultThreadFactory;
+import io.opentelemetry.api.trace.Span;
 import java.time.Duration;
 import java.util.List;
 import java.util.Set;
@@ -44,8 +45,10 @@ import org.apache.pulsar.client.api.Message;
 import org.apache.pulsar.client.api.MessageId;
 import org.apache.pulsar.client.api.RedeliveryBackoff;
 import org.apache.pulsar.client.impl.conf.ConsumerConfigurationData;
+import org.assertj.core.api.SoftAssertions;
 import org.awaitility.Awaitility;
 import org.mockito.ArgumentCaptor;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 public class NegativeAcksTrackerTest {
@@ -59,7 +62,8 @@ public class NegativeAcksTrackerTest {
         @Cleanup("stop")
         Timer timer = new HashedWheelTimer(new DefaultThreadFactory("pulsar-timer", true), 1, TimeUnit.MILLISECONDS);
         List<Set<MessageId>> redeliveries = new CopyOnWriteArrayList<>();
-        ConsumerBase<byte[]> consumer = mockConsumer(timer);
+        ConsumerImpl<byte[]> consumer = mockConsumer(timer);
+        when(consumer.getPartitionIndex()).thenReturn(3);
         doAnswer(invocation -> {
             redeliveries.add(Set.copyOf((Set<MessageId>) invocation.getArgument(0)));
             return null;
@@ -68,13 +72,13 @@ public class NegativeAcksTrackerTest {
         @Cleanup
         NegativeAcksTracker tracker = new NegativeAcksTracker(consumer, newConf());
 
-        tracker.add(mockMessage(new MessageIdImpl(1L, 1L, -1), 1)); // 1 hour backoff
-        tracker.add(mockMessage(new MessageIdImpl(1L, 2L, -1), 0)); // 1 second backoff
+        tracker.add(mockMessage(new MessageIdImpl(1L, 1L, 3), 1)); // 1 hour backoff
+        tracker.add(mockMessage(new MessageIdImpl(1L, 2L, 3), 0)); // 1 second backoff
 
         // The message with the short backoff must not wait for the timer of the message with the long backoff
         Awaitility.await().atMost(Duration.ofSeconds(5)).untilAsserted(() ->
                 assertThat(redeliveries).as("redeliveries within 5 seconds").hasSize(1));
-        assertThat(redeliveries.get(0)).containsExactly(new MessageIdImpl(1L, 2L, -2));
+        assertThat(redeliveries.get(0)).containsExactly(new MessageIdImpl(1L, 2L, 3));
         assertThat(tracker.getNackedMessagesCount()).as("messages still waiting for their backoff").isEqualTo(1);
     }
 
@@ -127,7 +131,7 @@ public class NegativeAcksTrackerTest {
         Timeout shortTimeout = mock(Timeout.class);
         when(timer.newTimeout(any(TimerTask.class), anyLong(), eq(TimeUnit.MILLISECONDS)))
                 .thenReturn(longTimeout, shortTimeout);
-        ConsumerBase<byte[]> consumer = mockConsumer(timer);
+        ConsumerImpl<byte[]> consumer = mockConsumer(timer);
 
         @Cleanup
         NegativeAcksTracker tracker = new NegativeAcksTracker(consumer, newConf());
@@ -144,6 +148,73 @@ public class NegativeAcksTrackerTest {
         assertThat(tracker.getNackedMessagesCount()).isEqualTo(2);
     }
 
+    @DataProvider
+    public Object[][] chunkedNegativeAckCases() {
+        return new Object[][]{
+                {false, false, false}, {false, false, true},
+                {false, true, false}, {false, true, true},
+                {true, false, false}, {true, false, true},
+                {true, true, false}, {true, true, true}
+        };
+    }
+
+    @Test(dataProvider = "chunkedNegativeAckCases")
+    @SuppressWarnings("unchecked")
+    public void testChunkedNegativeAckRedeliversAllChunks(boolean topicWrapped, boolean tracing,
+                                                       boolean nackMessage) throws Exception {
+        Timer timer = mock(Timer.class);
+        Timeout timeout = mock(Timeout.class);
+        when(timer.newTimeout(any(TimerTask.class), anyLong(), eq(TimeUnit.MILLISECONDS))).thenReturn(timeout);
+        ConsumerImpl<byte[]> consumer = mockConsumer(timer);
+        MessageIdImpl firstChunk = new MessageIdImpl(1L, 7L, 0);
+        MessageIdImpl secondChunk = new MessageIdImpl(1L, 10L, 0);
+        MessageIdImpl lastChunk = new MessageIdImpl(2L, 3L, 0);
+        ChunkMessageIdImpl chunkId = new ChunkMessageIdImpl(firstChunk, lastChunk);
+        if (tracing) {
+            chunkId.setTracingSpan(Span.getInvalid());
+        }
+        consumer.unAckedChunkedMessageIdSequenceMap.put(chunkId,
+                new MessageIdImpl[]{firstChunk, secondChunk, lastChunk});
+        MessageIdImpl unrelatedFirst = new MessageIdImpl(1L, 8L, 0);
+        MessageIdImpl unrelatedLast = new MessageIdImpl(1L, 9L, 0);
+        ChunkMessageIdImpl unrelatedId = new ChunkMessageIdImpl(unrelatedFirst, unrelatedLast);
+        consumer.unAckedChunkedMessageIdSequenceMap.put(unrelatedId,
+                new MessageIdImpl[]{unrelatedFirst, unrelatedLast});
+        MessageId messageId = topicWrapped
+                ? new TopicMessageIdImpl("persistent://public/default/topic-partition-0", chunkId) : chunkId;
+        ConsumerConfigurationData<?> conf = new ConsumerConfigurationData<>();
+        conf.setNegativeAckRedeliveryBackoff(redeliveryCount -> 0);
+        @Cleanup
+        NegativeAcksTracker tracker = new NegativeAcksTracker(consumer, conf);
+        if (nackMessage) {
+            tracker.add(mockMessage(messageId, 0));
+        } else {
+            tracker.add(messageId);
+        }
+
+        ArgumentCaptor<TimerTask> task = ArgumentCaptor.forClass(TimerTask.class);
+        verify(timer).newTimeout(task.capture(), eq(0L), eq(TimeUnit.MILLISECONDS));
+        task.getValue().run(timeout);
+
+        ArgumentCaptor<Set<MessageId>> redelivery = ArgumentCaptor.forClass(Set.class);
+        verify(consumer).redeliverUnacknowledgedMessages(redelivery.capture());
+        SoftAssertions.assertSoftly(softly -> {
+            softly.assertThat(redelivery.getValue())
+                    .as("all chunks must be requested, topicWrapped=%s, tracing=%s, nackMessage=%s",
+                            topicWrapped, tracing, nackMessage)
+                    .contains(firstChunk, secondChunk, lastChunk)
+                    .doesNotContain(unrelatedFirst, unrelatedLast);
+            softly.assertThat(consumer.unAckedChunkedMessageIdSequenceMap)
+                    .as("redelivery must remove only the requested chunk sequence")
+                    .containsOnlyKeys(unrelatedId);
+            if (topicWrapped && tracing) {
+                softly.assertThat(redelivery.getValue().stream().anyMatch(id -> id == messageId))
+                        .as("the tracing interceptor must retain the original ID with its owner topic")
+                        .isTrue();
+            }
+        });
+    }
+
     private static ConsumerConfigurationData<?> newConf() {
         ConsumerConfigurationData<?> conf = new ConsumerConfigurationData<>();
         conf.setNegativeAckRedeliveryBackoff(ONE_HOUR_FOR_FIRST_REDELIVERY_ELSE_ONE_SECOND);
@@ -151,10 +222,10 @@ public class NegativeAcksTrackerTest {
     }
 
     @SuppressWarnings("unchecked")
-    private static ConsumerBase<byte[]> mockConsumer(Timer timer) {
+    private static ConsumerImpl<byte[]> mockConsumer(Timer timer) {
         PulsarClientImpl client = mock(PulsarClientImpl.class);
         when(client.timer()).thenReturn(timer);
-        ConsumerBase<byte[]> consumer = mock(ConsumerBase.class);
+        ConsumerImpl<byte[]> consumer = mock(ConsumerImpl.class);
         when(consumer.getClient()).thenReturn(client);
         consumer.unAckedChunkedMessageIdSequenceMap = new ConcurrentHashMap<>();
         return consumer;

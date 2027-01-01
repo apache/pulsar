@@ -59,6 +59,15 @@ public class PeerReplicatorTest extends ReplicatorTestBase {
         super.cleanup();
     }
 
+    @Override
+    public void setConfig1DefaultValue() {
+        super.setConfig1DefaultValue();
+        // A single executor thread, as on a host with 1 CPU, where the executor's default size is the CPU count. Code
+        // that blocks this executor while waiting for work that needs it stalls, as unloading a bundle did after the
+        // local cluster was removed from the namespace's replication clusters.
+        config1.setNumExecutorThreadPoolSize(1);
+    }
+
     @DataProvider(name = "lookupType")
     public Object[][] codecProvider() {
         return new Object[][] { { "http" }, { "binary" } };

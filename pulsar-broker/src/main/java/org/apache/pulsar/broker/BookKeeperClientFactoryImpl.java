@@ -26,12 +26,14 @@ import static org.apache.bookkeeper.client.RegionAwareEnsemblePlacementPolicy.RE
 import static org.apache.bookkeeper.net.CommonConfigurationKeys.NET_TOPOLOGY_SCRIPT_FILE_NAME_KEY;
 import com.google.common.annotations.VisibleForTesting;
 import io.netty.channel.EventLoopGroup;
+import io.netty.util.concurrent.DefaultThreadFactory;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 import lombok.CustomLog;
@@ -55,6 +57,8 @@ import org.apache.pulsar.metadata.bookkeeper.PulsarMetadataClientDriver;
 
 @CustomLog
 public class BookKeeperClientFactoryImpl implements BookKeeperClientFactory {
+    private static final ThreadFactory CLIENT_BUILD_THREAD_FACTORY =
+            new DefaultThreadFactory("bookkeeper-client-build", true);
     // The callbacks that unregister the metadata store listeners of the BookieRackAffinityMapping instances of the
     // created clients. Guarded by this
     private final List<Runnable> metadataStoreListenerCleanups = new ArrayList<>();
@@ -97,13 +101,16 @@ public class BookKeeperClientFactoryImpl implements BookKeeperClientFactory {
             setDefaultEnsemblePlacementPolicy(bkConf, conf, store);
         }
 
+        // Building the client blocks: it connects to the metadata store and reads the bookies. Clients are created
+        // rarely (at startup and for each custom ensemble placement policy), so a thread of its own does the build,
+        // not the common pool, which can have a single worker that the build would hold up.
         return CompletableFuture.supplyAsync(() -> {
             try {
                 return getBookKeeperBuilder(conf, eventLoopGroup, statsLogger, bkConf).build();
             } catch (InterruptedException | BKException | IOException e) {
                 throw new RuntimeException(e);
             }
-        });
+        }, task -> CLIENT_BUILD_THREAD_FACTORY.newThread(task).start());
     }
 
     @VisibleForTesting

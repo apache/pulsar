@@ -129,6 +129,9 @@ public interface MetaStore {
      *            the name of the ManagedLedger
      * @param cursorName
      * @param info
+     *            the cursor data for this write. If its publication ID is empty, this method assigns a new one.
+     *            Retry with the same data, publication ID and expected version. Clear the old ID when
+     *            copying a persisted record for a new write.
      * @param stat
      * @param callback
      *            the callback
@@ -158,6 +161,36 @@ public interface MetaStore {
      *            callback object
      */
     void removeManagedLedger(String ledgerName, MetaStoreCallback<Void> callback);
+
+    /**
+     * Drop the persistent state for the ManagedLedger and all its associated consumers, if the metadata is still at
+     * the given version.
+     *
+     * @param ledgerName
+     *            the name of the ManagedLedger
+     * @param stat
+     *            the expected metadata version, or null to delete regardless of the version
+     * @param callback
+     *            callback object
+     */
+    default void removeManagedLedger(String ledgerName, Stat stat, MetaStoreCallback<Void> callback) {
+        removeManagedLedger(ledgerName, callback);
+    }
+
+    /**
+     * Drop the persistent state for the ManagedLedger and all its associated consumers, if the metadata is still at
+     * the given version.
+     *
+     * @param ledgerName
+     *            the name of the ManagedLedger
+     * @param expectedVersion
+     *            the expected metadata version
+     * @param callback
+     *            callback object
+     */
+    default void removeManagedLedger(String ledgerName, long expectedVersion, MetaStoreCallback<Void> callback) {
+        removeManagedLedger(ledgerName, callback);
+    }
 
     /**
      * Get a list of all the managed ledgers in the system.

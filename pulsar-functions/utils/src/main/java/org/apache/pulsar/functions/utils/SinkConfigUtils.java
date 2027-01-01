@@ -135,20 +135,20 @@ public class SinkConfigUtils {
             sinkConfig.getTopicToSerdeClassName().forEach((topicName, serde) -> {
                 sourceSpec.putInputSpecs(topicName)
                         .setSerdeClassName(serde == null ? "" : serde)
-                        .setIsRegexPattern(false);
+                        .setIsRegexPattern(topicName.equals(sinkConfig.getTopicsPattern()));
             });
         }
         if (sinkConfig.getTopicToSchemaType() != null) {
             sinkConfig.getTopicToSchemaType().forEach((topicName, schemaType) -> {
                 sourceSpec.putInputSpecs(topicName)
                         .setSchemaType(schemaType == null ? "" : schemaType)
-                        .setIsRegexPattern(false);
+                        .setIsRegexPattern(topicName.equals(sinkConfig.getTopicsPattern()));
             });
         }
         if (sinkConfig.getInputSpecs() != null) {
             sinkConfig.getInputSpecs().forEach((topic, spec) -> {
                 ConsumerSpec bldr = sourceSpec.putInputSpecs(topic)
-                        .setIsRegexPattern(spec.isRegexPattern());
+                        .setIsRegexPattern(spec.isRegexPattern() || topic.equals(sinkConfig.getTopicsPattern()));
                 if (StringUtils.isNotBlank(spec.getSchemaType())) {
                     bldr.setSchemaType(spec.getSchemaType());
                 } else if (StringUtils.isNotBlank(spec.getSerdeClassName())) {
@@ -636,9 +636,9 @@ public class SinkConfigUtils {
             throw new IllegalArgumentException("Subscription Name cannot be altered");
         }
 
-        if (newConfig.getInputSpecs() == null) {
-            newConfig.setInputSpecs(new HashMap<>());
-        }
+        Map<String, ConsumerConfig> explicitSpecs = newConfig.getInputSpecs() == null
+                ? Map.of() : newConfig.getInputSpecs();
+        newConfig.setInputSpecs(new HashMap<>(explicitSpecs));
 
         if (mergedConfig.getInputSpecs() == null) {
             mergedConfig.setInputSpecs(new HashMap<>());
@@ -651,33 +651,39 @@ public class SinkConfigUtils {
         }
 
         if (newConfig.getInputs() != null) {
-            newConfig.getInputs().forEach((topicName -> {
-                newConfig.getInputSpecs().putIfAbsent(topicName,
-                        ConsumerConfig.builder().isRegexPattern(false).build());
-            }));
+            newConfig.getInputs().forEach(topic -> newConfig.getInputSpecs().computeIfAbsent(topic,
+                    key -> literalInputSpec(null, mergedConfig, key)));
         }
-        if (newConfig.getTopicsPattern() != null && !newConfig.getTopicsPattern().isEmpty()) {
-            newConfig.getInputSpecs().put(newConfig.getTopicsPattern(),
-                    ConsumerConfig.builder()
-                            .isRegexPattern(true)
-                            .build());
+        String pattern = newConfig.getTopicsPattern();
+        if (!isEmpty(pattern)) {
+            ConsumerConfig spec = newConfig.getInputSpecs().get(pattern);
+            if (spec == null || !spec.isRegexPattern()) {
+                // The stored spec is already cloned. Copy an explicit spec since other inputs may share it.
+                ConsumerConfig patternSpec = spec == null
+                        ? mergedConfig.getInputSpecs().getOrDefault(pattern, new ConsumerConfig())
+                        : ObjectMapperFactory.getMapper().getObjectMapper().convertValue(spec, ConsumerConfig.class);
+                patternSpec.setRegexPattern(true);
+                Map<String, ConsumerConfig> inputSpecs = new HashMap<>(newConfig.getInputSpecs());
+                inputSpecs.put(pattern, patternSpec);
+                newConfig.setInputSpecs(inputSpecs);
+            }
         }
         if (newConfig.getTopicToSerdeClassName() != null) {
             newConfig.getTopicToSerdeClassName().forEach((topicName, serdeClassName) -> {
-                newConfig.getInputSpecs().put(topicName,
-                        ConsumerConfig.builder()
-                                .serdeClassName(serdeClassName)
-                                .isRegexPattern(false)
-                                .build());
+                ConsumerConfig spec = literalInputSpec(explicitSpecs.get(topicName), mergedConfig, topicName);
+                spec.setSerdeClassName(serdeClassName);
+                spec.setSchemaType(null);
+                spec.setRegexPattern(preservesTopicsPattern(pattern, topicName));
+                newConfig.getInputSpecs().put(topicName, spec);
             });
         }
         if (newConfig.getTopicToSchemaType() != null) {
-            newConfig.getTopicToSchemaType().forEach((topicName, schemaClassname) -> {
-                newConfig.getInputSpecs().put(topicName,
-                        ConsumerConfig.builder()
-                                .schemaType(schemaClassname)
-                                .isRegexPattern(false)
-                                .build());
+            newConfig.getTopicToSchemaType().forEach((topicName, schemaType) -> {
+                ConsumerConfig spec = literalInputSpec(explicitSpecs.get(topicName), mergedConfig, topicName);
+                spec.setSchemaType(schemaType);
+                spec.setSerdeClassName(null);
+                spec.setRegexPattern(preservesTopicsPattern(pattern, topicName));
+                newConfig.getInputSpecs().put(topicName, spec);
             });
         }
         if (!newConfig.getInputSpecs().isEmpty()) {
@@ -706,7 +712,10 @@ public class SinkConfigUtils {
         if (newConfig.getParallelism() != null) {
             mergedConfig.setParallelism(newConfig.getParallelism());
         }
-        if (newConfig.getRetainOrdering() != null && !newConfig.getRetainOrdering()
+        // An effectively-once sink always uses a failover subscription, whatever retainOrdering is set to, and
+        // convertFromDetails always reports true for it. Another value changes nothing, so keep the existing one.
+        if (existingConfig.getProcessingGuarantees() != FunctionConfig.ProcessingGuarantees.EFFECTIVELY_ONCE
+                && newConfig.getRetainOrdering() != null && !newConfig.getRetainOrdering()
                 .equals(existingConfig.getRetainOrdering())) {
             throw new IllegalArgumentException("Retain Ordering cannot be altered");
         }
@@ -751,7 +760,29 @@ public class SinkConfigUtils {
         if (newConfig.getSourceSubscriptionPosition() != null) {
             mergedConfig.setSourceSubscriptionPosition(newConfig.getSourceSubscriptionPosition());
         }
+        if (newConfig.getMaxMessageRetries() != null) {
+            mergedConfig.setMaxMessageRetries(newConfig.getMaxMessageRetries());
+        }
+        if (!StringUtils.isEmpty(newConfig.getDeadLetterTopic())) {
+            mergedConfig.setDeadLetterTopic(newConfig.getDeadLetterTopic());
+        }
+        if (newConfig.getNegativeAckRedeliveryDelayMs() != null && newConfig.getNegativeAckRedeliveryDelayMs() > 0) {
+            mergedConfig.setNegativeAckRedeliveryDelayMs(newConfig.getNegativeAckRedeliveryDelayMs());
+        }
         return mergedConfig;
+    }
+
+    private static boolean preservesTopicsPattern(String pattern, String topicName) {
+        return topicName.equals(pattern);
+    }
+
+    private static ConsumerConfig literalInputSpec(ConsumerConfig spec, SinkConfig merged, String topic) {
+        // The stored spec is already cloned. An explicit spec may be shared by several topics.
+        ConsumerConfig input = spec == null
+                ? merged.getInputSpecs().getOrDefault(topic, new ConsumerConfig())
+                : ObjectMapperFactory.getMapper().getObjectMapper().convertValue(spec, ConsumerConfig.class);
+        input.setRegexPattern(false);
+        return input;
     }
 
     public static void validateSinkConfig(SinkConfig sinkConfig, ValidatableFunctionPackage sinkFunction) {

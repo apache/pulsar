@@ -21,6 +21,7 @@ package org.apache.pulsar.client.impl;
 import static com.google.common.base.Preconditions.checkArgument;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
@@ -78,7 +79,11 @@ public class ProducerBuilderImpl<T> implements ProducerBuilder<T> {
 
     @Override
     public ProducerBuilder<T> clone() {
-        return new ProducerBuilderImpl<>(client, conf.clone(), schema);
+        ProducerBuilderImpl<T> copy = new ProducerBuilderImpl<>(client, conf.clone(), schema);
+        if (interceptorList != null) {
+            copy.interceptorList = new ArrayList<>(interceptorList);
+        }
+        return copy;
     }
 
     @Override
@@ -94,37 +99,44 @@ public class ProducerBuilderImpl<T> implements ProducerBuilder<T> {
     public CompletableFuture<Producer<T>> createAsync() {
         // config validation
         if (conf.isBatchingEnabled() && conf.isChunkingEnabled()) {
-            return FutureUtil.failedFuture(
+            return failedCreation(
                     new IllegalArgumentException("Batching and chunking of messages can't be enabled together"));
         }
         if (conf.getTopicName() == null) {
-            return FutureUtil
-                    .failedFuture(new IllegalArgumentException("Topic name must be set on the producer builder"));
+            return failedCreation(new IllegalArgumentException("Topic name must be set on the producer builder"));
         }
 
+        // The producer reads its configuration while it runs, and creating it goes on after this method has returned.
+        // With a copy, the builder can be changed and used again meanwhile.
+        ProducerConfigurationData producerConf = conf.clone();
+        // clone() sorts the keys. Their order reaches the messages, so keep the one of the builder.
+        producerConf.setEncryptionKeys(new LinkedHashSet<>(conf.getEncryptionKeys()));
         try {
-            setMessageRoutingMode();
+            setMessageRoutingMode(producerConf);
         } catch (PulsarClientException pce) {
-            return FutureUtil.failedFuture(pce);
+            return failedCreation(pce);
         }
 
         // Automatically add tracing interceptor if tracing is enabled
-        List<ProducerInterceptor> effectiveInterceptors = interceptorList;
+        List<ProducerInterceptor> effectiveInterceptors =
+                interceptorList == null ? new ArrayList<>() : new ArrayList<>(interceptorList);
         if (client.getConfiguration().isTracingEnabled()) {
-            if (effectiveInterceptors == null) {
-                effectiveInterceptors = new ArrayList<>();
-            } else {
-                effectiveInterceptors = new ArrayList<>(effectiveInterceptors);
-            }
             effectiveInterceptors.add(new org.apache.pulsar.client.impl.tracing.OpenTelemetryProducerInterceptor(
                     client.instrumentProvider()));
         }
 
-        ProducerConfigurationData producerConf = client.applyNoMemoryLimitProducerDefaults(conf);
+        producerConf = client.applyNoMemoryLimitProducerDefaults(producerConf);
 
-        return effectiveInterceptors == null || effectiveInterceptors.size() == 0
+        return effectiveInterceptors.isEmpty()
                 ? client.createProducerAsync(producerConf, schema, null)
                 : client.createProducerAsync(producerConf, schema, new ProducerInterceptors(effectiveInterceptors));
+    }
+
+    private CompletableFuture<Producer<T>> failedCreation(Throwable error) {
+        if (interceptorList != null) {
+            new ProducerInterceptors(new ArrayList<>(interceptorList)).close();
+        }
+        return FutureUtil.failedFuture(error);
     }
 
     @Override
@@ -383,11 +395,11 @@ public class ProducerBuilderImpl<T> implements ProducerBuilder<T> {
         return this;
     }
 
-    private void setMessageRoutingMode() throws PulsarClientException {
+    private static void setMessageRoutingMode(ProducerConfigurationData conf) throws PulsarClientException {
         if (conf.getMessageRoutingMode() == null && conf.getCustomMessageRouter() == null) {
-            messageRoutingMode(MessageRoutingMode.RoundRobinPartition);
+            conf.setMessageRoutingMode(MessageRoutingMode.RoundRobinPartition);
         } else if (conf.getMessageRoutingMode() == null && conf.getCustomMessageRouter() != null) {
-            messageRoutingMode(MessageRoutingMode.CustomPartition);
+            conf.setMessageRoutingMode(MessageRoutingMode.CustomPartition);
         } else if (conf.getMessageRoutingMode() == MessageRoutingMode.CustomPartition
                 && conf.getCustomMessageRouter() == null) {
             throw new PulsarClientException("When 'messageRoutingMode' is " + MessageRoutingMode.CustomPartition

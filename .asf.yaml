@@ -43,6 +43,29 @@ github:
   pull_requests:
     # Show the "Update branch" button on pull requests that are behind the base branch.
     allow_update_branch: true
+    # Limit the number of open pull requests a user without write access may have at the same time.
+    # See https://github.com/apache/infrastructure-asfyaml#pr_creation_cap
+    # To request an exemption, send an email to dev@pulsar.apache.org (see CONTRIBUTING.md).
+    creation_cap:
+      enabled: true
+      max_open_pull_requests: 5
+      include_drafts: true
+      # GitHub logins that may open pull requests regardless of the cap
+      bypass_users:
+        - 3pacccccc
+        - AuroraTwinkle
+        - Dream95
+        - jiangpengcheng
+        - kaminski-dev
+        - KannarFr
+        - namest504
+        - oneby-wang
+        - pdolif
+        - Radiancebobo
+        - Shawyeok
+        - SongOf
+        - void-ptr974
+        - zhanghaou
   protected_branches:
     master:
       required_status_checks:

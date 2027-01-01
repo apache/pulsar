@@ -75,8 +75,12 @@ public class LocalDateTimeSchema extends AbstractSchema<LocalDateTime> {
       if (null == byteBuf) {
          return null;
       }
-      long epochDay = byteBuf.getLong(0);
-      long nanoOfDay = byteBuf.getLong(8);
+      if (byteBuf.readableBytes() < 2 * Long.BYTES) {
+         throw new IndexOutOfBoundsException("Not enough readable bytes to decode a LocalDateTime");
+      }
+      int readerIndex = byteBuf.readerIndex();
+      long epochDay = byteBuf.getLong(readerIndex);
+      long nanoOfDay = byteBuf.getLong(readerIndex + Long.BYTES);
       return LocalDateTime.of(LocalDate.ofEpochDay(epochDay), LocalTime.ofNanoOfDay(nanoOfDay));
    }
 

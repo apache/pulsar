@@ -25,6 +25,7 @@ import io.opentelemetry.api.metrics.DoubleHistogram;
 import io.opentelemetry.api.metrics.LongCounter;
 import io.opentelemetry.api.metrics.Meter;
 import java.util.concurrent.CompletableFuture;
+import org.apache.pulsar.common.stats.BrokerMetrics;
 
 /**
  * The OpenTelemetry client-authentication instruments emitted at the v5 credential-acquisition seam
@@ -61,10 +62,12 @@ public final class AuthMetrics {
     /** A shared no-op instance for callers with no telemetry (e.g. a plugin used outside a client). */
     public static final AuthMetrics NOOP = new AuthMetrics(OpenTelemetry.noop());
 
+    private final BrokerMetrics brokerMetrics;
     private final DoubleHistogram credentialDuration;
     private final LongCounter authFailure;
 
     private AuthMetrics(OpenTelemetry openTelemetry) {
+        brokerMetrics = BrokerMetrics.from(openTelemetry);
         Meter meter = openTelemetry.getMeter(INSTRUMENTATION_SCOPE_NAME);
         this.credentialDuration = meter.histogramBuilder(CREDENTIAL_DURATION)
                 .setUnit("s")
@@ -102,11 +105,13 @@ public final class AuthMetrics {
         String method = authMethod == null || authMethod.isBlank() ? UNKNOWN_METHOD : authMethod;
         long startNanos = System.nanoTime();
         return future.whenComplete((value, throwable) -> {
-            credentialDuration.record((System.nanoTime() - startNanos) / 1_000_000_000.0,
-                    Attributes.of(AUTH_METHOD_KEY, method));
-            if (throwable != null) {
-                authFailure.add(1, Attributes.of(AUTH_METHOD_KEY, method, ERROR_KEY, classify(throwable)));
+            double seconds = (System.nanoTime() - startNanos) / 1_000_000_000.0;
+            credentialDuration.record(seconds, Attributes.of(AUTH_METHOD_KEY, method));
+            String error = throwable == null ? null : classify(throwable);
+            if (error != null) {
+                authFailure.add(1, Attributes.of(AUTH_METHOD_KEY, method, ERROR_KEY, error));
             }
+            brokerMetrics.credentialAcquired(method, seconds, error);
         });
     }
 

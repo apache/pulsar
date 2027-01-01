@@ -620,7 +620,8 @@ public interface ManagedLedger {
     void readyToCreateNewLedger();
 
     /**
-     * Returns managed-ledger's properties.
+     * Returns a snapshot of the managed-ledger's properties.
+     * Changes made to the returned map are not applied to the managed ledger; use the property update methods instead.
      *
      * @return key-values of properties
      */
@@ -787,6 +788,14 @@ public interface ManagedLedger {
     }
 
     Position getFirstPosition();
+
+    /**
+     * Last entry trimmed during this managed ledger's lifetime, or null if unknown.
+     * An entry id of Long.MAX_VALUE denotes a removed shadow ledger whose final size is unknown.
+     */
+    default Position getLastTrimmedPosition() {
+        return null;
+    }
 
     /**
      * Get the timestamp in milliseconds of the last successful add entry operation.

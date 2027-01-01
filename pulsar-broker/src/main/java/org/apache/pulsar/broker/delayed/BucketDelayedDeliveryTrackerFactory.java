@@ -18,6 +18,7 @@
  */
 package org.apache.pulsar.broker.delayed;
 
+import static org.apache.bookkeeper.mledger.util.Futures.executeWithRetry;
 import com.google.common.annotations.VisibleForTesting;
 import io.netty.util.HashedWheelTimer;
 import io.netty.util.Timer;
@@ -30,6 +31,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import lombok.CustomLog;
 import org.apache.bookkeeper.mledger.ManagedCursor;
+import org.apache.bookkeeper.mledger.ManagedLedgerException;
 import org.apache.commons.collections4.MapUtils;
 import org.apache.pulsar.broker.PulsarService;
 import org.apache.pulsar.broker.ServiceConfiguration;
@@ -43,6 +45,8 @@ import org.apache.pulsar.common.util.FutureUtil;
 
 @CustomLog
 public class BucketDelayedDeliveryTrackerFactory implements DelayedDeliveryTrackerFactory {
+    private static final int MaxRetryTimes = 3;
+
     BucketSnapshotStorage bucketSnapshotStorage;
 
     private Timer timer;
@@ -78,6 +82,10 @@ public class BucketDelayedDeliveryTrackerFactory implements DelayedDeliveryTrack
 
     @Override
     public DelayedDeliveryTracker newTracker(AbstractPersistentDispatcherMultipleConsumers dispatcher) {
+        // A non-durable cursor loses the only references to snapshot ledgers when it closes.
+        if (!dispatcher.getCursor().isDurable()) {
+            return newInMemoryTracker(dispatcher);
+        }
         try {
             BucketDelayedDeliveryTracker tracker = newTracker0(dispatcher);
             tracker.recoverBucketSnapshot();
@@ -100,6 +108,9 @@ public class BucketDelayedDeliveryTrackerFactory implements DelayedDeliveryTrack
             AbstractPersistentDispatcherMultipleConsumers dispatcher, CompletableFuture<Void> skipRecovery) {
         CompletableFuture<BucketDelayedDeliveryTracker> recoverFuture;
         try {
+            if (!dispatcher.getCursor().isDurable()) {
+                return CompletableFuture.completedFuture(newInMemoryTracker(dispatcher));
+            }
             BucketDelayedDeliveryTracker tracker = newTracker0(dispatcher);
             var executor = dispatcher.getTopic().getBrokerService().executor();
             recoverFuture = skipRecovery == null ? tracker.recoverBucketSnapshotAsync(executor)
@@ -118,7 +129,10 @@ public class BucketDelayedDeliveryTrackerFactory implements DelayedDeliveryTrack
                 .attr("subscription", dispatcher.getSubscription().getName())
                 .exception(ex)
                 .log("Failed to recover BucketDelayedDeliveryTracker, fallback to InMemoryDelayedDeliveryTracker");
-        // If failed to create BucketDelayedDeliveryTracker, fallback to InMemoryDelayedDeliveryTracker
+        return newInMemoryTracker(dispatcher);
+    }
+
+    private DelayedDeliveryTracker newInMemoryTracker(AbstractPersistentDispatcherMultipleConsumers dispatcher) {
         BrokerService brokerService = dispatcher.getTopic().getBrokerService();
         brokerService.initializeFallbackDelayedDeliveryTrackerFactory();
         return brokerService.getFallbackDelayedDeliveryTrackerFactory().newTracker(dispatcher);
@@ -150,7 +164,17 @@ public class BucketDelayedDeliveryTrackerFactory implements DelayedDeliveryTrack
             if (k != null && v != null && k.startsWith(BucketDelayedDeliveryTracker.DELAYED_BUCKET_KEY_PREFIX)) {
                 CompletableFuture<Void> future = sequencer.sequential(() ->
                         bucketSnapshotStorage.deleteBucketSnapshot(Long.parseLong(v))
-                                .thenCompose(__ -> cursor.removeCursorProperty(k)));
+                                .thenCompose(__ -> executeWithRetry(() -> {
+                                    // The removal is conditional, so a retry after a concurrent
+                                    // property write re-checks the value instead of removing a
+                                    // replacement's only durable reference.
+                                    return cursor.updateCursorProperties(properties -> {
+                                        if (v.equals(properties.get(k))) {
+                                            properties.remove(k);
+                                        }
+                                        return properties;
+                                    });
+                                }, ManagedLedgerException.BadVersionException.class, MaxRetryTimes)));
                 futures.add(future);
             }
         });

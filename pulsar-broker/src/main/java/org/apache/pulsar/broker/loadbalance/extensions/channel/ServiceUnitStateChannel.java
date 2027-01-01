@@ -112,6 +112,39 @@ public interface ServiceUnitStateChannel extends Closeable {
     boolean isOwner(String serviceUnit);
 
     /**
+     * Checks if the current broker owns the service unit in the last state that this broker has received.
+     * It reads this broker's view only. {@link #getOwnerAsync(String)} and {@link #isOwner(String)} share the result
+     * of an owner lookup that is in flight, and {@link #getOwnerAsync(String)} also waits for an ownership change in
+     * progress.
+     *
+     * <p>It answers false if it sees that the channel is not started, is disabled or is closed, that this broker is
+     * not registered, or that the service unit is in any state other than Owned. It reads these one after another
+     * and does not lock anything: any of them can change while it runs and after it answers.
+     *
+     * @param serviceUnit (e.g. bundle)
+     * @return true if the service unit is Owned by the current broker in this broker's view
+     */
+    boolean isOwnedInLocalView(String serviceUnit);
+
+    /**
+     * Checks if the current broker still owns the service unit after its view has caught up with the channel's store,
+     * for a caller that is about to delete data. A broker that has lost its registration can be back before it
+     * receives that its service units were given to another broker, and {@link #isOwnedInLocalView(String)} is true
+     * until then.
+     *
+     * <p>It answers false without catching up if {@link #isOwnedInLocalView(String)} is false, and it fails if the
+     * view can't catch up in time. Like that check, it does not lock anything: the owner can change after
+     * it answers. How far the view catches up depends on the store, see
+     * {@link ServiceUnitStateTableView#getLatestAsync}.
+     *
+     * @param serviceUnit (e.g. bundle)
+     * @return a future of true if the service unit is Owned by the current broker. It fails with a
+     *         {@link org.apache.pulsar.broker.service.BrokerServiceException.ServiceUnitNotReadyException} if that is
+     *         not known.
+     */
+    CompletableFuture<Boolean> isOwnedInLatestStateAsync(String serviceUnit);
+
+    /**
      * Asynchronously publishes the service unit assignment event to this channel.
      * @param serviceUnit (e.g bundle)
      * @param brokerId the assigned brokerId

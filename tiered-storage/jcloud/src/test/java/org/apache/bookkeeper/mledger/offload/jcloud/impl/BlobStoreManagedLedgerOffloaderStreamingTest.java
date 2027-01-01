@@ -22,6 +22,7 @@ import static org.apache.bookkeeper.client.api.BKException.Code.NoSuchLedgerExis
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.AdditionalAnswers.delegatesTo;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertNotNull;
@@ -32,6 +33,8 @@ import java.util.LinkedList;
 import java.util.Map;
 import java.util.Random;
 import java.util.UUID;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
 import lombok.Cleanup;
 import lombok.CustomLog;
 import org.apache.bookkeeper.client.BKException;
@@ -126,6 +129,40 @@ public class BlobStoreManagedLedgerOffloaderStreamingTest extends BlobStoreManag
         }
         final LedgerOffloader.OffloadResult offloadResult = offloadHandle.getOffloadResultAsync().get();
         log.info().attr("result", offloadResult).log("Offload result");
+    }
+
+    @Test
+    public void testOffloadFailsWhenDataObjectIsMissingAfterUploadComplete() throws Exception {
+        BlobStore blobStoreCompletingWithoutObject = mock(BlobStore.class, delegatesTo(blobStore));
+        Mockito.doReturn("etag").when(blobStoreCompletingWithoutObject).completeMultipartUpload(any(), any());
+        @Cleanup
+        LedgerOffloader offloader = getOffloader(blobStoreCompletingWithoutObject, new HashMap<String, String>() {{
+            put(TieredStorageConfiguration.MAX_OFFLOAD_SEGMENT_SIZE_IN_BYTES, "1000");
+            put(config.getKeys(TieredStorageConfiguration.METADATA_FIELD_MAX_BLOCK_SIZE).get(0), "5242880");
+            put(TieredStorageConfiguration.MAX_OFFLOAD_SEGMENT_ROLLOVER_TIME_SEC, "600");
+        }});
+        ManagedLedger ml = createMockManagedLedger();
+        UUID uuid = UUID.randomUUID();
+        @Cleanup
+        OffloadHandle offloadHandle = offloader.streamingOffload(ml, uuid, 0, 0, new HashMap<>()).get();
+        for (int i = 0; i < 10; i++) {
+            final byte[] data = new byte[100];
+            random.nextBytes(data);
+            final EntryImpl entry = EntryImpl.create(0, i, data);
+            try {
+                offloadHandle.offerEntry(entry);
+            } finally {
+                entry.release();
+            }
+        }
+
+        assertThatThrownBy(() -> offloadHandle.getOffloadResultAsync().get(60, TimeUnit.SECONDS))
+                .as("streaming offload whose data object does not exist after the multipart upload")
+                .isInstanceOf(ExecutionException.class)
+                .hasCauseInstanceOf(IOException.class);
+        assertThat(blobStore.blobExists(BUCKET, uuid + "-index"))
+                .as("index object of the failed streaming offload exists")
+                .isFalse();
     }
 
     @Test

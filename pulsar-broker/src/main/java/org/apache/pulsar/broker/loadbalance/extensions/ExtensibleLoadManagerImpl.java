@@ -91,6 +91,8 @@ import org.apache.pulsar.broker.namespace.LookupOptions;
 import org.apache.pulsar.broker.namespace.NamespaceEphemeralData;
 import org.apache.pulsar.broker.namespace.NamespaceService;
 import org.apache.pulsar.client.admin.PulsarAdminException;
+import org.apache.pulsar.client.api.PulsarClient;
+import org.apache.pulsar.client.api.PulsarClientException;
 import org.apache.pulsar.common.naming.NamespaceBundle;
 import org.apache.pulsar.common.naming.NamespaceBundleSplitAlgorithm;
 import org.apache.pulsar.common.naming.NamespaceName;
@@ -130,6 +132,7 @@ public class ExtensibleLoadManagerImpl implements ExtensibleLoadManager, BrokerS
     protected PulsarService pulsar;
 
     private ServiceConfiguration conf;
+    private final AtomicReference<PulsarClient> client = new AtomicReference<>();
 
     @Getter
     private BrokerRegistry brokerRegistry;
@@ -216,7 +219,7 @@ public class ExtensibleLoadManagerImpl implements ExtensibleLoadManager, BrokerS
 
     private final ConcurrentHashMap<String, CompletableFuture<Optional<BrokerLookupData>>>
             lookupRequests = new ConcurrentHashMap<>();
-    private final CompletableFuture<Boolean> initWaiter = new CompletableFuture<>();
+    private volatile CompletableFuture<Boolean> initWaiter = new CompletableFuture<>();
 
     /**
      * Get all the bundles that are owned by this broker.
@@ -337,7 +340,7 @@ public class ExtensibleLoadManagerImpl implements ExtensibleLoadManager, BrokerS
         if (ExtensibleLoadManagerImpl.isLoadManagerExtensionEnabled(pulsar)
                 && config.isLoadBalancerMultiPhaseBundleUnload()) {
             var topicName = TopicName.get(topic);
-            try {
+            return FutureUtil.supplySafely(() -> {
                 return pulsar.getNamespaceService().getBundleAsync(topicName)
                         .thenCompose(bundle -> {
                                     var loadManager = ExtensibleLoadManagerImpl.get(pulsar);
@@ -350,10 +353,10 @@ public class ExtensibleLoadManagerImpl implements ExtensibleLoadManager, BrokerS
                                     }
                                 }
                         );
-            } catch (Throwable e) {
+            }).exceptionally(e -> {
                 log.error().attr("topic", topic).exception(e).log("Failed to lookup destination broker for topic");
-                return CompletableFuture.completedFuture(Optional.empty());
-            }
+                return Optional.empty();
+            });
         }
         return CompletableFuture.completedFuture(Optional.empty());
     }
@@ -363,7 +366,10 @@ public class ExtensibleLoadManagerImpl implements ExtensibleLoadManager, BrokerS
         if (state.get() != State.INIT) {
             return;
         }
+        initWaiter = new CompletableFuture<>();
         try {
+            PulsarClient startingClient = pulsar.createClientImpl(null, null);
+            client.set(startingClient);
             this.brokerRegistry = createBrokerRegistry(pulsar);
             this.leaderElectionService = new LeaderElectionService(
                     pulsar.getCoordinationService(), pulsar.getBrokerId(),
@@ -400,9 +406,9 @@ public class ExtensibleLoadManagerImpl implements ExtensibleLoadManager, BrokerS
             this.isolationPoliciesHelper = new IsolationPoliciesHelper(policies);
             this.brokerFilterPipeline.add(new BrokerIsolationPoliciesFilter(isolationPoliciesHelper));
             this.brokerLoadDataStore = LoadDataStoreFactory
-                    .create(pulsar, BROKER_LOAD_DATA_STORE_TOPIC, BrokerLoadData.class);
+                    .create(pulsar, client.get(), BROKER_LOAD_DATA_STORE_TOPIC, BrokerLoadData.class);
             this.topBundlesLoadDataStore = LoadDataStoreFactory
-                    .create(pulsar, TOP_BUNDLES_LOAD_DATA_STORE_TOPIC, TopBundlesLoadData.class);
+                    .create(pulsar, client.get(), TOP_BUNDLES_LOAD_DATA_STORE_TOPIC, TopBundlesLoadData.class);
 
             this.context = LoadManagerContextImpl.builder()
                     .configuration(conf)
@@ -423,9 +429,13 @@ public class ExtensibleLoadManagerImpl implements ExtensibleLoadManager, BrokerS
                     serviceUnitStateChannel, unloadCounter, unloadMetrics);
             this.splitScheduler = new SplitScheduler(
                     pulsar, serviceUnitStateChannel, splitManager, splitCounter, splitMetrics, context);
-            this.serviceUnitStateTableViewSyncer = new ServiceUnitStateTableViewSyncer();
+            this.serviceUnitStateTableViewSyncer = new ServiceUnitStateTableViewSyncer(client.get());
 
             pulsar.runWhenReadyForIncomingRequests(() -> {
+                // A close or a subsequent start may have replaced this startup's client before readiness.
+                if (client.get() != startingClient) {
+                    return;
+                }
                 try {
                     this.serviceUnitStateChannel.start();
                     var interval = conf.getLoadBalancerReportUpdateMinIntervalMillis();
@@ -482,22 +492,28 @@ public class ExtensibleLoadManagerImpl implements ExtensibleLoadManager, BrokerS
     }
 
     private void failStarting(Throwable throwable) {
-        if (this.antiAffinityGroupPolicyHelper != null) {
-            this.antiAffinityGroupPolicyHelper.close();
-        }
-        if (this.brokerRegistry != null) {
-            try {
-                brokerRegistry.close();
-            } catch (PulsarServerException e) {
-                // If close failed, this broker might still exist in the metadata store. Then it could be found by other
-                // brokers as an available broker. Hence, print a warning log for it.
-                log.warn().exceptionMessage(e).log("Failed to close the broker registry");
+        try {
+            if (this.antiAffinityGroupPolicyHelper != null) {
+                this.antiAffinityGroupPolicyHelper.close();
             }
+            if (this.brokerRegistry != null) {
+                try {
+                    brokerRegistry.close();
+                } catch (PulsarServerException e) {
+                    // If close failed, this broker might still be advertised as available.
+                    log.warn().exceptionMessage(e).log("Failed to close the broker registry");
+                }
+            }
+        } finally {
+            try {
+                closeClient();
+            } catch (PulsarServerException closeException) {
+                throwable.addSuppressed(closeException);
+            }
+            initWaiter.complete(false); // exit the background thread gracefully
         }
-        initWaiter.complete(false); // exit the background thread gracefully
         throw PulsarServerException.toUncheckedException(PulsarServerException.from(throwable));
     }
-
 
     @Override
     public void initialize(PulsarService pulsar) {
@@ -659,7 +675,7 @@ public class ExtensibleLoadManagerImpl implements ExtensibleLoadManager, BrokerS
                         Set<String> candidateBrokers = availableBrokerCandidates.keySet();
                         return getBrokerSelectionStrategy(bundle).select(candidateBrokers, bundle, context);
                     });
-                });
+                }, pulsar.getExecutor());
     }
 
     /**
@@ -701,6 +717,29 @@ public class ExtensibleLoadManagerImpl implements ExtensibleLoadManager, BrokerS
                 return CompletableFuture.completedFuture(Optional.of(candidateBroker));
             }
             return serviceUnitStateChannel.getOwnerAsync(bundle);
+        });
+    }
+
+    /**
+     * Checks if this broker owns the bundle, for a caller that is about to delete a topic's metadata.
+     * {@link #checkOwnershipAsync} answers like a lookup: for an ordinary bundle it shares the result of an owner
+     * lookup that is in flight and waits for an ownership change in progress, so it can answer with the owner from
+     * before a transfer. For an ordinary bundle this check reads the state in the service unit state channel instead,
+     * after catching up with it, see {@link ServiceUnitStateChannel#isOwnedInLatestStateAsync(String)}.
+     *
+     * <p>The load manager's internal topics and the heartbeat and SLA monitor namespaces get the answer that
+     * {@link #checkOwnershipAsync} gives: they belong to the channel owner, and to the broker that the namespace is
+     * named after. An SLA monitor namespace whose broker is not active is checked like an ordinary bundle.
+     */
+    public CompletableFuture<Boolean> checkOwnershipForDeletionAsync(ServiceUnitId topic, ServiceUnitId bundleUnit) {
+        return FutureUtil.supplySafely(() -> {
+            if (isInternalTopic(topic.toString())) {
+                return serviceUnitStateChannel.getChannelOwnerAsync()
+                        .thenApply(owner -> brokerRegistry.getBrokerId().equals(owner.orElse(null)));
+            }
+            return getHeartbeatOrSLAMonitorBrokerId(bundleUnit).thenCompose(candidateBroker -> candidateBroker != null
+                    ? CompletableFuture.completedFuture(candidateBroker.equals(brokerRegistry.getBrokerId()))
+                    : serviceUnitStateChannel.isOwnedInLatestStateAsync(bundleUnit.toString()));
         });
     }
 
@@ -825,6 +864,35 @@ public class ExtensibleLoadManagerImpl implements ExtensibleLoadManager, BrokerS
 
     @Override
     public void close() throws PulsarServerException {
+        try {
+            closeResources();
+        } finally {
+            try {
+                closeClient();
+            } finally {
+                initWaiter.complete(false);
+                state.set(State.INIT);
+            }
+        }
+    }
+
+    private void closeClient() throws PulsarServerException {
+        PulsarClient clientToClose = client.getAndSet(null);
+        if (clientToClose != null) {
+            try {
+                clientToClose.close();
+            } catch (PulsarClientException e) {
+                throw new PulsarServerException(e);
+            }
+        }
+    }
+
+    @VisibleForTesting
+    PulsarClient getClient() {
+        return client.get();
+    }
+
+    private void closeResources() throws PulsarServerException {
         if (state.get() == State.INIT) {
             // The start may have registered metadata store listeners before it failed or before the broker was
             // ready for incoming requests
@@ -858,8 +926,6 @@ public class ExtensibleLoadManagerImpl implements ExtensibleLoadManager, BrokerS
                         this.leaderElectionService.close();
                     } catch (Exception e) {
                         throw new PulsarServerException(e);
-                    } finally {
-                        state.set(State.INIT);
                     }
                 }
 
@@ -1220,7 +1286,7 @@ public class ExtensibleLoadManagerImpl implements ExtensibleLoadManager, BrokerS
 
     @VisibleForTesting
     protected ServiceUnitStateChannel createServiceUnitStateChannel(PulsarService pulsar) {
-        return new ServiceUnitStateChannelImpl(pulsar);
+        return new ServiceUnitStateChannelImpl(pulsar, client.get());
     }
 
     private void failForUnexpectedState(String msg) {

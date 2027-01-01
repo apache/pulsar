@@ -65,6 +65,7 @@ public abstract class AbstractDispatcherSingleActiveConsumer extends AbstractBas
     protected boolean isKeyHashRangeFiltered = false;
     protected CompletableFuture<Void> closeFuture = null;
     protected final int partitionIndex;
+    private final boolean partitionedTopic;
     protected final ManagedCursor cursor;
     // This dispatcher supports both the Exclusive and Failover subscription types
     protected final SubType subscriptionType;
@@ -75,7 +76,9 @@ public abstract class AbstractDispatcherSingleActiveConsumer extends AbstractBas
             AtomicIntegerFieldUpdater.newUpdater(AbstractDispatcherSingleActiveConsumer.class, "isClosed");
     private volatile int isClosed = FALSE;
 
-    protected boolean isFirstRead = true;
+    protected volatile boolean isFirstRead = true;
+    // The mark-delete position when the first read was issued, or null if it was not issued yet
+    protected Position firstReadMarkDeletePosition;
     // For compacted reads: the position from which the subscription has been reading the original ledger, after its
     // compacted snapshot. Later compactions must not move it back to the compacted ledger past that point.
     protected Position originalLedgerReadPosition;
@@ -95,6 +98,8 @@ public abstract class AbstractDispatcherSingleActiveConsumer extends AbstractBas
         this.topicName = topicName;
         this.consumers = new CopyOnWriteArrayList<>();
         this.partitionIndex = partitionIndex;
+        // Non-persistent subscriptions also use selection index zero for unpartitioned topics.
+        this.partitionedTopic = TopicName.get(topicName).isPartitioned();
         this.subscriptionType = subscriptionType;
         this.cursor = cursor;
     }
@@ -134,7 +139,13 @@ public abstract class AbstractDispatcherSingleActiveConsumer extends AbstractBas
                 hasPriorityConsumer.set(true);
                 return priority;
             }
-            return c1.consumerName().compareTo(c2.consumerName());
+            int name = c1.consumerName().compareTo(c2.consumerName());
+            if (name != 0 || !partitionedTopic) {
+                return name;
+            }
+            // A partition-local consumer id or arrival order cannot identify a logical consumer across partitions.
+            return Objects.toString(c1.consumerInstanceId(), "")
+                    .compareTo(Objects.toString(c2.consumerInstanceId(), ""));
         });
 
         int consumersSize = consumers.size();
@@ -187,8 +198,17 @@ public abstract class AbstractDispatcherSingleActiveConsumer extends AbstractBas
     private NavigableMap<Integer, Integer> makeHashRing(int consumerSize) {
         NavigableMap<Integer, Integer> hashRing = new TreeMap<>();
         for (int i = 0; i < consumerSize; i++) {
+            Consumer consumer = consumers.get(i);
+            String consumerName = consumer.consumerName();
+            boolean duplicateName = (i > 0 && consumers.get(i - 1).consumerName().equals(consumerName))
+                    || (i + 1 < consumerSize && consumers.get(i + 1).consumerName().equals(consumerName));
+            String keyPrefix = consumerName;
+            if (partitionedTopic && duplicateName && consumer.consumerInstanceId() != null) {
+                // Keep each logical consumer on its own ring points, including during metadata-cache misses.
+                keyPrefix += '\0' + consumer.consumerInstanceId() + '\0';
+            }
             for (int j = 0; j < CONSUMER_CONSISTENT_HASH_REPLICAS; j++) {
-                String key = consumers.get(i).consumerName() + j;
+                String key = keyPrefix + j;
                 int hash = Murmur3_32Hash.getInstance().makeHash(key.getBytes());
                 hashRing.put(hash, i);
             }
@@ -243,6 +263,10 @@ public abstract class AbstractDispatcherSingleActiveConsumer extends AbstractBas
      * assigned when its partition is still unassigned and its consumer is under quota: every consumer gets
      * {@code numPartitions / n}, and only {@code numPartitions % n} consumers can get one more. Every partition
      * computes the same assignment on its own, so the partitions need no coordination.
+     *
+     * <p>The quotas apply to indexes in {@code consumerNames}. Balance across consumer instances requires
+     * each index to identify the same logical consumer on every partition. Consumer names and instance ids establish
+     * this correspondence after sorting. Legacy clients without instance ids must use distinct consumer names.
      *
      * @param consumerNames the candidate consumer names, in the same order for every partition
      * @return for each partition, the index in {@code consumerNames} of its consumer
@@ -388,6 +412,7 @@ public abstract class AbstractDispatcherSingleActiveConsumer extends AbstractBas
 
         if (consumers.isEmpty()) {
             isFirstRead = true;
+            firstReadMarkDeletePosition = null;
             originalLedgerReadPosition = null;
         }
 
@@ -408,7 +433,8 @@ public abstract class AbstractDispatcherSingleActiveConsumer extends AbstractBas
 
     public synchronized void removeConsumer(Consumer consumer) throws BrokerServiceException {
         log.info().attr("consumer", consumer).log("Removing consumer");
-        if (!consumers.remove(consumer)) {
+        // By instance: a late second close must not remove the replacement, which equals the consumer it replaced.
+        if (!consumers.removeIf(registered -> registered == consumer)) {
             throw new ServerMetadataException("Consumer was not connected");
         }
 
@@ -497,6 +523,8 @@ public abstract class AbstractDispatcherSingleActiveConsumer extends AbstractBas
 
     public void reset() {
         resetCloseFuture();
+        // close() has closed the rate limiter. Restore it before the dispatcher accepts consumers again.
+        updateRateLimiter();
         IS_CLOSED_UPDATER.set(this, FALSE);
     }
 

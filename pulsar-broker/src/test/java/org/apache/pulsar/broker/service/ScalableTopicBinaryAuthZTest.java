@@ -28,6 +28,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertTrue;
@@ -184,6 +185,21 @@ public class ScalableTopicBinaryAuthZTest {
         verify(authorizationService, times(1))
                 .allowTopicOperationAsync(topicName, TopicOperation.LOOKUP, AUTHORIZED_ROLE,
                         serverCnx.getAuthData());
+    }
+
+    @Test
+    public void testSubscribeRequiresResolvedTopicName() throws Exception {
+        configureAuthAndConnect(AUTHORIZED_ROLE);
+        var service = mock(ScalableTopicService.class);
+        when(brokerService.getScalableTopicService()).thenReturn(service);
+
+        channel.writeInbound(Commands.newScalableTopicSubscribe(10L, TOPIC, SUBSCRIPTION,
+                "test-consumer", 1L, ScalableConsumerType.STREAM));
+
+        verifyNoInteractions(service);
+        var response = (CommandScalableTopicSubscribeResponse) readResponse();
+        assertEquals(response.getRequestId(), 10L);
+        assertEquals(response.getError(), ServerError.InvalidTopicName);
     }
 
     @Test

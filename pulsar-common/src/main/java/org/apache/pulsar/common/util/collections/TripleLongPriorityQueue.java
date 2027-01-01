@@ -207,6 +207,10 @@ public class TripleLongPriorityQueue implements AutoCloseable {
                 newCapacity = array.getCapacity() - sizeToShrink;
             }
 
+            // A high shrink factor can leave too few slots for the remaining tuples.
+            if (newCapacity < tuplesCount * ITEMS_COUNT) {
+                return;
+            }
             array.shrink(newCapacity);
             this.shrinkThreshold = (long) (array.getCapacity() / (double) ITEMS_COUNT * shrinkFactor);
         }

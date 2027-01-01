@@ -44,9 +44,12 @@ import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.Base64;
 import java.util.Collection;
+import java.util.LinkedHashMap;
 import java.util.LinkedList;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
@@ -54,17 +57,20 @@ import lombok.CustomLog;
 import org.apache.commons.io.IOUtils;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.pulsar.broker.authentication.AuthenticationDataSource;
+import org.apache.pulsar.broker.authentication.AuthenticationDataSubscription;
 import org.apache.pulsar.broker.authentication.AuthenticationParameters;
 import org.apache.pulsar.client.admin.PulsarAdminException;
 import org.apache.pulsar.client.admin.internal.FunctionsImpl;
 import org.apache.pulsar.client.api.Message;
 import org.apache.pulsar.client.api.MessageId;
+import org.apache.pulsar.client.api.MessageIdAdv;
 import org.apache.pulsar.client.api.Producer;
 import org.apache.pulsar.client.api.Reader;
 import org.apache.pulsar.client.api.Schema;
 import org.apache.pulsar.client.api.SchemaSerializationException;
 import org.apache.pulsar.common.functions.FunctionConfig;
 import org.apache.pulsar.common.functions.FunctionState;
+import org.apache.pulsar.common.functions.ProducerConfig;
 import org.apache.pulsar.common.functions.Utils;
 import org.apache.pulsar.common.functions.WorkerInfo;
 import org.apache.pulsar.common.io.ConnectorDefinition;
@@ -75,6 +81,7 @@ import org.apache.pulsar.common.policies.data.FunctionStatsImpl;
 import org.apache.pulsar.common.policies.data.NamespaceOperation;
 import org.apache.pulsar.common.policies.data.TopicOperation;
 import org.apache.pulsar.common.util.Codec;
+import org.apache.pulsar.common.util.FutureUtil;
 import org.apache.pulsar.common.util.RestException;
 import org.apache.pulsar.functions.api.state.StateValue;
 import org.apache.pulsar.functions.instance.InstanceUtils;
@@ -116,6 +123,54 @@ public abstract class ComponentImpl implements Component<PulsarWorkerService> {
                          FunctionDetails.ComponentType componentType) {
         this.workerServiceSupplier = workerServiceSupplier;
         this.componentType = componentType;
+    }
+
+    // LightProto merges non-default fields. Clear only the settings supplied by the update, since
+    // converting stored details back to a config does not recover every field.
+    static void prepareProducerUpdate(FunctionDetails details, FunctionDetails incoming, ProducerConfig update) {
+        var producer = details.getSink().getProducerSpec();
+        // Repeated encryption keys would otherwise be appended on each copy.
+        if (incoming.getSink().getProducerSpec().hasCryptoSpec()) {
+            producer.clearCryptoSpec();
+        }
+        if (update == null) {
+            return;
+        }
+        if (update.getCompressionType() != null) {
+            producer.clearCompressionType();
+        }
+        if (update.getUseThreadLocalProducers() != null) {
+            producer.clearUseThreadLocalProducers();
+        }
+        if (update.getMaxPendingMessages() != null) {
+            producer.clearMaxPendingMessages();
+        }
+        if (update.getMaxPendingMessagesAcrossPartitions() != null) {
+            producer.clearMaxPendingMessagesAcrossPartitions();
+        }
+        if (update.getBatchBuilder() != null) {
+            producer.clearBatchBuilder();
+        }
+        var batching = update.getBatchingConfig();
+        if (batching != null) {
+            var spec = producer.getBatchingSpec();
+            spec.clearEnabled();
+            if (batching.getBatchingMaxMessages() != null) {
+                spec.clearBatchingMaxMessages();
+            }
+            if (batching.getBatchingMaxBytes() != null) {
+                spec.clearBatchingMaxBytes();
+            }
+            if (batching.getBatchingMaxPublishDelayMs() != null) {
+                spec.clearBatchingMaxPublishDelayMs();
+            }
+            if (batching.getRoundRobinRouterBatchingPartitionSwitchFrequency() != null) {
+                spec.clearRoundRobinRouterBatchingPartitionSwitchFrequency();
+            }
+            if (batching.getBatchBuilder() != null) {
+                spec.clearBatchBuilder();
+            }
+        }
     }
 
     protected abstract class GetStatus<X, T> {
@@ -1210,6 +1265,7 @@ public abstract class ComponentImpl implements Component<PulsarWorkerService> {
             if (reader == null) {
                 return null;
             }
+            TopicName inputTopic = TopicName.get(inputTopicToWrite);
             long curTime = System.currentTimeMillis();
             long maxTime = curTime + 1000;
             while (curTime < maxTime) {
@@ -1219,12 +1275,10 @@ public abstract class ComponentImpl implements Component<PulsarWorkerService> {
                 }
                 if (msg.getProperties().containsKey("__pfn_input_msg_id__")
                         && msg.getProperties().containsKey("__pfn_input_topic__")) {
-                    MessageId newMsgId = MessageId.fromByteArray(
-                            Base64.getDecoder().decode((String) msg.getProperties().get("__pfn_input_msg_id__")));
-
-                    if (msgId.equals(newMsgId)
-                            && msg.getProperties().get("__pfn_input_topic__")
-                            .equals(TopicName.get(inputTopicToWrite).toString())) {
+                    MessageId sourceId = MessageId.fromByteArray(
+                            Base64.getDecoder().decode(msg.getProperties().get("__pfn_input_msg_id__")));
+                    String sourceTopic = msg.getProperties().get("__pfn_input_topic__");
+                    if (matchesTriggerInput(inputTopic, msgId, sourceTopic, sourceId)) {
                         return new String(msg.getData());
                     }
                 }
@@ -1246,6 +1300,24 @@ public abstract class ComponentImpl implements Component<PulsarWorkerService> {
                 producer.closeAsync();
             }
         }
+    }
+
+    private static boolean matchesTriggerInput(TopicName inputTopic, MessageId sentId,
+                                               String sourceTopic, MessageId sourceId) {
+        if (sentId.equals(sourceId) && inputTopic.toString().equals(sourceTopic)) {
+            return true;
+        }
+        if (!(sentId instanceof MessageIdAdv sent) || !(sourceId instanceof MessageIdAdv source)) {
+            return false;
+        }
+        // The sink records the physical partition. A partitioned producer reports its index in the ID,
+        // while a producer opened directly on a partition reports -1 and the topic already names it.
+        TopicName partition = inputTopic.getPartition(sent.getPartitionIndex());
+        return partition.toString().equals(sourceTopic)
+                && partition.getPartitionIndex() == source.getPartitionIndex()
+                && sent.getLedgerId() == source.getLedgerId()
+                && sent.getEntryId() == source.getEntryId()
+                && sent.getBatchIndex() == source.getBatchIndex();
     }
 
     @Override
@@ -1850,6 +1922,69 @@ public abstract class ComponentImpl implements Component<PulsarWorkerService> {
         }
     }
 
+    /**
+     * Checks that the client may consume from every input of the component with the subscription that the
+     * component uses: consume permission on each input topic, and the namespace unsubscribe operation on the
+     * namespace of each topics pattern.
+     */
+    protected void throwRestExceptionIfNotAllowedToConsumeInputs(FunctionDetails functionDetails,
+                                                                 AuthenticationParameters authParams) {
+        if (!worker().getWorkerConfig().isAuthorizationEnabled()
+                || functionDetails.getSource().getInputSpecsCount() == 0 || isSuperUser(authParams)) {
+            return;
+        }
+        String subscriptionName = StringUtils.isBlank(functionDetails.getSource().getSubscriptionName())
+                ? InstanceUtils.getDefaultSubscriptionName(functionDetails)
+                : functionDetails.getSource().getSubscriptionName();
+        AuthenticationDataSource authData = new AuthenticationDataSubscription(
+                authParams.getClientAuthenticationDataSource(), subscriptionName);
+        Map<String, Boolean> inputs = new LinkedHashMap<>();
+        functionDetails.getSource().forEachInputSpecs((topic, consumerSpec) ->
+                inputs.put(topic, consumerSpec.isIsRegexPattern()));
+        for (Map.Entry<String, Boolean> input : inputs.entrySet()) {
+            String topic = input.getKey();
+            boolean allowed;
+            try {
+                TopicName topicName = TopicName.get(topic);
+                CompletableFuture<Boolean> allowFuture = input.getValue()
+                        ? worker().getAuthorizationService().allowNamespaceOperationAsync(
+                                topicName.getNamespaceObject(), NamespaceOperation.UNSUBSCRIBE,
+                                authParams.getOriginalPrincipal(), authParams.getClientRole(), authData)
+                        : worker().getAuthorizationService().allowTopicOperationAsync(
+                                topicName, TopicOperation.CONSUME,
+                                authParams.getOriginalPrincipal(), authParams.getClientRole(), authData);
+                allowed = allowFuture.get(worker().getWorkerConfig().getMetadataStoreOperationTimeoutSeconds(),
+                        SECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new RestException(Status.INTERNAL_SERVER_ERROR, e.getMessage());
+            } catch (Exception e) {
+                Throwable cause = e instanceof ExecutionException ? e.getCause() : e;
+                if (cause instanceof RestException restException) {
+                    // keep the status of the check, e.g. 404 when the input's tenant does not exist
+                    throw restException;
+                }
+                log.warn().attr("tenant", functionDetails.getTenant())
+                        .attr("namespace", functionDetails.getNamespace())
+                        .attr("componentName", functionDetails.getName()).attr("topic", topic)
+                        .attr("clientRole", authParams.getClientRole())
+                        .attr("originalPrincipal", authParams.getOriginalPrincipal()).exception(cause)
+                        .log("Failed to check consume permission on input topic");
+                throw new RestException(Status.INTERNAL_SERVER_ERROR, cause.getMessage());
+            }
+            if (!allowed) {
+                log.warn().attr("tenant", functionDetails.getTenant())
+                        .attr("namespace", functionDetails.getNamespace())
+                        .attr("componentName", functionDetails.getName()).attr("topic", topic)
+                        .attr("subscription", subscriptionName)
+                        .attr("clientRole", authParams.getClientRole())
+                        .attr("originalPrincipal", authParams.getOriginalPrincipal())
+                        .log("Client is not allowed to consume from the input topic");
+                throw new RestException(Status.UNAUTHORIZED, "Client is not authorized to perform operation");
+            }
+        }
+    }
+
     public boolean isSuperUser(AuthenticationParameters authParams) {
         if (authParams.getClientRole() != null) {
             try {
@@ -1917,6 +2052,9 @@ public abstract class ComponentImpl implements Component<PulsarWorkerService> {
                     .attr("namespace", namespaceName).log("Time-out sec while checking function authorization on");
             throw new RestException(Status.INTERNAL_SERVER_ERROR, e.getMessage());
         } catch (Exception e) {
+            if (FutureUtil.unwrapCompletionException(e) instanceof RestException restException) {
+                throw restException;
+            }
             log.warn().attr("clientRole", authParams.getClientRole())
                     .attr("originalPrincipal", authParams.getOriginalPrincipal())
                     .attr("namespace", namespaceName)

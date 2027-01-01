@@ -21,14 +21,18 @@ package org.apache.pulsar.broker;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
+import static org.testng.Assert.assertNotNull;
+import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.fail;
 import static org.testng.AssertJUnit.assertSame;
@@ -41,6 +45,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Properties;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
@@ -50,9 +55,15 @@ import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
+import java.util.function.Consumer;
+import java.util.function.Function;
 import lombok.Cleanup;
 import lombok.CustomLog;
+import org.apache.bookkeeper.common.util.OrderedScheduler;
 import org.apache.bookkeeper.mledger.LedgerOffloader;
+import org.apache.bookkeeper.mledger.offload.Offloaders;
+import org.apache.bookkeeper.mledger.offload.OffloadersCache;
+import org.apache.commons.lang3.reflect.FieldUtils;
 import org.apache.logging.log4j.Level;
 import org.apache.pulsar.broker.auth.MockedPulsarServiceBaseTest;
 import org.apache.pulsar.broker.loadbalance.LoadManager;
@@ -68,8 +79,10 @@ import org.apache.pulsar.client.admin.PulsarAdminBuilder;
 import org.apache.pulsar.client.admin.PulsarAdminException;
 import org.apache.pulsar.client.api.Producer;
 import org.apache.pulsar.client.api.PulsarClientException;
+import org.apache.pulsar.client.impl.PulsarClientImpl;
 import org.apache.pulsar.common.naming.NamespaceName;
 import org.apache.pulsar.common.naming.TopicName;
+import org.apache.pulsar.common.policies.data.OffloadPoliciesImpl;
 import org.apache.pulsar.functions.worker.WorkerConfig;
 import org.apache.pulsar.functions.worker.WorkerService;
 import org.apache.pulsar.metadata.api.MetadataCacheConfig;
@@ -100,6 +113,8 @@ public class PulsarServiceTest extends MockedPulsarServiceBaseTest {
     private boolean useStaticPorts = false;
     // When set, what the broker's getCreateAdminClientBuilder() returns instead of a builder of its own
     private volatile PulsarAdminBuilder brokerAdminClientBuilder;
+    private volatile Function<Consumer<PulsarClientImpl.PulsarClientImplBuilder>, PulsarClientImpl>
+            healthCheckerClientFactory;
 
     @Override
     protected void setup() throws Exception {
@@ -115,6 +130,11 @@ public class PulsarServiceTest extends MockedPulsarServiceBaseTest {
             PulsarAdminBuilder builder = brokerAdminClientBuilder;
             return builder != null ? builder : invocation.callRealMethod();
         }).when(pulsar).getCreateAdminClientBuilder();
+        doAnswer(invocation -> {
+            Function<Consumer<PulsarClientImpl.PulsarClientImplBuilder>, PulsarClientImpl> factory =
+                    healthCheckerClientFactory;
+            return factory != null ? factory.apply(invocation.getArgument(0)) : invocation.callRealMethod();
+        }).when(pulsar).createClientImpl(any(Consumer.class));
     }
 
     @AfterMethod(alwaysRun = true)
@@ -123,6 +143,7 @@ public class PulsarServiceTest extends MockedPulsarServiceBaseTest {
         super.internalCleanup();
         useStaticPorts = false;
         brokerAdminClientBuilder = null;
+        healthCheckerClientFactory = null;
     }
 
     @Override
@@ -188,6 +209,119 @@ public class PulsarServiceTest extends MockedPulsarServiceBaseTest {
         assertThat(packagesManagementAtWorkerStart.get())
                 .isNotNull()
                 .isSameAs(context.getPulsarService().getPackagesManagement());
+    }
+
+    /**
+     * Regression test for issue 27886: when a broker binds dynamic web ports (port 0) or configures listeners
+     * only via {@code bindAddresses}, {@link PulsarService#initializeWorkerConfigFromBrokerConfig} derives
+     * {@code workerPort}/{@code workerPortTls} and {@code workerId} before binding. Once {@code WebService}
+     * binds and writes the actual ports back to {@link ServiceConfiguration}, starting the embedded worker must
+     * refresh those fields to the bound ports while preserving any explicitly customized {@code workerId} and
+     * skipping lazy {@code getWorkerId()} evaluation on an uninitialized {@link WorkerConfig}.
+     */
+    @Test
+    @SuppressWarnings("deprecation")
+    public void testUpdateWorkerConfigPortsAndId() throws Exception {
+        // 1. Mixed plaintext + TLS listeners with dynamic port 0
+        ServiceConfiguration tlsConfig = new ServiceConfiguration();
+        tlsConfig.setClusterName("my-cluster");
+        tlsConfig.setAdvertisedAddress("localhost");
+        tlsConfig.setTlsEnabled(true);
+        tlsConfig.setWebServicePort(Optional.of(0));
+        tlsConfig.setWebServicePortTls(Optional.of(0));
+        WorkerConfig tlsWorker = PulsarService.initializeWorkerConfigFromBrokerConfig(tlsConfig, null);
+        assertThat(tlsWorker.getWorkerId())
+                .as("pre-bind workerId reflects configured dynamic port 0")
+                .isEqualTo("c-my-cluster-fw-localhost-0");
+
+        tlsConfig.setWebServicePort(Optional.of(18080));
+        tlsConfig.setWebServicePortTls(Optional.of(18443));
+        PulsarService.updateWorkerConfigPortsAndId(tlsConfig, tlsWorker, "localhost");
+        assertThat(tlsWorker.getWorkerPort())
+                .as("worker HTTP port updated to bound port")
+                .isEqualTo(18080);
+        assertThat(tlsWorker.getWorkerPortTls())
+                .as("worker HTTPS port updated to bound port")
+                .isEqualTo(18443);
+        assertThat(tlsWorker.getWorkerId())
+                .as("derived TLS workerId updated to bound HTTPS port")
+                .isEqualTo("c-my-cluster-fw-localhost-18443");
+
+        // 2. Plaintext-only listener with dynamic port 0
+        ServiceConfiguration plainConfig = new ServiceConfiguration();
+        plainConfig.setClusterName("my-cluster");
+        plainConfig.setAdvertisedAddress("localhost");
+        plainConfig.setWebServicePort(Optional.of(0));
+        plainConfig.setWebServicePortTls(Optional.empty());
+        WorkerConfig plainWorker = PulsarService.initializeWorkerConfigFromBrokerConfig(plainConfig, null);
+
+        plainConfig.setWebServicePort(Optional.of(28080));
+        PulsarService.updateWorkerConfigPortsAndId(plainConfig, plainWorker, "localhost");
+        assertThat(plainWorker.getWorkerPort())
+                .as("plaintext worker HTTP port updated to bound port")
+                .isEqualTo(28080);
+        assertThat(plainWorker.getWorkerPortTls())
+                .as("unset TLS port remains null")
+                .isNull();
+        assertThat(plainWorker.getWorkerId())
+                .as("derived plaintext workerId updated to bound HTTP port")
+                .isEqualTo("c-my-cluster-fw-localhost-28080");
+
+        // 3. bindAddresses-only TLS config where webServicePortTls starts empty until WebService binds
+        ServiceConfiguration bindAddrConfig = new ServiceConfiguration();
+        bindAddrConfig.setClusterName("my-cluster");
+        bindAddrConfig.setAdvertisedAddress("localhost");
+        bindAddrConfig.setTlsEnabled(true);
+        bindAddrConfig.setWebServicePort(Optional.empty());
+        bindAddrConfig.setWebServicePortTls(Optional.empty());
+        WorkerConfig bindAddrWorker = PulsarService.initializeWorkerConfigFromBrokerConfig(bindAddrConfig, null);
+        assertThat(bindAddrWorker.getWorkerId())
+                .as("pre-bind workerId has null port before bindAddresses resolves")
+                .isEqualTo("c-my-cluster-fw-localhost-null");
+
+        bindAddrConfig.setWebServicePortTls(Optional.of(38443));
+        PulsarService.updateWorkerConfigPortsAndId(bindAddrConfig, bindAddrWorker, "localhost");
+        assertThat(bindAddrWorker.getWorkerPortTls())
+                .as("bindAddresses worker HTTPS port updated to bound port")
+                .isEqualTo(38443);
+        assertThat(bindAddrWorker.getWorkerId())
+                .as("derived workerId updated from null to bound HTTPS port")
+                .isEqualTo("c-my-cluster-fw-localhost-38443");
+
+        // 4. Explicitly customized workerId is preserved while ports are still synced
+        ServiceConfiguration customIdConfig = new ServiceConfiguration();
+        customIdConfig.setClusterName("my-cluster");
+        customIdConfig.setAdvertisedAddress("localhost");
+        customIdConfig.setTlsEnabled(true);
+        customIdConfig.setWebServicePortTls(Optional.of(0));
+        WorkerConfig customIdWorker = PulsarService.initializeWorkerConfigFromBrokerConfig(customIdConfig, null);
+        customIdWorker.setWorkerId("custom-worker-1");
+
+        customIdConfig.setWebServicePortTls(Optional.of(48443));
+        PulsarService.updateWorkerConfigPortsAndId(customIdConfig, customIdWorker, "localhost");
+        assertThat(customIdWorker.getWorkerPortTls())
+                .as("worker HTTPS port still updated when workerId is custom")
+                .isEqualTo(48443);
+        assertThat(customIdWorker.getWorkerId())
+                .as("explicit custom workerId must not be overwritten")
+                .isEqualTo("custom-worker-1");
+
+        // 5. Uninitialized WorkerConfig (no cluster name) syncs ports without invoking lazy getWorkerId()
+        ServiceConfiguration uninitializedConfig = new ServiceConfiguration();
+        uninitializedConfig.setClusterName("my-cluster");
+        uninitializedConfig.setAdvertisedAddress("localhost");
+        uninitializedConfig.setWebServicePort(Optional.of(58080));
+        uninitializedConfig.setWebServicePortTls(Optional.of(58443));
+        WorkerConfig uninitializedWorker = spy(new WorkerConfig());
+
+        PulsarService.updateWorkerConfigPortsAndId(uninitializedConfig, uninitializedWorker, "localhost");
+        assertThat(uninitializedWorker.getWorkerPort())
+                .as("uninitialized worker HTTP port updated to bound port")
+                .isEqualTo(58080);
+        assertThat(uninitializedWorker.getWorkerPortTls())
+                .as("uninitialized worker HTTPS port updated to bound port")
+                .isEqualTo(58443);
+        verify(uninitializedWorker, never()).getWorkerId();
     }
 
     @DataProvider
@@ -409,6 +543,19 @@ public class PulsarServiceTest extends MockedPulsarServiceBaseTest {
     }
 
     @Test
+    public void testOffloaderReadSchedulerWithoutConfiguredReadThreads() throws Exception {
+        cleanup();
+        setup();
+        // Offload policies built from a broker.conf that sets a driver but no managedLedgerOffloadReadThreads
+        // leave the read threads null, and the scheduler must fall back to the default instead of failing
+        OffloadPoliciesImpl policies = OffloadPoliciesImpl.create(new Properties());
+        assertNull(policies.getManagedLedgerOffloadReadThreads());
+        OrderedScheduler scheduler = pulsar.getOffloaderReadScheduler(policies);
+        assertNotNull(scheduler);
+        assertFalse(scheduler.isShutdown());
+    }
+
+    @Test
     public void testTopicCacheConfiguration() throws Exception {
         cleanup();
         setup();
@@ -588,6 +735,36 @@ public class PulsarServiceTest extends MockedPulsarServiceBaseTest {
     }
 
     @Test
+    public void testCloseClosesHealthCheckerBeingCreated() throws Exception {
+        setup();
+        PulsarClientImpl healthCheckerClient = mock(PulsarClientImpl.class);
+        AtomicBoolean monitorHeldOnClose = new AtomicBoolean(false);
+        doAnswer(inv -> {
+            monitorHeldOnClose.set(Thread.holdsLock(pulsar));
+            return null;
+        }).when(healthCheckerClient).close();
+        Thread closingThread = new Thread(pulsar::closeAsync, "closing-broker");
+        // The broker starts closing while getHealthChecker() creates the health checker under the service's lock,
+        // and the creation ends once the close waits for that lock
+        healthCheckerClientFactory = customizer -> {
+            Thread creatingThread = Thread.currentThread();
+            closingThread.start();
+            Awaitility.await().until(() -> {
+                ThreadInfo threadInfo = ManagementFactory.getThreadMXBean().getThreadInfo(closingThread.threadId());
+                return threadInfo != null
+                        && threadInfo.getThreadState() == Thread.State.BLOCKED
+                        && threadInfo.getLockOwnerId() == creatingThread.threadId();
+            });
+            return healthCheckerClient;
+        };
+
+        pulsar.getHealthChecker();
+        assertThat(closingThread.join(Duration.ofSeconds(30))).as("close finished").isTrue();
+        verify(healthCheckerClient).close();
+        assertThat(monitorHeldOnClose.get()).isFalse();
+    }
+
+    @Test
     public void testNoInternalAdminClientCreatedOnceClosed() throws Exception {
         setup();
         pulsar.close();
@@ -705,6 +882,47 @@ public class PulsarServiceTest extends MockedPulsarServiceBaseTest {
         conf.setWebSocketServiceEnabled(true);
         setup();
         assertThat(pulsar.getWebSocketService()).as("embedded WebSocket service").isNotNull();
+    }
+
+    @Test
+    public void testCreateManagedLedgerOffloaderUsesBrokerOffloadersDirectoryWhenPolicyHasNone() throws Exception {
+        final var config = new ServiceConfiguration();
+        config.setClusterName("test");
+        config.setOffloadersDirectory("/probe/broker-offloaders");
+        config.setNarExtractionDirectory("/probe/nar");
+        @Cleanup final var pulsar = new PulsarService(config);
+        final var offloadersCache = mock(OffloadersCache.class);
+        when(offloadersCache.getOrLoadOffloaders(any(), any())).thenReturn(new Offloaders());
+        FieldUtils.writeField(pulsar, "offloadersCache", offloadersCache, true);
+
+        // The loaded offloaders hold no driver, so the creation fails after the directory has been resolved.
+        final var withoutDirectory = new OffloadPoliciesImpl();
+        withoutDirectory.setManagedLedgerOffloadDriver("probe-driver");
+        assertThatThrownBy(() -> pulsar.createManagedLedgerOffloader(withoutDirectory))
+                .isInstanceOf(PulsarServerException.class);
+        verify(offloadersCache).getOrLoadOffloaders(eq("/probe/broker-offloaders"), eq("/probe/nar"));
+
+        final var withDirectory = new OffloadPoliciesImpl();
+        withDirectory.setManagedLedgerOffloadDriver("probe-driver");
+        withDirectory.setOffloadersDirectory("/probe/policy-offloaders");
+        assertThatThrownBy(() -> pulsar.createManagedLedgerOffloader(withDirectory))
+                .isInstanceOf(PulsarServerException.class);
+        verify(offloadersCache).getOrLoadOffloaders(eq("/probe/policy-offloaders"), eq("/probe/nar"));
+    }
+
+    @Test
+    public void testCreateManagedLedgerOffloaderFailsWithoutAnyOffloadersDirectory() throws Exception {
+        final var config = new ServiceConfiguration();
+        config.setClusterName("test");
+        config.setOffloadersDirectory(null);
+        @Cleanup final var pulsar = new PulsarService(config);
+
+        final var offloadPolicies = new OffloadPoliciesImpl();
+        offloadPolicies.setManagedLedgerOffloadDriver("probe-driver");
+        assertThatThrownBy(() -> pulsar.createManagedLedgerOffloader(offloadPolicies))
+                .isInstanceOf(PulsarServerException.class)
+                .hasRootCauseMessage("Offloader driver is configured to be 'probe-driver'"
+                        + " but no offloaders directory is configured.");
     }
 
     @Test

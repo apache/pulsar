@@ -20,6 +20,7 @@ package org.apache.pulsar.client.impl;
 
 import static java.lang.String.format;
 import io.netty.buffer.ByteBuf;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
@@ -29,6 +30,8 @@ import org.apache.commons.lang3.NotImplementedException;
 import org.apache.pulsar.client.api.Consumer;
 import org.apache.pulsar.client.api.Message;
 import org.apache.pulsar.client.api.MessageId;
+import org.apache.pulsar.client.api.MessagePayload;
+import org.apache.pulsar.client.api.MessagePayloadContext;
 import org.apache.pulsar.client.api.PulsarClientException;
 import org.apache.pulsar.client.api.Schema;
 import org.apache.pulsar.client.impl.conf.ConsumerConfigurationData;
@@ -50,9 +53,18 @@ public class ZeroQueueConsumerImpl<T> extends ConsumerImpl<T> {
              CompletableFuture<Consumer<T>> subscribeFuture, MessageId startMessageId, Schema<T> schema,
              ConsumerInterceptors<T> interceptors,
              boolean createTopicIfDoesNotExist) {
+        this(client, topic, conf, executorProvider, partitionIndex, hasParentConsumer, subscribeFuture,
+                startMessageId, schema, interceptors, createTopicIfDoesNotExist, null);
+    }
+
+    public ZeroQueueConsumerImpl(PulsarClientImpl client, String topic, ConsumerConfigurationData<T> conf,
+             ExecutorProvider executorProvider, int partitionIndex, boolean hasParentConsumer,
+             CompletableFuture<Consumer<T>> subscribeFuture, MessageId startMessageId, Schema<T> schema,
+             ConsumerInterceptors<T> interceptors,
+             boolean createTopicIfDoesNotExist, String parentConsumerInstanceId) {
         super(client, topic, conf, executorProvider, partitionIndex, hasParentConsumer, false, subscribeFuture,
                 startMessageId, 0 /* startMessageRollbackDurationInSec */, schema, interceptors,
-                createTopicIfDoesNotExist);
+                createTopicIfDoesNotExist, parentConsumerInstanceId);
     }
 
     @Override
@@ -107,31 +119,40 @@ public class ZeroQueueConsumerImpl<T> extends ConsumerImpl<T> {
     }
 
     private Message<T> fetchSingleMessageFromBroker() throws PulsarClientException {
-        // Just being cautious
-        if (incomingMessages.size() > 0) {
-            log.error("The incoming message queue should never be greater than 0 when Queue size is 0");
-            clearIncomingMessages();
-        }
-
         Message<T> message;
         try {
-            // if cnx is null or if the connection breaks the connectionOpened function will send the flow again
-            synchronized (this) {
-                waitingOnReceiveForZeroQueueSize = true;
-                if (isConnected()) {
-                    increaseAvailablePermits(cnx());
-                }
-            }
             do {
-                message = incomingMessages.take();
+                synchronized (this) {
+                    // A cancelled or interrupted receive may have left a message in the queue.
+                    message = incomingMessages.poll();
+                    // Reconnect supplies the permit if we are already waiting.
+                    if (message == null && !waitingOnReceiveForZeroQueueSize) {
+                        waitingOnReceiveForZeroQueueSize = true;
+                        if (isConnected()) {
+                            increaseAvailablePermits(cnx());
+                        }
+                    }
+                }
+                if (message == null) {
+                    message = incomingMessages.takeWithTerminationSignal();
+                }
+                if (message == null) {
+                    // Queue was terminated during close(). Preserve the existing exception type
+                    // (generic PulsarClientException wrapping the synthetic signal). Do NOT touch
+                    // the interrupt flag — close() is the signal, not a thread interrupt. Count
+                    // the failed receive on the public stats counter so termination matches the
+                    // other failure paths that go through the InterruptedException catch.
+                    stats.incrementNumReceiveFailed();
+                    throw new PulsarClientException(new InterruptedException("Queue is terminated"));
+                }
                 decreaseIncomingMessageSize(message);
-                lastDequeuedMessageId = message.getMessageId();
                 ClientCnx msgCnx = ((MessageImpl<?>) message).getCnx();
                 // synchronized need to prevent race between connectionOpened and the check "msgCnx == cnx()"
                 synchronized (this) {
                     // if message received due to an old flow - discard it and wait for the message from the
                     // latest flow command
                     if (msgCnx == cnx()) {
+                        lastDequeuedMessageId = message.getMessageId();
                         waitingOnReceiveForZeroQueueSize = false;
                         break;
                     }
@@ -142,13 +163,13 @@ public class ZeroQueueConsumerImpl<T> extends ConsumerImpl<T> {
             stats.updateNumMsgsReceived(message);
             return message;
         } catch (InterruptedException e) {
+            // A real interrupt cleared the thread's flag when the wait aborted. Restore it so
+            // callers can detect the interrupt after they receive PulsarClientException.
+            Thread.currentThread().interrupt();
             stats.incrementNumReceiveFailed();
             throw PulsarClientException.unwrap(e);
         } finally {
-            // Finally blocked is invoked in case the block on incomingMessages is interrupted
             waitingOnReceiveForZeroQueueSize = false;
-            // Clearing the queue in case there was a race with messageReceived
-            clearIncomingMessages();
         }
     }
 
@@ -187,7 +208,7 @@ public class ZeroQueueConsumerImpl<T> extends ConsumerImpl<T> {
         Objects.requireNonNull(listener, "listener can't be null");
         Objects.requireNonNull(message, "unqueued message can't be null");
 
-        externalPinnedExecutor.execute(() -> {
+        externalPinnedExecutor.get().execute(() -> {
             stats.updateNumMsgsReceived(message);
             try {
                     log.debug().attr("messageId", message.getMessageId())
@@ -235,8 +256,9 @@ public class ZeroQueueConsumerImpl<T> extends ConsumerImpl<T> {
                                             MessageIdData messageId, ClientCnx cnx, long consumerEpoch,
                                             boolean isEncrypted) {
 
-        rejectBatchMessageByClosingConsumer(
-                new MessageIdImpl(messageId.getLedgerId(), messageId.getEntryId(), getPartitionIndex())
+        rejectEntryByClosingConsumer(
+                new MessageIdImpl(messageId.getLedgerId(), messageId.getEntryId(), getPartitionIndex()),
+                "Batch message"
         );
     }
 
@@ -252,23 +274,60 @@ public class ZeroQueueConsumerImpl<T> extends ConsumerImpl<T> {
                                              MessageIdImpl messageId, Schema<T> schema,
                                              int redeliveryCount, List<Long> ackSet, long consumerEpoch) {
         if (this.isBatch(messageMetadata)) {
-            rejectBatchMessageByClosingConsumer(messageId);
+            // The caller expects this method to release byteBuf even when it rejects the batch.
+            byteBuf.release();
+            rejectEntryByClosingConsumer(messageId, "Batch message");
         } else {
             super.processPayloadByProcessor(brokerEntryMetadata, messageMetadata, byteBuf, messageId, schema,
                     redeliveryCount, ackSet, consumerEpoch);
         }
     }
 
-    private void rejectBatchMessageByClosingConsumer(MessageIdImpl messageId) {
+    /**
+     * The metadata of an entry in a custom format doesn't have to tell that the entry holds several messages, so hold
+     * back the messages until the processor returns, and reject the entry like a batch if there is more than one.
+     */
+    @Override
+    protected void invokePayloadProcessor(MessagePayload payload, MessagePayloadContext context,
+                                          MessageIdImpl messageId, Schema<T> schema,
+                                          java.util.function.Consumer<Message<T>> messageConsumer) throws Exception {
+        final List<Message<T>> messages = new ArrayList<>(1);
+        try {
+            super.invokePayloadProcessor(payload, context, messageId, schema, message -> {
+                if (message != null) {
+                    messages.add(message);
+                } else {
+                    messageConsumer.accept(null);
+                }
+            });
+        } catch (Throwable t) {
+            if (messages.size() <= 1) {
+                messages.forEach(messageConsumer);
+                throw t;
+            }
+            // The caller would acknowledge the entry as corrupted, and the messages held back would be lost.
+            log.warn().attr("messageId", messageId).exception(t)
+                    .log("Payload processor failed on an entry with more than one message");
+        }
+        if (messages.size() <= 1) {
+            messages.forEach(messageConsumer);
+        } else {
+            messages.forEach(Message::release);
+            rejectEntryByClosingConsumer(messageId, "multi-message entry");
+        }
+    }
+
+    private void rejectEntryByClosingConsumer(MessageIdImpl messageId, String entryType) {
         log.warn().attr("messageId", messageId)
-                .log("Closing consumer - due to unsupported received batch-message with zero receiver queue size");
+                .attr("entryType", entryType)
+                .log("Closing consumer - due to unsupported received entry with zero receiver queue size");
         internalPinnedExecutor.execute(() -> {
             // notify callback with failure result before closing, since closing fails the pending receives
             // with a generic AlreadyClosedException
             notifyPendingReceivedCallback(null,
                     new PulsarClientException.InvalidMessageException(
-                            format("Unsupported Batch message with 0 size receiver queue for [%s]-[%s] ",
-                                    subscription, consumerName)));
+                            format("Unsupported %s with 0 size receiver queue for [%s]-[%s] ",
+                                    entryType, subscription, consumerName)));
             // close connection
             closeAsync();
         });

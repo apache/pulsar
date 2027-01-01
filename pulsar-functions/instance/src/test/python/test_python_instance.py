@@ -31,7 +31,7 @@ sys.modules['bookkeeper.proto'] = Mock()
 sys.modules['bookkeeper.proto.stream_pb2'] = Mock()
 
 from contextimpl import ContextImpl
-from python_instance import PythonInstance, InstanceConfig
+from python_instance import PythonInstance, InstanceConfig, InternalQuitMessage
 from pulsar import Message
 
 import Function_pb2
@@ -121,6 +121,32 @@ class TestPropertiesForwarding(unittest.TestCase):
     instance.effectively_once = False
     
     return instance, mock_producer
+
+  @patch('python_instance.os.kill')
+  def test_effectively_once_publish_failure(self, kill):
+    instance, producer = self._setup_mock_instance(False)
+    instance.effectively_once = True
+    instance.contextimpl.get_message_partition_index.return_value = -1
+    instance.contextimpl.get_message_sequence_id.return_value = 7
+    instance.function_class = Mock()
+    instance.function_class.process.side_effect = ["result", None]
+    first, second = Mock(), Mock()
+    first.message.message_id().serialize.return_value = b'id'
+    instance.queue = Mock()
+    instance.queue.get.side_effect = [first, second, InternalQuitMessage(True)]
+    producer.send.side_effect = RuntimeError("publish failed")
+    instance.actual_execution()
+    kill.assert_called_once()
+    first.consumer.acknowledge_cumulative.assert_not_called()
+    second.consumer.acknowledge_cumulative.assert_not_called()
+
+    # Replay uses the original sequence id. A filtered input can now advance the cursor.
+    producer.send.side_effect = None
+    instance.process_result("result", first)
+    instance.process_result(None, second)
+    self.assertEqual([call[1]['sequence_id'] for call in producer.send.call_args_list], [7, 7])
+    first.consumer.acknowledge_cumulative.assert_called_once_with(first.message)
+    second.consumer.acknowledge_cumulative.assert_called_once_with(second.message)
 
   def test_forwards_properties(self):
     instance, mock_producer = self._setup_mock_instance(forward_property=True)
@@ -268,6 +294,12 @@ class TestSinkProducerBatchingConfig(unittest.TestCase):
     instance.setup_producer()
     _, kwargs = mock_pulsar_client.create_producer.call_args
     return kwargs
+
+  def test_effectively_once_skips_batch_timer(self):
+    details = Function_pb2.FunctionDetails()
+    details.sink.topic = "test_sink_topic"
+    details.processingGuarantees = Function_pb2.ProcessingGuarantees.Value("EFFECTIVELY_ONCE")
+    self.assertFalse(self._create_producer_kwargs(details)["batching_enabled"])
 
   def test_defaults_are_unchanged_without_a_producer_spec(self):
     # backwards compatibility: a function with no producer configuration must keep batching on
@@ -497,6 +529,43 @@ class TestConsumerSubscribeArgs(unittest.TestCase):
         self.assertIsNotNone(policy)
         self.assertEqual(3, policy.max_redeliver_count)
         self.assertEqual("persistent://public/default/my-dlq", policy.dead_letter_topic)
+
+  def test_consumer_name_reaches_the_input_specs_path(self):
+    def consumer_name(details):
+      details.tenant = "public"
+      details.namespace = "default"
+      details.name = "my-function"
+      details.source.inputSpecs["persistent://public/default/in"].consumerProperties["consumerName"] = "my-consumer"
+
+    kwargs = self._subscribe_kwargs(via_input_specs=True, configure=consumer_name)
+
+    self.assertEqual("my-consumer", kwargs["consumer_name"])
+    self.assertEqual({"application": "pulsar-function", "id": "public/default/my-function",
+                      "instance_id": "test_instance"}, kwargs["properties"])
+
+  def test_consumer_name_reaches_the_regex_path(self):
+    def consumer_name(details):
+      details.source.inputSpecs["persistent://public/default/.*"].consumerProperties["consumerName"] = "my-consumer"
+
+    kwargs = self._subscribe_kwargs(via_input_specs=True, regex=True, configure=consumer_name)
+
+    self.assertEqual("my-consumer", kwargs["consumer_name"])
+
+  def test_unsupported_consumer_properties_are_logged_and_ignored(self):
+    def consumer_properties(details):
+      details.source.timeoutMs = 30000
+      details.source.inputSpecs["persistent://public/default/in"].consumerProperties["ackTimeoutMillis"] = "5000"
+
+    with patch("python_instance.Log") as mock_log:
+      kwargs = self._subscribe_kwargs(via_input_specs=True, configure=consumer_properties)
+
+    self.assertNotIn("consumer_name", kwargs)
+    self.assertNotIn("ackTimeoutMillis", kwargs["properties"])
+    self.assertEqual(30000, kwargs["unacked_messages_timeout_ms"])
+    self.assertTrue(any("ackTimeoutMillis" in call.args[0] for call in mock_log.warning.call_args_list))
+
+  def test_no_consumer_properties_adds_no_arguments(self):
+    self.assertNotIn("consumer_name", self._subscribe_kwargs(via_input_specs=True))
 
   def test_keyword_is_passed_as_none_without_retry_details(self):
     # The keyword is always passed, so the runtime requires pulsar-client-python 3.3.0 or newer -

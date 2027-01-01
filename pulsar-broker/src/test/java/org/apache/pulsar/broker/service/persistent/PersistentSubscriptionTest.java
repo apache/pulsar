@@ -20,18 +20,25 @@ package org.apache.pulsar.broker.service.persistent;
 
 import static org.apache.bookkeeper.mledger.ManagedCursor.CURSOR_INTERNAL_PROPERTY_PREFIX;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doCallRealMethod;
 import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockConstruction;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.fail;
-import java.lang.reflect.Field;
+import io.netty.channel.DefaultEventLoop;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -39,10 +46,12 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutionException;
-import java.util.concurrent.ExecutorService;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.BiConsumer;
 import org.apache.bookkeeper.mledger.AsyncCallbacks;
 import org.apache.bookkeeper.mledger.ManagedCursor;
 import org.apache.bookkeeper.mledger.ManagedLedger;
@@ -53,29 +62,49 @@ import org.apache.bookkeeper.mledger.PositionFactory;
 import org.apache.bookkeeper.mledger.impl.ManagedCursorContainerImpl;
 import org.apache.bookkeeper.mledger.impl.ManagedCursorImpl;
 import org.apache.bookkeeper.mledger.impl.ManagedLedgerImpl;
+import org.apache.bookkeeper.mledger.impl.NonDurableCursorImpl;
 import org.apache.commons.lang3.tuple.MutablePair;
+import org.apache.logging.log4j.Level;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.core.LogEvent;
+import org.apache.logging.log4j.core.config.Configurator;
+import org.apache.pulsar.broker.delayed.BucketDelayedDeliveryTrackerFactory;
+import org.apache.pulsar.broker.delayed.DelayedDeliveryTracker;
+import org.apache.pulsar.broker.delayed.DelayedDeliveryTrackerFactory;
 import org.apache.pulsar.broker.resources.NamespaceResources;
+import org.apache.pulsar.broker.service.BrokerService;
+import org.apache.pulsar.broker.service.BrokerServiceException;
 import org.apache.pulsar.broker.service.BrokerServiceException.SubscriptionFencedException;
 import org.apache.pulsar.broker.service.Consumer;
 import org.apache.pulsar.broker.service.Dispatcher;
 import org.apache.pulsar.broker.service.GetStatsOptions;
+import org.apache.pulsar.broker.service.PendingAcksMap;
+import org.apache.pulsar.broker.service.TransportCnx;
 import org.apache.pulsar.broker.testcontext.PulsarTestContext;
 import org.apache.pulsar.broker.transaction.buffer.impl.InMemTransactionBufferProvider;
-import org.apache.pulsar.broker.transaction.pendingack.PendingAckStore;
-import org.apache.pulsar.broker.transaction.pendingack.TransactionPendingAckStoreProvider;
+import org.apache.pulsar.broker.transaction.pendingack.PendingAckHandle;
+import org.apache.pulsar.broker.transaction.pendingack.impl.InMemoryPendingAckStoreProvider;
 import org.apache.pulsar.broker.transaction.pendingack.impl.PendingAckHandleImpl;
-import org.apache.pulsar.broker.transaction.pendingack.impl.PendingAckHandleState;
+import org.apache.pulsar.client.api.Range;
 import org.apache.pulsar.client.api.transaction.TxnID;
 import org.apache.pulsar.common.api.proto.CommandAck.AckType;
 import org.apache.pulsar.common.api.proto.CommandSubscribe;
+import org.apache.pulsar.common.api.proto.CommandSubscribe.SubType;
+import org.apache.pulsar.common.api.proto.KeySharedMode;
+import org.apache.pulsar.common.api.proto.MessageMetadata;
 import org.apache.pulsar.common.api.proto.TxnAction;
+import org.apache.pulsar.common.policies.data.HierarchyTopicPolicies;
 import org.apache.pulsar.common.policies.data.Policies;
+import org.apache.pulsar.common.policies.data.PolicyHierarchyValue;
 import org.apache.pulsar.common.policies.data.stats.ConsumerStatsImpl;
 import org.apache.pulsar.common.policies.data.stats.SubscriptionStatsImpl;
+import org.apache.pulsar.common.util.FutureUtil;
 import org.apache.pulsar.transaction.common.exception.TransactionConflictException;
+import org.apache.pulsar.utils.TestLogAppender;
 import org.awaitility.Awaitility;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 @Test(groups = "broker")
@@ -103,7 +132,7 @@ public class PersistentSubscriptionTest {
                 .configCustomizer(config -> {
                     config.setTransactionCoordinatorEnabled(true);
                     config.setTransactionPendingAckStoreProviderClassName(
-                            CustomTransactionPendingAckStoreProvider.class.getName());
+                            InMemoryPendingAckStoreProvider.class.getName());
                     config.setTransactionBufferProviderClassName(InMemTransactionBufferProvider.class.getName());
                 })
                 .useTestPulsarResources()
@@ -135,6 +164,339 @@ public class PersistentSubscriptionTest {
         if (pulsarTestContext != null) {
             pulsarTestContext.close();
             pulsarTestContext = null;
+        }
+    }
+
+    @Test
+    public void testTerminationWaitsForUnreadCompactedBacklog() {
+        var compactedCursor = mock(NonDurableCursorImpl.class);
+        doReturn(subName).when(compactedCursor).getName();
+        doReturn(ledgerMock).when(compactedCursor).getManagedLedger();
+        doReturn(PositionFactory.create(1, 50)).when(compactedCursor).getMarkDeletedPosition();
+        doReturn(true).when(compactedCursor).isReadCompacted();
+        // The precise count sees only retained ledgers. The snapshot still has unread entries.
+        doReturn(true, false).when(compactedCursor).hasBacklog(false);
+        var subscription = new PersistentSubscription(topic, subName, compactedCursor, false);
+        subscription.dispatcher = mock(Dispatcher.class);
+        doReturn(List.of(consumerMock)).when(subscription.dispatcher).getConsumers();
+
+        subscription.topicTerminated();
+        verify(consumerMock, never()).reachedEndOfTopic();
+
+        doReturn(true).when(ledgerMock).isTerminated();
+        subscription.checkEndOfTopic();
+        verify(consumerMock).reachedEndOfTopic();
+    }
+
+    @Test
+    public void testSkipNotifiesMigrationOnlyAfterSuccess() throws Exception {
+        PersistentTopic migratedTopic = spy(topic);
+        doReturn(true).when(ledgerMock).isTerminated();
+        doReturn(true).when(ledgerMock).isMigrated();
+        doReturn(CompletableFuture.completedFuture(Optional.empty())).when(migratedTopic).getMigratedClusterUrlAsync();
+        var subscription = new PersistentSubscription(migratedTopic, subName, cursorMock, false);
+        subscription.dispatcher = mock(Dispatcher.class);
+        doReturn(List.of(consumerMock)).when(subscription.dispatcher).getConsumers();
+        List<AsyncCallbacks.SkipEntriesCallback> callbacks = new ArrayList<>();
+        doAnswer(invocation -> {
+            callbacks.add(invocation.getArgument(2));
+            return null;
+        }).when(cursorMock).asyncSkipEntries(anyInt(), any(), any(), any());
+
+        var failed = subscription.skipMessages(1);
+        callbacks.get(0).skipEntriesFailed(new ManagedLedgerException("skip failed"), null);
+        assertThat(failed.isCompletedExceptionally()).isTrue();
+        verify(consumerMock, never()).topicMigrated(any());
+        verify(consumerMock, never()).reachedEndOfTopic();
+
+        var retry = subscription.skipMessages(1);
+        callbacks.get(1).skipEntriesComplete(null);
+        retry.get(5, TimeUnit.SECONDS);
+        Awaitility.await().untilAsserted(() -> verify(consumerMock).topicMigrated(any()));
+        verify(consumerMock, never()).reachedEndOfTopic();
+    }
+
+    @Test
+    public void testTopicCloseCanBeRetriedAfterDispatcherCloseFailsImmediately() {
+        RuntimeException failure = new RuntimeException("dispatcher close failed");
+        Dispatcher testDispatcher = mock(Dispatcher.class);
+        doReturn(CompletableFuture.failedFuture(failure), CompletableFuture.completedFuture(null))
+                .when(testDispatcher).close(anyBoolean(), any());
+
+        assertTopicCloseFailsAndCanBeRetried(testDispatcher, failure);
+    }
+
+    @Test
+    public void testTopicCloseCanBeRetriedAfterDispatcherCloseThrows() {
+        RuntimeException failure = new RuntimeException("dispatcher close failed");
+        Dispatcher testDispatcher = mock(Dispatcher.class);
+        doThrow(failure).doReturn(CompletableFuture.completedFuture(null))
+                .when(testDispatcher).close(anyBoolean(), any());
+
+        assertTopicCloseFailsAndCanBeRetried(testDispatcher, failure);
+    }
+
+    private void assertTopicCloseFailsAndCanBeRetried(Dispatcher testDispatcher, Throwable failure) {
+        persistentSubscription.dispatcher = testDispatcher;
+        topic.getSubscriptions().put(subName, persistentSubscription);
+        doAnswer(invocation -> {
+            invocation.<AsyncCallbacks.CloseCallback>getArgument(0).closeComplete(null);
+            return null;
+        }).when(ledgerMock).asyncClose(any(AsyncCallbacks.CloseCallback.class), any());
+
+        assertThat(topic.close()).as("close while the dispatcher fails to close")
+                .failsWithin(5, TimeUnit.SECONDS)
+                .withThrowableThat().havingRootCause().isSameAs(failure);
+        assertThat(topic.isClosingOrDeleting()).as("topic is closing after the failed close").isFalse();
+
+        assertThat(topic.close()).as("close after the dispatcher has recovered").succeedsWithin(5, TimeUnit.SECONDS);
+    }
+
+    @Test
+    public void testRepeatedClearBacklogQueuesFreshClearBehindInFlightOne() throws Exception {
+        List<AsyncCallbacks.ClearBacklogCallback> callbacks = new ArrayList<>();
+        doAnswer(invocation -> {
+            callbacks.add(invocation.getArgument(0));
+            return null;
+        }).when(cursorMock).asyncClearBacklog(any(AsyncCallbacks.ClearBacklogCallback.class), any());
+
+        CompletableFuture<Void> firstClear = persistentSubscription.clearBacklog();
+        Awaitility.await().untilAsserted(() -> assertThat(callbacks).hasSize(1));
+
+        // While the first clear is in progress, a repeated clear queues a fresh one behind it: the
+        // cursor samples the backlog tail per invocation, so the in-flight clear alone would not
+        // cover entries published after it started.
+        CompletableFuture<Void> repeatedClear = persistentSubscription.clearBacklog();
+        assertThat(repeatedClear).isNotDone();
+
+        callbacks.get(0).clearBacklogComplete(null);
+        firstClear.get(5, TimeUnit.SECONDS);
+        Awaitility.await().untilAsserted(() -> assertThat(callbacks).hasSize(2));
+        callbacks.get(1).clearBacklogComplete(null);
+        repeatedClear.get(5, TimeUnit.SECONDS);
+
+        // After the queued clear completes, a later clear starts a new one.
+        CompletableFuture<Void> retryClear = persistentSubscription.clearBacklog();
+        Awaitility.await().untilAsserted(() -> assertThat(callbacks).hasSize(3));
+        callbacks.get(2).clearBacklogComplete(null);
+        retryClear.get(5, TimeUnit.SECONDS);
+    }
+
+    @Test
+    public void testQueuedClearRunsAfterPredecessorFailure() throws Exception {
+        List<AsyncCallbacks.ClearBacklogCallback> callbacks = new ArrayList<>();
+        doAnswer(invocation -> {
+            callbacks.add(invocation.getArgument(0));
+            return null;
+        }).when(cursorMock).asyncClearBacklog(any(AsyncCallbacks.ClearBacklogCallback.class), any());
+
+        CompletableFuture<Void> firstClear = persistentSubscription.clearBacklog();
+        Awaitility.await().untilAsserted(() -> assertThat(callbacks).hasSize(1));
+
+        CompletableFuture<Void> queuedClear = persistentSubscription.clearBacklog();
+        assertThat(queuedClear).isNotDone();
+
+        // The queued clear samples its own backlog tail, so the predecessor's failure must not
+        // skip it: the queued caller's backlog is only cleared by its own invocation.
+        callbacks.get(0).clearBacklogFailed(new ManagedLedgerException("first clear failed"), null);
+        assertThat(firstClear).failsWithin(5, TimeUnit.SECONDS)
+                .withThrowableThat().withCauseInstanceOf(ManagedLedgerException.class)
+                .withMessageContaining("first clear failed");
+        Awaitility.await().untilAsserted(() -> assertThat(callbacks).hasSize(2));
+
+        callbacks.get(1).clearBacklogComplete(null);
+        assertThat(queuedClear).succeedsWithin(5, TimeUnit.SECONDS);
+    }
+
+    @Test
+    public void testDispatcherAttachedAfterCleanupStartsIsReleasedWhenClearSettles() throws Exception {
+        // A dispatcher enrolled while the cleanup is already running arms its buffering gate,
+        // but the completion has already chosen the cleanup path for the dispatcher the clear
+        // started on. The settle must release the late dispatcher too, or it stays in buffering
+        // mode and its delayed entries are never delivered.
+        BrokerService dispatcherBrokerService = pulsarTestContext.getBrokerService();
+        DelayedDeliveryTrackerFactory trackerFactory = mock(DelayedDeliveryTrackerFactory.class);
+        doReturn(trackerFactory).when(dispatcherBrokerService).getDelayedDeliveryTrackerFactory();
+        PersistentTopic dispatcherTopic = mock(PersistentTopic.class);
+        doReturn(dispatcherBrokerService).when(dispatcherTopic).getBrokerService();
+        doReturn("persistent://public/default/dispatcher-under-clear").when(dispatcherTopic).getName();
+        doReturn(true).when(dispatcherTopic).isDelayedDeliveryEnabled();
+        doReturn(1000L).when(dispatcherTopic).getDelayedDeliveryTickTimeMillis();
+        HierarchyTopicPolicies hierarchyTopicPolicies = mock(HierarchyTopicPolicies.class);
+        doReturn(new PolicyHierarchyValue<Integer>()).when(hierarchyTopicPolicies).getMaxConsumersPerSubscription();
+        doReturn(hierarchyTopicPolicies).when(dispatcherTopic).getHierarchyTopicPolicies();
+
+        // The tracker clear hands control of the cleanup window to the test.
+        DelayedDeliveryTracker tracker = mock(DelayedDeliveryTracker.class);
+        CompletableFuture<Void> gatedCleanup = new CompletableFuture<>();
+        doReturn(true).when(tracker).addMessage(anyLong(), anyLong(), anyLong());
+        doReturn(gatedCleanup).when(tracker).clear();
+        doReturn(CompletableFuture.completedFuture(tracker)).when(trackerFactory).newTrackerAsync(any());
+
+        List<PersistentDispatcherMultipleConsumers> sharedDispatchers = new ArrayList<>();
+        boolean transactionCoordinatorEnabled = pulsarTestContext.getConfig().isTransactionCoordinatorEnabled();
+        try {
+            pulsarTestContext.getConfig().setTransactionCoordinatorEnabled(false);
+            persistentSubscription = new PersistentSubscription(topic, subName, cursorMock, false) {
+                @Override
+                protected Dispatcher reuseOrCreateDispatcher(Dispatcher currentDispatcher, Consumer consumer) {
+                    if (consumer.subType() == CommandSubscribe.SubType.Shared) {
+                        PersistentDispatcherMultipleConsumers dispatcher =
+                                new PersistentDispatcherMultipleConsumers(dispatcherTopic, cursorMock, this);
+                        sharedDispatchers.add(dispatcher);
+                        return dispatcher;
+                    }
+                    Dispatcher otherTypeDispatcher = mock(Dispatcher.class);
+                    doReturn(consumer.subType()).when(otherTypeDispatcher).getType();
+                    doReturn(CompletableFuture.completedFuture(null)).when(otherTypeDispatcher).addConsumer(any());
+                    doReturn(CompletableFuture.completedFuture(null)).when(otherTypeDispatcher).close();
+                    return otherTypeDispatcher;
+                }
+            };
+        } finally {
+            pulsarTestContext.getConfig().setTransactionCoordinatorEnabled(transactionCoordinatorEnabled);
+        }
+
+        PersistentDispatcherMultipleConsumers initialDispatcher;
+        PersistentDispatcherMultipleConsumers lateDispatcher;
+        try {
+            Consumer firstConsumer = mock(Consumer.class);
+            doReturn(CommandSubscribe.SubType.Shared).when(firstConsumer).subType();
+            doReturn(mock(PendingAcksMap.class)).when(firstConsumer).getPendingAcks();
+            assertThat(persistentSubscription.addConsumer(firstConsumer)).succeedsWithin(5, TimeUnit.SECONDS);
+            initialDispatcher = sharedDispatchers.get(0);
+
+            // Give the dispatcher a tracker, so the cleanup waits on the gated tracker clear.
+            assertThat(initialDispatcher.trackDelayedDelivery(1, 0,
+                    new MessageMetadata().setDeliverAtTime(System.currentTimeMillis() + 10_000))).isTrue();
+            Awaitility.await().untilAsserted(() ->
+                    assertThat(initialDispatcher.isDelayedDeliveryTrackerCreatePending()).isFalse());
+
+            List<AsyncCallbacks.ClearBacklogCallback> callbacks = new ArrayList<>();
+            doAnswer(invocation -> {
+                callbacks.add(invocation.getArgument(0));
+                return null;
+            }).when(cursorMock).asyncClearBacklog(any(AsyncCallbacks.ClearBacklogCallback.class), any());
+
+            CompletableFuture<Void> clearFuture = persistentSubscription.clearBacklog();
+            Awaitility.await().untilAsserted(() -> assertThat(callbacks).hasSize(1));
+
+            callbacks.get(0).clearBacklogComplete(null);
+            // The cleanup runs on the dispatcher the clear started on and is now waiting on the
+            // gated tracker clear: the buffering window is open past this point.
+            Awaitility.await().untilAsserted(() -> verify(tracker).clear());
+
+            // A Shared consumer attaching now enrolls a fresh dispatcher. It is armed because the
+            // clear is still settling. The dispatcher swap goes through a type change after the
+            // current dispatcher lost its consumer.
+            initialDispatcher.removeConsumer(firstConsumer);
+            Consumer exclusiveConsumer = mock(Consumer.class);
+            doReturn(CommandSubscribe.SubType.Exclusive).when(exclusiveConsumer).subType();
+            assertThat(persistentSubscription.addConsumer(exclusiveConsumer)).succeedsWithin(5, TimeUnit.SECONDS);
+            Consumer lateConsumer = mock(Consumer.class);
+            doReturn(CommandSubscribe.SubType.Shared).when(lateConsumer).subType();
+            assertThat(persistentSubscription.addConsumer(lateConsumer)).succeedsWithin(5, TimeUnit.SECONDS);
+            lateDispatcher = sharedDispatchers.get(1);
+
+            // The late dispatcher buffers delayed entries while the clear is settling...
+            long lateDeliverAt = System.currentTimeMillis() + 10_000;
+            assertThat(lateDispatcher.trackDelayedDelivery(2, 0,
+                    new MessageMetadata().setDeliverAtTime(lateDeliverAt))).isTrue();
+            assertThat(lateDispatcher.getDelayedDeliveryTrackerCreatePendingMessages()).isEqualTo(1);
+
+            gatedCleanup.complete(null);
+            assertThat(clearFuture).succeedsWithin(5, TimeUnit.SECONDS);
+
+            // ...and the settle releases it: the buffered entry reaches the tracker instead of
+            // being dropped. A dispatcher left in buffering mode keeps the entry pending.
+            Awaitility.await().atMost(10, TimeUnit.SECONDS).untilAsserted(() -> {
+                assertThat(lateDispatcher.getDelayedDeliveryTrackerCreatePendingMessages()).isZero();
+                verify(tracker).addMessage(2L, 0L, lateDeliverAt);
+            });
+        } finally {
+            for (PersistentDispatcherMultipleConsumers dispatcher : sharedDispatchers) {
+                dispatcher.close(false, Optional.empty()).get(1, TimeUnit.MINUTES);
+            }
+        }
+    }
+
+    @Test
+    public void testDispatcherReplacedBeforeCompletionStillRunsDelayedStateCleanup() throws Exception {
+        // When the dispatcher is replaced during the cursor clear, the completion must still run
+        // the delayed-state cleanup on the enrolled dispatcher: the replaced dispatcher's close
+        // leaves the cursor's snapshot properties in place, so skipping the cleanup leaks them.
+        BrokerService dispatcherBrokerService = pulsarTestContext.getBrokerService();
+        DelayedDeliveryTrackerFactory trackerFactory = mock(DelayedDeliveryTrackerFactory.class);
+        doReturn(trackerFactory).when(dispatcherBrokerService).getDelayedDeliveryTrackerFactory();
+        PersistentTopic dispatcherTopic = mock(PersistentTopic.class);
+        doReturn(dispatcherBrokerService).when(dispatcherTopic).getBrokerService();
+        doReturn("persistent://public/default/dispatcher-under-replacement").when(dispatcherTopic).getName();
+        doReturn(true).when(dispatcherTopic).isDelayedDeliveryEnabled();
+        doReturn(1000L).when(dispatcherTopic).getDelayedDeliveryTickTimeMillis();
+        HierarchyTopicPolicies hierarchyTopicPolicies = mock(HierarchyTopicPolicies.class);
+        doReturn(new PolicyHierarchyValue<Integer>()).when(hierarchyTopicPolicies).getMaxConsumersPerSubscription();
+        doReturn(hierarchyTopicPolicies).when(dispatcherTopic).getHierarchyTopicPolicies();
+
+        List<PersistentDispatcherMultipleConsumers> sharedDispatchers = new ArrayList<>();
+        boolean transactionCoordinatorEnabled = pulsarTestContext.getConfig().isTransactionCoordinatorEnabled();
+        try {
+            pulsarTestContext.getConfig().setTransactionCoordinatorEnabled(false);
+            persistentSubscription = new PersistentSubscription(topic, subName, cursorMock, false) {
+                @Override
+                protected Dispatcher reuseOrCreateDispatcher(Dispatcher currentDispatcher, Consumer consumer) {
+                    if (consumer.subType() == CommandSubscribe.SubType.Shared) {
+                        PersistentDispatcherMultipleConsumers dispatcher = spy(
+                                new PersistentDispatcherMultipleConsumers(dispatcherTopic, cursorMock, this));
+                        sharedDispatchers.add(dispatcher);
+                        return dispatcher;
+                    }
+                    Dispatcher otherTypeDispatcher = mock(Dispatcher.class);
+                    doReturn(consumer.subType()).when(otherTypeDispatcher).getType();
+                    doReturn(CompletableFuture.completedFuture(null)).when(otherTypeDispatcher).addConsumer(any());
+                    doReturn(CompletableFuture.completedFuture(null)).when(otherTypeDispatcher).close();
+                    return otherTypeDispatcher;
+                }
+            };
+        } finally {
+            pulsarTestContext.getConfig().setTransactionCoordinatorEnabled(transactionCoordinatorEnabled);
+        }
+
+        try {
+            Consumer firstConsumer = mock(Consumer.class);
+            doReturn(CommandSubscribe.SubType.Shared).when(firstConsumer).subType();
+            doReturn(mock(PendingAcksMap.class)).when(firstConsumer).getPendingAcks();
+            assertThat(persistentSubscription.addConsumer(firstConsumer)).succeedsWithin(5, TimeUnit.SECONDS);
+            PersistentDispatcherMultipleConsumers initialDispatcher = sharedDispatchers.get(0);
+
+            List<AsyncCallbacks.ClearBacklogCallback> callbacks = new ArrayList<>();
+            doAnswer(invocation -> {
+                callbacks.add(invocation.getArgument(0));
+                return null;
+            }).when(cursorMock).asyncClearBacklog(any(AsyncCallbacks.ClearBacklogCallback.class), any());
+
+            CompletableFuture<Void> clearFuture = persistentSubscription.clearBacklog();
+            Awaitility.await().untilAsserted(() -> assertThat(callbacks).hasSize(1));
+
+            // Replace the dispatcher the clear started on before the cursor callback runs.
+            initialDispatcher.removeConsumer(firstConsumer);
+            Consumer exclusiveConsumer = mock(Consumer.class);
+            doReturn(CommandSubscribe.SubType.Exclusive).when(exclusiveConsumer).subType();
+            assertThat(persistentSubscription.addConsumer(exclusiveConsumer)).succeedsWithin(5, TimeUnit.SECONDS);
+            Consumer replacementConsumer = mock(Consumer.class);
+            doReturn(CommandSubscribe.SubType.Shared).when(replacementConsumer).subType();
+            doReturn(mock(PendingAcksMap.class)).when(replacementConsumer).getPendingAcks();
+            assertThat(persistentSubscription.addConsumer(replacementConsumer)).succeedsWithin(5, TimeUnit.SECONDS);
+            PersistentDispatcherMultipleConsumers replacementDispatcher = sharedDispatchers.get(1);
+
+            callbacks.get(0).clearBacklogComplete(null);
+            assertThat(clearFuture).succeedsWithin(5, TimeUnit.SECONDS);
+
+            // The cleanup ran on the enrolled replacement, not just a buffer release.
+            verify(replacementDispatcher).clearDelayedMessagesAfterBacklogClear();
+        } finally {
+            for (PersistentDispatcherMultipleConsumers dispatcher : sharedDispatchers) {
+                dispatcher.close(false, Optional.empty()).get(1, TimeUnit.MINUTES);
+            }
         }
     }
 
@@ -439,6 +801,32 @@ public class PersistentSubscriptionTest {
     }
 
     @Test
+    public void testGetStatsAsyncSkipsKeySharedHashRangesWhenConsumerDetailsSkipped() throws Exception {
+        var dispatcher = mock(PersistentStickyKeyDispatcherMultipleConsumers.class);
+        persistentSubscription.dispatcher = dispatcher;
+        doReturn(SubType.Key_Shared).when(dispatcher).getType();
+        doReturn(new CopyOnWriteArrayList<>(List.of(consumerMock))).when(dispatcher).getConsumers();
+        doReturn(KeySharedMode.AUTO_SPLIT).when(dispatcher).getKeySharedMode();
+        doReturn(true).when(dispatcher).isAllowOutOfOrderDelivery();
+        doReturn(new ConsumerStatsImpl()).when(consumerMock).getStatsWithoutDrainingHashes();
+        doReturn(new ConsumerStatsImpl()).when(consumerMock).getStats();
+        doReturn(Map.of(consumerMock, List.of(Range.of(0, 10)))).when(dispatcher).getConsumerKeyHashRanges();
+
+        var options = GetStatsOptions.builder().skipKeySharedConsumerDetails(true).build();
+        var summary = persistentSubscription.getStatsAsync(options).get(5, TimeUnit.SECONDS);
+        verify(dispatcher, never()).getConsumerKeyHashRanges();
+        assertThat(summary.consumers).hasSize(1);
+        assertThat(summary.consumers.get(0).keyHashRangeArrays).isNull();
+
+        var details = persistentSubscription.getStatsAsync(GetStatsOptions.builder().build())
+                .get(5, TimeUnit.SECONDS);
+        verify(dispatcher).getConsumerKeyHashRanges();
+        assertThat(details.consumers).hasSize(1);
+        assertThat(details.consumers.get(0).keyHashRangeArrays).hasSize(1);
+        assertThat(details.consumers.get(0).keyHashRangeArrays.get(0)).containsExactly(0, 10);
+    }
+
+    @Test
     public void testReplicatedAckReleasesPendingAcksOutsideSubscriptionMonitor() throws Exception {
         Dispatcher testDispatcher = mock(Dispatcher.class);
         persistentSubscription.dispatcher = testDispatcher;
@@ -517,52 +905,459 @@ public class PersistentSubscriptionTest {
         verify(testDispatcher, never()).markDeletePositionMoveForward();
     }
 
-    public static class CustomTransactionPendingAckStoreProvider implements TransactionPendingAckStoreProvider {
-        @Override
-        public CompletableFuture<PendingAckStore> newPendingAckStore(PersistentSubscription subscription) {
-            return CompletableFuture.completedFuture(new PendingAckStore() {
-                @Override
-                public void replayAsync(PendingAckHandleImpl pendingAckHandle, ExecutorService executorService) {
-                    try {
-                        Field field = PendingAckHandleState.class.getDeclaredField("state");
-                        field.setAccessible(true);
-                        field.set(pendingAckHandle, PendingAckHandleState.State.Ready);
-                    } catch (NoSuchFieldException | IllegalAccessException e) {
-                        fail();
-                    }
-                }
+    @Test
+    public void testResetCursorHandlesTimestampLookupStartupFailure() {
+        RuntimeException failure = new RejectedExecutionException("lookup rejected");
+        doThrow(failure).when(ledgerMock).getLedgersInfo();
 
-                @Override
-                public CompletableFuture<Void> closeAsync() {
-                    return CompletableFuture.completedFuture(null);
-                }
+        assertThat(persistentSubscription.resetCursor(100L)).failsWithin(5, TimeUnit.SECONDS)
+                .withThrowableThat().havingCause().withCause(failure);
+        assertResetCanRetry();
+    }
 
-                @Override
-                public CompletableFuture<Void> appendIndividualAck(TxnID txnID,
-                                                                   List<MutablePair<Position, Integer>> positions) {
-                    return CompletableFuture.completedFuture(null);
-                }
+    @Test
+    public void testResetCursorHandlesTimestampLookupCallbackFailure() {
+        RuntimeException failure = new IllegalStateException("first position unavailable");
+        doThrow(failure).when(cursorMock).getFirstPosition();
+        CompletableFuture<Void> lookup = new CompletableFuture<>();
+        mockTimestampLookup((callback, ctx) -> lookup.thenRun(() -> callback.findEntryComplete(null, ctx)));
 
-                @Override
-                public CompletableFuture<Void> appendCumulativeAck(TxnID txnID, Position position) {
-                    return CompletableFuture.completedFuture(null);
-                }
+        CompletableFuture<Void> reset = persistentSubscription.resetCursor(100L);
+        assertThat(reset).isNotDone();
+        lookup.complete(null);
+        assertThat(reset).failsWithin(5, TimeUnit.SECONDS).withThrowableThat().havingCause().withCause(failure);
+        assertResetCanRetry();
+    }
 
-                @Override
-                public CompletableFuture<Void> appendCommitMark(TxnID txnID, AckType ackType) {
-                    return CompletableFuture.completedFuture(null);
-                }
+    @Test
+    public void testResetCursorLogsMissingTimestampPositionWithoutStackTrace() throws Exception {
+        mockTimestampLookup((callback, ctx) -> callback.findEntryComplete(null, ctx));
+        doReturn(null).when(cursorMock).getFirstPosition();
 
-                @Override
-                public CompletableFuture<Void> appendAbortMark(TxnID txnID, AckType ackType) {
-                    return CompletableFuture.completedFuture(null);
-                }
-            });
+        try (TestLogAppender appender = TestLogAppender.create(PersistentSubscription.class)) {
+            assertThat(persistentSubscription.resetCursor(100L)).failsWithin(5, TimeUnit.SECONDS)
+                    .withThrowableThat()
+                    .withCauseInstanceOf(BrokerServiceException.SubscriptionInvalidCursorPosition.class);
+            LogEvent failure = resetFailureLog(appender);
+            assertThat(failure.getLevel()).isEqualTo(Level.WARN);
+            assertThat(failure.getThrown()).isNull();
+        }
+        assertResetCanRetry();
+    }
+
+    @Test
+    public void testResetCursorLogsConcurrentFindWithoutStackTrace() throws Exception {
+        mockTimestampLookup((callback, ctx) -> callback.findEntryFailed(
+                new ManagedLedgerException.ConcurrentFindCursorPositionException("find in progress"),
+                Optional.empty(), ctx));
+
+        var logger = LogManager.getLogger(PersistentSubscription.class);
+        Level previousLevel = logger.getLevel();
+        Configurator.setLevel(logger.getName(), Level.DEBUG);
+        try (TestLogAppender appender = TestLogAppender.create(PersistentSubscription.class)) {
+            assertThat(persistentSubscription.resetCursor(100L)).failsWithin(5, TimeUnit.SECONDS)
+                    .withThrowableThat().withCauseInstanceOf(BrokerServiceException.SubscriptionBusyException.class);
+            LogEvent failure = resetFailureLog(appender);
+            assertThat(failure.getLevel()).isEqualTo(Level.DEBUG);
+            assertThat(failure.getThrown()).isNull();
+        } finally {
+            Configurator.setLevel(logger.getName(), previousLevel);
+        }
+        assertResetCanRetry();
+    }
+
+    @Test
+    public void testResetCursorLogsPersistenceFailureWithStackTrace() throws Exception {
+        mockTimestampLookup((callback, ctx) -> callback.findEntryComplete(PositionFactory.create(1, 19), ctx));
+        // ManagedCursorImpl reports a failed mark-delete write as an invalid cursor position.
+        doAnswer(invocation -> {
+            AsyncCallbacks.ResetCursorCallback callback = invocation.getArgument(2);
+            callback.resetFailed(new ManagedLedgerException.InvalidCursorPositionException("write failed"), null);
+            return null;
+        }).when(cursorMock).asyncResetCursor(any(), anyBoolean(), any());
+
+        try (TestLogAppender appender = TestLogAppender.create(PersistentSubscription.class)) {
+            assertThat(persistentSubscription.resetCursor(100L)).failsWithin(5, TimeUnit.SECONDS)
+                    .withThrowableThat()
+                    .withCauseInstanceOf(BrokerServiceException.SubscriptionInvalidCursorPosition.class);
+            LogEvent failure = resetFailureLog(appender);
+            assertThat(failure.getLevel()).isEqualTo(Level.ERROR);
+            assertThat(failure.getThrown()).hasRootCauseMessage("write failed");
+        }
+        assertResetCanRetry();
+    }
+
+    private void mockTimestampLookup(BiConsumer<AsyncCallbacks.FindEntryCallback, Object> lookup) {
+        doReturn(Collections.emptyNavigableMap()).when(ledgerMock).getLedgersInfo();
+        doAnswer(invocation -> {
+            lookup.accept(invocation.getArgument(4), invocation.getArgument(5));
+            return null;
+        }).when(cursorMock).asyncFindNewestMatching(any(), any(), any(), any(), any(), any(), anyBoolean());
+    }
+
+    private static LogEvent resetFailureLog(TestLogAppender appender) {
+        List<LogEvent> failures = appender.getEvents().stream()
+                .filter(event -> event.getLoggerName().equals(PersistentSubscription.class.getName()))
+                .filter(event -> event.getMessage().getFormattedMessage().contains("Error while resetting cursor"))
+                .toList();
+        assertThat(failures).hasSize(1);
+        return failures.get(0);
+    }
+
+    private void assertResetCanRetry() {
+        completeCursorResets();
+        assertThat(persistentSubscription.resetCursor(PositionFactory.create(1, 30)))
+                .succeedsWithin(5, TimeUnit.SECONDS);
+    }
+
+    @Test
+    public void testResetCursorCompletionPreservesConcurrentCloseFence() throws Exception {
+        CompletableFuture<AsyncCallbacks.ResetCursorCallback> pending = new CompletableFuture<>();
+        doAnswer(invocation -> {
+            pending.complete(invocation.getArgument(2));
+            return null;
+        }).when(cursorMock).asyncResetCursor(any(), anyBoolean(), any());
+
+        Position target = PositionFactory.create(1, 20);
+        CompletableFuture<Void> reset = persistentSubscription.resetCursor(target);
+        AsyncCallbacks.ResetCursorCallback callback = pending.get(5, TimeUnit.SECONDS);
+        assertThat(reset).isNotDone();
+        assertThat(persistentSubscription.close(false, Optional.empty())).succeedsWithin(5, TimeUnit.SECONDS);
+
+        callback.resetComplete(null);
+        assertThat(reset).succeedsWithin(5, TimeUnit.SECONDS);
+        assertThat(persistentSubscription.resetCursor(target)).failsWithin(5, TimeUnit.SECONDS)
+                .withThrowableThat().withCauseInstanceOf(BrokerServiceException.SubscriptionBusyException.class);
+    }
+
+    @Test
+    public void testResetCursorWhenPendingAckRebuildFails() {
+        CompletableFuture<Void> persisted = new CompletableFuture<>();
+        doAnswer(invocation -> {
+            AsyncCallbacks.ResetCursorCallback callback = invocation.getArgument(2);
+            persisted.thenRun(() -> callback.resetComplete(null));
+            return null;
+        }).when(cursorMock).asyncResetCursor(any(), anyBoolean(), any());
+
+        try (var handles = mockConstruction(PendingAckHandleImpl.class)) {
+            var subscription = new PersistentSubscription(topic, subName, cursorMock, false);
+            var handle = handles.constructed().get(0);
+            var replay = new CompletableFuture<PendingAckHandle>();
+            doReturn(replay).when(handle).pendingAckHandleFuture();
+            var failure = new IllegalStateException("Failed to rebuild pending acks");
+            doThrow(failure).doNothing().when(handle).rebuildIndividualAckPositionsAfterReset();
+
+            Position target = PositionFactory.create(1, 20);
+            CompletableFuture<Void> reset = subscription.resetCursor(target);
+            verify(cursorMock, never()).asyncResetCursor(any(), anyBoolean(), any());
+            replay.complete(handle);
+            verify(cursorMock).asyncResetCursor(any(), anyBoolean(), any());
+            assertThat(reset).isNotDone();
+            persisted.complete(null);
+
+            assertThatThrownBy(() -> reset.get(5, TimeUnit.SECONDS)).hasRootCause(failure);
+            assertThat(subscription.resetCursor(target)).succeedsWithin(5, TimeUnit.SECONDS);
+        }
+    }
+
+    @Test
+    public void testResetCursorWhenResumeReadRejected() throws Exception {
+        topic.getHierarchyTopicPolicies().getDispatcherPauseOnAckStatePersistentEnabled().updateBrokerValue(true);
+        var dispatcher = new PersistentDispatcherMultipleConsumers(topic, cursorMock, persistentSubscription);
+        persistentSubscription.dispatcher = dispatcher;
+        doReturn(false).when(cursorMock).isCursorDataFullyPersistable();
+        dispatcher.afterAckMessages(null, null);
+        assertThat(dispatcher.checkAndResumeIfPaused()).isFalse();
+
+        CompletableFuture<Void> persisted = new CompletableFuture<>();
+        doAnswer(invocation -> {
+            AsyncCallbacks.ResetCursorCallback callback = invocation.getArgument(2);
+            persisted.thenRun(() -> callback.resetComplete(null));
+            return null;
+        }).when(cursorMock).asyncResetCursor(any(), anyBoolean(), any());
+
+        Position target = PositionFactory.create(1, 20);
+        CompletableFuture<Void> reset = persistentSubscription.resetCursor(target);
+        assertThat(reset).isNotDone();
+        // Reset clears the individual ACKs, allowing the paused dispatcher to resume reads.
+        doReturn(true).when(cursorMock).isCursorDataFullyPersistable();
+        rejectDispatcherReads();
+        persisted.complete(null);
+
+        assertThat(reset).failsWithin(5, TimeUnit.SECONDS).withThrowableThat().havingCause()
+                .withCauseInstanceOf(RejectedExecutionException.class);
+        assertThat(persistentSubscription.resetCursor(target)).succeedsWithin(5, TimeUnit.SECONDS);
+    }
+
+    @Test
+    public void testResetCursorWhenRedeliveryReadRejectedOnDisconnect() throws Exception {
+        var dispatcher = new PersistentDispatcherMultipleConsumers(topic, cursorMock, persistentSubscription);
+        persistentSubscription.dispatcher = dispatcher;
+        for (int i = 0; i < 2; i++) {
+            Consumer consumer = new Consumer(persistentSubscription, CommandSubscribe.SubType.Shared, successTopicName,
+                    i, 0, "c" + i, true, mock(TransportCnx.class), "app", Map.of(), false, null, null, 0);
+            dispatcher.addConsumer(consumer).get(5, TimeUnit.SECONDS);
+            // Removing the first consumer schedules its unacked message for the remaining consumer.
+            consumer.getPendingAcks().addPendingAckIfAllowed(1, 51 + i, 1, 0);
         }
 
-        @Override
-        public CompletableFuture<Boolean> checkInitializedBefore(PersistentSubscription subscription) {
-            return CompletableFuture.completedFuture(true);
+        doReturn(Collections.emptyNavigableMap()).when(ledgerMock).getLedgersInfo();
+        CompletableFuture<Void> lookup = new CompletableFuture<>();
+        doAnswer(invocation -> {
+            AsyncCallbacks.FindEntryCallback callback = invocation.getArgument(4);
+            Object context = invocation.getArgument(5);
+            lookup.thenRun(() -> callback.findEntryComplete(PositionFactory.create(1, 20), context));
+            return null;
+        }).when(cursorMock).asyncFindNewestMatching(any(), any(), any(), any(), any(), any(), anyBoolean());
+
+        CompletableFuture<Void> reset = persistentSubscription.resetCursor(100L);
+        assertThat(reset).isNotDone();
+        rejectDispatcherReads();
+        lookup.complete(null);
+
+        assertThat(reset).failsWithin(5, TimeUnit.SECONDS).withThrowableThat()
+                .withCauseInstanceOf(BrokerServiceException.SubscriptionBusyException.class);
+        assertThat(dispatcher.getConsumers()).hasSize(1);
+        verify(cursorMock, never()).asyncResetCursor(any(), anyBoolean(), any());
+    }
+
+    @Test
+    public void testFailedDeleteDuringResetKeepsSubscriptionFenced() {
+        Dispatcher testDispatcher = mock(Dispatcher.class);
+        doReturn(true).when(testDispatcher).isConsumerConnected();
+        doReturn(CompletableFuture.completedFuture(null)).when(testDispatcher).disconnectActiveConsumers(true);
+        persistentSubscription.dispatcher = testDispatcher;
+        doReturn(Collections.emptyNavigableMap()).when(ledgerMock).getLedgersInfo();
+        CompletableFuture<Void> lookup = new CompletableFuture<>();
+        doAnswer(invocation -> {
+            AsyncCallbacks.FindEntryCallback callback = invocation.getArgument(4);
+            Object context = invocation.getArgument(5);
+            lookup.thenRun(() -> callback.findEntryComplete(PositionFactory.create(1, 20), context));
+            return null;
+        }).when(cursorMock).asyncFindNewestMatching(any(), any(), any(), any(), any(), any(), anyBoolean());
+        completeCursorResets();
+
+        CompletableFuture<Void> reset = persistentSubscription.resetCursor(100L);
+        assertThat(reset).isNotDone();
+        // The consumers stay connected until the reset has found the position.
+        assertThat(persistentSubscription.delete()).failsWithin(5, TimeUnit.SECONDS).withThrowableThat()
+                .withCauseInstanceOf(BrokerServiceException.SubscriptionBusyException.class);
+
+        assertThat(persistentSubscription.resetCursor(PositionFactory.create(1, 30)))
+                .as("second reset while the first one is in progress")
+                .failsWithin(5, TimeUnit.SECONDS).withThrowableThat()
+                .withCauseInstanceOf(BrokerServiceException.SubscriptionBusyException.class);
+
+        lookup.complete(null);
+        assertThat(reset).succeedsWithin(5, TimeUnit.SECONDS);
+        assertThat(persistentSubscription.resetCursor(PositionFactory.create(1, 30)))
+                .as("reset after the first one has ended").succeedsWithin(5, TimeUnit.SECONDS);
+    }
+
+    @Test(dataProvider = "dispatcherCloseFails")
+    public void testFailedDeleteAfterCloseKeepsSubscriptionFenced(boolean dispatcherCloseFails) {
+        RuntimeException failure = new RuntimeException("delete failed");
+        PersistentSubscription subscription = newSubscriptionWithFailingDelete(dispatcherCloseFails, failure);
+        assertThat(subscription.close(true, Optional.empty())).succeedsWithin(5, TimeUnit.SECONDS);
+
+        assertThat(subscription.delete()).failsWithin(5, TimeUnit.SECONDS)
+                .withThrowableThat().havingRootCause().isSameAs(failure);
+
+        assertThat(subscription.resetCursor(PositionFactory.create(1, 30))).failsWithin(5, TimeUnit.SECONDS)
+                .withThrowableThat().withCauseInstanceOf(BrokerServiceException.SubscriptionBusyException.class);
+    }
+
+    @DataProvider
+    public Object[][] dispatcherCloseFails() {
+        return new Object[][] {{false}, {true}};
+    }
+
+    @Test(dataProvider = "dispatcherCloseFails")
+    public void testFailedDeleteOpensItsOwnFence(boolean dispatcherCloseFails) {
+        RuntimeException failure = new RuntimeException("delete failed");
+        PersistentSubscription subscription = newSubscriptionWithFailingDelete(dispatcherCloseFails, failure);
+
+        assertThat(subscription.delete()).failsWithin(5, TimeUnit.SECONDS)
+                .withThrowableThat().havingRootCause().isSameAs(failure);
+
+        assertThat(subscription.resetCursor(PositionFactory.create(1, 30))).succeedsWithin(5, TimeUnit.SECONDS);
+    }
+
+    /** The delete fails either when the topic deletes the cursor, or afterwards when the dispatcher is closed. */
+    private PersistentSubscription newSubscriptionWithFailingDelete(boolean dispatcherCloseFails, Throwable failure) {
+        CompletableFuture<Void> failed = CompletableFuture.failedFuture(failure);
+        CompletableFuture<Void> succeeded = CompletableFuture.completedFuture(null);
+        PersistentTopic spiedTopic = spy(topic);
+        doReturn(dispatcherCloseFails ? succeeded : failed).when(spiedTopic).unsubscribe(eq(subName), any());
+        Dispatcher testDispatcher = mock(Dispatcher.class);
+        doReturn(dispatcherCloseFails ? failed : succeeded).when(testDispatcher).close();
+        doReturn(succeeded).when(testDispatcher).close(anyBoolean(), any());
+        completeCursorResets();
+        PersistentSubscription subscription = new PersistentSubscription(spiedTopic, subName, cursorMock, false);
+        // A reset waits for the recovery of the pending acks, which fails if the delete closes them before it is done
+        assertThat(subscription.getPendingAckHandle().pendingAckHandleFuture()).succeedsWithin(5, TimeUnit.SECONDS);
+        subscription.dispatcher = testDispatcher;
+        return subscription;
+    }
+
+    private void completeCursorResets() {
+        doAnswer(invocation -> {
+            invocation.<AsyncCallbacks.ResetCursorCallback>getArgument(2).resetComplete(null);
+            return null;
+        }).when(cursorMock).asyncResetCursor(any(), anyBoolean(), any());
+    }
+
+    private void rejectDispatcherReads() throws InterruptedException {
+        var loop = new DefaultEventLoop();
+        loop.shutdownGracefully(0, 5, TimeUnit.SECONDS).sync();
+        doReturn(loop).when(pulsarTestContext.getBrokerService()).executor();
+    }
+
+    @Test
+    public void testResetCursorFailsBusyWhenDisconnectFails() throws Exception {
+        Dispatcher testDispatcher = mock(Dispatcher.class);
+        List<Consumer> consumers = new ArrayList<>();
+        doReturn(consumers).when(testDispatcher).getConsumers();
+        doAnswer(invocation -> !consumers.isEmpty()).when(testDispatcher).isConsumerConnected();
+        doReturn(CompletableFuture.completedFuture(null)).when(testDispatcher).close();
+        doAnswer(invocation -> {
+            consumers.add(invocation.getArgument(0));
+            return CompletableFuture.completedFuture(null);
+        }).when(testDispatcher).addConsumer(any());
+        doAnswer(invocation -> {
+            consumers.remove(invocation.getArgument(0));
+            return null;
+        }).when(testDispatcher).removeConsumer(any());
+        doReturn(FutureUtil.failedFuture(new RuntimeException("disconnect failed")))
+                .when(testDispatcher).disconnectActiveConsumers(true);
+
+        boolean transactionCoordinatorEnabled = pulsarTestContext.getConfig().isTransactionCoordinatorEnabled();
+        try {
+            pulsarTestContext.getConfig().setTransactionCoordinatorEnabled(false);
+            persistentSubscription = new PersistentSubscription(topic, subName, cursorMock, false) {
+                @Override
+                protected Dispatcher reuseOrCreateDispatcher(Dispatcher currentDispatcher, Consumer consumer) {
+                    return testDispatcher;
+                }
+            };
+        } finally {
+            pulsarTestContext.getConfig().setTransactionCoordinatorEnabled(transactionCoordinatorEnabled);
         }
+
+        Consumer firstConsumer = mock(Consumer.class);
+        doReturn(CommandSubscribe.SubType.Exclusive).when(firstConsumer).subType();
+        doReturn(new ConsumerStatsImpl()).when(firstConsumer).getStats();
+        assertThat(persistentSubscription.addConsumer(firstConsumer)).succeedsWithin(5, TimeUnit.SECONDS);
+
+        List<AsyncCallbacks.ResetCursorCallback> resetCallbacks = new ArrayList<>();
+        doAnswer(invocation -> {
+            resetCallbacks.add(invocation.getArgument(2));
+            return null;
+        }).when(cursorMock).asyncResetCursor(any(), anyBoolean(), any());
+
+        CompletableFuture<Void> resetFuture = persistentSubscription.resetCursor(PositionFactory.create(1, 20));
+
+        // A failed disconnect must fail the reset as SubscriptionBusyException (HTTP 412) instead of
+        // being downgraded to a delayed-state cleanup warning that lets the reset proceed.
+        assertThat(resetFuture).failsWithin(5, TimeUnit.SECONDS)
+                .withThrowableOfType(ExecutionException.class)
+                .withCauseInstanceOf(BrokerServiceException.SubscriptionBusyException.class);
+        verify(cursorMock, never()).asyncResetCursor(any(), anyBoolean(), any());
+
+        // The subscription is not fenced after the failure: a later reset with a successful
+        // disconnect proceeds to the cursor reset.
+        doReturn(CompletableFuture.completedFuture(null)).when(testDispatcher).disconnectActiveConsumers(true);
+        CompletableFuture<Void> retryFuture = persistentSubscription.resetCursor(PositionFactory.create(1, 20));
+        Awaitility.await().untilAsserted(() -> assertThat(resetCallbacks).hasSize(1));
+        resetCallbacks.get(0).resetComplete(null);
+        assertThat(retryFuture).succeedsWithin(5, TimeUnit.SECONDS);
+    }
+
+    @Test
+    public void testResetCursorCleansResidualSnapshotsWhenDelayedDeliveryDisabled() throws Exception {
+        // A bucket cursor property can predate a delayed-delivery policy change: disabling the
+        // policy does not remove the state created while it was enabled. A reset without a
+        // dispatcher must still clean the residual snapshots.
+        BrokerService brokerService = pulsarTestContext.getBrokerService();
+        BucketDelayedDeliveryTrackerFactory bucketFactory = mock(BucketDelayedDeliveryTrackerFactory.class);
+        doReturn(bucketFactory).when(brokerService).getDelayedDeliveryTrackerFactory();
+        doReturn(CompletableFuture.completedFuture(null)).when(bucketFactory).cleanResidualSnapshots(cursorMock);
+
+        topic.getHierarchyTopicPolicies().getDelayedDeliveryEnabled().updateBrokerValue(false);
+        assertThat(topic.isDelayedDeliveryEnabled()).isFalse();
+
+        CompletableFuture<AsyncCallbacks.ResetCursorCallback> resetCallback = new CompletableFuture<>();
+        doAnswer(invocation -> {
+            resetCallback.complete(invocation.getArgument(2));
+            return null;
+        }).when(cursorMock).asyncResetCursor(any(), anyBoolean(), any());
+
+        CompletableFuture<Void> resetFuture = persistentSubscription.resetCursor(PositionFactory.create(1, 20));
+        Awaitility.await().untilAsserted(() -> assertThat(resetCallback).isCompleted());
+        resetCallback.join().resetComplete(null);
+        assertThat(resetFuture).succeedsWithin(5, TimeUnit.SECONDS);
+
+        verify(bucketFactory).cleanResidualSnapshots(cursorMock);
+    }
+
+    @Test
+    public void testRepeatedResetFailsBusyWhileInProgressThenSucceeds() throws Exception {
+        Dispatcher testDispatcher = mock(Dispatcher.class);
+        List<Consumer> consumers = new ArrayList<>();
+        doReturn(consumers).when(testDispatcher).getConsumers();
+        doAnswer(invocation -> !consumers.isEmpty()).when(testDispatcher).isConsumerConnected();
+        doReturn(CompletableFuture.completedFuture(null)).when(testDispatcher).close();
+        doAnswer(invocation -> {
+            consumers.add(invocation.getArgument(0));
+            return CompletableFuture.completedFuture(null);
+        }).when(testDispatcher).addConsumer(any());
+        doAnswer(invocation -> {
+            consumers.remove(invocation.getArgument(0));
+            return null;
+        }).when(testDispatcher).removeConsumer(any());
+        doReturn(CompletableFuture.completedFuture(null))
+                .when(testDispatcher).disconnectActiveConsumers(true);
+
+        boolean transactionCoordinatorEnabled = pulsarTestContext.getConfig().isTransactionCoordinatorEnabled();
+        try {
+            pulsarTestContext.getConfig().setTransactionCoordinatorEnabled(false);
+            persistentSubscription = new PersistentSubscription(topic, subName, cursorMock, false) {
+                @Override
+                protected Dispatcher reuseOrCreateDispatcher(Dispatcher currentDispatcher, Consumer consumer) {
+                    return testDispatcher;
+                }
+            };
+        } finally {
+            pulsarTestContext.getConfig().setTransactionCoordinatorEnabled(transactionCoordinatorEnabled);
+        }
+
+        Consumer firstConsumer = mock(Consumer.class);
+        doReturn(CommandSubscribe.SubType.Exclusive).when(firstConsumer).subType();
+        doReturn(new ConsumerStatsImpl()).when(firstConsumer).getStats();
+        assertThat(persistentSubscription.addConsumer(firstConsumer)).succeedsWithin(5, TimeUnit.SECONDS);
+
+        List<AsyncCallbacks.ResetCursorCallback> resetCallbacks = new ArrayList<>();
+        doAnswer(invocation -> {
+            resetCallbacks.add(invocation.getArgument(2));
+            return null;
+        }).when(cursorMock).asyncResetCursor(any(), anyBoolean(), any());
+
+        CompletableFuture<Void> firstReset = persistentSubscription.resetCursor(PositionFactory.create(1, 20));
+        Awaitility.await().untilAsserted(() -> assertThat(resetCallbacks).hasSize(1));
+
+        // While the first reset is fenced, a repeated reset must fail busy instead of racing it.
+        CompletableFuture<Void> repeatedReset = persistentSubscription.resetCursor(PositionFactory.create(2, 20));
+        assertThat(repeatedReset).failsWithin(5, TimeUnit.SECONDS)
+                .withThrowableOfType(ExecutionException.class)
+                .withCauseInstanceOf(BrokerServiceException.SubscriptionBusyException.class);
+
+        resetCallbacks.get(0).resetComplete(null);
+        assertThat(firstReset).succeedsWithin(5, TimeUnit.SECONDS);
+
+        // After the first reset completes, a later reset can proceed.
+        CompletableFuture<Void> retryReset = persistentSubscription.resetCursor(PositionFactory.create(3, 20));
+        Awaitility.await().untilAsserted(() -> assertThat(resetCallbacks).hasSize(2));
+        resetCallbacks.get(1).resetComplete(null);
+        assertThat(retryReset).succeedsWithin(5, TimeUnit.SECONDS);
     }
 }

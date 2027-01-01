@@ -18,6 +18,8 @@
  */
 package org.apache.pulsar.functions.worker;
 
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.catchThrowable;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.CALLS_REAL_METHODS;
 import static org.mockito.Mockito.any;
@@ -27,6 +29,7 @@ import static org.mockito.Mockito.argThat;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.reset;
@@ -41,6 +44,7 @@ import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.fail;
 import io.netty.buffer.Unpooled;
+import java.time.Duration;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.Iterator;
@@ -48,13 +52,18 @@ import java.util.LinkedList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import lombok.Cleanup;
 import lombok.CustomLog;
 import org.apache.distributedlog.api.namespace.Namespace;
 import org.apache.pulsar.client.admin.Functions;
 import org.apache.pulsar.client.admin.PulsarAdmin;
+import org.apache.pulsar.client.admin.PulsarAdminException;
 import org.apache.pulsar.client.admin.Sinks;
 import org.apache.pulsar.client.admin.Sources;
 import org.apache.pulsar.client.admin.Topics;
@@ -67,14 +76,20 @@ import org.apache.pulsar.client.impl.MessageIdImpl;
 import org.apache.pulsar.client.impl.MessageImpl;
 import org.apache.pulsar.common.api.proto.MessageMetadata;
 import org.apache.pulsar.common.functions.WorkerInfo;
+import org.apache.pulsar.common.policies.data.FunctionInstanceStatsImpl;
+import org.apache.pulsar.common.policies.data.FunctionStatsImpl;
+import org.apache.pulsar.common.policies.data.WorkerFunctionInstanceStats;
 import org.apache.pulsar.common.util.ObjectMapperFactory;
+import org.apache.pulsar.common.util.RestException;
 import org.apache.pulsar.functions.instance.AuthenticationConfig;
 import org.apache.pulsar.functions.proto.Assignment;
 import org.apache.pulsar.functions.proto.FunctionDetails;
 import org.apache.pulsar.functions.proto.FunctionMetaData;
 import org.apache.pulsar.functions.proto.FunctionState;
 import org.apache.pulsar.functions.proto.Instance;
+import org.apache.pulsar.functions.proto.MetricsData;
 import org.apache.pulsar.functions.runtime.RuntimeFactory;
+import org.apache.pulsar.functions.runtime.RuntimeSpawner;
 import org.apache.pulsar.functions.runtime.kubernetes.KubernetesRuntime;
 import org.apache.pulsar.functions.runtime.kubernetes.KubernetesRuntimeFactory;
 import org.apache.pulsar.functions.runtime.kubernetes.KubernetesRuntimeFactoryConfig;
@@ -83,6 +98,8 @@ import org.apache.pulsar.functions.runtime.thread.ThreadRuntimeFactory;
 import org.apache.pulsar.functions.runtime.thread.ThreadRuntimeFactoryConfig;
 import org.apache.pulsar.functions.secretsproviderconfigurator.SecretsProviderConfigurator;
 import org.apache.pulsar.functions.utils.FunctionCommon;
+import org.apache.pulsar.functions.worker.rest.api.WorkerImpl;
+import org.assertj.core.api.SoftAssertions;
 import org.awaitility.Awaitility;
 import org.mockito.ArgumentMatchers;
 import org.mockito.MockedConstruction;
@@ -495,8 +512,11 @@ public class FunctionRuntimeManagerTest {
                         FunctionCommon.getFullyQualifiedInstanceId(myAssignment.getInstance()));
                 // the delete of worker-2's instance terminates the function while worker-2 still uses its
                 // subscription
+                // A regression would block the delete, so it doesn't run on the common pool
+                @Cleanup("shutdownNow")
+                ExecutorService deleteExecutor = Executors.newSingleThreadExecutor();
                 CompletableFuture.runAsync(() -> functionRuntimeManager.deleteAssignment(
-                        FunctionCommon.getFullyQualifiedInstanceId(otherAssignment.getInstance())))
+                        FunctionCommon.getFullyQualifiedInstanceId(otherAssignment.getInstance())), deleteExecutor)
                         .get(10, TimeUnit.SECONDS);
                 verify(functionActioner).terminateFunction(argThat(functionRuntimeInfo ->
                         isInstance(functionRuntimeInfo, "func-1", 0)));
@@ -506,6 +526,87 @@ public class FunctionRuntimeManagerTest {
             } finally {
                 subscriptionInUse.countDown();
             }
+        }
+    }
+
+    // The subscription deletes of a terminated function retry for a long time, so closing the worker interrupts them:
+    // they must neither retry nor go on with the function's other subscriptions, which would leak the cleanup thread
+    // past the worker and its admin client
+    @Test
+    public void testCloseStopsSubscriptionCleanup() throws Exception {
+        WorkerConfig workerConfig = new WorkerConfig();
+        workerConfig.setWorkerId("worker-1");
+        workerConfig.setFunctionRuntimeFactoryClassName(ThreadRuntimeFactory.class.getName());
+        workerConfig.setFunctionRuntimeFactoryConfigs(
+                ObjectMapperFactory.getMapper().getObjectMapper().convertValue(
+                        new ThreadRuntimeFactoryConfig().setThreadGroupName("test"), Map.class));
+        workerConfig.setPulsarServiceUrl(PULSAR_SERVICE_URL);
+        workerConfig.setStateStorageServiceUrl("foo");
+
+        String inputTopic1 = "persistent://test-tenant/test-namespace/input-1";
+        String inputTopic2 = "persistent://test-tenant/test-namespace/input-2";
+        String subscription = "test-subscription";
+        Map<String, AtomicInteger> deleteAttempts = new ConcurrentHashMap<>();
+        PulsarAdmin brokerAdmin = mock(PulsarAdmin.class);
+        Topics topics = mock(Topics.class);
+        doReturn(topics).when(brokerAdmin).topics();
+        // the subscription stays in use, so every delete fails and is retried
+        doAnswer(invocation -> {
+            deleteAttempts.computeIfAbsent(invocation.getArgument(0), topic -> new AtomicInteger())
+                    .incrementAndGet();
+            throw new PulsarAdminException("Subscription has active consumers");
+        }).when(topics).deleteSubscription(anyString(), eq(subscription));
+        doThrow(new PulsarAdminException("stats unavailable")).when(topics).getStats(anyString());
+
+        PulsarWorkerService workerService = mock(PulsarWorkerService.class);
+        doReturn(mock(PulsarClient.class)).when(workerService).getClient();
+        doReturn(mock(PulsarAdmin.class)).when(workerService).getFunctionAdmin();
+        doReturn(brokerAdmin).when(workerService).getBrokerAdmin();
+
+        try (MockedStatic<RuntimeFactory> runtimeFactoryMockedStatic = Mockito.mockStatic(RuntimeFactory.class)) {
+            mockRuntimeFactory(runtimeFactoryMockedStatic);
+
+            FunctionRuntimeManager functionRuntimeManager = new FunctionRuntimeManager(
+                    workerConfig,
+                    workerService,
+                    mock(Namespace.class),
+                    mock(MembershipManager.class),
+                    mock(ConnectorsManager.class),
+                    mock(FunctionsManager.class),
+                    mock(FunctionMetaDataManager.class),
+                    mock(WorkerStatsManager.class),
+                    mock(ErrorNotifier.class));
+            FunctionActioner functionActioner = spy(functionRuntimeManager.getFunctionActioner());
+            doNothing().when(functionActioner).stopFunction(any(FunctionRuntimeInfo.class));
+            functionRuntimeManager.setFunctionActioner(functionActioner);
+
+            FunctionMetaData function = createFunctionMetaData("test-tenant", "test-namespace", "func-1");
+            function.getFunctionDetails().setSource().setCleanupSubscription(true)
+                    .setSubscriptionName(subscription);
+            function.getFunctionDetails().getSource().putInputSpecs(inputTopic1);
+            function.getFunctionDetails().getSource().putInputSpecs(inputTopic2);
+            Assignment assignment = createAssignment("worker-1", function, 0);
+            functionRuntimeManager.setAssignment(assignment);
+            functionRuntimeManager.functionRuntimeInfos.put(
+                    FunctionCommon.getFullyQualifiedInstanceId(assignment.getInstance()),
+                    new FunctionRuntimeInfo().setFunctionInstance(assignment.getInstance()));
+
+            functionRuntimeManager.deleteAssignment(
+                    FunctionCommon.getFullyQualifiedInstanceId(assignment.getInstance()));
+            // the cleanup waits to retry the delete of the first subscription
+            Awaitility.await().until(() -> !deleteAttempts.isEmpty());
+
+            functionRuntimeManager.close();
+
+            Map<String, Integer> attemptsAtClose = new HashMap<>();
+            deleteAttempts.forEach((topic, attempts) -> attemptsAtClose.put(topic, attempts.get()));
+            assertThat(attemptsAtClose).hasSize(1);
+            // a retry would come within a second
+            Awaitility.await().during(Duration.ofMillis(2500)).atMost(Duration.ofSeconds(5)).untilAsserted(() -> {
+                assertThat(deleteAttempts).containsOnlyKeys(attemptsAtClose.keySet());
+                deleteAttempts.forEach((topic, attempts) ->
+                        assertThat(attempts.get()).isEqualTo(attemptsAtClose.get(topic)));
+            });
         }
     }
 
@@ -872,6 +973,71 @@ public class FunctionRuntimeManagerTest {
 
             // verify no errors occurred
             verify(errorNotifier, times(0)).triggerError(any());
+        }
+    }
+
+    @Test
+    public void testUnavailableKubernetesInstanceStats() throws Exception {
+        WorkerConfig config = new WorkerConfig().setWorkerId("worker-1")
+                .setFunctionRuntimeFactoryClassName(KubernetesRuntimeFactory.class.getName());
+        PulsarWorkerService worker = mock(PulsarWorkerService.class);
+        when(worker.isInitialized()).thenReturn(true);
+        when(worker.getWorkerConfig()).thenReturn(config);
+        KubernetesRuntimeFactory factory = mock(KubernetesRuntimeFactory.class);
+        when(factory.externallyManaged()).thenReturn(true);
+        KubernetesRuntime runtime = mock(KubernetesRuntime.class);
+        RuntimeSpawner spawner = mock(RuntimeSpawner.class);
+        when(spawner.getRuntime()).thenReturn(runtime);
+        when(spawner.getRuntimeFactory()).thenReturn(factory);
+        var unavailable = CompletableFuture.<MetricsData>failedFuture(new RuntimeException("unavailable"));
+        when(runtime.getMetrics(0)).thenReturn(unavailable);
+        when(runtime.getMetrics(1)).thenReturn(
+                CompletableFuture.completedFuture(new MetricsData().setReceivedTotal(7)));
+
+        try (MockedStatic<RuntimeFactory> factories = Mockito.mockStatic(RuntimeFactory.class)) {
+            factories.when(() -> RuntimeFactory.getFuntionRuntimeFactory(anyString())).thenReturn(factory);
+            @Cleanup
+            FunctionRuntimeManager manager = new FunctionRuntimeManager(config, worker, null, null, null, null,
+                    null, null, null);
+            when(worker.getFunctionRuntimeManager()).thenReturn(manager);
+            FunctionMetaData function = createFunctionMetaData("tenant", "ns", "fn");
+            function.getFunctionDetails().setParallelism(2);
+            Assignment assignment = createAssignment(config.getWorkerId(), function, -1);
+            manager.setAssignment(assignment);
+            manager.functionRuntimeInfos.put(FunctionCommon.getFullyQualifiedInstanceId(assignment.getInstance()),
+                    new FunctionRuntimeInfo().setFunctionInstance(assignment.getInstance()).setRuntimeSpawner(spawner));
+
+            SoftAssertions softly = new SoftAssertions();
+            softly.assertThat(catchThrowable(() -> manager.getFunctionInstanceStats("tenant", "ns", "fn", 0, null)))
+                    .isInstanceOfSatisfying(RestException.class, e -> assertEquals(e.getResponse().getStatus(), 503));
+            FunctionStatsImpl stats = manager.getFunctionStats("tenant", "ns", "fn", null);
+            softly.assertThat(stats.getInstances()).extracting(FunctionInstanceStatsImpl::getInstanceId)
+                    .containsExactly(1);
+            softly.assertThat(stats.getReceivedTotal()).isEqualTo(7);
+            softly.assertThat(new WorkerImpl(() -> worker).getFunctionsMetrics(null))
+                    .extracting(WorkerFunctionInstanceStats::getName).containsExactly("tenant/ns/fn:1");
+
+            when(runtime.getMetrics(1)).thenReturn(unavailable);
+            softly.assertThat(catchThrowable(() -> manager.getFunctionStats("tenant", "ns", "fn", null)))
+                    .isInstanceOfSatisfying(RestException.class, e -> assertEquals(e.getResponse().getStatus(), 503));
+            softly.assertAll();
+
+            // A rebalance can transfer an intentionally stopped function without changing its metadata.
+            FunctionMetaData stopped = createFunctionMetaData("tenant", "ns", "stopped");
+            stopped.getFunctionDetails().setParallelism(1);
+            stopped.putInstanceStates(0, FunctionState.STOPPED);
+            stopped.setPackageLocation().setPackagePath("pkg");
+            stopped.setTransformFunctionPackageLocation().setPackagePath("transform");
+            FunctionActioner actioner = mock(FunctionActioner.class);
+            when(actioner.getRuntimeSpawner(any(), anyString(), anyString())).thenReturn(spawner);
+            manager.setFunctionActioner(actioner);
+            manager.processAssignment(createAssignment("worker-2", stopped, -1));
+            manager.processAssignment(createAssignment(config.getWorkerId(), stopped, -1));
+
+            assertEquals(manager.getFunctionInstanceStats("tenant", "ns", "stopped", 0, null).getReceivedTotal(), 0L);
+            assertEquals(manager.getFunctionStats("tenant", "ns", "stopped", null).getInstances().size(), 1);
+            assertEquals(new WorkerImpl(() -> worker).getFunctionsMetrics(null).get(0).getName(),
+                    "tenant/ns/stopped:0");
         }
     }
 

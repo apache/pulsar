@@ -103,6 +103,7 @@ public class ConsumerMemoryLimitTest extends SharedPulsarBaseTest {
         int memoryLimit = msgSize * msgCount;
         String topic1 = newTopicName();
         String topic2 = newTopicName();
+        @Cleanup
         PulsarClientSharedResources sharedResources = PulsarClientSharedResources.builder()
                 .configureMemoryLimitController(
                         memoryLimitConfig -> memoryLimitConfig.memoryLimit(memoryLimit, SizeUnit.BYTES)).build();

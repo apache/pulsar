@@ -69,7 +69,7 @@ public class TransactionPersistentTopicTest extends ProducerConsumerBase {
     }
 
     @Test
-    public void testNoOrphanClosedTopicIfTxnInternalFailed() {
+    public void testNoOrphanClosedTopicIfTxnInternalFailed() throws Exception {
         String tpName = BrokerTestUtil.newUniqueName("persistent://public/default/tp2");
 
         BrokerService brokerService = pulsar.getBrokerService();
@@ -89,6 +89,7 @@ public class TransactionPersistentTopicTest extends ProducerConsumerBase {
         pulsar.setTransactionBufferProvider(mockTransactionBufferProvider);
 
         // 2. Trigger create topic and assert topic load success.
+        admin.lookups().lookupTopic(tpName);
         CompletableFuture<Optional<Topic>> firstLoad = brokerService.getTopic(tpName, true);
         Awaitility.await().ignoreExceptions().atMost(10, TimeUnit.SECONDS)
                 .pollInterval(200, TimeUnit.MILLISECONDS)

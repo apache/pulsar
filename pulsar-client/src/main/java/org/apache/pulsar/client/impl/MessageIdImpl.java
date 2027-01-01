@@ -22,6 +22,7 @@ import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
 import io.netty.util.concurrent.FastThreadLocal;
 import java.io.IOException;
+import java.util.BitSet;
 import java.util.Objects;
 import org.apache.pulsar.client.api.MessageId;
 import org.apache.pulsar.client.api.MessageIdAdv;
@@ -93,6 +94,10 @@ public class MessageIdImpl implements MessageIdAdv, TraceableMessageId {
     };
 
     public static MessageId fromByteArray(byte[] data) throws IOException {
+        return decodeMessageId(data);
+    }
+
+    private static MessageIdAdv decodeMessageId(byte[] data) throws IOException {
         Objects.requireNonNull(data);
 
         MessageIdData idData = LOCAL_MESSAGE_ID.get();
@@ -106,7 +111,7 @@ public class MessageIdImpl implements MessageIdAdv, TraceableMessageId {
         if (idData.hasBatchIndex()) {
             if (idData.hasBatchSize()) {
                 messageId = new BatchMessageIdImpl(idData.getLedgerId(), idData.getEntryId(), idData.getPartition(),
-                    idData.getBatchIndex(), idData.getBatchSize(), BatchMessageIdImpl.newAckSet(idData.getBatchSize()));
+                    idData.getBatchIndex(), idData.getBatchSize(), ackSetFor(idData));
             } else {
                 messageId = new BatchMessageIdImpl(idData.getLedgerId(), idData.getEntryId(), idData.getPartition(),
                     idData.getBatchIndex());
@@ -129,33 +134,20 @@ public class MessageIdImpl implements MessageIdAdv, TraceableMessageId {
     }
 
     public static MessageId fromByteArrayWithTopic(byte[] data, TopicName topicName) throws IOException {
-        Objects.requireNonNull(data);
-        MessageIdData idData = LOCAL_MESSAGE_ID.get();
-        try {
-            idData.parseFrom(Unpooled.wrappedBuffer(data, 0, data.length), data.length);
-        } catch (Exception e) {
-            throw new IOException(e);
+        MessageIdAdv messageId = decodeMessageId(data);
+        int partition = messageId.getPartitionIndex();
+        if (partition >= 0 && topicName != null) {
+            return new TopicMessageIdImpl(topicName.getPartition(partition).toString(), messageId);
         }
-
-        MessageIdAdv messageId;
-        if (idData.hasBatchIndex()) {
-            if (idData.hasBatchSize()) {
-                messageId = new BatchMessageIdImpl(idData.getLedgerId(), idData.getEntryId(), idData.getPartition(),
-                        idData.getBatchIndex(), idData.getBatchSize(),
-                        BatchMessageIdImpl.newAckSet(idData.getBatchSize()));
-            } else {
-                messageId = new BatchMessageIdImpl(idData.getLedgerId(), idData.getEntryId(), idData.getPartition(),
-                        idData.getBatchIndex(), 0, null);
-            }
-        } else {
-            messageId = new MessageIdImpl(idData.getLedgerId(), idData.getEntryId(), idData.getPartition());
-        }
-        if (idData.getPartition() > -1 && topicName != null) {
-            messageId = new TopicMessageIdImpl(
-                    topicName.getPartition(idData.getPartition()).toString(), messageId);
-        }
-
         return messageId;
+    }
+
+    private static BitSet ackSetFor(MessageIdData idData) throws IOException {
+        final int batchSize = idData.getBatchSize();
+        if (batchSize < 0) {
+            throw new IOException("Invalid message id data: negative batch size " + batchSize);
+        }
+        return BatchMessageIdImpl.newAckSet(batchSize);
     }
 
     protected MessageIdData writeMessageIdData(MessageIdData msgId, int batchIndex, int batchSize) {

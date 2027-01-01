@@ -87,6 +87,7 @@ public abstract class PerformanceProducerBase<ClientT, ProducerT, TxnT> {
     private final LongAdder messagesSent = new LongAdder();
     private final LongAdder messagesFailed = new LongAdder();
     private final LongAdder bytesSent = new LongAdder();
+    private final AtomicReference<Throwable> firstWorkerFailure = new AtomicReference<>();
 
     private final LongAdder totalNumTxnOpenTxnFail = new LongAdder();
     private final LongAdder totalNumTxnOpenTxnSuccess = new LongAdder();
@@ -148,7 +149,7 @@ public abstract class PerformanceProducerBase<ClientT, ProducerT, TxnT> {
 
     /** Producer identifier for a producer assigned to a worker. */
     protected int producerIdForWorker(int workerIndex, int producerIndex) {
-        return workerIndex;
+        return workerIndex + producerIndex * workerCount();
     }
 
     /** Prepare resources used by the run before worker clients are created. */
@@ -160,8 +161,8 @@ public abstract class PerformanceProducerBase<ClientT, ProducerT, TxnT> {
     }
 
     /**
-     * Create one producer on {@code topic}. {@code producerId} identifies the test thread and is
-     * only used to derive a unique producer name from {@code --producer-name}.
+     * Create one producer on {@code topic}. {@code producerId} is only used to derive a unique
+     * producer name from {@code --producer-name}.
      */
     protected abstract CompletableFuture<ProducerT> createProducerAsync(ClientT client, int producerId,
                                                                         String topic);
@@ -224,8 +225,6 @@ public abstract class PerformanceProducerBase<ClientT, ProducerT, TxnT> {
         ObjectWriter w = m.writerWithDefaultPrettyPrinter();
         log.info().attr("config", w.writeValueAsString(arguments)).log("Starting Pulsar perf producer with config");
 
-        prepareRun();
-
         // Read payload data from file if needed
         final byte[] payloadBytes = new byte[arguments.msgSize];
         Random random = new Random(0);
@@ -255,6 +254,8 @@ public abstract class PerformanceProducerBase<ClientT, ProducerT, TxnT> {
                 payloadBytes[i] = (byte) (random.nextInt(26) + 65);
             }
         }
+
+        prepareRun();
 
         long start = System.nanoTime();
 
@@ -389,6 +390,11 @@ public abstract class PerformanceProducerBase<ClientT, ProducerT, TxnT> {
 
         PerfClientUtils.removeAndRunShutdownHook(shutdownHookThread);
         closeResources();
+
+        Throwable failure = firstWorkerFailure.getAndSet(null);
+        if (failure != null) {
+            throw failure instanceof Exception e ? e : new RuntimeException(failure);
+        }
     }
 
     private void executorShutdownNow(ExecutorService executor) {
@@ -414,11 +420,11 @@ public abstract class PerformanceProducerBase<ClientT, ProducerT, TxnT> {
             if (PerfClientUtils.hasInterruptedException(e)) {
                 Thread.currentThread().interrupt();
             }
-            return null;
+            throw new IllegalArgumentException("Failed to load message formatter " + formatterClass, e);
         }
     }
 
-    // The returned stage is only awaited for transactions; it must not be cancelled before accounting runs.
+    // Wait for accounting to finish before checking the message limit or ending a transaction.
     CompletableFuture<Void> trackSendCompletion(CompletableFuture<?> sendFuture, byte[] payloadData,
                                                 AtomicLong totalSent, long sendTime, long warmupEndTime) {
         return sendFuture.handle((messageId, sendError) -> {
@@ -540,7 +546,10 @@ public abstract class PerformanceProducerBase<ClientT, ProducerT, TxnT> {
             }
             // Send messages on all topics/producers
             AtomicLong totalSent = new AtomicLong(0);
-            // Messages handed to the client so far; totalSent only counts the acknowledged ones.
+            // Count in-flight sends against the limit. Keep one completion signal per round,
+            // so even a large -m does not require retaining every send future.
+            AtomicLong remaining = new AtomicLong(numMessages);
+            CompletableFuture<Void> drained = new CompletableFuture<>();
             long totalIssued = 0;
             AtomicLong numMessageSend = new AtomicLong(0);
             Semaphore numMsgPerTxnLimit = new Semaphore(arguments.numMessagesPerTransaction);
@@ -611,9 +620,40 @@ public abstract class PerformanceProducerBase<ClientT, ProducerT, TxnT> {
                     CompletableFuture<?> sendFuture = trackSendCompletion(
                             sendMessage(producer, payloadData, transaction, messageKey, deliverAfterSeconds),
                             payloadData, totalSent, sendTime, warmupEndTime);
-                    totalIssued++;
                     if (arguments.isEnableTransaction) {
                         pendingTxnSends.add(sendFuture);
+                    }
+                    if (numMessages > 0) {
+                        CompletableFuture<Void> round = drained;
+                        sendFuture.whenComplete((ignored, error) -> {
+                            if (remaining.decrementAndGet() == 0) {
+                                round.complete(null);
+                            }
+                        });
+                        if (++totalIssued == numMessages) {
+                            if (arguments.isEnableTransaction) {
+                                awaitTransactionWork(List.of(round), "sends");
+                            } else if (arguments.testTime > 0) {
+                                try {
+                                    round.get(Math.max(0, testEndTime - System.nanoTime()), NANOSECONDS);
+                                } catch (TimeoutException e) {
+                                    produceEnough = true;
+                                    break;
+                                }
+                            } else {
+                                round.get();
+                            }
+                            if (!round.isDone()) {
+                                produceEnough = true;
+                                break;
+                            }
+                            // Only failed sends free slots for another round.
+                            totalIssued = totalSent.get();
+                            if (totalIssued < numMessages) {
+                                remaining.set(numMessages - totalIssued);
+                                drained = new CompletableFuture<>();
+                            }
+                        }
                     }
                     if (arguments.isEnableTransaction
                             && numMessageSend.incrementAndGet() == arguments.numMessagesPerTransaction) {
@@ -628,10 +668,6 @@ public abstract class PerformanceProducerBase<ClientT, ProducerT, TxnT> {
                                     Thread.currentThread().interrupt();
                                 }
                             }
-                        } else if (numMessages > 0 && totalIssued >= numMessages) {
-                            // This transaction holds the run's last message. Await its sends, once
-                            // per run, so the check below knows whether they all made it.
-                            awaitTransactionWork(pendingTxnSends, "sends");
                         }
                         pendingTxnSends.clear();
                         pendingTxnEnds.removeIf(CompletableFuture::isDone);
@@ -675,6 +711,9 @@ public abstract class PerformanceProducerBase<ClientT, ProducerT, TxnT> {
             if (PerfClientUtils.hasInterruptedException(t)) {
                 Thread.currentThread().interrupt();
             } else {
+                if (!Thread.currentThread().isInterrupted()) {
+                    firstWorkerFailure.compareAndSet(null, t);
+                }
                 log.error().exception(t).log("Got error");
             }
         } finally {
@@ -770,7 +809,7 @@ public abstract class PerformanceProducerBase<ClientT, ProducerT, TxnT> {
         if (arguments.isEnableTransaction) {
             totalTxnSuccess = totalEndTxnOpSuccessNum.sum();
             totalTxnFail = totalEndTxnOpFailNum.sum();
-            rateOpenTxn = elapsed / (totalTxnFail + totalTxnSuccess);
+            rateOpenTxn = (totalTxnSuccess + totalTxnFail) / elapsed;
             numTransactionOpenFailed = totalNumTxnOpenTxnFail.sum();
             numTransactionOpenSuccess = totalNumTxnOpenTxnSuccess.sum();
             log.infof("--- Transaction: %d transaction end successfully"

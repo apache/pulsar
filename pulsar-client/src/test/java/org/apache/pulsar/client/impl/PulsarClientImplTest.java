@@ -19,6 +19,7 @@
 package org.apache.pulsar.client.impl;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyInt;
@@ -27,6 +28,7 @@ import static org.mockito.ArgumentMatchers.nullable;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
@@ -65,11 +67,14 @@ import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 import java.util.regex.Pattern;
 import lombok.Cleanup;
+import org.apache.pulsar.client.api.ConsumerInterceptor;
 import org.apache.pulsar.client.api.MessageId;
 import org.apache.pulsar.client.api.MessageRoutingMode;
 import org.apache.pulsar.client.api.Producer;
@@ -78,6 +83,8 @@ import org.apache.pulsar.client.api.PulsarClientException;
 import org.apache.pulsar.client.api.PulsarClientSharedResources;
 import org.apache.pulsar.client.api.Schema;
 import org.apache.pulsar.client.api.ServiceUrlProvider;
+import org.apache.pulsar.client.api.SubscriptionType;
+import org.apache.pulsar.client.api.interceptor.ProducerInterceptor;
 import org.apache.pulsar.client.impl.conf.ClientConfigurationData;
 import org.apache.pulsar.client.impl.conf.ConsumerConfigurationData;
 import org.apache.pulsar.client.impl.conf.ProducerConfigurationData;
@@ -277,8 +284,12 @@ public class PulsarClientImplTest {
             }
         });
         taskStarted.await();
+        // The connection attempt blocks until it is resumed, so it doesn't run on the common pool
+        @Cleanup("shutdownNow")
+        ExecutorService connectionAttemptExecutor = Executors.newSingleThreadExecutor();
         CompletableFuture<Void> connectionAttempt = CompletableFuture.runAsync(
-                () -> pool.getConnection(new InetSocketAddress(InetAddress.getLoopbackAddress(), 6650)));
+                () -> pool.getConnection(new InetSocketAddress(InetAddress.getLoopbackAddress(), 6650)),
+                connectionAttemptExecutor);
         Channel channel = registeringChannel.get(10, TimeUnit.SECONDS);
 
         pool.close();
@@ -462,6 +473,262 @@ public class PulsarClientImplTest {
         } finally {
             client.close();
         }
+    }
+
+    @Test
+    public void testInterceptorIsClosedWhenProducerMetadataLookupFails() throws Exception {
+        LookupService lookup = mock(LookupService.class);
+        when(lookup.getPartitionedTopicMetadata(any(TopicName.class), anyBoolean(), anyBoolean()))
+                .thenReturn(CompletableFuture.failedFuture(new PulsarClientException.NotFoundException("No topic")));
+        @Cleanup
+        PulsarClientImpl client = new PulsarClientImpl(newClientConfigurationData(), eventLoopGroup,
+                mock(ConnectionPool.class));
+        client.setLookup(lookup);
+        ProducerInterceptor interceptor = mock();
+
+        assertThatThrownBy(() -> client.newProducer().topic("persistent://public/default/failing-metadata")
+                .intercept(interceptor).create()).isInstanceOf(PulsarClientException.NotFoundException.class);
+        verify(interceptor).close();
+    }
+
+    @Test
+    public void testInterceptorIsClosedWhenProducerCreationFailsAfterCancellation() throws Exception {
+        LookupService lookup = mock(LookupService.class);
+        CompletableFuture<PartitionedTopicMetadata> metadata = new CompletableFuture<>();
+        when(lookup.getPartitionedTopicMetadata(any(TopicName.class), anyBoolean(), anyBoolean()))
+                .thenReturn(metadata);
+        @Cleanup
+        PulsarClientImpl client = new PulsarClientImpl(newClientConfigurationData(), eventLoopGroup,
+                mock(ConnectionPool.class));
+        client.setLookup(lookup);
+        ProducerInterceptor interceptor = mock();
+
+        var creation = client.newProducer().topic("persistent://public/default/cancelled-creation")
+                .intercept(interceptor).createAsync();
+        assertThat(creation.cancel(false)).isTrue();
+        verify(interceptor, Mockito.never()).close();
+
+        metadata.completeExceptionally(new PulsarClientException.NotFoundException("No topic"));
+        verify(interceptor).close();
+    }
+
+    @Test(dataProvider = "partitions")
+    public void testInterceptorIsClosedWhenProducerConnectionFails(int partitions) throws Exception {
+        LookupService lookup = mock(LookupService.class);
+        when(lookup.getPartitionedTopicMetadata(any(TopicName.class), anyBoolean(), anyBoolean()))
+                .thenReturn(CompletableFuture.completedFuture(new PartitionedTopicMetadata(partitions)));
+        CompletableFuture<LookupTopicResult> broker = new CompletableFuture<>();
+        when(lookup.getBroker(any())).thenReturn(broker);
+        @Cleanup
+        PulsarClientImpl client = new PulsarClientImpl(newClientConfigurationData(), eventLoopGroup,
+                mock(ConnectionPool.class));
+        client.setLookup(lookup);
+        ProducerInterceptor interceptor = mock();
+
+        var creation = client.newProducer().topic("persistent://public/default/failing-connection")
+                .intercept(interceptor).createAsync();
+        assertThat(creation).isNotDone();
+        verify(interceptor, Mockito.never()).close();
+        broker.completeExceptionally(new PulsarClientException.AuthorizationException("Not allowed"));
+
+        assertThat(creation).failsWithin(Duration.ofSeconds(5)).withThrowableOfType(ExecutionException.class)
+                .withCauseInstanceOf(PulsarClientException.AuthorizationException.class);
+        verify(interceptor).close();
+    }
+
+    @DataProvider
+    public Object[][] producerCreationErrors() {
+        return new Object[][]{
+                {new PulsarClientException.TopicTerminatedException("Terminated")},
+                {new PulsarClientException.ProducerFencedException("Fenced")},
+                {new PulsarClientException.AuthorizationException("Not allowed")},
+        };
+    }
+
+    @Test(dataProvider = "producerCreationErrors")
+    public void testInterceptorIsClosedWhenProducerIsRejected(PulsarClientException error) throws Exception {
+        LookupService lookup = mock(LookupService.class);
+        when(lookup.getPartitionedTopicMetadata(any(TopicName.class), anyBoolean(), anyBoolean()))
+                .thenReturn(CompletableFuture.completedFuture(new PartitionedTopicMetadata()));
+        when(lookup.getBroker(any())).thenReturn(CompletableFuture.completedFuture(new LookupTopicResult(
+                mock(InetSocketAddress.class), mock(InetSocketAddress.class), false)));
+        ConnectionPool pool = mock(ConnectionPool.class);
+        @Cleanup
+        PulsarClientImpl client = new PulsarClientImpl(newClientConfigurationData(), eventLoopGroup, pool);
+        client.setLookup(lookup);
+        ClientCnx cnx = mock(ClientCnx.class);
+        Channel channel = mock(Channel.class);
+        ChannelHandlerContext ctx = mock(ChannelHandlerContext.class);
+        when(cnx.ctx()).thenReturn(ctx);
+        when(ctx.channel()).thenReturn(channel);
+        when(channel.eventLoop()).thenReturn(eventLoopGroup.next());
+        when(cnx.channel()).thenReturn(channel);
+        when(cnx.sendRequestWithId(any(ByteBuf.class), anyLong())).thenAnswer(invocation -> {
+            invocation.getArgument(0, ByteBuf.class).release();
+            return CompletableFuture.failedFuture(error);
+        });
+        when(pool.getConnection(any(InetSocketAddress.class), any(InetSocketAddress.class), anyInt()))
+                .thenReturn(CompletableFuture.completedFuture(cnx));
+        ProducerInterceptor interceptor = mock();
+
+        var creation = client.newProducer().topic("persistent://public/default/rejected-producer")
+                .intercept(interceptor).createAsync();
+        assertThat(creation).isCompletedExceptionally();
+        assertThatThrownBy(creation::join).hasCause(error);
+        verify(interceptor).close();
+    }
+
+    /**
+     * A subscribe that fails before a consumer is created must close the interceptors passed to
+     * subscribeAsync(), as the paths that fail after the consumer was created do. Otherwise whatever the
+     * interceptors hold is never released.
+     */
+    @Test
+    public void testInterceptorIsClosedWhenSubscribeFailsBeforeConsumerIsCreated() throws Exception {
+        LookupService lookup = mock(LookupService.class);
+        when(lookup.getPartitionedTopicMetadata(any(TopicName.class), anyBoolean(), anyBoolean()))
+                .thenReturn(CompletableFuture.failedFuture(
+                        new PulsarClientException.NotFoundException("Topic not found")));
+        ClientConfigurationData conf = newClientConfigurationData();
+        PulsarClientImpl client = new PulsarClientImpl(conf, eventLoopGroup, mock(ConnectionPool.class));
+        client.setLookup(lookup);
+        try {
+            ConsumerInterceptor<byte[]> interceptor = mock();
+            var subscription = client.newConsumer()
+                    .topic("persistent://public/default/failing-metadata")
+                    .subscriptionName("sub")
+                    .intercept(interceptor)
+                    .subscribeAsync();
+
+            assertThat(subscription).isCompletedExceptionally();
+            verify(interceptor, times(1)).close();
+        } finally {
+            client.close();
+        }
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void testInterceptorIsClosedWhenPatternSubscribeFailsBeforeConsumerIsCreated() throws Exception {
+        LookupService lookup = mock(LookupService.class);
+        doReturn(CompletableFuture.failedFuture(new PulsarClientException.NotFoundException("Namespace not found")))
+                .when(lookup).getTopicsUnderNamespace(
+                        any(NamespaceName.class),
+                        any(CommandGetTopicsOfNamespace.Mode.class),
+                        nullable(String.class),
+                        nullable(String.class),
+                        nullable(Map.class));
+        ClientConfigurationData conf = newClientConfigurationData();
+        PulsarClientImpl client = new PulsarClientImpl(conf, eventLoopGroup, mock(ConnectionPool.class));
+        client.setLookup(lookup);
+        try {
+            ConsumerInterceptor<byte[]> interceptor = mock();
+            var subscription = client.newConsumer()
+                    .topicsPattern(Pattern.compile("persistent://public/default/.*"))
+                    .subscriptionName("sub")
+                    .intercept(interceptor)
+                    .subscribeAsync();
+
+            assertThat(subscription).isCompletedExceptionally();
+            verify(interceptor, times(1)).close();
+        } finally {
+            client.close();
+        }
+    }
+
+    @Test
+    public void testInterceptorIsClosedWhenSchemaPreProcessFailsBeforeConsumerIsCreated() throws Exception {
+        ClientConfigurationData conf = newClientConfigurationData();
+        PulsarClientImpl client = new PulsarClientImpl(conf, eventLoopGroup, mock(ConnectionPool.class)) {
+            @Override
+            protected <T> CompletableFuture<Schema<T>> preProcessSchemaBeforeSubscribe(
+                    PulsarClientImpl pulsarClientImpl, Schema<T> schema, String topicName) {
+                return CompletableFuture.failedFuture(
+                        new PulsarClientException.NotFoundException("No latest schema found for topic " + topicName));
+            }
+        };
+        try {
+            ConsumerInterceptor<byte[]> interceptor = mock();
+            var subscription = client.newConsumer()
+                    .topic("persistent://public/default/failing-schema")
+                    .subscriptionName("sub")
+                    .intercept(interceptor)
+                    .subscribeAsync();
+
+            assertThat(subscription).isCompletedExceptionally();
+            verify(interceptor, times(1)).close();
+        } finally {
+            client.close();
+        }
+    }
+
+    @Test
+    public void testInterceptorIsClosedWhenSubscribeConfigurationIsRejected() throws Exception {
+        ClientConfigurationData conf = newClientConfigurationData();
+        @Cleanup
+        PulsarClientImpl client = new PulsarClientImpl(conf, eventLoopGroup, mock(ConnectionPool.class));
+
+        ConsumerInterceptor<byte[]> interceptor = mock();
+        var subscription = client.newConsumer()
+                .topic("persistent://public/default/rejected-configuration")
+                .subscriptionName("sub")
+                .subscriptionType(SubscriptionType.Shared)
+                .readCompacted(true)
+                .intercept(interceptor)
+                .subscribeAsync();
+
+        assertThat(subscription).isCompletedExceptionally();
+        verify(interceptor, times(1)).close();
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void testSubscribeRejectsAckTimeoutPartitionOverflow() throws Exception {
+        LookupService lookup = mock(LookupService.class);
+        when(lookup.getPartitionedTopicMetadata(any(TopicName.class), anyBoolean(), anyBoolean()))
+                .thenReturn(CompletableFuture.failedFuture(new PulsarClientException.NotFoundException("No topic")));
+        @Cleanup
+        PulsarClientImpl client = new PulsarClientImpl(newClientConfigurationData(), eventLoopGroup,
+                mock(ConnectionPool.class));
+        client.setLookup(lookup);
+        ConsumerInterceptor<byte[]> interceptor = mock();
+        var subscription = client.newConsumer()
+                .topics(List.of("persistent://public/default/first", "persistent://public/default/second"))
+                .subscriptionName("sub")
+                .ackTimeout(Integer.MAX_VALUE, TimeUnit.SECONDS)
+                .intercept(interceptor)
+                .subscribeAsync();
+
+        assertThat(subscription).isCompletedExceptionally();
+        assertThatThrownBy(subscription::join)
+                .hasCauseInstanceOf(PulsarClientException.InvalidConfigurationException.class)
+                .hasRootCauseMessage("ackTimeoutMillis (2147483647000) and tickDurationMillis (1000) "
+                        + "require too many time partitions");
+        verify(interceptor).close();
+    }
+
+    @Test
+    public void testInterceptorIsClosedWhenSubscribeOnClosedClient() throws Exception {
+        ClientConfigurationData conf = newClientConfigurationData();
+        PulsarClientImpl client = new PulsarClientImpl(conf, eventLoopGroup, mock(ConnectionPool.class));
+        client.close();
+
+        ConsumerInterceptor<byte[]> interceptor = mock();
+        var subscription = client.newConsumer()
+                .topic("persistent://public/default/closed-client")
+                .subscriptionName("sub")
+                .intercept(interceptor)
+                .subscribeAsync();
+
+        assertThat(subscription).isCompletedExceptionally();
+        verify(interceptor, times(1)).close();
+    }
+
+    private ClientConfigurationData newClientConfigurationData() {
+        ClientConfigurationData conf = new ClientConfigurationData();
+        conf.setServiceUrl("pulsar://localhost:6650");
+        initializeEventLoopGroup(conf);
+        return conf;
     }
 
     @Test

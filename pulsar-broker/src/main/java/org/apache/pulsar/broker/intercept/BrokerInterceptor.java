@@ -89,7 +89,16 @@ public interface BrokerInterceptor extends AutoCloseable {
     }
 
     /**
-     * Called by the broker when a new connection is created.
+     * Called by the broker when a producer is ready to publish (for a {@code WaitForExclusive} producer, when it
+     * gains exclusive access).
+     *
+     * <p>{@link #producerClosed} is called only if this method returns normally. If it throws, the broker does not
+     * call {@link #producerClosed} for this producer on this interceptor, so release any per-producer state allocated
+     * here before throwing.
+     *
+     * @param cnx      client Connection
+     * @param producer Producer object
+     * @param metadata A map of metadata
      */
     default void producerCreated(ServerCnx cnx, Producer producer,
                                  Map<String, String> metadata){
@@ -97,6 +106,9 @@ public interface BrokerInterceptor extends AutoCloseable {
 
     /**
      * Called by the broker when a producer is closed.
+     *
+     * <p>Called only if {@link #producerCreated} returned normally for this producer on this interceptor; it is not
+     * called when {@link #producerCreated} threw or was never called.
      *
      * @param cnx      client Connection
      * @param producer Producer object
@@ -110,6 +122,10 @@ public interface BrokerInterceptor extends AutoCloseable {
     /**
      * Intercept after a consumer is created.
      *
+     * <p>{@link #consumerClosed} is called only if this method returns normally. If it throws, the broker does not
+     * call {@link #consumerClosed} for this consumer on this interceptor, so release any per-consumer state allocated
+     * here before throwing.
+     *
      * @param cnx client Connection
      * @param consumer Consumer object
      * @param metadata A map of metadata
@@ -120,7 +136,10 @@ public interface BrokerInterceptor extends AutoCloseable {
     }
 
     /**
-     *  Called by the broker when a consumer is closed.
+     * Called by the broker when a consumer is closed.
+     *
+     * <p>Called only if {@link #consumerCreated} returned normally for this consumer on this interceptor; it is not
+     * called when {@link #consumerCreated} threw or was never called.
      *
      * @param cnx client Connection
      * @param consumer Consumer object
