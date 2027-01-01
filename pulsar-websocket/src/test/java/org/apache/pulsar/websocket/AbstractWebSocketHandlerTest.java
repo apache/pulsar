@@ -19,7 +19,11 @@
 package org.apache.pulsar.websocket;
 
 import static com.google.common.base.Preconditions.checkArgument;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
@@ -35,17 +39,23 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 import lombok.Cleanup;
 import lombok.Getter;
+import org.apache.pulsar.broker.ServiceConfiguration;
 import org.apache.pulsar.broker.authentication.AuthenticationDataSource;
+import org.apache.pulsar.broker.authentication.AuthenticationService;
+import org.apache.pulsar.broker.authorization.AuthorizationService;
 import org.apache.pulsar.client.api.CompressionType;
 import org.apache.pulsar.client.api.HashingScheme;
 import org.apache.pulsar.client.api.MessageRoutingMode;
 import org.apache.pulsar.client.api.PulsarClient;
 import org.apache.pulsar.client.api.PulsarClientException;
+import org.apache.pulsar.client.api.Schema;
 import org.apache.pulsar.client.api.SubscriptionMode;
 import org.apache.pulsar.client.api.SubscriptionType;
 import org.apache.pulsar.client.impl.ConsumerBuilderImpl;
@@ -54,6 +64,7 @@ import org.apache.pulsar.client.impl.conf.ConsumerConfigurationData;
 import org.apache.pulsar.client.impl.conf.ProducerConfigurationData;
 import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.util.Codec;
+import org.apache.pulsar.common.util.RestException;
 import org.apache.pulsar.websocket.service.WebSocketProxyConfiguration;
 import org.eclipse.jetty.ee10.websocket.server.JettyServerUpgradeResponse;
 import org.eclipse.jetty.http.HttpStatus;
@@ -61,6 +72,7 @@ import org.eclipse.jetty.websocket.api.Session;
 import org.mockito.Answers;
 import org.mockito.Mock;
 import org.testng.annotations.AfterClass;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 public class AbstractWebSocketHandlerTest {
@@ -408,5 +420,73 @@ public class AbstractWebSocketHandlerTest {
 
         webSocketHandler.onWebSocketError(new RuntimeException("INTERNAL_SERVER_ERROR_500"));
         assertTrue(pingFuture.isDone());
+    }
+
+    @DataProvider
+    public Object[][] authorizationFailures() {
+        List<Object[]> cases = new ArrayList<>();
+        for (String handlerType : List.of("producer", "consumer", "reader", "multi-topic")) {
+            cases.add(new Object[] {handlerType, new RestException(404, "Tenant does not exist"),
+                    HttpStatus.NOT_FOUND_404, "Tenant does not exist"});
+            cases.add(new Object[] {handlerType, new RestException(500, "sensitive internal detail"),
+                    HttpStatus.INTERNAL_SERVER_ERROR_500, "Server error"});
+            cases.add(new Object[] {handlerType, new IllegalStateException("authorization unavailable"),
+                    HttpStatus.INTERNAL_SERVER_ERROR_500, "Server error"});
+        }
+        return cases.toArray(new Object[0][]);
+    }
+
+    @Test(dataProvider = "authorizationFailures")
+    @SuppressWarnings("deprecation")
+    public void testCheckAuthFailureStatus(String handlerType, Throwable failure,
+                                           int expectedStatus, String expectedMessage) throws Exception {
+        AuthorizationService authorization = mock(AuthorizationService.class);
+        when(authorization.allowTopicOperationAsync(any(), any(), eq("role"), any(AuthenticationDataSource.class)))
+                .thenReturn(CompletableFuture.failedFuture(failure));
+
+        WebSocketService service = mock(WebSocketService.class);
+        PulsarClient client = mock(PulsarClient.class);
+        AuthenticationService authentication = mock(AuthenticationService.class);
+        @SuppressWarnings("unchecked")
+        ConsumerBuilderImpl<byte[]> consumerBuilder = spy(new ConsumerBuilderImpl<>(null, Schema.BYTES));
+        when(client.newConsumer()).thenReturn(consumerBuilder);
+        when(service.getPulsarClient()).thenReturn(client);
+        when(service.getCryptoKeyReader()).thenReturn(Optional.empty());
+        when(service.isAuthenticationEnabled()).thenReturn(true);
+        when(service.isAuthorizationEnabled()).thenReturn(true);
+        when(service.getAuthenticationService()).thenReturn(authentication);
+        when(authentication.authenticateHttpRequest(any(HttpServletRequest.class))).thenReturn("role");
+        when(service.getAuthorizationService()).thenReturn(authorization);
+        when(service.getConfig()).thenReturn(new ServiceConfiguration());
+
+        Map<String, String[]> queryParams = new HashMap<>();
+        String uri;
+        switch (handlerType) {
+            case "producer" -> uri = "/ws/v2/producer/persistent/no-such-tenant/ns/topic";
+            case "consumer" -> uri = "/ws/v2/consumer/persistent/no-such-tenant/ns/topic/sub";
+            case "reader" -> uri = "/ws/v2/reader/persistent/no-such-tenant/ns/topic";
+            case "multi-topic" -> {
+                uri = "/ws/v3/consumer/sub";
+                queryParams.put("topics", new String[] {"persistent://no-such-tenant/ns/topic"});
+            }
+            default -> throw new IllegalArgumentException("Unknown handler type " + handlerType);
+        }
+
+        HttpServletRequest request = mock(HttpServletRequest.class);
+        when(request.getRequestURI()).thenReturn(uri);
+        when(request.getParameterMap()).thenReturn(queryParams);
+        when(request.getRemoteAddr()).thenReturn("127.0.0.1");
+        when(request.getRemotePort()).thenReturn(1234);
+        JettyServerUpgradeResponse response = mock(JettyServerUpgradeResponse.class);
+
+        switch (handlerType) {
+            case "producer" -> new ProducerHandler(service, request, response);
+            case "consumer" -> new ConsumerHandler(service, request, response);
+            case "reader" -> new ReaderHandler(service, request, response);
+            case "multi-topic" -> new MultiTopicConsumerHandler(service, request, response);
+            default -> throw new IllegalArgumentException("Unknown handler type " + handlerType);
+        }
+
+        verify(response).sendError(expectedStatus, expectedMessage);
     }
 }
