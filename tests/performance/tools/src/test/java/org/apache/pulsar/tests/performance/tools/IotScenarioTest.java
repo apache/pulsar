@@ -28,6 +28,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
 import org.apache.pulsar.client.api.SubscriptionType;
 import org.apache.pulsar.tests.performance.common.YamlScenarioLoader;
 import org.testng.annotations.DataProvider;
@@ -896,7 +897,15 @@ public class IotScenarioTest {
                 Map.of("startSeconds", 60, "intervalSeconds", 60, "kill", true))).behaviors().brokerRestarts().kill())
                 .isTrue();
         assertThat(restarts.awaitsMeasurementStart()).isTrue();
-        assertThat(scalable(with(valid, "applications.scalableConsumer", "stream")).streamConsumers()).isTrue();
+        // Several that subscribe at once can fail at their start
+        Object[] stream = with(valid, "applications.scalableConsumer", "stream");
+        for (List<Integer> join : List.of(List.<Integer>of(), List.of(0, 0))) {
+            assertThatThrownBy(() -> scalable(with(stream, "applications.joinSeconds", join)))
+                    .hasMessageContaining("supports only one application of stream consumers from the start");
+        }
+        assertThat(scalable(with(stream, "applications.count", 1, "applications.clientCount", 3)).streamConsumers())
+                .isTrue();
+        assertThat(scalable(with(stream, "applications.joinSeconds", List.of(0, 30))).streamConsumers()).isTrue();
         for (String type : List.of("Shared", "Failover")) {
             assertThat(partitioned(with(valid, "applications.subscriptionType", type)).topicNamespace())
                     .isEqualTo("public/default");
@@ -929,6 +938,51 @@ public class IotScenarioTest {
                 .hasMessageContaining("must be between 1 and 3600000");
         assertThatThrownBy(() -> partitioned("applications.slowMessageMillis", 100, "applications.mode",
                 "compactedReaders")).hasMessageContaining("needs applications.mode subscription");
+    }
+
+    @Test
+    public void restartsBrokersWhileALateApplicationReadsABacklog() {
+        Object[] valid = {"applications.drainCheckSeconds", 60, "measurement", Map.of("seconds", 240, "messages", 0),
+                "timeoutSeconds", 600, "behaviors.brokerRestarts", Map.of("startSeconds", 61, "intervalSeconds", 60),
+                "applications.joinSeconds", List.of(0, 60), "applications.lateReceiveRate", 6_000,
+                "applications.lateReceiverQueueSize", 8, "applications.client.receiverQueueSize", 500};
+        Object[] shared = with(valid, "applications.subscriptionType", "Shared");
+        for (IotScenario scenario : List.of(scalable(valid), partitioned(shared),
+                partitioned(with(valid, "applications.subscriptionType", "Failover")))) {
+            assertThat(scenario.catchUpSources()).isPositive();
+            assertThat(scenario.receiverQueueSize(0)).isEqualTo(500);
+            assertThat(scenario.receiverQueueSize(1)).isEqualTo(8);
+            assertThat(ReceivePace.of(scenario, 0)).isNull();
+            // All the threads of the application together receive 6,000 msg/s: one in each pod for partitioned topics
+            int threads = scenario.podsPerApplication() * (scenario.scalable() ? scenario.topicCount() : 1);
+            ReceivePace pace = ReceivePace.of(scenario, 1);
+            long now = System.nanoTime();
+            long waited = 0;
+            for (int i = 0; i < 60_000 / threads; i++) {
+                waited += pace.nextWaitNanos(now + waited);
+            }
+            assertThat(waited).isBetween(TimeUnit.MILLISECONDS.toNanos(9_900), TimeUnit.MILLISECONDS.toNanos(10_100));
+        }
+        assertThat(scalable(with(valid, "applications.lateReceiverQueueSize", null)).receiverQueueSize(1))
+                .isEqualTo(500);
+
+        for (List<Integer> joins : List.of(List.of(0, 61), List.of(60, 60))) {
+            assertThatThrownBy(() -> scalable(with(valid, "applications.joinSeconds", joins))).as("%s", joins)
+                    .hasMessageContaining("behaviors.brokerRestarts with applications.joinSeconds needs");
+        }
+        assertThatThrownBy(() -> partitioned(with(shared, "applications.subscriptionType", "Key_Shared",
+                "behaviors.brokerRestarts", null)))
+                .hasMessageContaining("applications.lateReceiveRate must be at least 1, needs");
+        assertThatThrownBy(() -> partitioned(with(shared, "behaviors.brokerRestarts", null, "behaviors.podRestarts",
+                Map.of("intervalSeconds", 10, "fraction", 0.5, "startSeconds", 70))))
+                .hasMessageContaining("without behaviors.podRestarts and podCrash");
+        assertThatThrownBy(() -> scalable(with(valid, "applications.lateReceiverQueueSize", 0)))
+                .hasMessageContaining("applications.lateReceiverQueueSize must be at least 1");
+        assertThatThrownBy(() -> scalable("applications.lateReceiverQueueSize", 8))
+                .hasMessageContaining("applications.lateReceiverQueueSize must be at least 1");
+        assertThatThrownBy(() -> scalable("applications.lateReceiverQueueSize", 8, "applications.joinSeconds",
+                List.of(0, 60), "applications.scalableConsumer", "stream"))
+                .hasMessageContaining("isn't a setting of applications.scalableConsumer stream");
     }
 
     @Test

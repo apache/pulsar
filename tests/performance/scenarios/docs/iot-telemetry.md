@@ -292,7 +292,8 @@ workloads:
         # memoryLimitMb: 64    # with clientCount, each client's memory limit; 64 is the client's default
       env:                     # the applications' container, which runs every application; from the memory configuration
         PULSAR_MEM: -Xms1536m -Xmx1536m -XX:MaxDirectMemorySize=256m -XX:+UseTransparentHugePages -XX:+AlwaysPreTouch
-      # lateReceiveRate: 6500  # with scalable topics, the most msg/s that each application that joins later receives
+      # lateReceiveRate: 6500  # the most msg/s that each application that joins later receives
+      # lateReceiverQueueSize: 8  # the client.receiverQueueSize of the applications that join later
       joinSeconds: []          # not set in the base file: each application's join after the measurement starts, in s
       caughtUpLatencyMillis: 1000  # not set in the base file: a late application has caught up within this latency
       skipMessages: []         # not set in the base file: the messages of each topic each late application skips
@@ -562,6 +563,7 @@ setting, so `receiverQueueSize` is for queue consumers only.
 | `iot-scalable-telemetry-stream-crash.yaml` | `iot-scalable-telemetry-stream-crash-control.yaml` | The same consumers, 4 applications of 4 pods, of which one pod each crashes and doesn't come back |
 | `iot-scalable-telemetry-catch-up.yaml` | `iot-scalable-telemetry-catch-up-control.yaml` | Queue consumers and Shared subscriptions at 30,000 msg/s, 5 applications of 10 pods, of which 4 join later and catch up on their backlog |
 | `iot-scalable-telemetry-broker-restarts.yaml` | `iot-scalable-telemetry-broker-restarts-control.yaml` | Queue consumers and Shared subscriptions at 10,000 msg/s, 192 segments or partitions on two brokers, while each broker is stopped once and started again |
+| `iot-scalable-telemetry-broker-restarts-backlog.yaml` | `iot-scalable-telemetry-broker-restarts-backlog-control.yaml` | The same at 5,000 msg/s, while a third application reads a backlog |
 | `iot-scalable-telemetry-stream-broker-restarts.yaml` | `iot-scalable-telemetry-stream-broker-restarts-control.yaml` | Stream consumers and Failover subscriptions at 5,000 msg/s, one application of 16 pods, during the same restarts |
 | `iot-scalable-telemetry-broker-crashes.yaml` | `iot-scalable-telemetry-broker-crashes-control.yaml` | Queue consumers and Shared subscriptions at 5,000 msg/s, 192 segments or partitions on two brokers, while each broker's process is killed once |
 | `iot-scalable-telemetry-stream-broker-crashes.yaml` | `iot-scalable-telemetry-stream-broker-crashes-control.yaml` | Stream consumers and Failover subscriptions, one application of 16 pods, during the same crashes |
@@ -611,8 +613,8 @@ To change the consumer type of the queue scenario at the maximum rate, set `appl
 The V5 consumers have no message listener, so each pod has threads that call the consumer's blocking `receive()` and
 process the messages. It takes a message straight from the consumer's queue, while `receiveAsync()` would first hand
 each one over through one executor thread per consumer, which the workload would then measure. The v4 client calls its
-listener on the client's listener threads, and spreads a multi-topics consumer's partitions over them. The scenarios
-match the two:
+listener on the client's listener threads, and spreads a multi-topics consumer's partitions over them. Only a late
+application with `lateReceiveRate` receives on one thread of each pod instead, which waits. The scenarios match the two:
 
 - With `queue`, `applications.receiveThreads` threads receive from each consumer. At the maximum rate it's 4, the
   control's `listenerThreads`, with a client for each pod in both. If throughput grows with more of them, the
@@ -622,8 +624,8 @@ match the two:
 
 - A pod with more than 64 receiving threads, as with many topics, uses `receiveAsync()` after all, and processes the
   messages on `applications.client.listenerThreads` threads. Each of the threads would wake up 10 times a second, which
-  costs more than handing the messages over does. A pod with `acknowledgmentBatch` or `lateReceiveRate` keeps its
-  threads.
+  costs more than handing the messages over does. Its threads are named `<pod>-receive-<n>`. A pod with
+  `acknowledgmentBatch`, or of an application that joins later with `lateReceiveRate`, keeps a thread for each receiver.
 
 ### Restarting pods
 
@@ -756,22 +758,25 @@ The gateways send from one thread. Check in the report that both runs reached 30
 `behaviors.brokerRestarts` stops each broker once and starts it again, as a rolling upgrade does, with the partitioned or
 scalable topics' layout fixed. It needs at least two brokers with `cluster.brokers.bootstrap: all` and
 `applications.drainCheckSeconds`, and doesn't go with Key_Shared subscriptions, profiling the brokers, TLS, JWT or
-other behaviors.
+other behaviors. With stream consumers, only one application can be there from the start: when several subscribe to new
+topics at once, a broker that doesn't lead a topic's controller can refuse the first subscribe, which the client doesn't
+repeat.
 
-- The next broker stops when the last one is ready, another broker lists all of them, and every application has received
-  a message published after its stop from every partition or segment, but not before `intervalSeconds`. The run fails
-  when that takes more than about 90 s after the start (the last requests may take longer), when the
-  measurement ends less than 10 s after the last restart, or when a broker was killed or it isn't known how it stopped.
+- The next broker stops when the last one is ready, another broker lists all of them, and every application that is
+  there from the start has received a message published after its stop from every partition or segment, but not before
+  `intervalSeconds`. The run fails when that takes more than about 90 s after the start (the last requests may take
+  longer), when the measurement ends less than 10 s after the last restart, or when a broker was killed or it isn't
+  known how it stopped.
   A broker that ran out of its own time to stop doesn't fail it, but the report says so. The test image's supervisor
   kills a broker after 15 s, so the launcher replaces its settings in these runs.
 - `kill: true` kills each broker's process with SIGKILL instead, as a crash does. The kernel closes its connections, so
   the clients notice at once, unlike with a lost host or network. The other brokers can take its topics over once its
   metadata session has expired, 30 s by default, and do so when a client asks for them. The broker is started again only
-  when every application receives from every partition or segment without it, at most 180 s after the kill. Any other
-  end of the process fails the run. Two kills need a longer measurement than two stops, and a higher `maxOutstanding`:
-  the broker that is killed second can have every topic. With the V5 client, that also needs a higher
-  `gateways.producer.memoryLimitMb`. The scenarios with `broker-crashes` in their names take all of
-  it from [`broker-crashes.yaml`](../configs/broker-crashes.yaml), at 5,000 msg/s.
+  when every application that is there from the start receives from every partition or segment without it, at most 180 s
+  after the kill. Any other end of the process fails the run. Two kills need a longer measurement than two stops, and
+  a higher `maxOutstanding`: the broker that is killed second can have every topic. With the V5 client, that also
+  needs a higher `gateways.producer.memoryLimitMb`. The scenarios with `broker-crashes` in their names take all of it
+  from [`broker-crashes.yaml`](../configs/broker-crashes.yaml), at 5,000 msg/s.
 - The report's Broker restarts section has the times of each restart, and the longest time that an application received
   nothing new from a partition or segment, next to that of an undisturbed window. That is as long a time right before
   the first restart, so it's missing when the restart and the 10 s after it took longer than `startSeconds`.
@@ -779,13 +784,25 @@ other behaviors.
   message in memory, the warmup's too, 8 bytes a message with room for a quarter more, allocated before the
   measurement: 26 MB for each application at 10,000 msg/s, 20 s of warmup and 240 s, 104 MB for the scenario's four, of
   the 1.5 GB heap that they share.
+- A time without a message that goes on at a window's end counts only up to it, and the report marks a longest one with
+  "≥" then. The window doesn't wait for an application that reads a backlog, so this shows when its reading stalls;
+  `source-gaps.csv` has the whole time, if another message came.
+- An application with `joinSeconds` can read a backlog during the restarts. At least one has to be there from the start,
+  and the last one has to join before the first stop. Only those that are there from the start tell when a restart is
+  over, and the report has the times without a message separately for the others. The run fails unless each of these had
+  received a measured message from every partition or segment before the first stop, for which it reads the warmup's
+  messages first, and had caught up with none before the last stop. `lateReceiveRate` keeps it behind, and a small
+  `lateReceiverQueueSize` keeps its clients from holding so much of the backlog that a stop doesn't interrupt it.
+  `iot-scalable-telemetry-broker-restarts-backlog.yaml` and its control do this. There, the messages that the late
+  application received at the second stop were 67 to 68 s old in the median. Partitions and segments don't progress
+  evenly: those that it read fastest were 50 to 56 s behind.
 - Messages are delivered again after a restart when their acknowledgments weren't stored, so duplicates are normal, and
   their number has no limit. One that the broker stored twice fails the run when the application can tell, which is when it
   is its device's latest message. Lost messages always fail it.
 - The gateways stop sending to every topic when `maxOutstanding` messages aren't acknowledged. In the scenarios that
-  stop the brokers that's 20,000, 2 s of the rate with queue consumers or Shared subscriptions, and 4 s with stream
-  consumers or Failover. So a stop can hold up the topics of the other brokers too. With `kill`, it's 300,000, 60 s of
-  the rate.
+  stop the brokers that's 20,000: 2 s of the rate at 10,000 msg/s, and 4 s at the 5,000 msg/s of the scenarios with
+  stream consumers or Failover, or with a backlog. So a stop can hold up the topics of the other brokers too. With
+  `kill`, it's 300,000, 60 s of the rate.
 - The brokers' counters begin anew with a restart, and those of a partition or segment when it moves. The rates have holes
   there, and there are no messages per partition.
 - The names of segments and partitions are in different bundles, so the number of bundles that a broker unloads isn't quite
@@ -803,8 +820,8 @@ With scalable topics, the launcher creates the late applications' subscriptions 
 applications with stream consumers join 60 s into the measurement and receive slowly (`applications.lateReceiveRate`)
 while its 4 pods open one after the other. A pod gets a segment only once the pod that had it has released it.
 `openedEpochMs` minus `joinEpochMs` in the application's `application-summary.json` is how long opening them all took,
-and `source-receipts.csv` has when each segment's first message arrived. It has no control: a listener of the v4 client
-has no such rate.
+and `source-receipts.csv` has when each segment's first message arrived. This scenario has no control
+with partitioned topics.
 
 ### Splitting segments with a backlog
 
@@ -1114,9 +1131,10 @@ These limits are the workload's, for both clients:
   maximum rate the gateways of a faster thread send more. The setting can be at most `gateways.count`, `devices.count`
   and `maxOutstanding`. Compare only runs with the same number of threads.
 - The checks of the received messages share state between an application's pods: the sequence per device, the counters and
-  the latency histogram. When they're the limit, the receiving threads, `<pod>-topic-<n>-receive-<n>` for the V5 client
-  and `pulsar-external-listener-*` for the v4 one, use close to a whole CPU each or wait for each other's locks, and the
-  backlog grows. With `--extends configs/profile-applications`, look for `TelemetryConsumer`'s `recordReceipt` and
+  the latency histogram. When they're the limit, the receiving threads, `<pod>-topic-<n>-receive-<n>` for the V5 client,
+  or `<pod>-receive-<n>` where a pod uses `receiveAsync()`, and `pulsar-external-listener-*` for the v4 one,
+  use close to a whole CPU each or wait for each other's locks, and the backlog grows. With
+  `--extends configs/profile-applications`, look for `TelemetryConsumer`'s `recordReceipt` and
   `DeviceSequenceTracker.received` in the CPU and off-CPU flame graphs. If throughput grows with more
   receiving or listener threads, the applications were the limit, not the broker.
 - A received message is checked for its length, its header and its key, not for the rest of its payload, nor for the

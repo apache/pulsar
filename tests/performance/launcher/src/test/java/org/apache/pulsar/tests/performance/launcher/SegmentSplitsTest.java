@@ -273,10 +273,10 @@ public class SegmentSplitsTest {
         // It keeps up: the old segment's last message comes between the request and the answer
         assertThat(warnings(split, List.of(5), "0,5,100,1005", "2,5,1010,3000", "3,5,1010,3000")).singleElement()
                 .asString().contains("app-0 received the last message of segment 0 of " + TOPIC
-                        + " -5 ms after its split");
+                        + " 5 ms before the launcher had the answer to its split");
         // Within a second of the answer, not of the request
         assertThat(warnings(split, List.of(5), "0,5,100,2005", "2,5,2010,3000", "3,5,2010,3000")).singleElement()
-                .asString().contains(" 995 ms after its split");
+                .asString().contains(" 995 ms after the launcher had the answer to its split");
         assertThat(warnings(split, List.of(5), "0,5,100,2010", "2,5,2010,3000", "3,5,2010,3000")).isEmpty();
         // One that is there from the start needn't have one
         assertThat(warnings(split, List.of(0), "0,5,100,1005", "2,5,1010,3000", "3,5,1010,3000")).isEmpty();

@@ -171,6 +171,14 @@ public class RunReportTest {
                 "| pulsar-broker-0 | Restart | 120 ms | 2,400 ms | 3,100 ms |",
                 "| pulsar-broker-0 | Undisturbed | – | – | – |", "| pulsar-broker-1 | -1.0 s | – | – |")
                 .doesNotContain("killed");
+        assertThat(report.toString()).doesNotContain("applications that read a backlog |");
+        StringBuilder late = new StringBuilder();
+        RunReport.appendBrokerRestarts(late, mapper.readTree("[{\"broker\": \"b\", \"gaps\": {\"medianMillis\": 1},"
+                + " \"lateGaps\": {\"medianMillis\": 20, \"p99Millis\": 30, \"longestMillis\": 40,"
+                + " \"longestCutOff\": true}}]"), 0);
+        assertThat(late.toString()).contains("| b | Restart | 1 ms |",
+                "| b | Restart, applications that read a backlog | 20 ms | 30 ms | ≥ 40 ms |",
+                "| b | Undisturbed, applications that read a backlog | – | – | – |");
         StringBuilder killed = new StringBuilder();
         RunReport.appendBrokerRestarts(killed, mapper.readTree("[{\"exit\": \"killed\"}]"), 0);
         assertThat(killed.toString()).contains("**The brokers' processes were killed**", "| killed |");
@@ -196,7 +204,10 @@ public class RunReportTest {
                 "OUT_OF_ORDER,NEVER" + topic));
         StringBuilder report = new StringBuilder();
         RunReport.appendDeliveryDetails(report, run, workload, consumers);
-        assertThat(report.toString()).contains("| app-0 | Duplicates | 14 | 2 | 4 | 1 | 3 | 1 | 1 | 1 | 1 |",
+        assertThat(report.toString()).contains("| Application | Kind | Recorded | Pod went on | Pod crashed |"
+                        + " Pod closed later | Pod was closing | Acknowledging | Acknowledged later |"
+                        + " Never acknowledged | Unknown |\n|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n",
+                "| app-0 | Duplicates | 14 | 2 | 4 | 1 | 3 | 1 | 1 | 1 | 1 |",
                 "| app-0 | Out of order | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 0 |");
     }
 

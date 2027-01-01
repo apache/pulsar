@@ -62,6 +62,7 @@ import org.apache.pulsar.client.api.v5.async.AsyncQueueConsumer;
 import org.apache.pulsar.client.api.v5.async.AsyncStreamConsumer;
 import org.apache.pulsar.client.impl.MessageIdImpl;
 import org.awaitility.Awaitility;
+import org.awaitility.core.ConditionFactory;
 import org.mockito.InOrder;
 import org.testng.annotations.AfterClass;
 import org.testng.annotations.Test;
@@ -221,6 +222,11 @@ public class ScalablePodTest {
         assertThat(failures).isEmpty();
     }
 
+    // Without the default poll delay of 100 ms, which adds up in a loop over many topics
+    private static ConditionFactory awaitQuickly() {
+        return Awaitility.await().pollInSameThread().pollDelay(Duration.ZERO).pollInterval(Duration.ofMillis(10));
+    }
+
     /** A pod of many topics receives without a thread for each, and closes as one with threads does. */
     @Test
     public void receivesFromManyTopicsWithFewThreads() throws Exception {
@@ -268,12 +274,12 @@ public class ScalablePodTest {
         }, new ReceiptGate(), null, details, failures::add);
         Message<byte[]> message = message();
         for (Queue<CompletableFuture<Message<byte[]>>> waiting : receives) {
-            Awaitility.await().until(() -> waiting.size() == 1);
+            awaitQuickly().until(() -> waiting.size() == 1);
             waiting.peek().complete(message);
         }
         // Each asks for its next message only after the last one
         for (Queue<CompletableFuture<Message<byte[]>>> waiting : receives) {
-            Awaitility.await().until(() -> waiting.size() == 2);
+            awaitQuickly().until(() -> waiting.size() == 2);
         }
         assertThat(processed).hasValue(topics);
         assertThat(threads).isSubsetOf("iot-application-0-pod-0-receive-0", "iot-application-0-pod-0-receive-1");

@@ -40,9 +40,10 @@ final class ReceivePace {
     /** The pace of a thread of the application, or null when it has none. */
     static ReceivePace of(IotScenario scenario, int applicationIndex) {
         Integer rate = scenario.applications().lateReceiveRate();
+        // A pod has a consumer for all its partitioned topics, which one thread receives from
+        int threads = scenario.scalable() ? scenario.topicCount() * scenario.applications().receiveThreads() : 1;
         return rate == null || scenario.joinSeconds(applicationIndex) == 0 ? null : new ReceivePace(
-                (double) rate / scenario.podsPerApplication() / scenario.topicCount()
-                        / scenario.applications().receiveThreads(), System.nanoTime());
+                (double) rate / scenario.podsPerApplication() / threads, System.nanoTime());
     }
 
     /** Waits until the thread may receive its next message, or the pod closes or has crashed. */

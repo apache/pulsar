@@ -341,8 +341,9 @@ final class SegmentSplits implements AutoCloseable {
                 long lastMillis = parent.lastEpochMs() - split.completedEpochMs();
                 if (scenario.joinSeconds(application) > 0 && lastMillis < SMALL_BACKLOG_MILLIS) {
                     status.accept("WARNING: " + name + " received the last message of segment " + split.segmentId()
-                            + " of " + split.topic() + " " + lastMillis + " ms after its split or merge, so it had"
-                            + " little or no backlog there");
+                            + " of " + split.topic() + " " + Math.abs(lastMillis) + " ms "
+                            + (lastMillis < 0 ? "before" : "after") + " the launcher had the answer to its split or"
+                            + " merge, so it had little or no backlog there");
                 }
             }
         }

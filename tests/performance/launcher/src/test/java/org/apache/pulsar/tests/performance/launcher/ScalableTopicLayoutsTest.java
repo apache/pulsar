@@ -232,7 +232,7 @@ public class ScalableTopicLayoutsTest {
         order.verify(scalableTopics).createScalableTopic(TOPIC, 2);
         order.verify(scalableTopics).createSubscription(TOPIC, "app-1", type);
         verify(scalableTopics, never()).createSubscription(eq(TOPIC), eq("app-0"), any());
-        // It asks again while a consumer that it waits for is missing
+        // Asked once: the late application's missing pods are nothing to wait for
         verify(scalableTopics).getStats(TOPIC);
         assertThat(recorded().at("/topics/0/consumers/app-0/pod-0").toString()).isEqualTo("[0,1]");
     }

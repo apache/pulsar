@@ -277,6 +277,7 @@ public class ScenarioFilesTest {
                 {"iot-scalable-telemetry-restarts", "queue"}, {"iot-scalable-telemetry-stream-restarts", "stream"},
                 {"iot-scalable-telemetry-stream-crash", "stream"}, {"iot-scalable-telemetry-catch-up", "queue"},
                 {"iot-scalable-telemetry-broker-restarts", "queue"},
+                {"iot-scalable-telemetry-broker-restarts-backlog", "queue"},
                 {"iot-scalable-telemetry-stream-broker-restarts", "stream"},
                 {"iot-scalable-telemetry-broker-crashes", "queue"},
                 {"iot-scalable-telemetry-stream-broker-crashes", "stream"},
@@ -413,6 +414,32 @@ public class ScenarioFilesTest {
     }
 
     @Test
+    public void theBacklogRestartScenariosStopBothBrokersBeforeTheLateApplicationHasCaughtUp() throws IOException {
+        for (String scenario : List.of("iot-scalable-telemetry-broker-restarts-backlog",
+                "iot-scalable-telemetry-broker-restarts-backlog-control")) {
+            ObjectNode resolved = resolve(SCENARIOS.resolve(scenario + ".yaml"), List.of());
+            IotScenario workload = workload(resolved);
+            IotScenario.BrokerRestarts restarts = workload.behaviors().brokerRestarts();
+            // With a third broker, the times below would be wrong
+            assertThat(resolved.at("/cluster/brokers/replicas").asInt()).as(scenario).isEqualTo(2);
+            assertThat(workload.applications().joinSeconds()).as(scenario).containsExactly(0, 0, 80);
+            assertThat(workload.receiverQueueSize(0)).as(scenario).isNull();
+            assertThat(workload.receiverQueueSize(2)).as(scenario).isEqualTo(8);
+            // Behind by the time before the join and the warmup, of which it reads a part in each second
+            double gained = (double) workload.applications().lateReceiveRate() / workload.rate() - 1;
+            int secondStop = restarts.startSeconds() + restarts.intervalSeconds();
+            double behind = 80 + 20 - gained * (secondStop - 80);
+            // It has read the warmup's messages by the start of the undisturbed time before the first stop
+            double warmupRead = 80 + 20.0 * workload.rate() / workload.applications().lateReceiveRate();
+            assertThat(warmupRead).as(scenario).isLessThan(restarts.startSeconds() - 50);
+            assertThat(restarts).as(scenario).isEqualTo(new IotScenario.BrokerRestarts(150, 60, 90));
+            assertThat(workload.warmupMessageCount()).as(scenario).isEqualTo(20L * workload.rate());
+            assertThat(behind).as(scenario).isGreaterThan(60);
+            assertThat(workload.measurement().seconds()).as(scenario).isGreaterThanOrEqualTo(secondStop + 90);
+        }
+    }
+
+    @Test
     public void theBrokerRestartScenariosRestartBothBrokersWithinTheMeasurement() throws IOException {
         for (String scenario : List.of("iot-scalable-telemetry-broker-restarts",
                 "iot-scalable-telemetry-broker-restarts-control", "iot-scalable-telemetry-stream-broker-restarts",
@@ -420,16 +447,23 @@ public class ScenarioFilesTest {
             ObjectNode resolved = resolve(SCENARIOS.resolve(scenario + ".yaml"), List.of());
             IotScenario workload = workload(resolved);
             IotScenario.BrokerRestarts restarts = workload.behaviors().brokerRestarts();
-            int start = workload.keepsDeviceOrder() ? 75 : 60;
+            // The pair with stream consumers, whose control has Failover subscriptions
+            boolean stream = scenario.contains("-stream-");
+            int start = stream ? 75 : 60;
             assertThat(restarts).as(scenario).isEqualTo(new IotScenario.BrokerRestarts(start, 60, 90));
             BrokerRestarts.requireSupported(restarts,
                     ClusterSettings.read(loader.mapper(), resolved.path("cluster")), false);
             assertThat(resolved.at("/cluster/brokers/replicas").asInt()).as(scenario).isEqualTo(2);
-            // The second broker stops 60 s after the first one at the earliest, and has up to 90 s to stop
-            assertThat(workload.measurement().seconds()).as(scenario).isEqualTo(start + 180);
+            // A restart, with the 10 s after the recovery, is expected to take no longer than startSeconds: the
+            // undisturbed time that the report compares it with has to fit before the first stop. The steps' timeouts
+            // would allow for more. The second broker stops after the first one's restart, and after intervalSeconds
+            int expected = restarts.startSeconds();
+            assertThat(workload.measurement().seconds()).as(scenario).isGreaterThanOrEqualTo(
+                    restarts.startSeconds() + Math.max(restarts.intervalSeconds(), expected) + expected);
             assertThat(workload.topicNamespace()).as(scenario).isEqualTo("public/broker-restarts");
-            // Several applications of stream consumers that start together on new topics can fail at their start
-            assertThat(workload.applicationCount()).as(scenario).isEqualTo(workload.keepsDeviceOrder() ? 1 : 4);
+            // Several applications of stream consumers that start together on new topics can fail at their start, and
+            // the control has as many as its scenario
+            assertThat(workload.applicationCount()).as(scenario).isEqualTo(stream ? 1 : 4);
             assertThat(workload.applicationCount() * workload.podsPerApplication()).as(scenario).isEqualTo(16);
             assertThat(workload.topics().namespaceBundles()).as(scenario).isEqualTo(128);
             assertThat(workload.backlogCheckSeconds()).as(scenario).isEqualTo(60);
