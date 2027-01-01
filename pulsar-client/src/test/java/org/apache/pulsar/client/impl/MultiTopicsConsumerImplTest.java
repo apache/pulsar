@@ -1206,8 +1206,12 @@ public class MultiTopicsConsumerImplTest {
     }
 
     private static MessageImpl<byte[]> newMessage(String topic, MessageIdImpl messageId) {
+        return newMessage(topic, messageId, 1);
+    }
+
+    private static MessageImpl<byte[]> newMessage(String topic, MessageIdImpl messageId, int size) {
         return MessageImpl.create(topic, messageId, new MessageMetadata(),
-                Unpooled.wrappedBuffer(new byte[1]), Optional.empty(), null, Schema.BYTES, 0, false, 0);
+                Unpooled.wrappedBuffer(new byte[size]), Optional.empty(), null, Schema.BYTES, 0, false, 0);
     }
 
     // Make each receive request of a partition consumer wait until the test completes it, and record it
@@ -1224,6 +1228,13 @@ public class MultiTopicsConsumerImplTest {
             return receive;
         });
         return receives;
+    }
+
+    @SuppressWarnings("unchecked")
+    private static void completeBatchReceive(CompletableFuture<?> receive, MessageImpl<byte[]> message) {
+        MessagesImpl<byte[]> messages = new MessagesImpl<>(-1, -1);
+        messages.add(message);
+        assertTrue(((CompletableFuture<Messages<byte[]>>) receive).complete(messages));
     }
 
     @SuppressWarnings("unchecked")
@@ -1322,4 +1333,44 @@ public class MultiTopicsConsumerImplTest {
         verify(partitionConsumer, times(hasListener ? 1 : 0)).increaseAvailablePermits(nullable(ClientCnx.class));
     }
 
+    @Test(timeOut = 10000)
+    public void testPendingBatchReceivesAcrossPartitions() throws Exception {
+        String topic0 = "persistent://public/default/topic-partition-0";
+        String topic1 = "persistent://public/default/topic-partition-1";
+        ConsumerConfigurationData<byte[]> conf = new ConsumerConfigurationData<>();
+        conf.setSubscriptionName("subscriptionName");
+        conf.setBatchReceivePolicy(BatchReceivePolicy.builder()
+                .maxNumBytes(3).messagesFromMultiTopicsEnabled(false).build());
+        MultiTopicsConsumerImpl<byte[]> impl = createMultiTopicsConsumer(conf);
+        ConsumerImpl<byte[]> consumer0 = addPartitionConsumer(impl, topic0, null, 10);
+        ConsumerImpl<byte[]> consumer1 = addPartitionConsumer(impl, topic1, null, 10);
+        List<CompletableFuture<?>> receives0 = recordReceives(consumer0);
+        List<CompletableFuture<?>> receives1 = recordReceives(consumer1);
+        impl.receiveMessageFromConsumer(consumer0, true);
+        impl.receiveMessageFromConsumer(consumer1, true);
+        CompletableFuture<Messages<byte[]>> first = impl.batchReceiveAsync();
+        CompletableFuture<Messages<byte[]>> second = impl.batchReceiveAsync();
+        CompletableFuture<Messages<byte[]>> third = impl.batchReceiveAsync();
+
+        // The two one-byte messages fit together, but the partition boundary must split them.
+        MessageIdImpl firstId = new MessageIdImpl(1, 0, 0);
+        MessageIdImpl secondId = new MessageIdImpl(2, 0, 1);
+        completeBatchReceive(receives0.get(0), newMessage(topic0, firstId));
+        completeBatchReceive(receives1.get(0), newMessage(topic1, secondId));
+        impl.internalPinnedExecutor.submit(() -> { }).get();
+        assertThat(impl.getIncomingMessageSize()).isEqualTo(2);
+        assertThat(first).isNotDone();
+
+        // This one arrival meets the byte limit even after both earlier messages have been drained.
+        MessageIdImpl thirdId = new MessageIdImpl(1, 1, 0);
+        completeBatchReceive(receives0.get(1), newMessage(topic0, thirdId, 3));
+        impl.internalPinnedExecutor.submit(() -> { }).get();
+        assertThat(first).isCompleted();
+        assertThat(first.join()).extracting(Message::getMessageId).containsExactly(firstId);
+        assertThat(second).isCompleted();
+        assertThat(second.join()).extracting(Message::getMessageId).containsExactly(secondId);
+        assertThat(third).isCompleted();
+        assertThat(third.join()).extracting(Message::getMessageId).containsExactly(thirdId);
+        assertThat(impl.getIncomingMessageSize()).isZero();
+    }
 }

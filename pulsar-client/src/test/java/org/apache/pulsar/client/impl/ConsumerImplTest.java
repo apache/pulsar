@@ -37,6 +37,7 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.mockito.Mockito.withSettings;
 import static org.testng.Assert.assertTrue;
+import com.google.common.base.Strings;
 import com.google.common.collect.ImmutableSet;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
@@ -1220,6 +1221,42 @@ public class ConsumerImplTest {
         createConsumer(consumerConf);
 
         assertThat(consumer.batchReceivePolicy.getTimeoutMs()).isEqualTo(expectedTimeoutMs);
+    }
+
+    @DataProvider
+    public Object[][] batchReceiveByteLimits() {
+        return new Object[][] {{-1, 2000}, {5, 2000}, {5, 1000}, {5, 999}};
+    }
+
+    @Test(dataProvider = "batchReceiveByteLimits")
+    public void testPendingBatchReceiveAfterByteLimit(int maxNumMessages, int secondSize) throws Exception {
+        consumerConf.setReceiverQueueSize(10);
+        consumerConf.setBatchReceivePolicy(BatchReceivePolicy.builder()
+                .maxNumMessages(maxNumMessages).maxNumBytes(1000).build());
+        setupReadySharedConsumer(PERSISTENT_TOPIC, consumerConf);
+        ClientCnx cnx = consumer.getClientCnx();
+        CompletableFuture<Messages<byte[]>> first = consumer.batchReceiveAsync();
+        CompletableFuture<Messages<byte[]>> second = consumer.batchReceiveAsync();
+
+        deliverValidMessage(cnx, 1, 1, Strings.repeat("a", 100));
+        consumer.internalPinnedExecutor.submit(() -> { }).get(5, TimeUnit.SECONDS);
+        assertThat(first).isNotDone();
+        deliverValidMessage(cnx, 1, 2, Strings.repeat("b", secondSize));
+        consumer.internalPinnedExecutor.submit(() -> { }).get(5, TimeUnit.SECONDS);
+
+        assertThat(first).isCompleted();
+        assertThat(first.join()).extracting(Message::size).containsExactly(100);
+        if (secondSize < 1000) {
+            assertThat(second).isNotDone();
+            deliverValidMessage(cnx, 1, 3, "c");
+            consumer.internalPinnedExecutor.submit(() -> { }).get(5, TimeUnit.SECONDS);
+            assertThat(second).isCompleted();
+            assertThat(second.join()).extracting(Message::size).containsExactly(secondSize, 1);
+        } else {
+            assertThat(second).as("queued bytes: %d", consumer.getIncomingMessageSize()).isCompleted();
+            assertThat(second.join()).extracting(Message::size).containsExactly(secondSize);
+        }
+        assertThat(consumer.getIncomingMessageSize()).isZero();
     }
 
     @Test(timeOut = 30000)
