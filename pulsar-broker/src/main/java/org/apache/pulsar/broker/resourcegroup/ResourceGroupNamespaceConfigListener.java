@@ -18,6 +18,8 @@
  */
 package org.apache.pulsar.broker.resourcegroup;
 
+import static org.apache.pulsar.common.util.Runnables.catchingAndLoggingThrowables;
+import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ScheduledFuture;
@@ -55,7 +57,10 @@ public class ResourceGroupNamespaceConfigListener implements Consumer<Notificati
     private final Runnable cancelListener;
     private final ConcurrentHashMap<NamespaceName, CompletableFuture<Void>> pendingNamespaceUpdates =
             new ConcurrentHashMap<>();
-    private final ConcurrentHashMap<NamespaceName, PolicyRetry> pendingPolicyRetries = new ConcurrentHashMap<>();
+    // Repeated reloads share one scheduled retry of the existence check per namespace.
+    private final Map<NamespaceName, ScheduledFuture<?>> pendingRetries = new ConcurrentHashMap<>();
+    // Policy changes can supersede a pending policy read independently of an existence check.
+    private final Map<NamespaceName, PolicyRetry> pendingPolicyRetries = new ConcurrentHashMap<>();
     private volatile boolean closed;
 
     private static final class PolicyRetry {
@@ -81,6 +86,12 @@ public class ResourceGroupNamespaceConfigListener implements Consumer<Notificati
     public void close() {
         closed = true;
         cancelListener.run();
+        cancelPendingRetries();
+    }
+
+    // The executor still runs delayed tasks after its shutdown, so a pending retry would delay the broker shutdown
+    private void cancelPendingRetries() {
+        pendingRetries.values().forEach(retry -> retry.cancel(false));
         pendingPolicyRetries.keySet().forEach(this::cancelPolicyRetry);
     }
 
@@ -188,18 +199,46 @@ public class ResourceGroupNamespaceConfigListener implements Consumer<Notificati
                         log.error().exception(ex1).log("Exception when fetching namespaces");
                     } else {
                         for (String ns : nsList) {
-                            NamespaceName nsn = NamespaceName.get(ts, ns);
-                            namespaceResources.namespaceExistsAsync(nsn)
-                                    .thenAccept(exists -> {
-                                        if (exists) {
-                                            updateNamespaceResourceGroup(NamespaceName.get(ts, ns));
-                                        }
-                                    });
+                            loadNamespaceResourceGroup(NamespaceName.get(ts, ns), Backoff.create(), true);
                         }
                     }
                 });
             }
         });
+    }
+
+    private void loadNamespaceResourceGroup(NamespaceName nsName, Backoff backoff, boolean firstAttempt) {
+        namespaceResources.namespaceExistsAsync(nsName).whenComplete((exists, ex) -> {
+            if (ex != null) {
+                retryLoadNamespaceResourceGroup(nsName, backoff, firstAttempt, ex);
+            } else if (exists) {
+                updateNamespaceResourceGroup(nsName);
+            }
+        });
+    }
+
+    private void retryLoadNamespaceResourceGroup(NamespaceName nsName, Backoff backoff, boolean firstAttempt,
+                                                 Throwable ex) {
+        if (closed) {
+            return;
+        }
+        pendingRetries.computeIfAbsent(nsName, __ -> {
+            long delayMs = backoff.next().toMillis();
+            var event = log.warn().attr("namespace", nsName).attr("afterMs", delayMs);
+            // The stack trace is only logged once, to keep the log readable during a long outage
+            (firstAttempt ? event.exception(ex) : event.exceptionMessage(ex))
+                    .log("Failed to check if the namespace exists while loading its resource group, retrying later");
+            return pulsarService.getExecutor().schedule(catchingAndLoggingThrowables(() -> {
+                pendingRetries.remove(nsName);
+                if (!closed) {
+                    loadNamespaceResourceGroup(nsName, backoff, false);
+                }
+            }), delayMs, TimeUnit.MILLISECONDS);
+        });
+        if (closed) {
+            // The listener was closed in the meantime, and close() may have missed this retry
+            cancelPendingRetries();
+        }
     }
 
     public void reloadAllNamespaceResourceGroups() {

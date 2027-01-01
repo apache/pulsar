@@ -74,15 +74,14 @@ final class StreamConsumerBuilderV5<T> implements StreamConsumerBuilder<T> {
             return CompletableFuture.failedFuture(
                     new PulsarClientException.InvalidConfigurationException("Subscription name is required"));
         }
-        // Default the consumer name to a stable random when the user didn't set one —
-        // ScalableConsumerClient uses it as the registration key with the controller.
-        if (conf.getConsumerName() == null || conf.getConsumerName().isEmpty()) {
-            conf.setConsumerName("v5-stream-" + V5RandomIds.randomAlphanumeric(8));
-        }
 
         // The consumer reads its configuration for each new segment. With a copy, the builder can be changed and used
         // again meanwhile. It has no topic names: the consumer of each segment sets its own.
         ConsumerConfigurationData<T> consumerConf = conf.cloneForSubscribe(new LinkedHashSet<>());
+        // Only reconnects of this consumer should reuse its generated registration name.
+        if (consumerConf.getConsumerName() == null || consumerConf.getConsumerName().isEmpty()) {
+            consumerConf.setConsumerName("v5-stream-" + V5RandomIds.randomAlphanumeric(8));
+        }
 
         if (namespaceSet) {
             return MultiTopicStreamConsumer.createAsync(
