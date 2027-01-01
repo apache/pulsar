@@ -809,6 +809,7 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
      * When the credentials of the original client are forwarded, only those are refreshed. An authorization provider
      * that validates credentials then refuses the proxy role once the credentials the proxy connected with have
      * expired. In that case the permissions of the proxy role are checked by its name, without credentials.
+     * Permissions that the proxy has only through other roles in its credentials do not count then.
      * <p>
      * A subclass may add producers and consumers without handling the CONNECT command. Such a connection has no roles
      * of its own, and {@code role} is checked instead.

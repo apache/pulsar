@@ -56,6 +56,12 @@ import org.apache.pulsar.metadata.api.MetadataStoreException;
  * <p>Authorization obtains roles asynchronously from the existing authentication provider's validated
  * token, using its configured keys, issuer, audience and clock-skew handling. Proxies must forward
  * the original credentials and brokers must authenticate them.
+ *
+ * <p>The token that a proxy connected with is not refreshed on a connection with forwarded client credentials. Once it
+ * has expired, its additional roles are no longer available. A policy update then checks the existing producers and
+ * consumers of the connection with the principal of the proxy only, and closes them when that principal is not allowed.
+ * When the tokens of a proxy can expire, grant the permissions to the principal of the proxy or make it a super user,
+ * instead of relying on another role in its token.
  */
 @CustomLog
 public class MultiRolesTokenAuthorizationProvider extends PulsarAuthorizationProvider {
