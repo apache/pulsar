@@ -75,6 +75,10 @@ topics with the v4 client.
 | [`iot-scalable-telemetry-broker-restarts-control.yaml`](iot-scalable-telemetry-broker-restarts-control.yaml) | Its control: partitioned topics of 64 partitions with Shared subscriptions and the v4 client | medium bookies, 2 brokers, about 14 GB |
 | [`iot-scalable-telemetry-stream-broker-restarts.yaml`](iot-scalable-telemetry-stream-broker-restarts.yaml) | The same upgrade under a stream processor: 5,000 messages per second to 3 topics of 64 segments, read by one application of 16 pods with stream consumers | medium bookies, 2 brokers, about 14 GB |
 | [`iot-scalable-telemetry-stream-broker-restarts-control.yaml`](iot-scalable-telemetry-stream-broker-restarts-control.yaml) | Its control: partitioned topics of 64 partitions with Failover subscriptions, acknowledged cumulatively, and the v4 client | medium bookies, 2 brokers, about 14 GB |
+| [`iot-scalable-telemetry-broker-crashes.yaml`](iot-scalable-telemetry-broker-crashes.yaml) | Two brokers that crash under scalable topics: 5,000 messages per second to 3 topics of 64 segments, read by 4 applications with 4 pods each with queue consumers, while each broker's process is killed once | medium bookies, 2 brokers, about 16 GB |
+| [`iot-scalable-telemetry-broker-crashes-control.yaml`](iot-scalable-telemetry-broker-crashes-control.yaml) | Its control: partitioned topics of 64 partitions with Shared subscriptions and the v4 client | medium bookies, 2 brokers, about 16 GB |
+| [`iot-scalable-telemetry-stream-broker-crashes.yaml`](iot-scalable-telemetry-stream-broker-crashes.yaml) | The same crashes under a stream processor: one application of 16 pods with stream consumers | medium bookies, 2 brokers, about 16 GB |
+| [`iot-scalable-telemetry-stream-broker-crashes-control.yaml`](iot-scalable-telemetry-stream-broker-crashes-control.yaml) | Its control: partitioned topics of 64 partitions with Failover subscriptions, acknowledged cumulatively, and the v4 client | medium bookies, 2 brokers, about 16 GB |
 | [`iot-scalable-telemetry-reconnects.yaml`](iot-scalable-telemetry-reconnects.yaml) | Cut connections on scalable topics: the first scalable scenario's rate, read by 4 applications of 10 pods with queue consumers, while every connection of the clients is reset at once 60 s into the measurement | high, about 14 GB |
 | [`iot-scalable-telemetry-reconnects-control.yaml`](iot-scalable-telemetry-reconnects-control.yaml) | Its control: partitioned topics with Shared subscriptions and the v4 client | high, about 14 GB |
 | [`iot-scalable-telemetry-stuck-pod.yaml`](iot-scalable-telemetry-stuck-pod.yaml) | A pod that hangs on scalable topics: 5,000 messages per second to 3 topics of 16 segments, read by 4 applications of 10 pods with queue consumers, of which one pod processes nothing for 30 s | high, about 14 GB |
@@ -101,6 +105,7 @@ topics with the v4 client.
 The [`configs`](configs) directory has the configurations that a scenario combines with its workload: the cluster, the
 memory, and profiling. They aren't scenarios of their own. A scenario extends a memory configuration, and profiling is
 added on the command line with the launcher's `--extends` option.
+[`broker-crashes.yaml`](configs/broker-crashes.yaml) is only what the scenarios with crashing brokers have in common.
 
 ### Memory configurations
 

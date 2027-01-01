@@ -311,6 +311,7 @@ workloads:
       #   startSeconds: 60     # the first one, this long after the measurement starts
       #   intervalSeconds: 60  # at least this long from one stop to the next
       #   stopTimeoutSeconds: 90  # a broker that takes longer to stop is killed, which fails the run
+      #   kill: false          # whether each broker's process is killed instead of stopped, as in a crash
       podPauses:               # not set in the base file: each application pauses this fraction of its pods
         intervalSeconds: 0     # every intervalSeconds, for pauseMillis
         fraction: 0.0
@@ -544,6 +545,8 @@ setting, so `receiverQueueSize` is for queue consumers only.
 | `iot-scalable-telemetry-catch-up.yaml` | `iot-scalable-telemetry-catch-up-control.yaml` | Queue consumers and Shared subscriptions at 30,000 msg/s, 5 applications of 10 pods, of which 4 join later and catch up on their backlog |
 | `iot-scalable-telemetry-broker-restarts.yaml` | `iot-scalable-telemetry-broker-restarts-control.yaml` | Queue consumers and Shared subscriptions at 10,000 msg/s, 192 segments or partitions on two brokers, while each broker is stopped once and started again |
 | `iot-scalable-telemetry-stream-broker-restarts.yaml` | `iot-scalable-telemetry-stream-broker-restarts-control.yaml` | Stream consumers and Failover subscriptions at 5,000 msg/s, one application of 16 pods, during the same restarts |
+| `iot-scalable-telemetry-broker-crashes.yaml` | `iot-scalable-telemetry-broker-crashes-control.yaml` | Queue consumers and Shared subscriptions at 5,000 msg/s, 192 segments or partitions on two brokers, while each broker's process is killed once |
+| `iot-scalable-telemetry-stream-broker-crashes.yaml` | `iot-scalable-telemetry-stream-broker-crashes-control.yaml` | Stream consumers and Failover subscriptions, one application of 16 pods, during the same crashes |
 | `iot-scalable-telemetry-reconnects.yaml` | `iot-scalable-telemetry-reconnects-control.yaml` | Queue consumers and Shared subscriptions, 4 applications of 10 pods, while every connection of the clients is reset at once |
 | `iot-scalable-telemetry-stuck-pod.yaml` | `iot-scalable-telemetry-stuck-pod-control.yaml` | Queue consumers and Shared subscriptions, 4 applications of 10 pods, of which one pod processes nothing for 30 s |
 | `iot-scalable-telemetry-failures.yaml` | `iot-scalable-telemetry-failures-control.yaml` | Queue consumers and Shared subscriptions, 4 applications of 10 pods, of whose messages 5 % fail twice and 0.1 % every time |
@@ -724,6 +727,13 @@ other behaviors.
   measurement ends less than 10 s after the last restart, or when a broker was killed or it isn't known how it stopped.
   A broker that ran out of its own time to stop doesn't fail it, but the report says so. The test image's supervisor
   kills a broker after 15 s, so the launcher replaces its settings in these runs.
+- `kill: true` kills each broker's process with SIGKILL instead, as a crash does. The kernel closes its connections, so
+  the clients notice at once, unlike with a lost host or network. The other brokers can take its topics over once its
+  metadata session has expired, 30 s by default, and do so when a client asks for them. The broker is started again only
+  when every application receives from every partition or segment without it, at most 180 s after the kill. Any other
+  end of the process fails the run. Two kills need a longer measurement than two stops, and a higher `maxOutstanding`:
+  the broker that is killed second can have every topic. The scenarios with `broker-crashes` in their names take all of
+  it from [`broker-crashes.yaml`](../configs/broker-crashes.yaml), at 5,000 msg/s.
 - The report's Broker restarts section has the times of each restart, and the longest time that an application received
   nothing new from a partition or segment, next to that of an undisturbed window. That is as long a time right before
   the first restart, so it's missing when the restart and the 10 s after it took longer than `startSeconds`.
@@ -733,9 +743,10 @@ other behaviors.
 - Messages are delivered again after a restart when their acknowledgments weren't stored, so duplicates are normal, and
   their number has no limit. One that the broker stored twice fails the run when the application can tell, which is when it
   is its device's latest message. Lost messages always fail it.
-- The gateways stop sending to every topic when `maxOutstanding` messages, 20,000, aren't acknowledged, 2 s of the rate
-  with queue consumers or Shared subscriptions, and 4 s with stream consumers or Failover. So a stop can hold up the
-  topics of the other brokers too.
+- The gateways stop sending to every topic when `maxOutstanding` messages aren't acknowledged. In the scenarios that
+  stop the brokers that's 20,000, 2 s of the rate with queue consumers or Shared subscriptions, and 4 s with stream
+  consumers or Failover. So a stop can hold up the topics of the other brokers too. With `kill`, it's 300,000, 60 s of
+  the rate.
 - The brokers' counters begin anew with a restart, and those of a partition or segment when it moves. The rates have holes
   there, and there are no messages per partition.
 - The names of segments and partitions are in different bundles, so the number of bundles that a broker unloads isn't quite

@@ -169,7 +169,11 @@ public class RunReportTest {
         assertThat(report.toString()).contains("## Broker restarts",
                 "| pulsar-broker-0 | 60.0 s | 97 | 50 of 64 | 3.5 s | exit status 143 | 2.3 s | 12.0 s | 5.0 s |",
                 "| pulsar-broker-0 | Restart | 120 ms | 2,400 ms | 3,100 ms |",
-                "| pulsar-broker-0 | Undisturbed | – | – | – |", "| pulsar-broker-1 | -1.0 s | – | – |");
+                "| pulsar-broker-0 | Undisturbed | – | – | – |", "| pulsar-broker-1 | -1.0 s | – | – |")
+                .doesNotContain("killed");
+        StringBuilder killed = new StringBuilder();
+        RunReport.appendBrokerRestarts(killed, mapper.readTree("[{\"exit\": \"killed\"}]"), 0);
+        assertThat(killed.toString()).contains("**The brokers' processes were killed**", "| killed |");
     }
 
     @Test

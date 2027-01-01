@@ -642,12 +642,18 @@ public record IotScenario(String serviceUrl, Warmup warmup, Measurement measurem
      *                        application receives from every partition or segment again
      * @param stopTimeoutSeconds how long a broker may take to stop before it is killed, which fails the run; 90 by
      *                           default, more than the broker's own {@code brokerShutdownTimeoutMs}
+     * @param kill whether each broker's process is killed instead of stopped, as in a crash, and started again only
+     *             when every application receives from every partition or segment without it
      */
-    public record BrokerRestarts(int startSeconds, int intervalSeconds, Integer stopTimeoutSeconds) {
+    public record BrokerRestarts(int startSeconds, int intervalSeconds, Integer stopTimeoutSeconds, boolean kill) {
         public BrokerRestarts {
             if (stopTimeoutSeconds == null) {
                 stopTimeoutSeconds = 90;
             }
+        }
+
+        public BrokerRestarts(int startSeconds, int intervalSeconds, Integer stopTimeoutSeconds) {
+            this(startSeconds, intervalSeconds, stopTimeoutSeconds, false);
         }
     }
 
