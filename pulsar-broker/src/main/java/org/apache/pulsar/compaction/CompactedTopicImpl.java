@@ -62,6 +62,7 @@ public class CompactedTopicImpl implements CompactedTopic {
 
     private volatile Position compactionHorizon = null;
     private volatile CompletableFuture<CompactedTopicContext> compactedTopicContext = null;
+    private boolean closed = false;
 
     public CompactedTopicImpl(BookKeeper bk) {
         this.bk = bk;
@@ -75,6 +76,12 @@ public class CompactedTopicImpl implements CompactedTopic {
             compactedTopicContext = newCompactedLedger;
 
             compactionHorizon = p;
+
+            closeLedgerHandle(previousContext);
+            if (closed) {
+                // The topic was closed before this ledger was opened, so nothing else closes the new handle.
+                closeLedgerHandle(newCompactedLedger);
+            }
 
             // Keep the failed context and horizon if the referenced ledger is missing. The original
             // entries may already have been trimmed, so treating this as an uncompacted topic could
@@ -206,6 +213,25 @@ public class CompactedTopicImpl implements CompactedTopic {
                                          ledger, createCache(ledger, DEFAULT_MAX_CACHE_SIZE)));
     }
 
+    /**
+     * Close the handle of a compacted ledger, once it is open. An open handle listens for changes of the ledger
+     * metadata until it is closed. Closing it only removes that listener, so reads that still use the handle are not
+     * affected.
+     */
+    private static void closeLedgerHandle(@Nullable CompletableFuture<CompactedTopicContext> contextFuture) {
+        if (contextFuture == null) {
+            return;
+        }
+        contextFuture.thenAccept(context -> context.ledger.asyncClose((rc, ledger, ctx) -> {
+            if (rc != BKException.Code.OK) {
+                log.warn()
+                        .attr("ledgerId", context.ledger.getId())
+                        .attr("error", BKException.create(rc))
+                        .log("Error closing the handle of a compacted topic ledger");
+            }
+        }, null));
+    }
+
     private static boolean isNoSuchLedgerExists(Throwable exception) {
         Throwable cause = FutureUtil.unwrapCompletionException(exception);
         return cause instanceof BKException
@@ -297,16 +323,21 @@ public class CompactedTopicImpl implements CompactedTopic {
             LedgerHandle lh = compactedTopicContext.getLedger();
             CompletableFuture<Long> promise = new CompletableFuture<>();
             findFirstMatchIndexLoop(predicate, 0L, lh.getLastAddConfirmed(), promise, null, lh);
-            return promise.thenCompose(index -> readEntries(lh, index, index).thenApply(entries -> {
-                if (entries.size() != 1) {
-                    for (final var entry : entries) {
-                        entry.release();
-                    }
-                    throw new IllegalStateException("Read " + entries.size() + " entries from the compacted ledger "
-                            + lh + " entry " + index);
+            return promise.thenCompose(index -> {
+                if (index == null) {
+                    return CompletableFuture.completedFuture(null);
                 }
-                return entries.get(0);
-            }));
+                return readEntries(lh, index, index).thenApply(entries -> {
+                    if (entries.size() != 1) {
+                        for (final var entry : entries) {
+                            entry.release();
+                        }
+                        throw new IllegalStateException("Read " + entries.size() + " entries from the compacted ledger "
+                                + lh + " entry " + index);
+                    }
+                    return entries.get(0);
+                });
+            });
         });
     }
     private static void findFirstMatchIndexLoop(final Predicate<Entry> predicate,
@@ -351,8 +382,18 @@ public class CompactedTopicImpl implements CompactedTopic {
     }
 
     public synchronized void reset() {
+        closeLedgerHandle(this.compactedTopicContext);
         this.compactionHorizon = null;
         this.compactedTopicContext = null;
+    }
+
+    /**
+     * Close the handle of the current compacted ledger, and of any compacted ledger that is opened later. The context
+     * is kept, so that reads in progress can complete.
+     */
+    synchronized void close() {
+        closed = true;
+        closeLedgerHandle(compactedTopicContext);
     }
 
     @Nullable

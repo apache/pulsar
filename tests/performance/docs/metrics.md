@@ -84,6 +84,11 @@ stack for itself, as `up` does, and stops it when the run ends; start the stack 
 none. A run whose metrics can't be collected, such as without the Docker Compose plugin, says so and goes on without
 them.
 
+With many topics, the brokers' metrics cost more than the messages may: a broker with 1,000 topics of 4 subscriptions
+has 36 MB of them, which take it most of a second at each scrape. VictoriaMetrics takes up to 256 MB; a stack that was
+started before it did has to be started anew, with `down` and `up`. When you compare the CPU of small loads on many
+topics, use `--no-metrics` and `topicStats.source: none`.
+
 The scenario's `metrics.intervalSeconds`, 5 by default, sets how often VictoriaMetrics scrapes, and the periods of the
 broker's stats, which have to match it: the broker computes the stats in its metrics over each period and starts over,
 so a scrape interval that is longer than the period misses periods, and a shorter one sees the same stats more than
@@ -104,7 +109,8 @@ The broker and the bookies use these periods also when no metrics are collected,
 Scraping costs the broker some CPU time to write its metrics every interval, so compare runs that were made in the same
 way.
 
-VictoriaMetrics scrapes each broker's `/metrics` on port 8080, and each bookie's and ZooKeeper's on port 8000; the
+VictoriaMetrics scrapes each broker's `/metrics` on port 8080, and each bookie's and ZooKeeper's on port 8000, or
+Oxia's on port 8080 when it's the metadata store; the
 configuration store serves no metrics. The containers join the network `pulsar-performance-metrics` while the run runs,
 which VictoriaMetrics is on, and the run's scrape configuration is added to VictoriaMetrics and removed at the end,
 after one more scrape. Every metric of the run has these labels, which the dashboards filter on:
@@ -113,7 +119,7 @@ after one more scrape. Every metric of the run has these labels, which the dashb
 |---|---|
 | `cluster` | The run: the run directory's path in the reports root, such as `2026-09-27/master/iot-telemetry/09-27-12-00-00`, or its name when it's outside the reports root. The dashboards' cluster variable chooses the run |
 | `exported_cluster` | The Pulsar cluster's name, `iot-<pid>`, which the metrics have as `cluster` |
-| `job` | `broker`, `bookie` or `zookeeper` |
+| `job` | `broker`, `bookie`, and `zookeeper` or `oxia` |
 | `kubernetes_pod_name` | The container, such as `pulsar-broker-0`, which the dashboards call the instance or pod |
 | `run_id` | The run's ID, as in `run-id.txt` |
 

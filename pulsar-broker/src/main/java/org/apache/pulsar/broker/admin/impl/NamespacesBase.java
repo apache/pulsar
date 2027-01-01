@@ -121,6 +121,7 @@ import org.apache.pulsar.common.policies.data.impl.AutoTopicCreationOverrideImpl
 import org.apache.pulsar.common.policies.data.impl.DispatchRateImpl;
 import org.apache.pulsar.common.util.Codec;
 import org.apache.pulsar.common.util.FutureUtil;
+import org.apache.pulsar.compaction.Compactor;
 import org.apache.pulsar.metadata.api.MetadataStoreException;
 import org.apache.pulsar.metadata.api.MetadataStoreException.BadVersionException;
 import org.apache.pulsar.metadata.api.MetadataStoreException.NotFoundException;
@@ -843,14 +844,18 @@ public abstract class NamespacesBase extends AdminResource {
                     Throwable realCause = FutureUtil.unwrapCompletionException(ex);
                     //The IllegalArgumentException and the IllegalStateException were historically thrown by the
                     // grantPermissionAsync method, so we catch them here to ensure backwards compatibility.
-                    if (realCause.getCause() instanceof IllegalArgumentException) {
+                    if (realCause instanceof MetadataStoreException.NotFoundException
+                            || realCause instanceof IllegalArgumentException) {
                         log.warn()
                                 .attr("namespace", namespaceName)
+                                .exceptionMessage(realCause)
                                 .log("Failed to set permissions for namespace : does not exist");
                         throw new RestException(Status.NOT_FOUND, "Namespace does not exist");
-                    } else if (realCause.getCause() instanceof IllegalStateException) {
+                    } else if (realCause instanceof MetadataStoreException.BadVersionException
+                            || realCause instanceof IllegalStateException) {
                         log.warn()
                                 .attr("namespace", namespaceName)
+                                .exceptionMessage(realCause)
                                 .log("Failed to set permissions for namespace : concurrent modification");
                         throw new RestException(Status.CONFLICT, "Concurrent modification");
                     } else {
@@ -2391,6 +2396,7 @@ public abstract class NamespacesBase extends AdminResource {
                         .filter(topic -> !pulsar().getBrokerService().isSystemTopic(TopicName.get(topic)))
                         .map(topic -> ignoreNotFound(admin.topics().getSubscriptionsAsync(topic), List.<String>of())
                                 .thenCompose(subscriptions -> FutureUtil.waitForAll(subscriptions.stream()
+                                        .filter(sub -> !Compactor.COMPACTION_SUBSCRIPTION.equals(sub))
                                         .map(sub -> allowed.computeIfAbsent(sub,
                                                         this::canClearSubscriptionBacklogAsync)
                                                 .thenCompose(canClear -> canClear
@@ -2465,10 +2471,14 @@ public abstract class NamespacesBase extends AdminResource {
                         Map<String, CompletableFuture<Boolean>> allowed = new HashMap<>();
                         List<CompletableFuture<Void>> futures = new ArrayList<>();
                         for (PersistentTopic topic : persistentTopics) {
-                            topic.getSubscriptions().forEach((name, sub) -> futures.add(
-                                    allowed.computeIfAbsent(name, this::canClearSubscriptionBacklogAsync)
-                                            .thenCompose(canClear -> canClear ? sub.clearBacklog()
-                                                    : CompletableFuture.completedFuture(null))));
+                            topic.getSubscriptions().forEach((name, sub) -> {
+                                if (Compactor.COMPACTION_SUBSCRIPTION.equals(name)) {
+                                    return;
+                                }
+                                futures.add(allowed.computeIfAbsent(name, this::canClearSubscriptionBacklogAsync)
+                                        .thenCompose(canClear -> canClear ? sub.clearBacklog()
+                                                : CompletableFuture.completedFuture(null)));
+                            });
                         }
                         return FutureUtil.waitForAll(futures);
                     }
@@ -3078,7 +3088,7 @@ public abstract class NamespacesBase extends AdminResource {
         validateOffloadPolicies(offloadPolicies);
 
         try {
-            namespaceResources().setPoliciesAsync(namespaceName, policies -> {
+            updatePoliciesAsync(namespaceName, policies -> {
                 policies.offload_policies = offloadPolicies;
                 mergeOffloadThresholdsForCompatibility(policies);
                 return policies;
@@ -3096,7 +3106,7 @@ public abstract class NamespacesBase extends AdminResource {
                             .exception(e)
                             .log("Failed to update offload configuration for namespace");
                 }
-                asyncResponse.resume(new RestException(e));
+                resumeAsyncResponseExceptionally(asyncResponse, e);
                 return null;
             });
         } catch (Exception e) {
@@ -3104,9 +3114,7 @@ public abstract class NamespacesBase extends AdminResource {
                     .attr("namespace", namespaceName)
                     .exception(e)
                     .log("Failed to update offload configuration for namespace");
-            asyncResponse.resume(e.getCause() instanceof NotFoundException
-                    ? new RestException(Status.CONFLICT, "Concurrent modification")
-                    : new RestException(e));
+            resumeAsyncResponseExceptionally(asyncResponse, e);
         }
     }
 
@@ -3114,7 +3122,7 @@ public abstract class NamespacesBase extends AdminResource {
         validateNamespacePolicyOperation(namespaceName, PolicyName.OFFLOAD, PolicyOperation.WRITE);
         validatePoliciesReadOnlyAccess();
         try {
-            namespaceResources().setPoliciesAsync(namespaceName, (policies) -> {
+            updatePoliciesAsync(namespaceName, (policies) -> {
                 // Remove new offload policies.
                 policies.offload_policies = null;
                 // Remove the old offload policies thresholds.
@@ -3135,9 +3143,7 @@ public abstract class NamespacesBase extends AdminResource {
                             .exception(e)
                             .log("Failed to remove offload configuration for namespace");
                 }
-                asyncResponse.resume(e.getCause() instanceof NotFoundException
-                        ? new RestException(Status.CONFLICT, "Concurrent modification")
-                        : new RestException(e));
+                resumeAsyncResponseExceptionally(asyncResponse, e);
                 return null;
             });
         } catch (Exception e) {
@@ -3381,13 +3387,9 @@ public abstract class NamespacesBase extends AdminResource {
         internalSetPolicies("resource_group_name", rgName);
     }
 
-    @SuppressWarnings("deprecation")
-    protected void internalScanOffloadedLedgers(OffloaderObjectsScannerUtils.ScannerResultSink sink)
+    protected void internalScanOffloadedLedgers(Policies policies, OffloaderObjectsScannerUtils.ScannerResultSink sink)
             throws Exception {
         log.info().attr("namespace", namespaceName).log("internalScanOffloadedLedgers");
-        validateNamespacePolicyOperation(namespaceName, PolicyName.OFFLOAD, PolicyOperation.READ);
-
-        Policies policies = getNamespacePolicies(namespaceName);
         OffloadPoliciesImpl nsLevelOffloadPolicies = (OffloadPoliciesImpl) policies.offload_policies;
         OffloadPoliciesImpl offloadPolicies = OffloadPoliciesImpl.mergeConfiguration(null,
                 OffloadPoliciesImpl.oldPoliciesCompatible(nsLevelOffloadPolicies, policies),
@@ -3738,8 +3740,8 @@ public abstract class NamespacesBase extends AdminResource {
 
     private CompletableFuture<BundlesData> getDefaultBundleDataAsync() {
         return namespaceResources().getPoliciesAsync(namespaceName).thenApply(
-                optionalPolicies -> optionalPolicies.isPresent() ? optionalPolicies.get().bundles :
-                        getBundles(config().getDefaultNumberOfNamespaceBundles()));
+                policies -> policies.orElseThrow(() ->
+                        new RestException(Status.NOT_FOUND, "Namespace does not exist")).bundles);
     }
 
 }

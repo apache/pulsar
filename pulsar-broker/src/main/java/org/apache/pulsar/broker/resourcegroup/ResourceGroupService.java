@@ -239,12 +239,14 @@ public class ResourceGroupService implements AutoCloseable{
             throw new PulsarAdminException(errMesg);
         }
 
-        // Associate this tenant name with the RG.
-        this.tenantToRGsMap.put(tenantName, rg);
-        rgTenantRegisters.labelValues(resourceGroupName).inc();
+        synchronized (schedulersLock) {
+            // Associate this tenant name with the RG.
+            this.tenantToRGsMap.put(tenantName, rg);
+            rgTenantRegisters.labelValues(resourceGroupName).inc();
 
-        // Ensure schedulers are started if this is the first registration.
-        maybeStartSchedulers();
+            // Ensure schedulers are started if this is the first registration.
+            maybeStartSchedulers();
+        }
     }
 
     /**
@@ -264,12 +266,15 @@ public class ResourceGroupService implements AutoCloseable{
             throw new PulsarAdminException(errMesg);
         }
 
-        // Dissociate this tenant name from the RG.
-        this.tenantToRGsMap.remove(tenantName, rg);
-        rgTenantUnRegisters.labelValues(resourceGroupName).inc();
+        synchronized (schedulersLock) {
+            // Dissociate this tenant name from the RG.
+            this.tenantToRGsMap.remove(tenantName, rg);
+            rgTenantUnRegisters.labelValues(resourceGroupName).inc();
 
-        // If this was the last registration (tenant or namespace), stop schedulers.
-        maybeStopSchedulersIfIdle();
+            // If this was the last registration (tenant or namespace), stop schedulers.
+            maybeStopSchedulersIfIdle();
+        }
+        retryPendingDeleteIfUnused(rg);
     }
 
     /**
@@ -298,12 +303,14 @@ public class ResourceGroupService implements AutoCloseable{
             throw new PulsarAdminException(errMesg);
         }
 
-        // Associate this NS-name with the RG.
-        this.namespaceToRGsMap.put(fqNamespaceName, rg);
-        rgNamespaceRegisters.labelValues(resourceGroupName).inc();
+        synchronized (schedulersLock) {
+            // Associate this NS-name with the RG.
+            this.namespaceToRGsMap.put(fqNamespaceName, rg);
+            rgNamespaceRegisters.labelValues(resourceGroupName).inc();
 
-        // Ensure schedulers are started if this is the first registration.
-        maybeStartSchedulers();
+            // Ensure schedulers are started if this is the first registration.
+            maybeStartSchedulers();
+        }
     }
 
     /**
@@ -325,12 +332,21 @@ public class ResourceGroupService implements AutoCloseable{
             throw new PulsarAdminException(errMesg);
         }
 
-        // Dissociate this NS-name from the RG.
-        this.namespaceToRGsMap.remove(fqNamespaceName, rg);
-        rgNamespaceUnRegisters.labelValues(resourceGroupName).inc();
+        synchronized (schedulersLock) {
+            // Dissociate this NS-name from the RG.
+            this.namespaceToRGsMap.remove(fqNamespaceName, rg);
+            rgNamespaceUnRegisters.labelValues(resourceGroupName).inc();
 
-        // If this was the last registration (tenant or namespace), stop schedulers.
-        maybeStopSchedulersIfIdle();
+            // If this was the last registration (tenant or namespace), stop schedulers.
+            maybeStopSchedulersIfIdle();
+        }
+        retryPendingDeleteIfUnused(rg);
+    }
+
+    private void retryPendingDeleteIfUnused(ResourceGroup rg) {
+        if (rg.getResourceGroupNumOfNSRefs() == 0 && rg.getResourceGroupNumOfTenantRefs() == 0) {
+            rgConfigListener.retryPendingDelete(rg.resourceGroupName);
+        }
     }
 
     /**
@@ -346,17 +362,19 @@ public class ResourceGroupService implements AutoCloseable{
     @Override
     public void close() throws Exception {
         rgConfigListener.close();
-        if (aggregateLocalUsagePeriodicTask != null) {
-            aggregateLocalUsagePeriodicTask.cancel(true);
-            aggregateLocalUsagePeriodicTask = null;
-        }
-        if (calculateQuotaPeriodicTask != null) {
-            calculateQuotaPeriodicTask.cancel(true);
-            calculateQuotaPeriodicTask = null;
-        }
+        synchronized (schedulersLock) {
+            if (aggregateLocalUsagePeriodicTask != null) {
+                aggregateLocalUsagePeriodicTask.cancel(true);
+                aggregateLocalUsagePeriodicTask = null;
+            }
+            if (calculateQuotaPeriodicTask != null) {
+                calculateQuotaPeriodicTask.cancel(true);
+                calculateQuotaPeriodicTask = null;
+            }
 
-        // Ensure the flag is consistent with the stopped state.
-        schedulersRunning.set(false);
+            // Ensure the flag is consistent with the stopped state.
+            schedulersRunning.set(false);
+        }
 
         resourceGroupsMap.clear();
         tenantToRGsMap.clear();
@@ -635,39 +653,40 @@ public class ResourceGroupService implements AutoCloseable{
                 // Check any re-scheduling requirements for next time.
         // Use the same period as getResourceUsagePublishIntervalInSecs;
         // cancel and re-schedule this task if the period of execution has changed.
-        ServiceConfiguration config = pulsar.getConfiguration();
-        long newPeriodInSeconds = config.getResourceUsageTransportPublishIntervalInSecs();
-        if (schedulersRunning.get() && newPeriodInSeconds != this.aggregateLocalUsagePeriodInSeconds) {
-            if (this.aggregateLocalUsagePeriodicTask == null) {
-                log.error()
-                        .attr("from", this.aggregateLocalUsagePeriodInSeconds)
-                        .attr("to", newPeriodInSeconds)
-                        .attr("timeUnitScale", timeUnitScale)
-                        .log("aggregateResourceGroupLocalUsages: Unable to find running task to cancel when publish"
-                                + " period changed");
-            } else {
-                boolean cancelStatus = this.aggregateLocalUsagePeriodicTask.cancel(true);
-                log.info()
-                        .attr("cancelStatus", cancelStatus)
-                        .attr("from", this.aggregateLocalUsagePeriodInSeconds)
-                        .attr("to", newPeriodInSeconds)
-                        .attr("timeUnitScale", timeUnitScale)
-                        .log("aggregateResourceGroupLocalUsages: Got status in cancel of periodic when publish"
-                                + " period changed");
+        synchronized (schedulersLock) {
+            long newPeriodInSeconds = getPublishPeriodInSeconds(aggregateLocalUsagePeriodInSeconds);
+            if (schedulersRunning.get() && newPeriodInSeconds != this.aggregateLocalUsagePeriodInSeconds) {
+                if (this.aggregateLocalUsagePeriodicTask == null) {
+                    log.error()
+                            .attr("from", this.aggregateLocalUsagePeriodInSeconds)
+                            .attr("to", newPeriodInSeconds)
+                            .attr("timeUnitScale", timeUnitScale)
+                            .log("aggregateResourceGroupLocalUsages: Unable to find running task to cancel when publish"
+                                    + " period changed");
+                } else {
+                    boolean cancelStatus = this.aggregateLocalUsagePeriodicTask.cancel(true);
+                    log.info()
+                            .attr("cancelStatus", cancelStatus)
+                            .attr("from", this.aggregateLocalUsagePeriodInSeconds)
+                            .attr("to", newPeriodInSeconds)
+                            .attr("timeUnitScale", timeUnitScale)
+                            .log("aggregateResourceGroupLocalUsages: Got status in cancel of periodic when publish"
+                                    + " period changed");
+                }
+                this.aggregateLocalUsagePeriodicTask = pulsar.getExecutor().scheduleAtFixedRate(
+                        catchingAndLoggingThrowables(this::aggregateResourceGroupLocalUsages),
+                        newPeriodInSeconds,
+                        newPeriodInSeconds,
+                        timeUnitScale);
+                this.aggregateLocalUsagePeriodInSeconds = newPeriodInSeconds;
             }
-            this.aggregateLocalUsagePeriodicTask = pulsar.getExecutor().scheduleAtFixedRate(
-                    catchingAndLoggingThrowables(this::aggregateResourceGroupLocalUsages),
-                    newPeriodInSeconds,
-                    newPeriodInSeconds,
-                    timeUnitScale);
-            this.aggregateLocalUsagePeriodInSeconds = newPeriodInSeconds;
         }
     }
 
     // How long a remote broker may stay silent before the usage it last reported is dropped. A running broker can
     // legitimately skip up to MaxUsageReportSuppressRounds reports, when its usage barely changes.
     private long getRemoteBrokerUsageExpiryMillis() {
-        return TimeUnit.SECONDS.toMillis(pulsar.getConfiguration().getResourceUsageTransportPublishIntervalInSecs())
+        return TimeUnit.SECONDS.toMillis(getPublishPeriodInSeconds(resourceUsagePublishPeriodInSeconds))
                 * (MaxUsageReportSuppressRounds + 1 + RemoteBrokerUsageExpiryExtraRounds);
     }
 
@@ -748,34 +767,36 @@ public class ResourceGroupService implements AutoCloseable{
                 // Check any re-scheduling requirements for next time.
         // Use the same period as getResourceUsagePublishIntervalInSecs;
         // cancel and re-schedule this task if the period of execution has changed.
-        ServiceConfiguration config = pulsar.getConfiguration();
-        long newPeriodInSeconds = config.getResourceUsageTransportPublishIntervalInSecs();
-        if (schedulersRunning.get() && newPeriodInSeconds != this.resourceUsagePublishPeriodInSeconds) {
-            if (this.calculateQuotaPeriodicTask == null) {
-                log.error()
-                        .attr("from", this.resourceUsagePublishPeriodInSeconds)
-                        .attr("to", newPeriodInSeconds)
-                        .attr("timeUnitScale", timeUnitScale)
-                        .log("calculateQuotaForAllResourceGroups: Unable to find running task to cancel when publish"
-                                + " period changed");
-            } else {
-                boolean cancelStatus = this.calculateQuotaPeriodicTask.cancel(true);
-                log.info()
-                        .attr("cancelStatus", cancelStatus)
-                        .attr("from", this.resourceUsagePublishPeriodInSeconds)
-                        .attr("to", newPeriodInSeconds)
-                        .attr("timeUnitScale", timeUnitScale)
-                        .log("calculateQuotaForAllResourceGroups: Got status in cancel of periodic when publish"
-                                + " period changed");
+        synchronized (schedulersLock) {
+            long newPeriodInSeconds = getPublishPeriodInSeconds(resourceUsagePublishPeriodInSeconds);
+            if (schedulersRunning.get() && newPeriodInSeconds != this.resourceUsagePublishPeriodInSeconds) {
+                if (this.calculateQuotaPeriodicTask == null) {
+                    log.error()
+                            .attr("from", this.resourceUsagePublishPeriodInSeconds)
+                            .attr("to", newPeriodInSeconds)
+                            .attr("timeUnitScale", timeUnitScale)
+                            .log("calculateQuotaForAllResourceGroups: Unable to find running task to cancel when "
+                                    + "publish period changed");
+                } else {
+                    boolean cancelStatus = this.calculateQuotaPeriodicTask.cancel(true);
+                    log.info()
+                            .attr("cancelStatus", cancelStatus)
+                            .attr("from", this.resourceUsagePublishPeriodInSeconds)
+                            .attr("to", newPeriodInSeconds)
+                            .attr("timeUnitScale", timeUnitScale)
+                            .log("calculateQuotaForAllResourceGroups: Got status in cancel of periodic when publish"
+                                    + " period changed");
+                }
+                this.calculateQuotaPeriodicTask = pulsar.getExecutor().scheduleAtFixedRate(
+                            catchingAndLoggingThrowables(this::calculateQuotaForAllResourceGroups),
+                            newPeriodInSeconds,
+                            newPeriodInSeconds,
+                            timeUnitScale);
+                this.resourceUsagePublishPeriodInSeconds = newPeriodInSeconds;
+                maxIntervalForSuppressingReportsMSecs =
+                        TimeUnit.SECONDS.toMillis(this.resourceUsagePublishPeriodInSeconds)
+                                * MaxUsageReportSuppressRounds;
             }
-            this.calculateQuotaPeriodicTask = pulsar.getExecutor().scheduleAtFixedRate(
-                        catchingAndLoggingThrowables(this::calculateQuotaForAllResourceGroups),
-                        newPeriodInSeconds,
-                        newPeriodInSeconds,
-                        timeUnitScale);
-            this.resourceUsagePublishPeriodInSeconds = newPeriodInSeconds;
-            maxIntervalForSuppressingReportsMSecs =
-                    TimeUnit.SECONDS.toMillis(this.resourceUsagePublishPeriodInSeconds) * MaxUsageReportSuppressRounds;
         }
     }
 
@@ -797,13 +818,19 @@ public class ResourceGroupService implements AutoCloseable{
                 && hasActiveResourceGroups();
     }
 
+    private long getPublishPeriodInSeconds(long currentPeriod) {
+        // Dynamic overrides stored before validation was added can still be non-positive.
+        long period = pulsar.getConfiguration().getResourceUsageTransportPublishIntervalInSecs();
+        return period > 0 ? period : currentPeriod;
+    }
+
     // Start periodic aggregation/quota schedulers if we actually need them.
     private void maybeStartSchedulers() {
         if (!hasActiveResourceGroups()) {
             return;
         }
         if (schedulersRunning.compareAndSet(false, true)) {
-            final long periodInSecs = pulsar.getConfiguration().getResourceUsageTransportPublishIntervalInSecs();
+            final long periodInSecs = getPublishPeriodInSeconds(resourceUsagePublishPeriodInSeconds);
             this.aggregateLocalUsagePeriodInSeconds = this.resourceUsagePublishPeriodInSeconds = periodInSecs;
             this.aggregateLocalUsagePeriodicTask = pulsar.getExecutor().scheduleAtFixedRate(
                     catchingAndLoggingThrowables(this::aggregateResourceGroupLocalUsages),
@@ -840,10 +867,12 @@ public class ResourceGroupService implements AutoCloseable{
     private void initialize() {
         // Store the configured interval. Do not start periodic tasks unconditionally here.
         // Schedulers are started by maybeStartSchedulers() when the first tenant/namespace is registered.
-        final long periodInSecs = pulsar.getConfiguration().getResourceUsageTransportPublishIntervalInSecs();
-        this.aggregateLocalUsagePeriodInSeconds = this.resourceUsagePublishPeriodInSeconds = periodInSecs;
-        // if any tenant/namespace registrations already exist, maybeStartSchedulers() will start the schedulers now.
-        maybeStartSchedulers();
+        synchronized (schedulersLock) {
+            final long periodInSecs = getPublishPeriodInSeconds(resourceUsagePublishPeriodInSeconds);
+            this.aggregateLocalUsagePeriodInSeconds = this.resourceUsagePublishPeriodInSeconds = periodInSecs;
+            // If any tenant/namespace registrations already exist, maybeStartSchedulers() starts the schedulers.
+            maybeStartSchedulers();
+        }
     }
 
     private void checkRGCreateParams(String rgName, org.apache.pulsar.common.policies.data.ResourceGroup rgConfig)
@@ -867,7 +896,6 @@ public class ResourceGroupService implements AutoCloseable{
     protected final ResourceQuotaCalculator quotaCalculator;
     private ResourceUsageTransportManager resourceUsageTransportManagerMgr;
 
-    // rgConfigListener is used only through its side effects in the ctors, to set up RG/NS loading in config-listeners.
     private final ResourceGroupConfigListener rgConfigListener;
 
     // Given a RG-name, get the resource-group
@@ -889,13 +917,17 @@ public class ResourceGroupService implements AutoCloseable{
 
     // The task that periodically re-calculates the quota budget for local usage.
     private ScheduledFuture<?> calculateQuotaPeriodicTask;
-    private long resourceUsagePublishPeriodInSeconds;
+    private long resourceUsagePublishPeriodInSeconds =
+            ServiceConfiguration.DEFAULT_RESOURCE_USAGE_PUBLISH_INTERVAL_SECS;
 
     // Allow a pluggable scale on time units; for testing periodic functionality.
     private TimeUnit timeUnitScale;
 
     private final java.util.concurrent.atomic.AtomicBoolean schedulersRunning =
             new java.util.concurrent.atomic.AtomicBoolean(false);
+
+    // Guards registration changes and the start, stop, and rescheduling of the periodic tasks.
+    private final Object schedulersLock = new Object();
 
     // The maximum number of successive rounds that we can suppress reporting local usage, because there was no
     // substantial change from the prior round. This is to ensure the reporting does not become too chatty.
