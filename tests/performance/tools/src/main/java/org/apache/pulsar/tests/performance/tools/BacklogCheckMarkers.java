@@ -26,9 +26,11 @@ import java.util.concurrent.TimeoutException;
 
 /**
  * Lets the launcher check the subscriptions' backlog while the applications' consumers are still open, with
- * {@code applications.acknowledgmentBatch}: the applications tell that they have committed every message, and close
- * their pods when the launcher tells that the subscriptions have no backlog. Both are files in the coordination
- * directory.
+ * {@code applications.acknowledgmentBatch} or {@code applications.drainCheckSeconds}: the applications tell that they
+ * have committed every message, or received it without batches, and close
+ * their pods when the launcher tells that the subscriptions have no backlog. Before that, they wait until the gateways
+ * tell that every send has completed: a gateway that lost the answer to a send repeats it, and the broker could store
+ * the message again after the check. All of them are files in the coordination directory.
  */
 public final class BacklogCheckMarkers {
     /** How much longer than the launcher's check the applications wait for it. */
@@ -39,20 +41,34 @@ public final class BacklogCheckMarkers {
     }
 
     /**
-     * Has the launcher check the backlog, and waits for it. Returns false, without a check, when the applications
-     * haven't committed every message within the workload's timeout: the run then fails, also when their last commit
-     * completes before their pods close.
+     * Has the launcher check the backlog once the gateways have sent everything, and waits for it. Returns false,
+     * without a check, when the applications haven't committed every message within the workload's timeout, or the
+     * gateways' sends haven't completed by then: the run then fails, also when the last commit completes before the
+     * pods close.
      */
-    static boolean check(boolean everyMessageCommitted, Path directory, String runId, long timeoutSeconds)
+    static boolean check(boolean everyMessageCommitted, Path directory, String runId, long sentDeadlineNanos,
+                         long timeoutSeconds)
             throws IOException, InterruptedException, TimeoutException {
         if (!everyMessageCommitted) {
             System.out.println("The applications hadn't committed every message at the workload's timeout, so the"
                     + " subscriptions' backlog isn't checked and the run fails");
             return false;
         }
+        try {
+            await(sent(directory, runId), sentDeadlineNanos, "the gateways' sends to complete");
+        } catch (TimeoutException e) {
+            System.out.println("The gateways' sends hadn't completed at the workload's timeout, so the subscriptions'"
+                    + " backlog isn't checked and the run fails");
+            return false;
+        }
         markCommitted(directory, runId);
         awaitDrained(directory, runId, System.nanoTime() + TimeUnit.SECONDS.toNanos(timeoutSeconds));
         return true;
+    }
+
+    /** The gateways' sends have completed, so that no message comes any more. */
+    static void markSent(Path directory, String runId) throws IOException {
+        mark(sent(directory, runId));
     }
 
     static void markCommitted(Path directory, String runId) throws IOException {
@@ -88,6 +104,10 @@ public final class BacklogCheckMarkers {
             }
             Thread.sleep(POLL_INTERVAL_MILLIS);
         }
+    }
+
+    private static Path sent(Path directory, String runId) {
+        return directory.resolve("sent-" + runId);
     }
 
     private static Path committed(Path directory, String runId) {

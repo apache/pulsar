@@ -62,6 +62,8 @@ public class ResourceGroupConfigListener implements Consumer<Notification>, Auto
     private ScheduledFuture<?> loadRetry;
     // Guarded by this
     private ResourceGroupNamespaceConfigListener rgNamespaceConfigListener;
+    // Guarded by this, together with deleteResourceGroup and the retry after the last unregister.
+    private final Set<String> pendingDeletes = new HashSet<>();
     // Guarded by this
     private boolean closed;
 
@@ -132,10 +134,12 @@ public class ResourceGroupConfigListener implements Consumer<Notification>, Auto
 
             newSet.addAll(rgList);
 
-            final Sets.SetView<String> deleteList = Sets.difference(existingSet, newSet);
-
-            for (String rgName : deleteList) {
-                deleteResourceGroup(rgName);
+            synchronized (this) {
+                // The name may have reappeared while the broker was still applying namespace changes.
+                pendingDeletes.removeAll(newSet);
+                for (String rgName : Sets.difference(existingSet, newSet)) {
+                    deleteResourceGroup(rgName);
+                }
             }
 
             final Sets.SetView<String> addList = Sets.difference(newSet, existingSet);
@@ -158,14 +162,27 @@ public class ResourceGroupConfigListener implements Consumer<Notification>, Auto
     }
 
     public synchronized void deleteResourceGroup(String rgName) {
+        if (closed) {
+            return;
+        }
         try {
-            if (!closed && rgService.resourceGroupGet(rgName) != null) {
+            if (rgService.resourceGroupGet(rgName) != null) {
                 log.info().attr("resourceGroup", rgName).log("Deleting resource group");
                 rgService.resourceGroupDelete(rgName);
             }
+            pendingDeletes.remove(rgName);
         } catch (PulsarAdminException e) {
-            log.error().attr("resourceGroup", rgName).exceptionMessage(e)
-                    .log("Got exception while deleting resource group");
+            // Namespace policy changes and the group list are processed independently.
+            if (pendingDeletes.add(rgName)) {
+                log.warn().attr("resourceGroup", rgName).exceptionMessage(e)
+                        .log("Deferring resource group deletion until its last reference is removed");
+            }
+        }
+    }
+
+    synchronized void retryPendingDelete(String rgName) {
+        if (pendingDeletes.contains(rgName)) {
+            deleteResourceGroup(rgName);
         }
     }
 
@@ -248,6 +265,7 @@ public class ResourceGroupConfigListener implements Consumer<Notification>, Auto
             loadRetry.cancel(false);
             loadRetry = null;
         }
+        pendingDeletes.clear();
         cancelListener.run();
         if (rgNamespaceConfigListener != null) {
             rgNamespaceConfigListener.close();
