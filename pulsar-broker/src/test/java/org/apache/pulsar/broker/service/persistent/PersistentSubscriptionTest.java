@@ -183,7 +183,7 @@ public class PersistentSubscriptionTest {
         subscription.topicTerminated();
         verify(consumerMock, never()).reachedEndOfTopic();
 
-        doReturn(true).when(ledgerMock).isTerminated();
+        doReturn(true).when(ledgerMock).isTerminationComplete();
         subscription.checkEndOfTopic();
         verify(consumerMock).reachedEndOfTopic();
     }
@@ -191,7 +191,7 @@ public class PersistentSubscriptionTest {
     @Test
     public void testSkipNotifiesMigrationOnlyAfterSuccess() throws Exception {
         PersistentTopic migratedTopic = spy(topic);
-        doReturn(true).when(ledgerMock).isTerminated();
+        doReturn(true).when(ledgerMock).isTerminationComplete();
         doReturn(true).when(ledgerMock).isMigrated();
         doReturn(CompletableFuture.completedFuture(Optional.empty())).when(migratedTopic).getMigratedClusterUrlAsync();
         var subscription = new PersistentSubscription(migratedTopic, subName, cursorMock, false);

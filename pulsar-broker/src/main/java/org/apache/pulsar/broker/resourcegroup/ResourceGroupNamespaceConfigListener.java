@@ -18,8 +18,12 @@
  */
 package org.apache.pulsar.broker.resourcegroup;
 
+import static org.apache.pulsar.common.util.Runnables.catchingAndLoggingThrowables;
+import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 import lombok.CustomLog;
@@ -29,6 +33,7 @@ import org.apache.pulsar.broker.resources.TenantResources;
 import org.apache.pulsar.client.admin.PulsarAdminException;
 import org.apache.pulsar.common.naming.NamespaceName;
 import org.apache.pulsar.common.policies.data.Policies;
+import org.apache.pulsar.common.util.Backoff;
 import org.apache.pulsar.metadata.api.Notification;
 import org.apache.pulsar.metadata.api.NotificationType;
 
@@ -51,6 +56,9 @@ public class ResourceGroupNamespaceConfigListener implements Consumer<Notificati
     private final Runnable cancelListener;
     private final ConcurrentHashMap<NamespaceName, CompletableFuture<Void>> pendingNamespaceUpdates =
             new ConcurrentHashMap<>();
+    // The scheduled retry of each namespace, so that repeated reloads don't add more retries for the same namespace
+    private final Map<NamespaceName, ScheduledFuture<?>> pendingRetries = new ConcurrentHashMap<>();
+    private volatile boolean closed;
 
     public ResourceGroupNamespaceConfigListener(ResourceGroupService rgService, PulsarService pulsarService,
             ResourceGroupConfigListener rgConfigListener) {
@@ -68,7 +76,14 @@ public class ResourceGroupNamespaceConfigListener implements Consumer<Notificati
      */
     @Override
     public void close() {
+        closed = true;
         cancelListener.run();
+        cancelPendingRetries();
+    }
+
+    // The executor still runs delayed tasks after its shutdown, so a pending retry would delay the broker shutdown
+    private void cancelPendingRetries() {
+        pendingRetries.values().forEach(retry -> retry.cancel(false));
     }
 
     private void enqueueNamespaceUpdate(NamespaceName nsName, Supplier<CompletableFuture<Void>> update) {
@@ -128,18 +143,46 @@ public class ResourceGroupNamespaceConfigListener implements Consumer<Notificati
                         log.error().exception(ex1).log("Exception when fetching namespaces");
                     } else {
                         for (String ns : nsList) {
-                            NamespaceName nsn = NamespaceName.get(ts, ns);
-                            namespaceResources.namespaceExistsAsync(nsn)
-                                    .thenAccept(exists -> {
-                                        if (exists) {
-                                            updateNamespaceResourceGroup(NamespaceName.get(ts, ns));
-                                        }
-                                    });
+                            loadNamespaceResourceGroup(NamespaceName.get(ts, ns), Backoff.create(), true);
                         }
                     }
                 });
             }
         });
+    }
+
+    private void loadNamespaceResourceGroup(NamespaceName nsName, Backoff backoff, boolean firstAttempt) {
+        namespaceResources.namespaceExistsAsync(nsName).whenComplete((exists, ex) -> {
+            if (ex != null) {
+                retryLoadNamespaceResourceGroup(nsName, backoff, firstAttempt, ex);
+            } else if (exists) {
+                updateNamespaceResourceGroup(nsName);
+            }
+        });
+    }
+
+    private void retryLoadNamespaceResourceGroup(NamespaceName nsName, Backoff backoff, boolean firstAttempt,
+                                                 Throwable ex) {
+        if (closed) {
+            return;
+        }
+        pendingRetries.computeIfAbsent(nsName, __ -> {
+            long delayMs = backoff.next().toMillis();
+            var event = log.warn().attr("namespace", nsName).attr("afterMs", delayMs);
+            // The stack trace is only logged once, to keep the log readable during a long outage
+            (firstAttempt ? event.exception(ex) : event.exceptionMessage(ex))
+                    .log("Failed to check if the namespace exists while loading its resource group, retrying later");
+            return pulsarService.getExecutor().schedule(catchingAndLoggingThrowables(() -> {
+                pendingRetries.remove(nsName);
+                if (!closed) {
+                    loadNamespaceResourceGroup(nsName, backoff, false);
+                }
+            }), delayMs, TimeUnit.MILLISECONDS);
+        });
+        if (closed) {
+            // The listener was closed in the meantime, and close() may have missed this retry
+            cancelPendingRetries();
+        }
     }
 
     public void reloadAllNamespaceResourceGroups() {
