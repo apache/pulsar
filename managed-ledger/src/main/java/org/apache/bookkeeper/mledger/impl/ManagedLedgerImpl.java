@@ -2397,6 +2397,9 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                         migrated = true;
                     }
                     terminationResult.complete(terminatedPosition);
+                    // A caught-up cursor can be waiting for an add that will never come. Publish completion
+                    // first so a read registering concurrently either sees it or gets this notification.
+                    notifyCursors();
                 };
                 try {
                     executor.execute(complete);
@@ -4918,7 +4921,12 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                 break;
             }
             waitingCursor.notifyWaitingCursorDequeued();
-            executor.execute(waitingCursor::notifyEntriesAvailable);
+            try {
+                executor.execute(waitingCursor::notifyEntriesAvailable);
+            } catch (RejectedExecutionException e) {
+                // Termination can finish inline during shutdown. The cursor is already off the wait queue.
+                waitingCursor.notifyEntriesAvailable();
+            }
         }
     }
 
