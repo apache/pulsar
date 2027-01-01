@@ -226,8 +226,6 @@ public abstract class PerformanceProducerBase<ClientT, ProducerT, TxnT> {
         ObjectWriter w = m.writerWithDefaultPrettyPrinter();
         log.info().attr("config", w.writeValueAsString(arguments)).log("Starting Pulsar perf producer with config");
 
-        prepareRun();
-
         // Read payload data from file if needed
         final byte[] payloadBytes = new byte[arguments.msgSize];
         Random random = new Random(0);
@@ -257,6 +255,8 @@ public abstract class PerformanceProducerBase<ClientT, ProducerT, TxnT> {
                 payloadBytes[i] = (byte) (random.nextInt(26) + 65);
             }
         }
+
+        prepareRun();
 
         ExecutorService executor = Executors
                 .newCachedThreadPool(new DefaultThreadFactory("pulsar-perf-producer-exec"));
@@ -419,7 +419,7 @@ public abstract class PerformanceProducerBase<ClientT, ProducerT, TxnT> {
             if (PerfClientUtils.hasInterruptedException(e)) {
                 Thread.currentThread().interrupt();
             }
-            return null;
+            throw new IllegalArgumentException("Failed to load message formatter " + formatterClass, e);
         }
     }
 

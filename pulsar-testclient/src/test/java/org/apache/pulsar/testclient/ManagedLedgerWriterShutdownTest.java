@@ -29,16 +29,20 @@ import static org.testng.Assert.assertSame;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.expectThrows;
 import io.netty.buffer.ByteBuf;
+import java.text.NumberFormat;
+import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import org.HdrHistogram.Histogram;
 import org.apache.bookkeeper.mledger.AsyncCallbacks.AddEntryCallback;
 import org.apache.bookkeeper.mledger.AsyncCallbacks.OpenLedgerCallback;
 import org.apache.bookkeeper.mledger.ManagedLedger;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
 import org.apache.bookkeeper.mledger.impl.ManagedLedgerFactoryImpl;
+import org.apache.commons.lang3.StringUtils;
 import org.apache.pulsar.utils.TestLogAppender;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
@@ -59,14 +63,62 @@ public class ManagedLedgerWriterShutdownTest {
                 invocation.<OpenLedgerCallback>getArgument(2).openLedgerComplete(ledger, null);
                 return null;
             }).when(factory).asyncOpen(any(), any(), any(), any(), any());
-        })) {
+        }); TestLogAppender appender = TestLogAppender.create(ManagedLedgerWriter.class)) {
             ManagedLedgerWriter writer = new ManagedLedgerWriter();
             writer.parse(new String[]{"-md", "memory:local", "--threads", "2", "-r", "20",
                     "-m", "4", "-o", "1"});
             Throwable thrown = expectThrows(IllegalStateException.class, writer::run);
             assertTrue(thrown.getCause() instanceof TimeoutException);
             verify(factories.constructed().get(0)).shutdown();
+
+            // No write completes before the timeout. Both interval and final reports must print the zero values.
+            String latency = ("Latency: mean: %1$.3f ms - med: %1$.3f - 95pct: %1$.3f - 99pct: %1$.3f"
+                    + " - 99.9pct: %1$.3f - 99.99pct: %1$.3f").formatted(0.0);
+            assertThat(writerMessages(appender)).contains(
+                    "Throughput produced: %d msg --- %.1f msg/s --- %.1f Mbit/s --- ".formatted(0, 0.0, 0.0)
+                            + latency + " - Max: %.3f".formatted(0.0),
+                    "Aggregated throughput stats --- %d records sent --- %.3f msg/s --- %.3f Mbit/s"
+                            .formatted(0, 0.0, 0.0),
+                    "Aggregated latency stats --- " + latency + " - 99.999pct: %.3f - Max: %.3f".formatted(0.0, 0.0));
         }
+    }
+
+    @Test
+    public void reportsEachStatisticUnderItsOwnLabel() throws Exception {
+        // 100,000 samples put the 99.999th percentile one sample below the maximum.
+        Histogram latencies = new Histogram(PerfClientUtils.LATENCY_HISTOGRAM_SIGNIFICANT_DIGITS);
+        latencies.recordValueWithCount(100, 50_000);
+        latencies.recordValueWithCount(200, 45_000);
+        latencies.recordValueWithCount(300, 4_000);
+        latencies.recordValueWithCount(400, 900);
+        latencies.recordValueWithCount(500, 90);
+        latencies.recordValueWithCount(600, 9);
+        latencies.recordValue(700);
+        ThroughputWindow window = new ThroughputWindow();
+        window.recordStart(0);
+        window.recordCompletion(TimeUnit.SECONDS.toNanos(2));
+
+        try (TestLogAppender appender = TestLogAppender.create(ManagedLedgerWriter.class)) {
+            ManagedLedgerWriter.printIntervalStats(12, 2.5, 1.5, latencies);
+            ManagedLedgerWriter.printAggregatedThroughput(12, 1024 * 1024, window);
+            ManagedLedgerWriter.printAggregatedStats(latencies);
+
+            String latency = ("Latency: mean: %.3f ms - med: %.3f - 95pct: %.3f - 99pct: %.3f"
+                    + " - 99.9pct: %.3f - 99.99pct: %.3f").formatted(0.156, 0.1, 0.2, 0.3, 0.4, 0.5);
+            assertThat(writerMessages(appender)).contains(
+                    "Throughput produced: %d msg --- %.1f msg/s --- %.1f Mbit/s --- ".formatted(12, 2.5, 1.5)
+                            + latency + " - Max: %.3f".formatted(0.7),
+                    "Aggregated throughput stats --- %d records sent --- %.3f msg/s --- %.3f Mbit/s"
+                            .formatted(12, 6.0, 4.0),
+                    "Aggregated latency stats --- " + latency + " - 99.999pct: %.3f - Max: %.3f".formatted(0.6, 0.7));
+        }
+    }
+
+    private static List<String> writerMessages(TestLogAppender appender) {
+        return appender.getEvents().stream()
+                .filter(event -> event.getLoggerName().equals(ManagedLedgerWriter.class.getName()))
+                .map(event -> event.getMessage().getFormattedMessage().replaceAll("\\s+", " "))
+                .toList();
     }
 
     @Test(dataProvider = "limits", timeOut = 15000)
@@ -122,10 +174,10 @@ public class ManagedLedgerWriterShutdownTest {
             }
             verify(factories.constructed().get(0)).shutdown();
 
-            var summary = appender.getEvents().stream()
-                    .filter(e -> e.getMessage().getFormattedMessage().startsWith("Aggregated throughput stats"))
-                    .findFirst().orElseThrow().getContextData();
-            double rate = ManagedLedgerWriter.TOTALFORMAT.parse(summary.getValue("sent")).doubleValue();
+            String summary = writerMessages(appender).stream()
+                    .filter(line -> line.startsWith("Aggregated throughput stats")).findFirst().orElseThrow();
+            double rate = NumberFormat.getNumberInstance()
+                    .parse(StringUtils.substringAfter(summary, "records sent --- ")).doubleValue();
             double maxSeconds = (shutdown.get() - firstWrite.get()) / 1e9;
             long sent = writer.getTotalMessagesSent();
             assertThat(rate).as("msg/s excluding ramp-up and including the delayed callback")
