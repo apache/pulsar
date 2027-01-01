@@ -189,6 +189,7 @@ public class NonPersistentTopicTest extends BrokerTestBase {
 
                 var stats = (NonPersistentTopicStats) admin.topics().getStats(partition);
                 assertThat(stats.getPublishers()).hasSize(2).allMatch(p -> p.getMsgDropRate() > 0);
+                // Both publishers here are local. Remote publishers count toward the topic total but are not listed.
                 double expected = stats.getPublishers().stream()
                         .mapToDouble(NonPersistentPublisherStats::getMsgDropRate).sum();
                 assertThat(stats.getMsgDropRate()).isCloseTo(expected, within(1e-6));
