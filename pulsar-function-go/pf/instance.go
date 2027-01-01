@@ -624,6 +624,7 @@ func (gi *goInstance) getFunctionStatus() *pb.FunctionStatus {
 	totalSysExceptions := gi.getTotalSysExceptions()
 	avgProcessLatencyMs := gi.getAvgProcessLatency()
 	lastInvocation := gi.getLastInvocation()
+	latestUserExceptions, latestSysExceptions := gi.stats.snapshotExceptions()
 
 	status.NumReceived = int64(totalReceived)
 	status.NumSuccessfullyProcessed = int64(totalProcessedSuccessfully)
@@ -631,7 +632,7 @@ func (gi *goInstance) getFunctionStatus() *pb.FunctionStatus {
 	status.InstanceId = strconv.Itoa(gi.context.instanceConf.instanceID)
 
 	status.NumUserExceptions = int64(totalUserExceptions)
-	for _, exPair := range gi.stats.latestUserException {
+	for _, exPair := range latestUserExceptions {
 		toAdd := pb.FunctionStatus_ExceptionInformation{}
 		toAdd.ExceptionString = exPair.exception.Error()
 		toAdd.MsSinceEpoch = exPair.timestamp
@@ -639,7 +640,7 @@ func (gi *goInstance) getFunctionStatus() *pb.FunctionStatus {
 	}
 
 	status.NumSystemExceptions = int64(totalSysExceptions)
-	for _, exPair := range gi.stats.latestSysException {
+	for _, exPair := range latestSysExceptions {
 		toAdd := pb.FunctionStatus_ExceptionInformation{}
 		toAdd.ExceptionString = exPair.exception.Error()
 		toAdd.MsSinceEpoch = exPair.timestamp

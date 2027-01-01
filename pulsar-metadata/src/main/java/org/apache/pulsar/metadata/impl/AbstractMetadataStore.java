@@ -250,7 +250,8 @@ public abstract class AbstractMetadataStore implements MetadataStoreExtended, Co
                 }
             }
             // else update the event
-            CompletableFuture<?> updateResult = (event.getType() == NotificationType.Deleted)
+            boolean isDelete = event.getType() == NotificationType.Deleted;
+            CompletableFuture<?> updateResult = isDelete
                     ? deleteInternal(event.getPath(), Optional.empty(), Set.of())
                     : putInternal(event.getPath(), event.getValue(),
                     Optional.ofNullable(event.getExpectedVersion()), fromLegacyCreateOptions(options));
@@ -258,8 +259,13 @@ public abstract class AbstractMetadataStore implements MetadataStoreExtended, Co
                 log.debug().attr("path", event.getPath()).log("successfully updated");
                 return result.complete(null);
             }).exceptionally(ex -> {
-                log.warn().attr("path", event.getPath()).exception(ex.getCause()).log("Failed to update metadata");
-                if (ex.getCause() instanceof MetadataStoreException.BadVersionException) {
+                Throwable cause = FutureUtil.unwrapCompletionException(ex);
+                // The publishing cluster can receive its own event after the local delete has completed.
+                if (isDelete && cause instanceof MetadataStoreException.NotFoundException) {
+                    return result.complete(null);
+                }
+                log.warn().attr("path", event.getPath()).exception(ex).log("Failed to update metadata");
+                if (cause instanceof MetadataStoreException.BadVersionException) {
                     result.complete(null);
                 } else {
                     result.completeExceptionally(ex);

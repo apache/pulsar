@@ -69,7 +69,7 @@ final class DeliveryGaps {
         private int count;
         private long messages;
         private long late;
-        private long first;
+        private long first = Long.MAX_VALUE;
         // The latest of the receipts looked at, -1 before there is one
         private long previous = -1;
         private final List<Gap> gaps = new ArrayList<>();
@@ -83,7 +83,7 @@ final class DeliveryGaps {
         private synchronized void add(long receipt, DeliveryGaps owner) {
             messages++;
             // Also of one that is too late for the gaps
-            first = messages == 1 ? receipt : Math.min(first, receipt);
+            first = Math.min(first, receipt);
             if (previous >= 0 && time(receipt) < time(previous)) {
                 late++;
                 return;
@@ -224,7 +224,7 @@ final class DeliveryGaps {
             }
         }
 
-        private static String csv(String text) {
+        static String csv(String text) {
             return text.contains(",") || text.contains("\"") ? "\"" + text.replace("\"", "\"\"") + "\"" : text;
         }
     }

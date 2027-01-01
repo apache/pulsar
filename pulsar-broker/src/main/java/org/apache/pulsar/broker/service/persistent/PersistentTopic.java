@@ -102,6 +102,7 @@ import org.apache.bookkeeper.mledger.impl.ManagedCursorContainer.CursorInfo;
 import org.apache.bookkeeper.mledger.impl.ManagedCursorImpl;
 import org.apache.bookkeeper.mledger.impl.ManagedLedgerBacklogSizeEstimator;
 import org.apache.bookkeeper.mledger.impl.ManagedLedgerImpl;
+import org.apache.bookkeeper.mledger.impl.NonDurableCursorImpl;
 import org.apache.bookkeeper.mledger.proto.ManagedLedgerInfo;
 import org.apache.bookkeeper.mledger.util.Futures;
 import org.apache.commons.collections4.CollectionUtils;
@@ -1170,7 +1171,7 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                         ? getDurableSubscription(subscriptionName, initialPosition, startMessageRollbackDurationSec,
                         replicatedSubscriptionState, subscriptionProperties, false)
                         : getNonDurableSubscription(subscriptionName, startMessageId, initialPosition,
-                        startMessageRollbackDurationSec, readCompacted, subscriptionProperties);
+                        startMessageRollbackDurationSec, readCompacted, subscriptionProperties, cnx, consumerId);
             } catch (RuntimeException e) {
                 // The failure handler below is what uncounts the consumer.
                 opening = FutureUtil.failedFuture(e);
@@ -1183,6 +1184,7 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                         consumerName, isDurable, cnx, cnx.getAuthRole(), metadata,
                         readCompacted, keySharedMeta, startMessageId, consumerEpoch, schemaType,
                         consumerInstanceId);
+                consumer.setRollbackRequested(startMessageRollbackDurationSec > 0);
                 created.set(consumer);
 
                 return addConsumerToSubscription(subscription, consumer).thenCompose(v -> {
@@ -1419,7 +1421,7 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
 
     private CompletableFuture<? extends Subscription> getNonDurableSubscription(String subscriptionName,
             MessageId startMessageId, InitialPosition initialPosition, long startMessageRollbackDurationSec,
-            boolean isReadCompacted, Map<String, String> subscriptionProperties) {
+            boolean isReadCompacted, Map<String, String> subscriptionProperties, TransportCnx cnx, long consumerId) {
         log.info()
                 .attr("subscription", subscriptionName)
                 .attr("startMessageId", startMessageId)
@@ -1467,6 +1469,11 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                     return FutureUtil.failedFuture(e);
                 }
 
+                // A different compacted reader must not inherit the cached cursor's previous time seek.
+                if (isReadCompacted && cursor instanceof NonDurableCursorImpl reader
+                        && !reader.wasResetFor(cnx, consumerId)) {
+                    reader.recordReset(false, null, -1);
+                }
                 subscription = new PersistentSubscription(this, subscriptionName, cursor, false);
                 subscriptions.put(subscriptionName, subscription);
 
@@ -1486,7 +1493,11 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
             }
 
             final PersistentSubscription finalSubscription = subscription;
-            if (startMessageRollbackDurationSec > 0) {
+            // Older readers resend the initial rollback when reattaching after an explicit seek.
+            boolean resumeCompactedReader = isReadCompacted
+                    && subscription.getCursor() instanceof NonDurableCursorImpl reader
+                    && reader.wasResetFor(cnx, consumerId);
+            if (startMessageRollbackDurationSec > 0 && !resumeCompactedReader) {
                 initPropertiesFuture.whenComplete((__, ex) -> {
                     if (ex != null) {
                         subscriptionFuture.completeExceptionally(ex);
@@ -1930,6 +1941,10 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
             //  3. We want to kick out everyone and forcefully delete the topic.
             //     In this case, we shouldn't care if the usageCount is 0 or not, just proceed
             if (!closeIfClientsConnected) {
+                // A shadow policy may have been added since the inactivity check. Only GC sets these flags.
+                if ((failIfHasSubscriptions || failIfHasBacklogs) && hasConfiguredShadowTopics()) {
+                    return FutureUtil.failedFuture(new TopicBusyException("Topic has configured shadow topics"));
+                }
                 if (failIfHasSubscriptions && !subscriptions.isEmpty()) {
                     return FutureUtil.failedFuture(new TopicBusyException("Topic has subscriptions: "
                             + subscriptions.keySet().stream().toList()));
@@ -3710,19 +3725,17 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                 }
             }
             if (getStatsOptions.isGetEarliestTimeInBacklog() && stats.backlogSize != 0) {
-                CompletableFuture<TopicStatsImpl> finalRes = ledger.getEarliestMessagePublishTimeInBacklog()
+                return ledger.getEarliestMessagePublishTimeInBacklog()
                     .thenApply((earliestTime) -> {
                         stats.earliestMsgPublishTimeInBacklogs = earliestTime;
                         return stats;
+                    }).exceptionally(ex -> {
+                        // Leave only this field unset. The other stats are valid.
+                        log.error()
+                                .exception(ex)
+                                .log("Failed to get earliest message publish time in backlog");
+                        return stats;
                     });
-                // print error log.
-                finalRes.exceptionally(ex -> {
-                    log.error()
-                            .exception(ex)
-                            .log("Failed to get earliest message publish time in backlog");
-                    return null;
-                });
-                return finalRes;
             } else {
                 return CompletableFuture.completedFuture(stats);
             }
@@ -3999,6 +4012,10 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
     }
 
     public boolean isActive(InactiveTopicDeleteMode deleteMode) {
+        // Shadows share the source ledgers. Closing keeps the ledgers but can interrupt replication.
+        if (hasConfiguredShadowTopics() && (!isCloseWhileInactive() || hasShadowReplicatorBacklog())) {
+            return true;
+        }
         switch (deleteMode) {
             case delete_when_no_subscriptions:
                 if (!subscriptions.isEmpty()) {
@@ -4013,6 +4030,19 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
         }
         // no local producers
         return hasProducersActive() || hasActiveReplicators();
+    }
+
+    private boolean hasConfiguredShadowTopics() {
+        return CollectionUtils.isNotEmpty(shadowTopics);
+    }
+
+    private boolean hasShadowReplicatorBacklog() {
+        for (Replicator replicator : shadowReplicators.values()) {
+            if (replicator.hasBacklog()) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private boolean hasBacklogForInactiveTopicDeletion(PersistentSubscription sub) {
@@ -5271,6 +5301,7 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
         log.info("Clearing backlog on all cursors in the topic.");
         List<CompletableFuture<Void>> futures = new ArrayList<>();
         List<String> cursors = new ArrayList<>(getSubscriptions().keySet());
+        cursors.remove(COMPACTION_SUBSCRIPTION);
         cursors.addAll(getReplicators().keySet());
         cursors.addAll(getShadowReplicators().keySet());
         for (String cursor : cursors) {

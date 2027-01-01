@@ -83,10 +83,8 @@ public class SourceStatsManager extends ComponentStatsManager {
     private CounterDataPoint statTotalSourceExceptionsChild1min;
     private CounterDataPoint statTotalWrittenChild1min;
 
-    private EvictingQueue<FunctionStatus.ExceptionInformation> latestSystemExceptions =
-            EvictingQueue.create(10);
-    private EvictingQueue<FunctionStatus.ExceptionInformation> latestSourceExceptions =
-            EvictingQueue.create(10);
+    private final ExceptionHistory latestSystemExceptions = new ExceptionHistory();
+    private final ExceptionHistory latestSourceExceptions = new ExceptionHistory();
 
     protected final RateLimiter sysExceptionRateLimiter;
 
@@ -291,12 +289,12 @@ public class SourceStatsManager extends ComponentStatsManager {
 
     @Override
     public EvictingQueue<FunctionStatus.ExceptionInformation> getLatestSystemExceptions() {
-        return latestSystemExceptions;
+        return latestSystemExceptions.snapshot();
     }
 
     @Override
     public EvictingQueue<FunctionStatus.ExceptionInformation> getLatestSourceExceptions() {
-        return latestSourceExceptions;
+        return latestSourceExceptions.snapshot();
     }
 
     @Override

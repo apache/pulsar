@@ -20,6 +20,7 @@ package org.apache.pulsar.client.impl.v5;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatIllegalArgumentException;
+import static org.assertj.core.api.Assertions.assertThatNullPointerException;
 import java.time.Duration;
 import org.apache.pulsar.client.api.v5.config.BatchingPolicy;
 import org.apache.pulsar.client.api.v5.config.MemorySize;
@@ -28,6 +29,26 @@ import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 public class ProducerBuilderV5Test {
+
+    @Test
+    public void testNullSendTimeoutIsRejected() {
+        ProducerBuilderV5<byte[]> builder = new ProducerBuilderV5<>(null, Schema.bytes());
+        builder.sendTimeout(Duration.ofMillis(10));
+
+        assertThatNullPointerException().isThrownBy(() -> builder.sendTimeout(null))
+                .withMessage("sendTimeout must not be null");
+        assertThat(builder.getConfForTesting().getSendTimeoutMs()).isEqualTo(10);
+    }
+
+    @Test
+    public void testNegativeSendTimeoutIsRejected() {
+        ProducerBuilderV5<byte[]> builder = new ProducerBuilderV5<>(null, Schema.bytes());
+        builder.sendTimeout(Duration.ofMillis(10));
+
+        assertThatIllegalArgumentException().isThrownBy(() -> builder.sendTimeout(Duration.ofMillis(-1)));
+        assertThatIllegalArgumentException().isThrownBy(() -> builder.sendTimeout(Duration.ofNanos(-1)));
+        assertThat(builder.getConfForTesting().getSendTimeoutMs()).isEqualTo(10);
+    }
 
     @Test
     public void testPositiveSubMillisecondSendTimeoutStaysEnabled() {

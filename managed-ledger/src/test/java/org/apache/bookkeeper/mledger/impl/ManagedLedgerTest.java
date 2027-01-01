@@ -149,6 +149,7 @@ import org.apache.bookkeeper.mledger.ManagedLedgerException.ManagedLedgerAlready
 import org.apache.bookkeeper.mledger.ManagedLedgerException.ManagedLedgerFencedException;
 import org.apache.bookkeeper.mledger.ManagedLedgerException.ManagedLedgerNotFoundException;
 import org.apache.bookkeeper.mledger.ManagedLedgerException.MetaStoreException;
+import org.apache.bookkeeper.mledger.ManagedLedgerException.NoMoreEntriesToReadException;
 import org.apache.bookkeeper.mledger.ManagedLedgerFactory;
 import org.apache.bookkeeper.mledger.ManagedLedgerFactoryConfig;
 import org.apache.bookkeeper.mledger.ManagedLedgerFactoryMXBean;
@@ -2465,13 +2466,40 @@ public class ManagedLedgerTest extends MockedBookKeeperTestCase {
         return result;
     }
 
+    @Test(timeOut = 20000)
+    public void testTerminationWakesReadRegisteredDuringClose() throws Exception {
+        ManagedLedgerConfig config = initManagedLedgerConfig(defaultConfig());
+        config.setNewEntriesCheckDelayInMillis(0);
+        @Cleanup
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open("termination-waiting-read", config);
+        @Cleanup
+        ManagedCursor cursor = ledger.openCursor("cursor");
+        CompletableFuture<Integer> closeResult = new CompletableFuture<>();
+        RecordingReadEntriesCallback read = new RecordingReadEntriesCallback();
+        try {
+            CompletableFuture<Position> termination = asyncTerminateWithBlockedLedgerClose(ledger, closeResult);
+            cursor.asyncReadEntriesOrWait(1, read, null, PositionFactory.LATEST);
+            assertThat(ledger.getWaitingCursorsCount()).isOne();
+            assertThat(read.latch.getCount()).isOne();
+
+            closeResult.complete(BKException.Code.OK);
+            termination.get(5, TimeUnit.SECONDS);
+            assertThat(read.await()).as("No further add can wake the read after termination").isTrue();
+            assertThat(read.failure.get()).isInstanceOf(NoMoreEntriesToReadException.class);
+            assertThat(ledger.getWaitingCursorsCount()).isZero();
+        } finally {
+            closeResult.complete(BKException.Code.OK);
+            read.entries.forEach(Entry::release);
+        }
+    }
+
     @DataProvider
     public Object[][] terminationRecoveryAddsEntry() {
         return new Object[][] {{false}, {true}};
     }
 
     @Test(timeOut = 60000, dataProvider = "terminationRecoveryAddsEntry")
-    public void testTerminationRetryWakesWaitingReadOnlyForRecoveredEntry(boolean recoverEntry) throws Exception {
+    public void testTerminationRetryWakesWaitingRead(boolean recoverEntry) throws Exception {
         ManagedLedgerConfig config = initManagedLedgerConfig(defaultConfig());
         config.setNewEntriesCheckDelayInMillis(0);
         @Cleanup
@@ -2496,14 +2524,15 @@ public class ManagedLedgerTest extends MockedBookKeeperTestCase {
             bkc.failNow(BKException.Code.WriteException);
             assertThatThrownBy(ledger::terminate).isInstanceOf(ManagedLedgerException.class);
             assertThat(ledger.getLastConfirmedEntry()).isEqualTo(first);
+            assertThat(ledger.getWaitingCursorsCount()).isOne();
+            assertThat(read.latch.getCount()).isOne();
             assertThat(ledger.terminate()).isEqualTo(recoverEntry ? first.getNext() : first);
+            assertThat(read.await()).as("Termination must wake the read before the add callback").isTrue();
             if (recoverEntry) {
-                assertThat(read.await()).as("Recovery must wake the waiting read before the add callback").isTrue();
                 assertThat(read.failure.get()).isNull();
                 assertThat(read.entries).extracting(Entry::getPosition).containsExactly(first.getNext());
             } else {
-                assertThat(ledger.getWaitingCursorsCount()).isOne();
-                assertThat(read.latch.getCount()).isOne();
+                assertThat(read.failure.get()).isInstanceOf(NoMoreEntriesToReadException.class);
             }
         } finally {
             cursor.cancelPendingReadRequest();
