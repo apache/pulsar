@@ -809,10 +809,16 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
      * When the credentials of the original client are forwarded, only those are refreshed. An authorization provider
      * that validates credentials then refuses the proxy role once the credentials the proxy connected with have
      * expired. In that case the permissions of the proxy role are checked by its name, without credentials.
+     * <p>
+     * A subclass may add producers and consumers without handling the CONNECT command. Such a connection has no roles
+     * of its own, and {@code role} is checked instead.
      */
     @Override
     public CompletableFuture<Boolean> isTopicOperationStillAllowed(TopicName topicName, String subscriptionName,
                                                                    TopicOperation operation, String role) {
+        if (authRole == null && originalPrincipal == null) {
+            return TransportCnx.super.isTopicOperationStillAllowed(topicName, subscriptionName, operation, role);
+        }
         CompletableFuture<Boolean> result =
                 checkExistingOperation(topicName, subscriptionName, operation, authenticationData)
                         .thenCompose(isAllowed -> {

@@ -22,6 +22,7 @@ package org.apache.pulsar.broker.service;
 import static org.apache.pulsar.broker.BrokerTestUtil.spyWithClassAndConstructorArgs;
 import static org.apache.pulsar.broker.BrokerTestUtil.spyWithClassAndConstructorArgsRecordingInvocations;
 import static org.apache.pulsar.common.naming.Constants.WEBSOCKET_DUMMY_ORIGINAL_PRINCIPLE;
+import static org.apache.pulsar.common.protocol.Commands.DEFAULT_CONSUMER_EPOCH;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
@@ -35,6 +36,7 @@ import static org.mockito.Mockito.CALLS_REAL_METHODS;
 import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.matches;
@@ -76,10 +78,12 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
@@ -127,6 +131,7 @@ import org.apache.pulsar.broker.auth.MockAuthorizationProvider;
 import org.apache.pulsar.broker.auth.MockMultiStageAuthenticationProvider;
 import org.apache.pulsar.broker.auth.MockMutableAuthenticationProvider;
 import org.apache.pulsar.broker.authentication.AuthenticationDataAnonymous;
+import org.apache.pulsar.broker.authentication.AuthenticationDataCommand;
 import org.apache.pulsar.broker.authentication.AuthenticationDataForwarded;
 import org.apache.pulsar.broker.authentication.AuthenticationDataSource;
 import org.apache.pulsar.broker.authentication.AuthenticationDataSubscription;
@@ -166,6 +171,7 @@ import org.apache.pulsar.broker.transaction.coordinator.v5.TransactionCoordinato
 import org.apache.pulsar.broker.transaction.coordinator.v5.TransactionCoordinatorV5.TcAssignmentsSnapshot;
 import org.apache.pulsar.broker.transaction.metadata.TcLeader;
 import org.apache.pulsar.broker.web.RestException;
+import org.apache.pulsar.client.api.MessageId;
 import org.apache.pulsar.client.api.ProducerAccessMode;
 import org.apache.pulsar.client.api.PulsarClientException;
 import org.apache.pulsar.client.api.Schema;
@@ -219,6 +225,7 @@ import org.apache.pulsar.common.naming.NamespaceName;
 import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.partition.PartitionedTopicMetadata;
 import org.apache.pulsar.common.policies.data.AuthAction;
+import org.apache.pulsar.common.policies.data.HierarchyTopicPolicies;
 import org.apache.pulsar.common.policies.data.Policies;
 import org.apache.pulsar.common.policies.data.TopicOperation;
 import org.apache.pulsar.common.policies.data.TopicType;
@@ -2023,6 +2030,71 @@ public class ServerCnxTest {
                     argThat(ServerCnxTest::isForwardedData));
         }
         channel.finish();
+    }
+
+    @DataProvider
+    public Object[][] emptyProxyRoles() {
+        // An empty setting is parsed to a HashSet. The default is a TreeSet, which does not accept null.
+        return new Object[][]{{new HashSet<String>()}, {new TreeSet<String>()}};
+    }
+
+    @Test(timeOut = 30000, dataProvider = "emptyProxyRoles")
+    public void testCheckPermissionsOfConnectionWithoutConnectCommand(Set<String> proxyRoles) throws Exception {
+        svcConfig.setProxyRoles(proxyRoles);
+        svcConfig.setAuthorizationProvider(MockAuthorizationProvider.class.getName());
+        AuthorizationService authorizationService =
+                ownMock(spyWithClassAndConstructorArgsRecordingInvocations(AuthorizationService.class, svcConfig,
+                        pulsarTestContext.getPulsarResources()));
+        when(brokerService.getAuthorizationService()).thenReturn(authorizationService);
+        svcConfig.setAuthorizationEnabled(true);
+        AtomicBoolean allowed = new AtomicBoolean(true);
+        doAnswer(invocation -> CompletableFuture.completedFuture(
+                allowed.get() && "pass.client".equals(invocation.getArgument(2))))
+                .when(authorizationService).allowTopicOperationAsync(any(TopicName.class), any(TopicOperation.class),
+                        any(), any(AuthenticationDataSource.class));
+
+        // Like a protocol handler, the connection authenticates its client itself and only provides the data.
+        AuthenticationDataSource authData = new AuthenticationDataCommand("pass.client");
+        ServerCnx cnx = new ServerCnx(pulsar) {
+            @Override
+            public AuthenticationDataSource getAuthenticationData() {
+                return authData;
+            }
+        };
+        EmbeddedChannel cnxChannel = new EmbeddedChannel(cnx);
+        cnx.cancelKeepAliveTask();
+        Topic topic = mock(Topic.class);
+        when(topic.getName()).thenReturn(successTopicName);
+        when(topic.getBrokerService()).thenReturn(brokerService);
+        HierarchyTopicPolicies policies = new HierarchyTopicPolicies();
+        policies.getMaxUnackedMessagesOnConsumer().updateBrokerValue(0);
+        when(topic.getHierarchyTopicPolicies()).thenReturn(policies);
+        org.apache.pulsar.broker.service.Subscription subscription =
+                mock(org.apache.pulsar.broker.service.Subscription.class);
+        when(subscription.getTopic()).thenReturn(topic);
+        when(subscription.getTopicName()).thenReturn(successTopicName);
+        when(subscription.getName()).thenReturn(successSubName);
+        Producer producer = spy(new Producer(topic, cnx, 1 /* producer id */, "prod-name", "pass.client", false,
+                null, SchemaVersion.Latest, 0, false, org.apache.pulsar.common.api.proto.ProducerAccessMode.Shared,
+                Optional.empty(), true));
+        Consumer consumer = spy(new Consumer(subscription, SubType.Exclusive, successTopicName, 1 /* consumer id */,
+                0, "test" /* consumer name */, true, cnx, "pass.client", Collections.emptyMap(), false,
+                null, MessageId.latest, DEFAULT_CONSUMER_EPOCH));
+        doReturn(CompletableFuture.completedFuture(null)).when(producer).disconnect();
+        doNothing().when(consumer).disconnect();
+
+        producer.checkPermissionsAsync().get();
+        consumer.checkPermissionsAsync().get();
+        verify(producer, never()).disconnect();
+        verify(consumer, never()).disconnect();
+        verifyPermissionChecks(authorizationService, TopicName.get(successTopicName), "pass.client", authData);
+
+        allowed.set(false);
+        producer.checkPermissionsAsync().get();
+        consumer.checkPermissionsAsync().get();
+        verify(producer).disconnect();
+        verify(consumer).disconnect();
+        cnxChannel.finish();
     }
 
     private static long countNotAuthorizedWarnings(TestLogAppender logAppender) {
