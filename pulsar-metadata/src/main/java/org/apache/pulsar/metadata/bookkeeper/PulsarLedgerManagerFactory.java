@@ -25,8 +25,10 @@ import java.util.List;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.function.Predicate;
 import lombok.Cleanup;
 import lombok.CustomLog;
+import org.apache.bookkeeper.client.api.LedgerMetadata;
 import org.apache.bookkeeper.conf.AbstractConfiguration;
 import org.apache.bookkeeper.meta.AbstractZkLedgerManager;
 import org.apache.bookkeeper.meta.LayoutManager;
@@ -47,6 +49,19 @@ public class PulsarLedgerManagerFactory implements LedgerManagerFactory {
     private AbstractConfiguration conf;
     private MetadataStoreExtended store;
     private String ledgerRootPath;
+    private final Predicate<LedgerMetadata> checkIsCurrentIf;
+
+    public PulsarLedgerManagerFactory() {
+        this(null);
+    }
+
+    /**
+     * @param checkIsCurrentIf selects the ledger metadata for which the ledger managers check that it isn't outdated
+     *                         because of a missed metadata migration, at the cost of two more requests. Null for none
+     */
+    PulsarLedgerManagerFactory(Predicate<LedgerMetadata> checkIsCurrentIf) {
+        this.checkIsCurrentIf = checkIsCurrentIf;
+    }
 
     @SuppressWarnings("rawtypes")
     @Override
@@ -85,7 +100,7 @@ public class PulsarLedgerManagerFactory implements LedgerManagerFactory {
 
     @Override
     public LedgerManager newLedgerManager() {
-        return new PulsarLedgerManager(store, ledgerRootPath);
+        return new PulsarLedgerManager(store, ledgerRootPath, checkIsCurrentIf);
     }
 
     @Override

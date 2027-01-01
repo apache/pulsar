@@ -21,6 +21,9 @@ package org.apache.pulsar.client.impl;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatIllegalArgumentException;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertNotNull;
 import static org.testng.AssertJUnit.assertFalse;
@@ -35,11 +38,13 @@ import org.apache.pulsar.client.api.Message;
 import org.apache.pulsar.client.api.MessageId;
 import org.apache.pulsar.client.api.PulsarClientException;
 import org.apache.pulsar.client.api.Range;
+import org.apache.pulsar.client.api.ReaderInterceptor;
 import org.apache.pulsar.client.api.Schema;
 import org.apache.pulsar.client.impl.conf.ReaderConfigurationData;
 import org.apache.pulsar.client.impl.crypto.MessageCryptoBc;
 import org.apache.pulsar.client.util.ExecutorProvider;
 import org.awaitility.Awaitility;
+import org.mockito.ArgumentCaptor;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.DataProvider;
@@ -144,6 +149,49 @@ public class ReaderImplTest {
         builder.topic("testTopicName").startMessageFromRollbackDuration(duration, unit);
         assertNotNull(builder.create());
         assertEquals(builder.getConf().getStartMessageFromRollbackDurationInSec(), expectedSeconds);
+    }
+
+    @Test
+    public void testCreatingAReaderLeavesTheBuilderUnchanged() throws PulsarClientException {
+        ReaderBuilderImpl<byte[]> builder = new ReaderBuilderImpl<>(client, Schema.BYTES);
+        builder.topic("testTopicName").startMessageFromRollbackDuration(1, TimeUnit.HOURS);
+        ReaderConfigurationData<byte[]> before = builder.getConf().clone();
+        assertNotNull(builder.create());
+        assertEquals(builder.getConf(), before);
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void testReaderInterceptorsAreIndependentOfInputArray() {
+        ReaderBuilderImpl<byte[]> builder = new ReaderBuilderImpl<>(client, Schema.BYTES);
+        ReaderInterceptor<byte[]> first = mock(ReaderInterceptor.class);
+        ReaderInterceptor<byte[]> second = mock(ReaderInterceptor.class);
+        ReaderInterceptor<byte[]>[] interceptors = new ReaderInterceptor[] {first, second};
+        builder.intercept(interceptors);
+
+        interceptors[0] = second;
+
+        assertThat(builder.getConf().getReaderInterceptorList()).containsExactly(first, second);
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void testReaderKeepsItsRangesAndInterceptors() {
+        PulsarClientImpl recordingClient = mock(PulsarClientImpl.class);
+        ArgumentCaptor<ReaderConfigurationData<byte[]>> created =
+                ArgumentCaptor.forClass(ReaderConfigurationData.class);
+        when(recordingClient.createReaderAsync(created.capture(), any())).thenReturn(new CompletableFuture<>());
+        Range[] ranges = {Range.of(0, 99)};
+        ReaderInterceptor<byte[]> interceptor = mock(ReaderInterceptor.class);
+        ReaderInterceptor<byte[]>[] interceptors = new ReaderInterceptor[] {interceptor};
+        new ReaderBuilderImpl<>(recordingClient, Schema.BYTES).topic("topic").startMessageId(MessageId.earliest)
+                .keyHashRange(ranges).intercept(interceptors).createAsync();
+
+        ranges[0] = Range.of(100, 199);
+        interceptors[0] = mock(ReaderInterceptor.class);
+
+        assertThat(created.getValue().getKeyHashRanges()).containsExactly(Range.of(0, 99));
+        assertThat(created.getValue().getReaderInterceptorList()).containsExactly(interceptor);
     }
 
     @Test

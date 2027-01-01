@@ -53,7 +53,8 @@ import org.apache.pulsar.client.impl.MessageIdImpl;
 import org.apache.pulsar.common.util.FutureUtil;
 import org.awaitility.Awaitility;
 import org.testng.Assert;
-import org.testng.annotations.BeforeMethod;
+import org.testng.annotations.AfterClass;
+import org.testng.annotations.BeforeClass;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
@@ -61,9 +62,18 @@ import org.testng.annotations.Test;
 @Test(groups = "broker")
 public class LedgerLostAndSkipNonRecoverableTest extends SharedPulsarBaseTest {
 
-    @BeforeMethod(alwaysRun = true)
-    public void enableAutoSkipNonRecoverable() throws Exception {
-        SharedPulsarCluster.get().getPulsarService().getConfiguration().setAutoSkipNonRecoverableData(true);
+    private boolean previousAutoSkipNonRecoverableData;
+
+    @BeforeClass(alwaysRun = true)
+    public void enableAutoSkipNonRecoverable() {
+        previousAutoSkipNonRecoverableData = getConfig().isAutoSkipNonRecoverableData();
+        getConfig().setAutoSkipNonRecoverableData(true);
+    }
+
+    // The other test classes that use the shared cluster expect the default
+    @AfterClass(alwaysRun = true)
+    public void restoreAutoSkipNonRecoverable() {
+        getConfig().setAutoSkipNonRecoverableData(previousAutoSkipNonRecoverableData);
     }
 
     @DataProvider(name = "batchEnabled")

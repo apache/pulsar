@@ -24,7 +24,10 @@ import org.apache.pulsar.client.api.TypedMessageBuilder;
 
 final class TelemetryMessage {
     static final int HEADER_BYTES = Long.BYTES * 4;
-    private static final long MEASUREMENT_FLAG = 1;
+    /** The phases' indexes, which are the values of the measurement's flag. */
+    static final int WARMUP = 0;
+    static final int MEASUREMENT = 1;
+    private static final long MEASUREMENT_FLAG = MEASUREMENT;
     private static final long ABORTED_FLAG = 2;
     private static final long END_OF_SEGMENT_FLAG = 4;
 
@@ -61,8 +64,7 @@ final class TelemetryMessage {
         long sequence = buffer.getLong();
         long sentNanos = buffer.getLong();
         long flags = buffer.getLong();
-        return new Decoded(deviceId, sequence, sentNanos, (flags & MEASUREMENT_FLAG) != 0,
-                (flags & ABORTED_FLAG) != 0, (flags & END_OF_SEGMENT_FLAG) != 0);
+        return new Decoded(deviceId, sequence, sentNanos, flags);
     }
 
     /** Keys the device's message: its ID as 8 big-endian bytes, or {@code device-<ID>} with string keys. */
@@ -89,11 +91,27 @@ final class TelemetryMessage {
     private TelemetryMessage() {
     }
 
-    /**
-     * @param aborted the message belongs to a transaction that the gateway aborted
-     * @param endOfSegment the message only marks the end of the segment whose index is its sequence
-     */
-    record Decoded(long deviceId, long sequence, long sentNanos, boolean measurement, boolean aborted,
-                   boolean endOfSegment) {
+    record Decoded(long deviceId, long sequence, long sentNanos, long flags) {
+        /**
+         * The message's phase, {@link #WARMUP} or {@link #MEASUREMENT}. An index into what is recorded for each phase,
+         * so that both phases' messages run the same code, without a branch that the warmup's never take.
+         */
+        int phase() {
+            return (int) (flags & MEASUREMENT_FLAG);
+        }
+
+        boolean measurement() {
+            return phase() == MEASUREMENT;
+        }
+
+        /** Whether the message belongs to a transaction that the gateway aborted. */
+        boolean aborted() {
+            return (flags & ABORTED_FLAG) != 0;
+        }
+
+        /** Whether the message only marks the end of the segment whose index is its sequence. */
+        boolean endOfSegment() {
+            return (flags & END_OF_SEGMENT_FLAG) != 0;
+        }
     }
 }

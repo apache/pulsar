@@ -33,7 +33,9 @@ import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import lombok.Cleanup;
+import org.apache.bookkeeper.mledger.impl.BookKeeperAddBarrier;
 import org.apache.bookkeeper.mledger.impl.ManagedCursorImpl;
+import org.apache.bookkeeper.mledger.impl.ManagedLedgerImpl;
 import org.apache.pulsar.broker.service.persistent.PersistentTopic;
 import org.apache.pulsar.client.admin.PulsarAdminException.NotAllowedException;
 import org.apache.pulsar.client.api.Consumer;
@@ -47,6 +49,7 @@ import org.apache.pulsar.client.api.PulsarClientException;
 import org.apache.pulsar.client.api.Reader;
 import org.apache.pulsar.client.api.ReaderListener;
 import org.apache.pulsar.client.api.SubscriptionType;
+import org.apache.pulsar.client.impl.ConsumerImpl;
 import org.apache.pulsar.client.impl.PulsarClientImpl;
 import org.apache.pulsar.common.policies.data.BacklogQuota;
 import org.apache.pulsar.common.policies.data.BacklogQuota.BacklogQuotaType;
@@ -185,6 +188,68 @@ public class TopicTerminationTest extends SharedPulsarBaseTest {
         }
         HashedWheelTimer timer = (HashedWheelTimer) ((PulsarClientImpl) client).timer();
         Awaitility.await().untilAsserted(() -> Assert.assertEquals(timer.pendingTimeouts(), 0));
+    }
+
+    @Test(timeOut = 30000)
+    public void testEndOfTopicForConsumerJoiningWaitingSharedSubscription() throws Exception {
+        String topic = newTopicName();
+        var builder = pulsarClient.newConsumer().topic(topic).subscriptionName("sub")
+                .subscriptionType(SubscriptionType.Shared);
+        @Cleanup Consumer<byte[]> first = builder.subscribe();
+        PersistentTopic persistentTopic = (PersistentTopic) getTopicReference(topic).orElseThrow();
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) persistentTopic.getManagedLedger();
+        Awaitility.await().until(() -> ledger.getWaitingCursorsCount() == 1);
+
+        persistentTopic.terminate().get(5, TimeUnit.SECONDS);
+        Awaitility.await().until(first::hasReachedEndOfTopic);
+        // The topic's termination callback has already notified the original consumer.
+        @Cleanup Consumer<byte[]> joining = builder.subscribe();
+        Awaitility.await().until(joining::hasReachedEndOfTopic);
+    }
+
+    @DataProvider
+    public Object[][] subscriptionTypes() {
+        return new Object[][] {{SubscriptionType.Exclusive}, {SubscriptionType.Shared}, {SubscriptionType.Key_Shared}};
+    }
+
+    @Test(dataProvider = "subscriptionTypes", timeOut = 30000)
+    public void testEndOfTopicWaitsForPendingPublish(SubscriptionType type) throws Exception {
+        String topic = newTopicName();
+        @Cleanup Consumer<byte[]> consumer = pulsarClient.newConsumer().topic(topic)
+                .subscriptionName("sub").subscriptionType(type).receiverQueueSize(1)
+                .acknowledgmentGroupTime(0, TimeUnit.MILLISECONDS).subscribe();
+        @Cleanup Producer<byte[]> producer = pulsarClient.newProducer().topic(topic).enableBatching(false).create();
+        MessageId first = producer.send(new byte[1]);
+        Awaitility.await().until(() -> ((ConsumerImpl<?>) consumer).numMessagesInQueue() == 1);
+
+        PersistentTopic persistentTopic = (PersistentTopic) getPulsar().getBrokerService()
+                .getTopicReference(topic).orElseThrow();
+        var subscription = persistentTopic.getSubscription("sub");
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) persistentTopic.getManagedLedger();
+        CompletableFuture<MessageId> last;
+        CompletableFuture<MessageId> terminated;
+        try (var response = new BookKeeperAddBarrier(ledger)) {
+            last = producer.sendAsync(new byte[1]);
+            // BookKeeper has acknowledged the add, but the managed ledger still sees only the first entry.
+            response.awaitSuccess();
+            terminated = persistentTopic.terminate();
+
+            Message<byte[]> message = consumer.receive(5, TimeUnit.SECONDS);
+            assertEquals(message.getMessageId(), first);
+            consumer.acknowledge(message);
+            Awaitility.await().until(() -> subscription.getNumberOfEntriesInBacklog(true) == 0);
+            Awaitility.await().until(() -> consumer.hasReachedEndOfTopic() || ledger.getWaitingCursorsCount() > 0);
+            assertFalse(last.isDone());
+            assertFalse(consumer.hasReachedEndOfTopic(), "The last publish is still pending");
+        }
+
+        MessageId finalPosition = terminated.get(10, TimeUnit.SECONDS);
+        assertEquals(last.get(5, TimeUnit.SECONDS), finalPosition);
+        Message<byte[]> message = consumer.receive(5, TimeUnit.SECONDS);
+        assertEquals(message.getMessageId(), finalPosition);
+        assertFalse(consumer.hasReachedEndOfTopic());
+        consumer.acknowledge(message);
+        Awaitility.await().until(consumer::hasReachedEndOfTopic);
     }
 
     @Test(timeOut = 20000)

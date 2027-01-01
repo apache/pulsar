@@ -21,10 +21,17 @@ package org.apache.pulsar.tests.performance.tools;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import org.apache.pulsar.client.api.PulsarClient;
 import org.apache.pulsar.client.api.PulsarClientException;
 import org.apache.pulsar.client.api.PulsarClientSharedResources;
+import org.apache.pulsar.client.impl.ClientCnx;
+import org.apache.pulsar.client.impl.PulsarClientImpl;
+import org.apache.pulsar.client.impl.v5.V5Interop;
 
 /**
  * The applications' Pulsar clients. By default each pod has a v4 client of its own, which opens and closes with it, and
@@ -33,12 +40,16 @@ import org.apache.pulsar.client.api.PulsarClientSharedResources;
  * that a restarted pod closes only its consumers.
  */
 final class PodClients implements AutoCloseable {
+    private static final long CLOSE_TIMEOUT_SECONDS = 10;
+
     private final IotScenario scenario;
     // Null when the pods share a number of clients
     private PulsarClientSharedResources sharedResources;
     private final List<PulsarClient> sharedClients = new ArrayList<>();
     // Null without scalable topics
     private ScalableClients scalableClients;
+    // The clients that went down as in a crash, which can't be closed anymore
+    private final Set<Integer> crashed = ConcurrentHashMap.newKeySet();
 
     private PodClients(IotScenario scenario) {
         this.scenario = scenario;
@@ -82,6 +93,54 @@ final class PodClients implements AutoCloseable {
         return scalableClients.client(podNumber(applicationIndex, podIndex));
     }
 
+    /**
+     * Takes the pod's client down as a crash of its process does: its connections close, and the broker isn't told that
+     * the consumers do. The pod has to have the client alone.
+     */
+    void crash(int applicationIndex, int podIndex) throws PulsarClientException {
+        int number = podNumber(applicationIndex, podIndex);
+        crashed.add(number);
+        // Unlike close(), shutdown() doesn't close the consumers at the broker first
+        if (scenario.scalable()) {
+            scalableClients.client(number).shutdown();
+        } else {
+            sharedClients.get(number).shutdown();
+        }
+    }
+
+    /** Returns the connections of the pod's client, and fails when it has none that it could lose. */
+    List<ClientCnx> requireConnected(int applicationIndex, int podIndex) {
+        List<ClientCnx> connections = connections(applicationIndex, podIndex);
+        if (connections.isEmpty()) {
+            throw new IllegalStateException("Pod " + podIndex + " of application " + applicationIndex
+                    + " has no connection to lose");
+        }
+        return connections;
+    }
+
+    /**
+     * Closes the connections of the pod's client, which it doesn't expect, so that it connects again by itself. Returns
+     * when they are closed.
+     */
+    void disconnect(int applicationIndex, int podIndex) throws Exception {
+        List<Future<Void>> closing = new ArrayList<>();
+        requireConnected(applicationIndex, podIndex).forEach(connection -> closing.add(connection.ctx().close()));
+        for (Future<Void> closed : closing) {
+            closed.get(CLOSE_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+        }
+    }
+
+    // The established ones
+    private List<ClientCnx> connections(int applicationIndex, int podIndex) {
+        int number = podNumber(applicationIndex, podIndex);
+        PulsarClientImpl client = scenario.scalable()
+                ? V5Interop.v4Client(scalableClients.client(number)).orElseThrow()
+                : (PulsarClientImpl) sharedClients.get(number);
+        return client.getCnxPool().getConnections().stream()
+                .filter(connection -> connection.isDone() && !connection.isCompletedExceptionally())
+                .map(CompletableFuture::join).filter(connection -> connection.ctx().channel().isActive()).toList();
+    }
+
     // Counted over the applications, so that consecutive pods have different clients
     private int podNumber(int applicationIndex, int podIndex) {
         return applicationIndex * scenario.podsPerApplication() + podIndex;
@@ -90,7 +149,14 @@ final class PodClients implements AutoCloseable {
     @Override
     public void close() throws Exception {
         Cleanup cleanup = new Cleanup();
-        sharedClients.forEach(cleanup::close);
+        for (int number = 0; number < sharedClients.size(); number++) {
+            if (!crashed.contains(number)) {
+                cleanup.close(sharedClients.get(number));
+            }
+        }
+        if (scalableClients != null) {
+            scalableClients.exclude(crashed);
+        }
         cleanup.close(scalableClients).close(sharedResources).finish();
     }
 

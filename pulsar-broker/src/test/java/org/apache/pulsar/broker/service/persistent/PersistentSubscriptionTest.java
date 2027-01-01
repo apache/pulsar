@@ -51,6 +51,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.BiConsumer;
 import org.apache.bookkeeper.mledger.AsyncCallbacks;
 import org.apache.bookkeeper.mledger.ManagedCursor;
 import org.apache.bookkeeper.mledger.ManagedLedger;
@@ -63,6 +64,10 @@ import org.apache.bookkeeper.mledger.impl.ManagedCursorImpl;
 import org.apache.bookkeeper.mledger.impl.ManagedLedgerImpl;
 import org.apache.bookkeeper.mledger.impl.NonDurableCursorImpl;
 import org.apache.commons.lang3.tuple.MutablePair;
+import org.apache.logging.log4j.Level;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.core.LogEvent;
+import org.apache.logging.log4j.core.config.Configurator;
 import org.apache.pulsar.broker.delayed.BucketDelayedDeliveryTrackerFactory;
 import org.apache.pulsar.broker.delayed.DelayedDeliveryTracker;
 import org.apache.pulsar.broker.delayed.DelayedDeliveryTrackerFactory;
@@ -95,6 +100,7 @@ import org.apache.pulsar.common.policies.data.stats.ConsumerStatsImpl;
 import org.apache.pulsar.common.policies.data.stats.SubscriptionStatsImpl;
 import org.apache.pulsar.common.util.FutureUtil;
 import org.apache.pulsar.transaction.common.exception.TransactionConflictException;
+import org.apache.pulsar.utils.TestLogAppender;
 import org.awaitility.Awaitility;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
@@ -177,7 +183,7 @@ public class PersistentSubscriptionTest {
         subscription.topicTerminated();
         verify(consumerMock, never()).reachedEndOfTopic();
 
-        doReturn(true).when(ledgerMock).isTerminated();
+        doReturn(true).when(ledgerMock).isTerminationComplete();
         subscription.checkEndOfTopic();
         verify(consumerMock).reachedEndOfTopic();
     }
@@ -185,7 +191,7 @@ public class PersistentSubscriptionTest {
     @Test
     public void testSkipNotifiesMigrationOnlyAfterSuccess() throws Exception {
         PersistentTopic migratedTopic = spy(topic);
-        doReturn(true).when(ledgerMock).isTerminated();
+        doReturn(true).when(ledgerMock).isTerminationComplete();
         doReturn(true).when(ledgerMock).isMigrated();
         doReturn(CompletableFuture.completedFuture(Optional.empty())).when(migratedTopic).getMigratedClusterUrlAsync();
         var subscription = new PersistentSubscription(migratedTopic, subName, cursorMock, false);
@@ -897,6 +903,131 @@ public class PersistentSubscriptionTest {
 
         verify(cursorMock, never()).asyncMarkDelete(any(), any(), any(), any());
         verify(testDispatcher, never()).markDeletePositionMoveForward();
+    }
+
+    @Test
+    public void testResetCursorHandlesTimestampLookupStartupFailure() {
+        RuntimeException failure = new RejectedExecutionException("lookup rejected");
+        doThrow(failure).when(ledgerMock).getLedgersInfo();
+
+        assertThat(persistentSubscription.resetCursor(100L)).failsWithin(5, TimeUnit.SECONDS)
+                .withThrowableThat().havingCause().withCause(failure);
+        assertResetCanRetry();
+    }
+
+    @Test
+    public void testResetCursorHandlesTimestampLookupCallbackFailure() {
+        RuntimeException failure = new IllegalStateException("first position unavailable");
+        doThrow(failure).when(cursorMock).getFirstPosition();
+        CompletableFuture<Void> lookup = new CompletableFuture<>();
+        mockTimestampLookup((callback, ctx) -> lookup.thenRun(() -> callback.findEntryComplete(null, ctx)));
+
+        CompletableFuture<Void> reset = persistentSubscription.resetCursor(100L);
+        assertThat(reset).isNotDone();
+        lookup.complete(null);
+        assertThat(reset).failsWithin(5, TimeUnit.SECONDS).withThrowableThat().havingCause().withCause(failure);
+        assertResetCanRetry();
+    }
+
+    @Test
+    public void testResetCursorLogsMissingTimestampPositionWithoutStackTrace() throws Exception {
+        mockTimestampLookup((callback, ctx) -> callback.findEntryComplete(null, ctx));
+        doReturn(null).when(cursorMock).getFirstPosition();
+
+        try (TestLogAppender appender = TestLogAppender.create(PersistentSubscription.class)) {
+            assertThat(persistentSubscription.resetCursor(100L)).failsWithin(5, TimeUnit.SECONDS)
+                    .withThrowableThat()
+                    .withCauseInstanceOf(BrokerServiceException.SubscriptionInvalidCursorPosition.class);
+            LogEvent failure = resetFailureLog(appender);
+            assertThat(failure.getLevel()).isEqualTo(Level.WARN);
+            assertThat(failure.getThrown()).isNull();
+        }
+        assertResetCanRetry();
+    }
+
+    @Test
+    public void testResetCursorLogsConcurrentFindWithoutStackTrace() throws Exception {
+        mockTimestampLookup((callback, ctx) -> callback.findEntryFailed(
+                new ManagedLedgerException.ConcurrentFindCursorPositionException("find in progress"),
+                Optional.empty(), ctx));
+
+        var logger = LogManager.getLogger(PersistentSubscription.class);
+        Level previousLevel = logger.getLevel();
+        Configurator.setLevel(logger.getName(), Level.DEBUG);
+        try (TestLogAppender appender = TestLogAppender.create(PersistentSubscription.class)) {
+            assertThat(persistentSubscription.resetCursor(100L)).failsWithin(5, TimeUnit.SECONDS)
+                    .withThrowableThat().withCauseInstanceOf(BrokerServiceException.SubscriptionBusyException.class);
+            LogEvent failure = resetFailureLog(appender);
+            assertThat(failure.getLevel()).isEqualTo(Level.DEBUG);
+            assertThat(failure.getThrown()).isNull();
+        } finally {
+            Configurator.setLevel(logger.getName(), previousLevel);
+        }
+        assertResetCanRetry();
+    }
+
+    @Test
+    public void testResetCursorLogsPersistenceFailureWithStackTrace() throws Exception {
+        mockTimestampLookup((callback, ctx) -> callback.findEntryComplete(PositionFactory.create(1, 19), ctx));
+        // ManagedCursorImpl reports a failed mark-delete write as an invalid cursor position.
+        doAnswer(invocation -> {
+            AsyncCallbacks.ResetCursorCallback callback = invocation.getArgument(2);
+            callback.resetFailed(new ManagedLedgerException.InvalidCursorPositionException("write failed"), null);
+            return null;
+        }).when(cursorMock).asyncResetCursor(any(), anyBoolean(), any());
+
+        try (TestLogAppender appender = TestLogAppender.create(PersistentSubscription.class)) {
+            assertThat(persistentSubscription.resetCursor(100L)).failsWithin(5, TimeUnit.SECONDS)
+                    .withThrowableThat()
+                    .withCauseInstanceOf(BrokerServiceException.SubscriptionInvalidCursorPosition.class);
+            LogEvent failure = resetFailureLog(appender);
+            assertThat(failure.getLevel()).isEqualTo(Level.ERROR);
+            assertThat(failure.getThrown()).hasRootCauseMessage("write failed");
+        }
+        assertResetCanRetry();
+    }
+
+    private void mockTimestampLookup(BiConsumer<AsyncCallbacks.FindEntryCallback, Object> lookup) {
+        doReturn(Collections.emptyNavigableMap()).when(ledgerMock).getLedgersInfo();
+        doAnswer(invocation -> {
+            lookup.accept(invocation.getArgument(4), invocation.getArgument(5));
+            return null;
+        }).when(cursorMock).asyncFindNewestMatching(any(), any(), any(), any(), any(), any(), anyBoolean());
+    }
+
+    private static LogEvent resetFailureLog(TestLogAppender appender) {
+        List<LogEvent> failures = appender.getEvents().stream()
+                .filter(event -> event.getLoggerName().equals(PersistentSubscription.class.getName()))
+                .filter(event -> event.getMessage().getFormattedMessage().contains("Error while resetting cursor"))
+                .toList();
+        assertThat(failures).hasSize(1);
+        return failures.get(0);
+    }
+
+    private void assertResetCanRetry() {
+        completeCursorResets();
+        assertThat(persistentSubscription.resetCursor(PositionFactory.create(1, 30)))
+                .succeedsWithin(5, TimeUnit.SECONDS);
+    }
+
+    @Test
+    public void testResetCursorCompletionPreservesConcurrentCloseFence() throws Exception {
+        CompletableFuture<AsyncCallbacks.ResetCursorCallback> pending = new CompletableFuture<>();
+        doAnswer(invocation -> {
+            pending.complete(invocation.getArgument(2));
+            return null;
+        }).when(cursorMock).asyncResetCursor(any(), anyBoolean(), any());
+
+        Position target = PositionFactory.create(1, 20);
+        CompletableFuture<Void> reset = persistentSubscription.resetCursor(target);
+        AsyncCallbacks.ResetCursorCallback callback = pending.get(5, TimeUnit.SECONDS);
+        assertThat(reset).isNotDone();
+        assertThat(persistentSubscription.close(false, Optional.empty())).succeedsWithin(5, TimeUnit.SECONDS);
+
+        callback.resetComplete(null);
+        assertThat(reset).succeedsWithin(5, TimeUnit.SECONDS);
+        assertThat(persistentSubscription.resetCursor(target)).failsWithin(5, TimeUnit.SECONDS)
+                .withThrowableThat().withCauseInstanceOf(BrokerServiceException.SubscriptionBusyException.class);
     }
 
     @Test
