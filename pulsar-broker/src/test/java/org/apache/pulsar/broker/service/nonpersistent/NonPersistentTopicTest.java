@@ -20,6 +20,7 @@ package org.apache.pulsar.broker.service.nonpersistent;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.within;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNotNull;
@@ -46,6 +47,7 @@ import org.apache.pulsar.broker.service.PulsarCommandSender;
 import org.apache.pulsar.broker.service.ServerCnx;
 import org.apache.pulsar.broker.service.SubscriptionOption;
 import org.apache.pulsar.broker.service.TransportCnx;
+import org.apache.pulsar.client.admin.GetStatsOptions;
 import org.apache.pulsar.client.admin.PulsarAdminException;
 import org.apache.pulsar.client.api.Consumer;
 import org.apache.pulsar.client.api.InjectedClientCnxClientBuilder;
@@ -64,6 +66,8 @@ import org.apache.pulsar.common.api.proto.CommandTopicMigrated;
 import org.apache.pulsar.common.api.proto.CommandTopicMigrated.ResourceType;
 import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.policies.data.ClusterPolicies.ClusterUrl;
+import org.apache.pulsar.common.policies.data.NonPersistentPublisherStats;
+import org.apache.pulsar.common.policies.data.NonPersistentTopicStats;
 import org.apache.pulsar.common.policies.data.ReplicatorStats;
 import org.apache.pulsar.common.policies.data.TopicStats;
 import org.awaitility.Awaitility;
@@ -160,6 +164,45 @@ public class NonPersistentTopicTest extends BrokerTestBase {
         assertEquals(statsAfterUnsubscribe.getMsgInCounter(), statsBeforeUnsubscribe.getMsgInCounter());
         assertEquals(statsAfterUnsubscribe.getBytesOutCounter(), statsBeforeUnsubscribe.getBytesOutCounter());
         assertEquals(statsAfterUnsubscribe.getMsgOutCounter(), statsBeforeUnsubscribe.getMsgOutCounter());
+    }
+
+    @Test
+    public void testTopicDropRateSumsPublisherRates() throws Exception {
+        String topicName = "non-persistent://" + newTopicName();
+        admin.topics().createPartitionedTopic(topicName, 2);
+        @Cleanup
+        Producer<byte[]> first = pulsarClient.newProducer().topic(topicName)
+                .enableLazyStartPartitionedProducers(false).create();
+        @Cleanup
+        Producer<byte[]> second = pulsarClient.newProducer().topic(topicName)
+                .enableLazyStartPartitionedProducers(false).create();
+
+        BrokerService brokerService = pulsar.getBrokerService();
+        // Keep the periodic stats update from resetting the rates between samples.
+        synchronized (brokerService.getPulsarStats()) {
+            double expectedTotal = 0;
+            for (int i = 0; i < 2; i++) {
+                String partition = TopicName.get(topicName).getPartition(i).toString();
+                var topic = brokerService.getTopicReference(partition).orElseThrow();
+                topic.getProducers().values().forEach(producer -> {
+                    producer.recordMessageDrop(1);
+                    producer.updateRates();
+                });
+
+                var stats = (NonPersistentTopicStats) admin.topics().getStats(partition);
+                assertThat(stats.getPublishers()).hasSize(2).allMatch(p -> p.getMsgDropRate() > 0);
+                // Both publishers here are local. Remote publishers count toward the topic total but are not listed.
+                double expected = stats.getPublishers().stream()
+                        .mapToDouble(NonPersistentPublisherStats::getMsgDropRate).sum();
+                assertThat(stats.getMsgDropRate()).isCloseTo(expected, within(1e-6));
+                expectedTotal += expected;
+            }
+
+            var options = GetStatsOptions.builder().excludePublishers(true).build();
+            var aggregate = (NonPersistentTopicStats) admin.topics().getPartitionedStats(topicName, false, options);
+            assertThat(aggregate.getPublishers()).isEmpty();
+            assertThat(aggregate.getMsgDropRate()).isCloseTo(expectedTotal, within(1e-6));
+        }
     }
 
     @Test

@@ -29,7 +29,6 @@ import java.util.Arrays;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import lombok.CustomLog;
-import lombok.Getter;
 import org.apache.pulsar.functions.proto.FunctionStatus;
 
 /**
@@ -110,12 +109,8 @@ public class FunctionStatsManager extends ComponentStatsManager {
     private Summary.DataPoint statProcessLatency1minChild;
     private CounterDataPoint statTotalRecordsReceivedChild1min;
 
-    @Getter
-    private EvictingQueue<FunctionStatus.ExceptionInformation> latestUserExceptions =
-            EvictingQueue.create(10);
-    @Getter
-    private EvictingQueue<FunctionStatus.ExceptionInformation> latestSystemExceptions =
-            EvictingQueue.create(10);
+    private final ExceptionHistory latestUserExceptions = new ExceptionHistory();
+    private final ExceptionHistory latestSystemExceptions = new ExceptionHistory();
 
     private final RateLimiter userExceptionRateLimiter;
 
@@ -334,6 +329,16 @@ public class FunctionStatsManager extends ComponentStatsManager {
     private static double averageLatency(Summary.DataPoint latency) {
         long count = latency.getCount();
         return count <= 0 ? 0 : latency.getSum() / count;
+    }
+
+    @Override
+    public EvictingQueue<FunctionStatus.ExceptionInformation> getLatestUserExceptions() {
+        return latestUserExceptions.snapshot();
+    }
+
+    @Override
+    public EvictingQueue<FunctionStatus.ExceptionInformation> getLatestSystemExceptions() {
+        return latestSystemExceptions.snapshot();
     }
 
     @Override

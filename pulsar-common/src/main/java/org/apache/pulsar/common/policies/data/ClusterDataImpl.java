@@ -231,7 +231,7 @@ public final class ClusterDataImpl implements  ClusterData, Cloneable {
                 .authenticationPlugin(authenticationPlugin)
                 .authenticationParameters(authenticationParameters)
                 .proxyProtocol(proxyProtocol)
-                .peerClusterNames(peerClusterNames)
+                .peerClusterNames(peerClusterNames == null ? null : new LinkedHashSet<>(peerClusterNames))
                 .brokerClientTlsEnabled(brokerClientTlsEnabled)
                 .tlsAllowInsecureConnection(tlsAllowInsecureConnection)
                 .brokerClientTlsEnabledWithKeyStore(brokerClientTlsEnabledWithKeyStore)

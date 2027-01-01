@@ -20,7 +20,9 @@ package org.apache.pulsar.client.impl.v5;
 
 import java.util.Optional;
 import org.apache.pulsar.client.api.v5.Message;
+import org.apache.pulsar.client.api.v5.PulsarClient;
 import org.apache.pulsar.client.api.v5.schema.Schema;
+import org.apache.pulsar.client.impl.PulsarClientImpl;
 import org.apache.pulsar.common.classification.InterfaceAudience;
 
 /**
@@ -43,6 +45,15 @@ public final class V5Interop {
     /** Adapts a V5 schema to the v4 schema interface. */
     public static <T> org.apache.pulsar.client.api.Schema<T> toV4Schema(Schema<T> v5Schema) {
         return SchemaAdapter.toV4(v5Schema);
+    }
+
+    /**
+     * Returns the v4 client that a V5 client wraps, which owns its connections.
+     *
+     * @return the wrapped v4 client, or empty if the client isn't this implementation's
+     */
+    public static Optional<PulsarClientImpl> v4Client(PulsarClient v5Client) {
+        return v5Client instanceof PulsarClientV5 client ? Optional.of(client.v4Client()) : Optional.empty();
     }
 
     /**
