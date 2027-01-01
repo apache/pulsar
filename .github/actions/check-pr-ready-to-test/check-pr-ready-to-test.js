@@ -132,7 +132,7 @@ async function resolveReviews({ github, owner, repo, number, config }) {
     if (!threads.pageInfo.hasNextPage) {
       break;
     }
-    // Fail instead of requesting the same page forever if the API doesn't return a new cursor
+    // Throw an error instead of requesting the same page forever if the API doesn't return a new cursor
     if (!threads.pageInfo.endCursor || threads.pageInfo.endCursor === cursor) {
       throw new Error(`Couldn't read all review threads of #${number}: the next page has no new cursor.`);
     }
@@ -323,7 +323,7 @@ ${steps.map((step, index) => `${index + 1}. ${step}`).join('\n')}
 /**
  * Finds the reasons why the reviews don't make the pull request ready for testing without the label.
  * Approvals replace the label, but unlike the label they don't override the draft and stack checks.
- * A failing query fails the check, which can be re-run.
+ * A failing query throws an error. The action logs it as a warning and lets the CI run.
  */
 async function findReviewBlockers({ github, core, owner, repo, number, config }) {
   const { label, requiredApprovals } = config;

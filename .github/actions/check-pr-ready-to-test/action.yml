@@ -24,6 +24,7 @@ description: >
   the required approvals from committers, no changes requested by committers, no unresolved review
   threads with committer comments and it's neither a draft nor stacked on top of another open pull
   request. Other pull requests are expected to be tested in the contributor's own fork.
+  An unexpected error in the check itself is logged as a warning and doesn't stop the CI.
 inputs:
   github-token:
     description: "Token used for reading the pull request state"
@@ -76,5 +77,11 @@ runs:
       with:
         github-token: ${{ inputs.github-token }}
         script: |
-          const checkPrReadyToTest = require(`${process.env.ACTION_PATH}/check-pr-ready-to-test.js`);
-          await checkPrReadyToTest({ github, context, core });
+          // An unexpected error in the check, such as a bug or a failing GitHub API request, must not block
+          // the CI. A pull request that isn't ready is reported with core.setFailed, not with an error.
+          try {
+            const checkPrReadyToTest = require(`${process.env.ACTION_PATH}/check-pr-ready-to-test.js`);
+            await checkPrReadyToTest({ github, context, core });
+          } catch (error) {
+            core.warning(`The PR readiness check failed unexpectedly, running the CI without it: ${error?.stack || error}`);
+          }

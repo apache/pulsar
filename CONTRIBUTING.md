@@ -382,7 +382,8 @@ it once the PR is ready, instead of using `/pulsarbot rerun`. Do the same when t
 30 days, since GitHub doesn't allow re-running it.
 
 Review threads that only have comments from the PR author don't count as unresolved, and documentation-only
-changes aren't subject to this check. The number of approvals and the other rules are configured with the
+changes aren't subject to this check. If the check itself fails unexpectedly, for example because of a GitHub
+API error, it logs a warning and CI runs. The number of approvals and the other rules are configured with the
 inputs of the [`check-pr-ready-to-test`](.github/actions/check-pr-ready-to-test/action.yml) action.
 
 **Use the `ready-to-test` label only when you are sure that the PR needs a CI run in `apache/pulsar` before
