@@ -84,6 +84,11 @@ stack for itself, as `up` does, and stops it when the run ends; start the stack 
 none. A run whose metrics can't be collected, such as without the Docker Compose plugin, says so and goes on without
 them.
 
+With many topics, the brokers' metrics cost more than the messages may: a broker with 1,000 topics of 4 subscriptions
+has 36 MB of them, which take it most of a second at each scrape. VictoriaMetrics takes up to 256 MB; a stack that was
+started before it did has to be started anew, with `down` and `up`. When you compare the CPU of small loads on many
+topics, use `--no-metrics` and `topicStats.source: none`.
+
 The scenario's `metrics.intervalSeconds`, 5 by default, sets how often VictoriaMetrics scrapes, and the periods of the
 broker's stats, which have to match it: the broker computes the stats in its metrics over each period and starts over,
 so a scrape interval that is longer than the period misses periods, and a shorter one sees the same stats more than

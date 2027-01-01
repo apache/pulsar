@@ -25,6 +25,9 @@ import java.util.List;
 import lombok.Cleanup;
 import org.apache.pulsar.client.api.v5.config.SubscriptionInitialPosition;
 import org.apache.pulsar.client.api.v5.schema.Schema;
+import org.apache.pulsar.common.naming.TopicName;
+import org.apache.pulsar.common.policies.data.ScalableTopicStats;
+import org.awaitility.Awaitility;
 import org.testng.annotations.Test;
 
 /**
@@ -99,6 +102,29 @@ public class V5BuilderReuseTest extends V5ClientBaseTest {
         List<String> sent = send(topic, 20);
         assertThat(received(a, sent.size())).containsExactlyInAnyOrderElementsOf(sent);
         assertThat(received(b, sent.size())).containsExactlyInAnyOrderElementsOf(sent);
+    }
+
+    @Test(timeOut = 60_000)
+    public void testStreamConsumerNamesOnSameNamespaceSubscription() throws Exception {
+        StreamConsumerBuilder<String> builder = v5Client.newStreamConsumer(Schema.string())
+                .namespace(getNamespace()).subscriptionName("sub");
+        @Cleanup
+        StreamConsumer<String> a = builder.subscribe();
+        @Cleanup
+        StreamConsumer<String> b = builder.subscribe();
+        assertThat(a.consumerName()).isNotEmpty();
+        assertThat(b.consumerName()).isNotEmpty().isNotEqualTo(a.consumerName());
+
+        // Each consumer must keep its own identity when the namespace watcher discovers a topic.
+        String topic = newScalableTopic(2);
+        String suffix = "-" + TopicName.get(topic).getLocalName();
+        Awaitility.await().untilAsserted(() -> {
+            var subscription = admin.scalableTopics().getStats(topic).getSubscriptions().get("sub");
+            assertThat(subscription).isNotNull();
+            assertThat(subscription.getConsumers()).filteredOn(ScalableTopicStats.ConsumerStats::isConnected)
+                    .extracting(ScalableTopicStats.ConsumerStats::getConsumerName)
+                    .containsExactlyInAnyOrder(a.consumerName() + suffix, b.consumerName() + suffix);
+        });
     }
 
     private static List<String> received(StreamConsumer<String> consumer, int expected) throws Exception {

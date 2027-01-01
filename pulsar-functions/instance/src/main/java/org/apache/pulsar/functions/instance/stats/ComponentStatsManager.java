@@ -46,6 +46,22 @@ public abstract class ComponentStatsManager implements AutoCloseable {
     protected final EvictingQueue<FunctionStatus.ExceptionInformation> emptyQueue =
             EvictingQueue.create(0);
 
+    /** Serialize eviction and insertion with snapshots so status readers never iterate the live queue. */
+    static final class ExceptionHistory {
+        private static final int CAPACITY = 10;
+        private final EvictingQueue<FunctionStatus.ExceptionInformation> exceptions = EvictingQueue.create(CAPACITY);
+
+        synchronized void add(FunctionStatus.ExceptionInformation info) {
+            exceptions.add(info);
+        }
+
+        synchronized EvictingQueue<FunctionStatus.ExceptionInformation> snapshot() {
+            EvictingQueue<FunctionStatus.ExceptionInformation> snapshot = EvictingQueue.create(CAPACITY);
+            snapshot.addAll(exceptions);
+            return snapshot;
+        }
+    }
+
     public static final String USER_METRIC_PREFIX = "user_metric_";
 
     public static final String[] METRICS_LABEL_NAMES =
