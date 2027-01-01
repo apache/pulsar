@@ -23,6 +23,7 @@ import io.github.merlimat.slog.Logger;
 import io.netty.util.Timeout;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -33,6 +34,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
+import org.apache.pulsar.client.api.MessageIdAdv;
 import org.apache.pulsar.client.api.v5.Message;
 import org.apache.pulsar.client.api.v5.MessageId;
 import org.apache.pulsar.client.api.v5.PulsarClientException;
@@ -194,19 +196,23 @@ final class MultiTopicQueueConsumer<T> implements QueueConsumerImpl<T> {
         };
         return dagWatch.start()
                 .thenCompose(layout -> ScalableQueueConsumer.createAsyncImpl(
-                        client, v5Schema, perTopicConf(topicName), dagWatch, layout, sink, dlqPolicy))
+                        client, v5Schema, perTopicConf(topicName), dagWatch, layout, sink, dlqPolicy,
+                        qc -> state.attempt = new AttachAttempt<>(qc)))
                 .thenAccept(qc -> {
                     // closeTopic cancels the state when the topic leaves the matching set
                     // while this attempt is in flight: close what it opened.
                     if (closed || !state.consumer.complete(qc)) {
+                        state.releaseFailedAttempt();
                         qc.closeAsync();
                         return;
                     }
+                    state.attempt.succeeded();
                     log.info().attr("topic", topicName).log("Per-topic consumer attached");
                 })
                 .exceptionally(ex -> {
                     Throwable cause = ex instanceof CompletionException ce && ce.getCause() != null
                             ? ce.getCause() : ex;
+                    state.releaseFailedAttempt();
                     // No retry once the topic has left the matching set: it may be gone for good.
                     if (!closed && !state.consumer.isDone()) {
                         scheduleRetry(topicName, state);
@@ -287,6 +293,12 @@ final class MultiTopicQueueConsumer<T> implements QueueConsumerImpl<T> {
                         .log("Per-topic consumer detached"));
     }
 
+    /** The attempt at attaching the topic, or null between two attempts. */
+    @VisibleForTesting
+    AttachAttempt<T> attachAttemptForTesting(String topicName) {
+        return perTopic.get(topicName).attempt;
+    }
+
     /**
      * The scalable topics this namespace consumer currently has an attached per-topic consumer for.
      * Lets tests assert that topics are attached/detached as the namespace's matching set changes
@@ -332,21 +344,27 @@ final class MultiTopicQueueConsumer<T> implements QueueConsumerImpl<T> {
 
     @Override
     public void acknowledge(MessageId messageId) {
-        routeAck(messageId, ptc -> ptc.acknowledge(messageId));
+        routeAck(messageId, attempt -> attempt.consumer.acknowledge(messageId));
     }
 
     @Override
     public void acknowledge(MessageId messageId, Transaction txn) {
-        routeAck(messageId, ptc -> ptc.acknowledge(messageId, txn));
+        routeAck(messageId, attempt -> {
+            // A new attempt that hasn't subscribed to the segment yet could only pass on the ack later, possibly after
+            // the transaction has ended. Drop it instead: the message of the failed attempt is redelivered.
+            if (attempt.attached || attempt.consumer.isSubscribed(messageId)) {
+                attempt.consumer.acknowledge(messageId, txn);
+            }
+        });
     }
 
     @Override
     public void negativeAcknowledge(MessageId messageId) {
-        routeAck(messageId, ptc -> ptc.negativeAcknowledge(messageId));
+        routeAck(messageId, attempt -> attempt.negativeAcknowledge(messageId));
     }
 
-    /** Look up the per-topic consumer via the parent topic tag and delegate. */
-    private void routeAck(MessageId messageId, java.util.function.Consumer<QueueConsumer<T>> action) {
+    /** Look up the attempt that attaches, or attached, the topic of the parent topic tag, and delegate. */
+    private void routeAck(MessageId messageId, java.util.function.Consumer<AttachAttempt<T>> action) {
         if (!(messageId instanceof MessageIdV5 id)) {
             throw new IllegalArgumentException("Expected MessageIdV5, got: " + messageId.getClass());
         }
@@ -356,15 +374,22 @@ final class MultiTopicQueueConsumer<T> implements QueueConsumerImpl<T> {
                     + " delivered through a multi-topic consumer?");
         }
         PerTopicState<T> state = perTopic.get(parent);
-        ScalableQueueConsumer<T> consumer = state != null ? state.attachedConsumer() : null;
-        if (consumer == null) {
+        AttachAttempt<T> attempt = state != null ? state.attempt : null;
+        // Only the consumer that delivered a chunked message knows all of its chunks. The one of a new attempt
+        // would acknowledge the last chunk alone, and the message could be lost. So the ack or negative ack of such a
+        // message is dropped until the topic is attached: the message stays unacknowledged.
+        if (attempt == null || isChunked(id) && state.attachedConsumer() == null) {
             // Topic was removed between deliver and ack. Fine — broker has dropped the
-            // session for that topic. Drop the ack silently.
+            // session for that topic. Drop the ack silently, as for a chunked message (see above).
             log.debug().attr("topic", parent)
-                    .log("Ack for removed topic; dropping");
+                    .log("Ack for a topic that was removed or isn't attached yet; dropping");
             return;
         }
-        action.accept(consumer);
+        action.accept(attempt);
+    }
+
+    private static boolean isChunked(MessageIdV5 id) {
+        return id.v4MessageId() instanceof MessageIdAdv adv && adv.getFirstChunkMessageId() != null;
     }
 
     @Override
@@ -447,8 +472,8 @@ final class MultiTopicQueueConsumer<T> implements QueueConsumerImpl<T> {
      * Per-topic bookkeeping, from when the topic joins the matching set until it leaves it.
      * Messages flow directly into the shared mux via the sink the wrapper installed on the
      * per-topic consumer at create-time, so there's no pump thread to start/stop here — just
-     * hold the underlying consumer, once attached, for ack routing and clean shutdown, and the
-     * pending retry while attaching it fails.
+     * hold the underlying consumer, for ack routing and, once attached, for clean shutdown, and
+     * the pending retry while attaching it fails.
      */
     private static final class PerTopicState<T> {
         /**
@@ -457,10 +482,84 @@ final class MultiTopicQueueConsumer<T> implements QueueConsumerImpl<T> {
          */
         private final CompletableFuture<ScalableQueueConsumer<T>> consumer = new CompletableFuture<>();
         private volatile Timeout retry;
+        /**
+         * The attempt in progress, or the one that attached the topic, for the acks. Null before the first attempt has
+         * a consumer, and between two attempts.
+         */
+        private volatile AttachAttempt<T> attempt;
 
         /** The per-topic consumer, or null while the topic isn't attached. */
         ScalableQueueConsumer<T> attachedConsumer() {
             return consumer.isDone() && !consumer.isCompletedExceptionally() ? consumer.getNow(null) : null;
+        }
+
+        /** Forget the attempt that failed, with the negative acks that wait for it. */
+        void releaseFailedAttempt() {
+            AttachAttempt<T> failed = attempt;
+            attempt = null;
+            if (failed != null) {
+                failed.failed();
+            }
+        }
+    }
+
+    /**
+     * An attempt at attaching a topic. It exists before its consumer subscribes, since that delivers the messages of a
+     * segment while it is still subscribing to others.
+     */
+    @VisibleForTesting
+    static final class AttachAttempt<T> {
+        private final ScalableQueueConsumer<T> consumer;
+        private volatile boolean attached;
+        /**
+         * The negative acks that wait until the topic is attached. One for each message, the latest: a message can be
+         * redelivered during the attempt, after the processing timeout. Null once the attempt has ended.
+         */
+        private Map<MessageId, MessageId> waitingNegativeAcks = new HashMap<>();
+
+        AttachAttempt(ScalableQueueConsumer<T> consumer) {
+            this.consumer = consumer;
+        }
+
+        /**
+         * Pass the negative ack on if the topic is attached, and not before. The consumer is closed if the attempt
+         * fails, and a negative ack given to a closing segment consumer can close its connection, which other
+         * producers and consumers share. The messages of a failed attempt are redelivered anyway.
+         */
+        void negativeAcknowledge(MessageId messageId) {
+            if (!attached) {
+                synchronized (this) {
+                    if (waitingNegativeAcks != null) {
+                        waitingNegativeAcks.put(messageId, messageId);
+                        return;
+                    }
+                }
+            }
+            // The attempt can have ended since the first check.
+            if (attached) {
+                consumer.negativeAcknowledge(messageId);
+            }
+        }
+
+        /** The topic is attached. */
+        void succeeded() {
+            Map<MessageId, MessageId> negativeAcks;
+            synchronized (this) {
+                negativeAcks = waitingNegativeAcks;
+                waitingNegativeAcks = null;
+                attached = true;
+            }
+            negativeAcks.values().forEach(consumer::negativeAcknowledge);
+        }
+
+        /** The consumer is closed. */
+        synchronized void failed() {
+            waitingNegativeAcks = null;
+        }
+
+        @VisibleForTesting
+        synchronized int waitingNegativeAcks() {
+            return waitingNegativeAcks == null ? 0 : waitingNegativeAcks.size();
         }
     }
 }

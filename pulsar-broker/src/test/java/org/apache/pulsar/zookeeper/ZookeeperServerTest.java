@@ -89,6 +89,10 @@ public class ZookeeperServerTest implements Closeable {
         return serverFactory.getLocalPort();
     }
 
+    public void expireSession(long sessionId) {
+        zks.expire(sessionId);
+    }
+
     public String getHostPort() {
         return hostPort;
     }

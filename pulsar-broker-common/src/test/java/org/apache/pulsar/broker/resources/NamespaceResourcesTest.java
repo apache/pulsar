@@ -30,18 +30,26 @@ import java.nio.charset.StandardCharsets;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import org.apache.pulsar.broker.resources.NamespaceResources.PartitionedTopicResources;
 import org.apache.pulsar.common.naming.NamespaceName;
 import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.partition.PartitionedTopicMetadata;
 import org.apache.pulsar.common.policies.data.Policies;
 import org.apache.pulsar.metadata.api.MetadataStore;
+import org.apache.pulsar.metadata.api.MetadataStoreConfig;
+import org.apache.pulsar.metadata.api.MetadataStoreException;
 import org.apache.pulsar.metadata.api.MetadataStoreException.AlreadyClosedException;
 import org.apache.pulsar.metadata.api.MetadataStoreException.AlreadyExistsException;
 import org.apache.pulsar.metadata.api.MetadataStoreException.BadVersionException;
 import org.apache.pulsar.metadata.api.MetadataStoreException.ContentDeserializationException;
 import org.apache.pulsar.metadata.api.MetadataStoreException.NotFoundException;
+import org.apache.pulsar.metadata.api.extended.MetadataStoreExtended;
+import org.apache.pulsar.metadata.impl.FaultInjectionMetadataStore;
+import org.assertj.core.api.InstanceOfAssertFactories;
 import org.testng.annotations.Test;
 
 public class NamespaceResourcesTest {
@@ -121,6 +129,47 @@ public class NamespaceResourcesTest {
     }
 
     @Test
+    public void testListNamespacesReportsClosedStore() throws Exception {
+        try (MetadataStore store = newMemoryStore(); Closer caches = Closer.create()) {
+            NamespaceResources resources = newNamespaceResources(store, caches);
+            String tenant = "tenant-" + UUID.randomUUID();
+            store.close();
+
+            assertThat(resources.listNamespacesAsync(tenant))
+                    .as("listing the namespaces of a tenant on a closed store")
+                    .failsWithin(5, TimeUnit.SECONDS)
+                    .withThrowableOfType(ExecutionException.class)
+                    .withCauseInstanceOf(AlreadyClosedException.class);
+        }
+    }
+
+    @Test
+    public void testListNamespacesReportsFailureOfChildNode() throws Exception {
+        try (FaultInjectionMetadataStore store = new FaultInjectionMetadataStore(
+                     MetadataStoreExtended.create("memory:local", MetadataStoreConfig.builder().build()));
+             Closer caches = Closer.create()) {
+            NamespaceResources resources = newNamespaceResources(store, caches);
+            String tenant = "tenant-" + UUID.randomUUID();
+            resources.createPolicies(NamespaceName.get(tenant, "ns1"), new Policies());
+            resources.createPolicies(NamespaceName.get(tenant, "ns2"), new Policies());
+            MetadataStoreException failure = new MetadataStoreException("injected failure");
+            store.failConditional(failure, (op, path) -> op == FaultInjectionMetadataStore.OperationType.GET_CHILDREN
+                    && path.equals("/admin/policies/" + tenant + "/ns1"));
+
+            assertThat(resources.listNamespacesAsync(tenant))
+                    .as("listing the namespaces of a tenant when reading one of them fails")
+                    .failsWithin(5, TimeUnit.SECONDS)
+                    .withThrowableOfType(ExecutionException.class)
+                    .withCause(failure);
+            assertThat(resources.listNamespacesAsync(tenant))
+                    .as("listing the namespaces of a tenant after the store recovered")
+                    .succeedsWithin(5, TimeUnit.SECONDS)
+                    .asInstanceOf(InstanceOfAssertFactories.list(String.class))
+                    .containsExactlyInAnyOrder("ns1", "ns2");
+        }
+    }
+
+    @Test
     public void testDeletePoliciesAsyncReportsClosedStore() throws Exception {
         try (MetadataStore store = newMemoryStore(); Closer caches = Closer.create()) {
             NamespaceResources resources = newNamespaceResources(store, caches);
@@ -143,7 +192,8 @@ public class NamespaceResourcesTest {
             Throwable failure = resources
                     .runWithMarkDeleteAsync(topic, () -> CompletableFuture.completedFuture(null))
                     .handle((ignored, error) -> error).get(5, TimeUnit.SECONDS);
-            assertThat(failure).isInstanceOf(AlreadyClosedException.class);
+            assertThat(failure).isInstanceOf(CompletionException.class)
+                    .hasCauseInstanceOf(AlreadyClosedException.class);
         }
     }
 
@@ -155,11 +205,13 @@ public class NamespaceResourcesTest {
             long versionBeforeMark = store.get(PARTITIONED_TOPIC_PATH).get(5, TimeUnit.SECONDS)
                     .orElseThrow().getStat().getVersion();
 
+            var deleteFailure = new AtomicReference<Throwable>();
             Throwable failure = resources.runWithMarkDeleteAsync(PARTITIONED_TOPIC,
-                    () -> store.delete(PARTITIONED_TOPIC_PATH, Optional.of(versionBeforeMark)))
+                    () -> store.delete(PARTITIONED_TOPIC_PATH, Optional.of(versionBeforeMark))
+                            .whenComplete((ignored, error) -> deleteFailure.set(error)))
                     .handle((ignored, error) -> error).get(5, TimeUnit.SECONDS);
 
-            assertThat(failure).isInstanceOf(BadVersionException.class);
+            assertThat(failure).isSameAs(deleteFailure.get()).hasCauseInstanceOf(BadVersionException.class);
             assertThat(resources.getPartitionedTopicMetadataAsync(PARTITIONED_TOPIC, true).get(5, TimeUnit.SECONDS))
                     .as("the partitioned topic remains and its deletion mark is cleared")
                     .map(metadata -> metadata.deleted).contains(false);
@@ -174,15 +226,33 @@ public class NamespaceResourcesTest {
             long versionBeforeMark = store.get(PARTITIONED_TOPIC_PATH).get(5, TimeUnit.SECONDS)
                     .orElseThrow().getStat().getVersion();
 
+            var deleteFailure = new AtomicReference<Throwable>();
             Throwable failure = resources.runWithMarkDeleteAsync(PARTITIONED_TOPIC, () -> {
                 CompletableFuture<Void> delete = store.delete(PARTITIONED_TOPIC_PATH, Optional.of(versionBeforeMark));
                 // A competing deletion removes the marked node before rollback sees the version conflict.
-                return delete.exceptionallyCompose(error ->
-                        resources.deletePartitionedTopicAsync(PARTITIONED_TOPIC).thenCompose(ignored -> delete));
+                return delete.exceptionallyCompose(error -> {
+                    deleteFailure.set(error);
+                    return resources.deletePartitionedTopicAsync(PARTITIONED_TOPIC).thenCompose(ignored -> delete);
+                });
             }).handle((ignored, error) -> error).get(5, TimeUnit.SECONDS);
 
-            assertThat(failure).isInstanceOf(BadVersionException.class);
+            assertThat(failure).isSameAs(deleteFailure.get()).hasCauseInstanceOf(BadVersionException.class);
             assertThat(resources.partitionedTopicExists(PARTITIONED_TOPIC)).isFalse();
+        }
+    }
+
+    @Test
+    public void testDeletePreservesFailureWhenMetadataIsMissing() throws Exception {
+        try (MetadataStore store = newMemoryStore(); Closer caches = Closer.create()) {
+            PartitionedTopicResources resources = newNamespaceResources(store, caches).getPartitionedTopicResources();
+            // Without a deletion mark, the supplier's wrapper must survive the path that skips rollback.
+            var deleteFailure = new CompletionException(new AlreadyClosedException());
+
+            Throwable failure = resources.runWithMarkDeleteAsync(PARTITIONED_TOPIC,
+                    () -> CompletableFuture.failedFuture(deleteFailure))
+                    .handle((ignored, error) -> error).get(5, TimeUnit.SECONDS);
+
+            assertThat(failure).isSameAs(deleteFailure);
         }
     }
 

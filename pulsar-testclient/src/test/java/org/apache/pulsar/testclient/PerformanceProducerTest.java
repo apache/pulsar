@@ -18,10 +18,14 @@
  */
 package org.apache.pulsar.testclient;
 
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.fail;
 import com.google.common.collect.Range;
 import com.google.common.collect.Sets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -31,6 +35,7 @@ import org.apache.pulsar.client.api.Consumer;
 import org.apache.pulsar.client.api.Message;
 import org.apache.pulsar.client.api.SubscriptionType;
 import org.apache.pulsar.common.policies.data.ClusterData;
+import org.apache.pulsar.common.policies.data.ScalableSubscriptionType;
 import org.apache.pulsar.common.policies.data.TenantInfoImpl;
 import org.awaitility.Awaitility;
 import org.testng.Assert;
@@ -72,6 +77,41 @@ public class PerformanceProducerTest extends MockedPulsarServiceBaseTest {
         if (exitCode != 0) {
             fail("Unexpected JVM exit code " + exitCode);
         }
+    }
+
+    @Test(timeOut = 60000)
+    public void testMessageLimit() throws Exception {
+        for (String api : new String[]{"v4", "v5"}) {
+            String topic = testTopic + UUID.randomUUID();
+            try (Consumer<byte[]> consumer = pulsarClient.newConsumer().topic(topic).subscriptionName("limit")
+                    .subscribe()) {
+                String args = String.format("%s --client-api %s -r 10000 -u %s -m 1000 -threads 4",
+                        topic, api, pulsar.getBrokerServiceUrl());
+                new PerformanceProducer().run(args.split(" "));
+                long stored = 0;
+                while (consumer.receive(1, TimeUnit.SECONDS) != null) {
+                    stored++;
+                }
+                Assert.assertEquals(stored, 1000L, api);
+            }
+        }
+    }
+
+    @Test(timeOut = 60000)
+    public void testProduceWithChunking() throws Exception {
+        String topic = "topic://" + myNamespace + "/test-" + UUID.randomUUID();
+        admin.scalableTopics().createScalableTopic(topic, 1);
+        admin.scalableTopics().createSubscription(topic, "sub", ScalableSubscriptionType.QUEUE);
+        PerformanceProducer args = new PerformanceProducer();
+        args.parse(new String[]{"--chunking", "-u", pulsar.getBrokerServiceUrl(), topic});
+        args.validate();
+
+        PerformanceProducerV5 perf = new PerformanceProducerV5(args);
+        try (var client = perf.createClient();
+             var producer = perf.createProducerBuilder(client, 0, topic).create()) {
+            producer.newMessage().value(new byte[conf.getMaxMessageSize() + 1]).send();
+        }
+        assertThat(admin.scalableTopics().getStats(topic).getSubscriptions().get("sub").getMsgBacklog()).isEqualTo(2);
     }
 
     @Test(timeOut = 20000)
@@ -179,11 +219,23 @@ public class PerformanceProducerTest extends MockedPulsarServiceBaseTest {
         Assert.assertEquals(10, pulsar.getAdminClient().topics().getPartitionedTopicMetadata(topic).partitions);
     }
 
-    @Test
-    public void testNotExistIMessageFormatter() {
-        IMessageFormatter msgFormatter =
-                PerformanceProducerBase.getMessageFormatter("org.apache.pulsar.testclient.NonExistentFormatter");
-        Assert.assertNull(msgFormatter);
+    @Test(timeOut = 30000)
+    public void testMissingMessageFormatter() throws Exception {
+        String formatterClass = "org.apache.pulsar.testclient.NonExistentFormatter";
+        Path payload = Files.createTempFile("payload", ".txt");
+        try {
+            Files.writeString(payload, "message-%i");
+            PerformanceProducer producer = new PerformanceProducer();
+            producer.parse(new String[]{"-f", payload.toString(), "--format-payload", "--format-class", formatterClass,
+                    "-m", "1", "-u", pulsar.getBrokerServiceUrl(), testTopic + UUID.randomUUID()});
+
+            assertThatThrownBy(producer::call)
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining(formatterClass)
+                    .hasCauseInstanceOf(ClassNotFoundException.class);
+        } finally {
+            Files.deleteIfExists(payload);
+        }
     }
 
     @Test

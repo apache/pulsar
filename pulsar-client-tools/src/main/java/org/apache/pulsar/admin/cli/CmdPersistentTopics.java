@@ -19,12 +19,10 @@
 package org.apache.pulsar.admin.cli;
 
 import static org.apache.commons.lang3.StringUtils.isNotBlank;
+import static org.apache.pulsar.admin.cli.CmdTopics.printMessagePayload;
 import static org.apache.pulsar.admin.cli.CmdTopics.printMessages;
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
-import io.netty.buffer.ByteBuf;
-import io.netty.buffer.ByteBufUtil;
-import io.netty.buffer.Unpooled;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -614,8 +612,7 @@ public class CmdPersistentTopics extends CmdBase {
 
             Message<byte[]> message = getPersistentTopics().getMessageById(persistentTopic, ledgerId, entryId);
 
-            ByteBuf date = Unpooled.wrappedBuffer(message.getData());
-            System.out.println(ByteBufUtil.prettyHexDump(date));
+            printMessagePayload(message.getData());
         }
     }
 

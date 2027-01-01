@@ -1,0 +1,42 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# A rolling upgrade of the brokers under a stream processor on scalable topics: 5,000 msg/s to three topics of 64
+# segments, read by one application of 16 pods with stream consumers, while each of the two brokers is stopped once and
+# started again. The segments of the stopped broker move to the other one, and so do the controllers of the topics that
+# it had. A new controller keeps the pods' segments for them for a grace period,
+# scalableTopicConsumerSessionGracePeriodSeconds, 60 s by default. The report's Broker restarts section shows how long
+# the segments delivered nothing, and how long each broker took to stop.
+extends: iot-scalable-telemetry-stream-broker-restarts-control.yaml
+workloads:
+  iotTelemetry:
+    topics:
+      partitions: null
+      prefix: topic://public/broker-restarts/iot-fleet-telemetry-
+      scalable:
+        initialSegments: 64
+    gateways:
+      producer:
+        # The V5 client's own routing
+        keyRouting: null
+    applications:
+      # The type of the consumer decides what these do for the v4 client
+      subscriptionType: null
+      acknowledgment: null
+      scalableConsumer: stream
+      client:
+        maxTotalReceiverQueueSize: null

@@ -39,6 +39,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.google.gson.Gson;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
+import io.grpc.StatusRuntimeException;
 import io.kubernetes.client.custom.Quantity;
 import io.kubernetes.client.openapi.ApiException;
 import io.kubernetes.client.openapi.apis.AppsV1Api;
@@ -60,6 +61,8 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 import java.util.stream.Collectors;
 import org.apache.commons.lang3.JavaVersion;
@@ -341,6 +344,20 @@ public class KubernetesRuntimeTest {
         config.setClusterName("standalone");
 
         return config;
+    }
+
+    @Test
+    public void testGetMetricsFailsWhenInstanceIsUnavailable() throws Exception {
+        factory = createKubernetesRuntimeFactory(null, 10, 1.0, 1.0);
+        InstanceConfig config = createJavaInstanceConfig(FunctionDetails.Runtime.JAVA, false);
+        config.getFunctionDetails().setParallelism(1);
+        KubernetesRuntime runtime = factory.createContainer(config, userJarFile, userJarFile, null, null, 30L);
+        runtime.reinitialize();
+        runtime.getChannel()[0].shutdownNow();
+
+        assertThat(runtime.getMetrics(0)).failsWithin(10, TimeUnit.SECONDS)
+                .withThrowableOfType(ExecutionException.class)
+                .withCauseInstanceOf(StatusRuntimeException.class);
     }
 
     @Test
@@ -1036,6 +1053,34 @@ public class KubernetesRuntimeTest {
                         .clientAuthenticationParameters("{\"authParam1\": \"authParamValue1\"}").build());
 
         verifyGolangInstance(config);
+    }
+
+    @Test
+    public void testGolangInstanceIdUsesPodShard() throws Exception {
+        InstanceConfig config = createGolangInstanceConfig();
+        config.setInstanceId(-1);
+        String userConfig = "{\"message\":\"literal $SHARD_ID\",\"instanceID\":-1}";
+        config.getFunctionDetails().setParallelism(2).setUserConfig(userConfig);
+        factory = createKubernetesRuntimeFactory(null, 10, 1.0, 1.0);
+        KubernetesRuntime container = factory.createContainer(config, userJarFile, userJarFile,
+                null, null, 30L);
+        List<String> args = container.getProcessArgs();
+        String configArg = args.get(args.indexOf("-instance-conf") + 1);
+
+        // Expand the same command argument in each pod's shell, without running the Go binary.
+        for (int shardId = 0; shardId < 2; shardId++) {
+            Process shell = new ProcessBuilder("sh", "-c", "SHARD_ID=" + shardId + "; set -- " + configArg
+                    + "; [ \"$#\" -eq 1 ] && printf '%s' \"$1\"").start();
+            try {
+                assertThat(shell.waitFor(10, TimeUnit.SECONDS)).isTrue();
+                assertThat(shell.exitValue()).isZero();
+                var json = ObjectMapperFactory.getMapper().getObjectMapper().readTree(shell.getInputStream());
+                assertThat(json.get("instanceID").numberValue()).isEqualTo(shardId);
+                assertThat(json.get("userConfig").textValue()).isEqualTo(userConfig);
+            } finally {
+                shell.destroyForcibly();
+            }
+        }
     }
 
     @SuppressWarnings("deprecation")

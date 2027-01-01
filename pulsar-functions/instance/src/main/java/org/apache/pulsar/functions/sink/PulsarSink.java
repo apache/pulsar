@@ -21,25 +21,28 @@ package org.apache.pulsar.functions.sink;
 import com.google.common.annotations.VisibleForTesting;
 import java.nio.charset.StandardCharsets;
 import java.util.Base64;
+import java.util.HashSet;
 import java.util.Map;
 import java.util.Optional;
-import java.util.concurrent.CompletableFuture;
+import java.util.Set;
 import java.util.function.Function;
 import lombok.CustomLog;
 import org.apache.commons.lang3.StringUtils;
-import org.apache.pulsar.client.api.MessageId;
 import org.apache.pulsar.client.api.Producer;
+import org.apache.pulsar.client.api.ProducerBuilder;
 import org.apache.pulsar.client.api.PulsarClient;
 import org.apache.pulsar.client.api.PulsarClientException;
 import org.apache.pulsar.client.api.Schema;
 import org.apache.pulsar.client.api.TypedMessageBuilder;
 import org.apache.pulsar.client.api.schema.GenericRecord;
 import org.apache.pulsar.client.api.schema.KeyValueSchema;
+import org.apache.pulsar.client.impl.TypedMessageBuilderImpl;
 import org.apache.pulsar.client.impl.schema.AutoConsumeSchema;
 import org.apache.pulsar.common.functions.ConsumerConfig;
 import org.apache.pulsar.common.functions.FunctionConfig;
 import org.apache.pulsar.common.schema.KeyValueEncodingType;
 import org.apache.pulsar.common.schema.SchemaType;
+import org.apache.pulsar.common.util.FutureUtil;
 import org.apache.pulsar.common.util.Reflections;
 import org.apache.pulsar.functions.api.Record;
 import org.apache.pulsar.functions.instance.AbstractSinkRecord;
@@ -67,6 +70,7 @@ public class PulsarSink<T> implements Sink<T> {
     PulsarSinkProcessor<T> pulsarSinkProcessor;
 
     private final TopicSchema topicSchema;
+    private SinkContext sinkContext;
     private Schema<T> schema;
     private ProducerBuilderFactory producerBuilderFactory;
 
@@ -81,13 +85,19 @@ public class PulsarSink<T> implements Sink<T> {
 
     abstract class PulsarSinkProcessorBase implements PulsarSinkProcessor<T> {
         protected Producer<T> getProducer(String destinationTopic, Schema<T> schema) {
-            return getProducer(destinationTopic, schema, null, null);
+            return getProducer(destinationTopic, schema, null, null, false);
         }
 
         protected Producer<T> getProducer(String topicName, Schema<T> schema, String producerName, String partitionId) {
+            return getProducer(topicName, schema, producerName, partitionId, false);
+        }
+
+        protected Producer<T> getProducer(String topicName, Schema<T> schema, String producerName, String partitionId,
+                                          boolean disableBatchingForOrderedOutput) {
             return producerCache.getOrCreateProducer(ProducerCache.CacheArea.SINK_RECORD_CACHE, topicName, partitionId,
                     () -> {
-                        Producer<T> producer = createProducer(topicName, schema, producerName);
+                        Producer<T> producer = createProducer(topicName, schema, producerName,
+                                disableBatchingForOrderedOutput);
                         log.info()
                                 .attr("producerName", producerName)
                                 .attr("topic", topicName)
@@ -197,6 +207,9 @@ public class PulsarSink<T> implements Sink<T> {
 
     @VisibleForTesting
     class PulsarSinkEffectivelyOnceProcessor extends PulsarSinkProcessorBase {
+        private final Set<String> pendingSourcePartitions = new HashSet<>();
+        private boolean closed;
+
         @Override
         public TypedMessageBuilder<T> newMessage(AbstractSinkRecord<T> record) {
             if (!record.getPartitionId().isPresent()) {
@@ -213,7 +226,9 @@ public class PulsarSink<T> implements Sink<T> {
             String topicName = record.getDestinationTopic().orElse(pulsarSinkConfig.getTopic());
             String partitionId = record.getPartitionId().get();
             String producerName = partitionId;
-            Producer<T> producer = getProducer(topicName, schemaToWrite, producerName, partitionId);
+            boolean orderedFunctionOutput = record.getSourceRecord() instanceof PulsarRecord;
+            Producer<T> producer = getProducer(topicName, schemaToWrite, producerName, partitionId,
+                    orderedFunctionOutput);
             if (schemaToWrite != null) {
                 return producer.newMessage(schemaToWrite);
             } else {
@@ -231,9 +246,62 @@ public class PulsarSink<T> implements Sink<T> {
 
             // assign sequence id to output message for idempotent producing
             msg.sequenceId(record.getRecordSequence().get());
-            CompletableFuture<MessageId> future = msg.sendAsync();
+            // A higher sequence id persisted first would cause deduplication to discard the replay.
+            if (record.getSourceRecord() instanceof PulsarRecord<?> input) {
+                if (msg instanceof TypedMessageBuilderImpl<?> builder) {
+                    builder.snapshotValue();
+                }
+                input.runAfterPrevious(() -> msg.sendAsync().thenAccept(messageId -> record.ack())
+                        .exceptionally(getPublishErrorHandler(record, true)));
+            } else {
+                sendSourceRecord(msg, record);
+            }
+        }
 
-            future.thenAccept(messageId -> record.ack()).exceptionally(getPublishErrorHandler(record, true));
+        private void sendSourceRecord(TypedMessageBuilder<T> msg, AbstractSinkRecord<T> record) {
+            String partitionId = record.getPartitionId().orElseThrow();
+            if (!beginSourcePublish(partitionId)) {
+                record.fail();
+                return;
+            }
+            FutureUtil.supplySafely(msg::sendAsync).thenAccept(id -> record.ack()).whenComplete((ignored, error) -> {
+                if (error != null) {
+                    close();
+                    try {
+                        getPublishErrorHandler(record, true).apply(error);
+                    } finally {
+                        // A connector's fail() may do nothing or throw. Either way the instance must restart.
+                        sinkContext.fatal(error);
+                    }
+                } else {
+                    synchronized (this) {
+                        pendingSourcePartitions.remove(partitionId);
+                        notifyAll();
+                    }
+                }
+            });
+        }
+
+        // Block the caller of write() to avoid queuing unbounded records behind a send with no timeout.
+        // Source connectors normally reach write() on the instance thread through IdentityFunction.
+        // For CompletableFuture results, write() runs on JavaInstance's dedicated result executor.
+        // A cumulative commit covers the whole source partition, even across destination topics.
+        private synchronized boolean beginSourcePublish(String partitionId) {
+            while (!closed && !pendingSourcePartitions.add(partitionId)) {
+                try {
+                    wait();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    return false;
+                }
+            }
+            return !closed;
+        }
+
+        @Override
+        public synchronized void close() {
+            closed = true;
+            notifyAll();
         }
     }
 
@@ -280,6 +348,7 @@ public class PulsarSink<T> implements Sink<T> {
                 this.pulsarSinkProcessor = new PulsarSinkAtLeastOnceProcessor();
                 break;
             case EFFECTIVELY_ONCE:
+                this.sinkContext = sinkContext;
                 this.pulsarSinkProcessor = new PulsarSinkEffectivelyOnceProcessor();
                 break;
             case MANUAL:
@@ -338,6 +407,11 @@ public class PulsarSink<T> implements Sink<T> {
     }
 
     Producer<T> createProducer(String topicName, Schema<T> schema, String producerName) {
+        return createProducer(topicName, schema, producerName, false);
+    }
+
+    Producer<T> createProducer(String topicName, Schema<T> schema, String producerName,
+                               boolean disableBatchingForOrderedOutput) {
         Schema<T> schemaToUse = schema != null ? schema : this.schema;
         try {
             log.info()
@@ -348,9 +422,14 @@ public class PulsarSink<T> implements Sink<T> {
             if (v5ProducerFactory != null) {
                 return v5ProducerFactory.createProducer(topicName, schemaToUse, producerName, properties);
             }
-            return producerBuilderFactory.createProducerBuilder(topicName, schemaToUse, producerName)
-                    .properties(properties)
-                    .create();
+            ProducerBuilder<T> builder = producerBuilderFactory.createProducerBuilder(topicName, schemaToUse,
+                    producerName);
+            if (disableBatchingForOrderedOutput && pulsarSinkConfig.getProcessingGuarantees()
+                    == FunctionConfig.ProcessingGuarantees.EFFECTIVELY_ONCE) {
+                // Ordered function output has only one send per input partition outstanding, so a batch cannot fill.
+                builder.enableBatching(false);
+            }
+            return builder.properties(properties).create();
         } catch (PulsarClientException e) {
             throw new RuntimeException("Failed to create Producer for topic " + topicName
                     + " producerName " + producerName + " schema " + schemaToUse, e);

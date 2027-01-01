@@ -30,6 +30,10 @@ public interface PendingAckReplyCallBack {
      */
     void replayComplete();
 
+    /** Clear the cumulative acknowledgment recovered before a skipped range. */
+    default void replaySkipped() {
+    }
+
     /**
      * Handle metadata entry.
      *

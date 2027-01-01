@@ -46,10 +46,12 @@ import org.apache.pulsar.client.impl.schema.JSONSchema;
 import org.apache.pulsar.common.functions.ConsumerConfig;
 import org.apache.pulsar.common.functions.CryptoConfig;
 import org.apache.pulsar.common.functions.FunctionConfig;
+import org.apache.pulsar.common.functions.FunctionDefinition;
 import org.apache.pulsar.common.functions.MemoryLimit;
 import org.apache.pulsar.common.functions.ProducerConfig;
 import org.apache.pulsar.common.functions.Resources;
 import org.apache.pulsar.common.functions.WindowConfig;
+import org.apache.pulsar.common.util.ObjectMapperFactory;
 import org.apache.pulsar.common.util.Reflections;
 import org.apache.pulsar.functions.api.Record;
 import org.apache.pulsar.functions.api.WindowContext;
@@ -139,6 +141,68 @@ public class FunctionConfigUtilsTest {
                 new Gson().toJson(functionConfig),
                 new Gson().toJson(convertedConfig)
         );
+    }
+
+    @Test
+    public void testConvertTopicsPatternWithInputSpec() {
+        String pattern = "persistent://public/default/in-.*";
+        FunctionConfig config = FunctionConfig.builder().name("test-function").runtime(FunctionConfig.Runtime.JAVA)
+                .className(IdentityFunction.class.getName()).topicsPattern(pattern)
+                .inputSpecs(Map.of(pattern, ConsumerConfig.builder().receiverQueueSize(10).build())).build();
+        FunctionConfigUtils.inferMissingArguments(config, false);
+        var details = FunctionConfigUtils.validateJavaFunction(config,
+                new LoadedFunctionPackage(getClass().getClassLoader(), FunctionDefinition.class));
+        FunctionConfig stored = FunctionConfigUtils.convertFromDetails(FunctionConfigUtils.convert(config, details));
+
+        config.setParallelism(2);
+        assertThat(FunctionConfigUtils.validateUpdate(stored, config).getParallelism()).isEqualTo(2);
+        assertThat(stored.getInputSpecs().get(pattern).isRegexPattern()).isTrue();
+        assertThat(stored.getInputSpecs().get(pattern).getReceiverQueueSize()).isEqualTo(10);
+    }
+
+    @Test
+    public void testUpdateTopicsPatternWithCustomSerdeAndInputSpec() {
+        String pattern = "persistent://public/default/in-.*";
+        String serde = "org.apache.pulsar.functions.api.utils.DefaultSerDe";
+        FunctionConfig config = FunctionConfig.builder().name("test-function").runtime(FunctionConfig.Runtime.JAVA)
+                .className(IdentityFunction.class.getName()).topicsPattern(pattern)
+                .inputSpecs(Map.of(pattern, ConsumerConfig.builder().receiverQueueSize(10).build()))
+                .customSerdeInputs(Map.of(pattern, serde)).build();
+        FunctionConfigUtils.inferMissingArguments(config, false);
+        var details = FunctionConfigUtils.validateJavaFunction(config,
+                new LoadedFunctionPackage(getClass().getClassLoader(), FunctionDefinition.class));
+        FunctionConfig stored = FunctionConfigUtils.convertFromDetails(FunctionConfigUtils.convert(config, details));
+        config.setParallelism(2);
+        assertThat(FunctionConfigUtils.validateUpdate(stored, config).getInputSpecs().get(pattern).isRegexPattern())
+                .isTrue();
+        assertThat(stored.getInputSpecs().get(pattern).getSerdeClassName()).isEqualTo(serde);
+        config.setInputSpecs(null);
+        var withoutSpecs = FunctionConfigUtils.convertFromDetails(FunctionConfigUtils.convert(config, details));
+        assertThat(withoutSpecs.getInputSpecs().get(pattern).isRegexPattern()).isTrue();
+        assertThat(FunctionConfigUtils.validateUpdate(stored, config).getInputSpecs().get(pattern).isRegexPattern())
+                .isTrue();
+    }
+
+    @Test
+    public void testUpdateTopicsPatternWithCustomSchemaAndInputSpec() {
+        String pattern = "persistent://public/default/in-.*";
+        FunctionConfig config = FunctionConfig.builder().name("test-function").runtime(FunctionConfig.Runtime.JAVA)
+                .className(IdentityFunction.class.getName()).topicsPattern(pattern)
+                .inputSpecs(Map.of(pattern, ConsumerConfig.builder().receiverQueueSize(10).build()))
+                .customSchemaInputs(Map.of(pattern, "{\"schemaType\":\"STRING\"}")).build();
+        FunctionConfigUtils.inferMissingArguments(config, false);
+        var details = FunctionConfigUtils.validateJavaFunction(config,
+                new LoadedFunctionPackage(getClass().getClassLoader(), FunctionDefinition.class));
+        FunctionConfig stored = FunctionConfigUtils.convertFromDetails(FunctionConfigUtils.convert(config, details));
+        config.setParallelism(2);
+        assertThat(FunctionConfigUtils.validateUpdate(stored, config).getInputSpecs().get(pattern).isRegexPattern())
+                .isTrue();
+        assertThat(stored.getInputSpecs().get(pattern).getSchemaType()).isEqualTo("STRING");
+        config.setInputSpecs(null);
+        var withoutSpecs = FunctionConfigUtils.convertFromDetails(FunctionConfigUtils.convert(config, details));
+        assertThat(withoutSpecs.getInputSpecs().get(pattern).isRegexPattern()).isTrue();
+        assertThat(FunctionConfigUtils.validateUpdate(stored, config).getInputSpecs().get(pattern).isRegexPattern())
+                .isTrue();
     }
 
     @DataProvider(name = "pulsarClientMemoryLimit")
@@ -261,6 +325,16 @@ public class FunctionConfigUtilsTest {
     }
 
     @Test
+    public void testConvertSkipToLatest() {
+        FunctionConfig functionConfig = createFunctionConfig();
+        functionConfig.setSkipToLatest(true);
+
+        FunctionDetails functionDetails = FunctionConfigUtils.convert(functionConfig);
+        assertThat(functionDetails.getSource().isSkipToLatest()).isTrue();
+        assertThat(FunctionConfigUtils.convertFromDetails(functionDetails).getSkipToLatest()).isTrue();
+    }
+
+    @Test
     public void testMergeEqual() {
         FunctionConfig functionConfig = createFunctionConfig();
         FunctionConfig newFunctionConfig = createFunctionConfig();
@@ -375,6 +449,58 @@ public class FunctionConfigUtilsTest {
         assertThat(mergedConfig).isEqualTo(existingConfig);
     }
 
+    @DataProvider
+    public Object[][] customSchemaInputs() {
+        ConsumerConfig string = ConsumerConfig.builder().schemaType("STRING").receiverQueueSize(5).build();
+        return new Object[][] {
+                {"{\"schemaType\":\"AVRO\",\"schemaProperties\":{\"a\":\"1\"},\"consumerProperties\":{\"b\":\"2\"}}",
+                        ConsumerConfig.builder().schemaType("AVRO").schemaProperties(Map.of("a", "1"))
+                                .consumerProperties(Map.of("b", "2")).receiverQueueSize(5).build()},
+                // registration ignores the other consumer settings
+                {" {\"schemaType\":\"STRING\",\"serdeClassName\":\"test-serde\",\"receiverQueueSize\":10}", string},
+                {"\"STRING\"", string},
+                // registration accepts an empty schema type, an update then keeps the existing one
+                {"{\"schemaType\":\"\"}", ConsumerConfig.builder().schemaType("JSON").receiverQueueSize(5).build()},
+                {"STRING", string},
+                {"org.example.TestSchema",
+                        ConsumerConfig.builder().schemaType("org.example.TestSchema").receiverQueueSize(5).build()},
+        };
+    }
+
+    @Test(dataProvider = "customSchemaInputs")
+    public void testMergeCustomSchemaInputs(String customSchemaInput, ConsumerConfig expected) {
+        FunctionConfig functionConfig = createFunctionConfig();
+        functionConfig.getInputSpecs().put("test-input",
+                ConsumerConfig.builder().schemaType("JSON").receiverQueueSize(5).build());
+        FunctionConfig newFunctionConfig = createFunctionConfig();
+        newFunctionConfig.setInputSpecs(null);
+        newFunctionConfig.setCustomSchemaInputs(Map.of("test-input", customSchemaInput));
+
+        FunctionConfig mergedConfig = FunctionConfigUtils.validateUpdate(functionConfig, newFunctionConfig);
+
+        assertThat(mergedConfig.getInputSpecs()).containsExactlyEntriesOf(Map.of("test-input", expected));
+    }
+
+    @DataProvider
+    public Object[][] malformedCustomSchemaInputs() {
+        return new Object[][] {
+                {"{\"schemaType\":\"STRING\""},
+                {"{}"},
+                {"{\"schemaType\":null}"},
+                {"{\"serdeClassName\":\"test-serde\"}"},
+        };
+    }
+
+    @Test(dataProvider = "malformedCustomSchemaInputs", expectedExceptions = IllegalArgumentException.class,
+            expectedExceptionsMessageRegExp = "Topic test-input has an incorrect schema Info.*")
+    public void testMergeRejectsMalformedCustomSchemaInput(String customSchemaInput) {
+        FunctionConfig functionConfig = createFunctionConfig();
+        FunctionConfig newFunctionConfig = createFunctionConfig();
+        newFunctionConfig.setCustomSchemaInputs(Map.of("test-input", customSchemaInput));
+
+        FunctionConfigUtils.validateUpdate(functionConfig, newFunctionConfig);
+    }
+
     @Test
     public void testMergeDifferentLogTopic() {
         FunctionConfig functionConfig = createFunctionConfig();
@@ -483,6 +609,33 @@ public class FunctionConfigUtilsTest {
         FunctionConfig mergedConfig = FunctionConfigUtils.validateUpdate(functionConfig, newFunctionConfig);
     }
 
+    @SuppressWarnings("deprecation")
+    @Test
+    public void testMergeAutoAckForWindowFunction() {
+        FunctionConfig functionConfig = createFunctionConfig();
+        functionConfig.setClassName(WordCountWindowFunction.class.getName());
+        functionConfig.setWindowConfig(new WindowConfig().setWindowLengthCount(10));
+        functionConfig.setAutoAck(true);
+        // the worker infers the missing arguments before it stores the function
+        FunctionConfigUtils.inferMissingArguments(functionConfig, false);
+        FunctionConfig existingConfig =
+                FunctionConfigUtils.convertFromDetails(FunctionConfigUtils.convert(functionConfig));
+
+        // the registered value, the stored value, and an update that omits the field
+        for (Boolean testcase : Arrays.asList(true, false, null)) {
+            FunctionConfig newFunctionConfig = createUpdatedFunctionConfig("autoAck", testcase);
+            newFunctionConfig.setClassName(WordCountWindowFunction.class.getName());
+            newFunctionConfig.setWindowConfig(new WindowConfig().setWindowLengthCount(10));
+            newFunctionConfig.setParallelism(2);
+            FunctionConfig mergedConfig = FunctionConfigUtils.validateUpdate(existingConfig, newFunctionConfig);
+            assertEquals(mergedConfig.getParallelism(), Integer.valueOf(2));
+            // the value must not show up as a change
+            assertEquals(mergedConfig.getAutoAck(), existingConfig.getAutoAck());
+            FunctionConfigUtils.inferMissingArguments(mergedConfig, false);
+            assertFalse(FunctionConfigUtils.convert(mergedConfig).isAutoAck());
+        }
+    }
+
     @Test
     public void testMergeDifferentMaxMessageRetries() {
         FunctionConfig functionConfig = createFunctionConfig();
@@ -560,6 +713,17 @@ public class FunctionConfigUtilsTest {
     }
 
     @Test
+    public void testMergePartialResourcesKeepsOmittedValues() throws Exception {
+        FunctionConfig functionConfig = createFunctionConfig();
+        functionConfig.setResources(new Resources(1.0, 2048L, 4096L));
+        FunctionConfig newFunctionConfig = ObjectMapperFactory.getMapper().reader().readValue(
+                "{\"tenant\":\"test-tenant\",\"namespace\":\"test-namespace\",\"name\":\"test-function\","
+                        + "\"resources\":{\"cpu\":2}}", FunctionConfig.class);
+        FunctionConfig mergedConfig = FunctionConfigUtils.validateUpdate(functionConfig, newFunctionConfig);
+        assertEquals(mergedConfig.getResources(), new Resources(2.0, 2048L, 4096L));
+    }
+
+    @Test
     public void testMergeDifferentWindowConfig() {
         FunctionConfig functionConfig = createFunctionConfig();
         WindowConfig windowConfig = new WindowConfig();
@@ -576,6 +740,151 @@ public class FunctionConfigUtilsTest {
                 new Gson().toJson(functionConfig),
                 new Gson().toJson(mergedConfig)
         );
+    }
+
+    private static WindowConfig createSlidingCountWindowConfig() {
+        return new WindowConfig()
+                .setWindowLengthCount(10)
+                .setSlidingIntervalCount(5)
+                .setLateDataTopic("late")
+                .setMaxLagMs(1234L)
+                .setWatermarkEmitIntervalMs(777L)
+                .setTimestampExtractorClassName("x.Extractor");
+    }
+
+    private static WindowConfig createCountWindowConfig(Integer length, Integer slidingInterval) {
+        return new WindowConfig().setWindowLengthCount(length).setSlidingIntervalCount(slidingInterval);
+    }
+
+    private static WindowConfig createDurationWindowConfig(Long length, Long slidingInterval) {
+        return new WindowConfig().setWindowLengthDurationMs(length).setSlidingIntervalDurationMs(slidingInterval);
+    }
+
+    // registered window config, update, expected window config
+    @DataProvider
+    public Object[][] windowConfigUpdates() {
+        return new Object[][] {
+                // settings that are not in the update are kept
+                {createSlidingCountWindowConfig(), new WindowConfig().setWindowLengthCount(20),
+                        createSlidingCountWindowConfig().setWindowLengthCount(20)},
+                {createSlidingCountWindowConfig(), new WindowConfig().setSlidingIntervalCount(2),
+                        createSlidingCountWindowConfig().setSlidingIntervalCount(2)},
+                {createSlidingCountWindowConfig(), new WindowConfig().setLateDataTopic("new-late"),
+                        createSlidingCountWindowConfig().setLateDataTopic("new-late")},
+                {createSlidingCountWindowConfig(), new WindowConfig().setMaxLagMs(0L),
+                        createSlidingCountWindowConfig().setMaxLagMs(0L)},
+                {createSlidingCountWindowConfig(), new WindowConfig().setWatermarkEmitIntervalMs(1L),
+                        createSlidingCountWindowConfig().setWatermarkEmitIntervalMs(1L)},
+                {createSlidingCountWindowConfig(), new WindowConfig().setTimestampExtractorClassName("y.Extractor"),
+                        createSlidingCountWindowConfig().setTimestampExtractorClassName("y.Extractor")},
+                {createDurationWindowConfig(1000L, 500L), createDurationWindowConfig(2000L, null),
+                        createDurationWindowConfig(2000L, 500L)},
+                {createDurationWindowConfig(1000L, 500L), createDurationWindowConfig(null, 200L),
+                        createDurationWindowConfig(1000L, 200L)},
+                // a new sliding interval replaces the one of the other type
+                {createDurationWindowConfig(1000L, null).setSlidingIntervalCount(5),
+                        createDurationWindowConfig(null, 200L), createDurationWindowConfig(1000L, 200L)},
+                // a sliding interval larger than the length is kept when it was already larger, or not in use
+                {createCountWindowConfig(3, 5), createCountWindowConfig(4, null), createCountWindowConfig(4, 5)},
+                {createDurationWindowConfig(1000L, 500L).setSlidingIntervalCount(5),
+                        createDurationWindowConfig(300L, null),
+                        createDurationWindowConfig(300L, 500L).setSlidingIntervalCount(5)},
+                // and it can be set explicitly
+                {createCountWindowConfig(10, 5), createCountWindowConfig(3, 5), createCountWindowConfig(3, 5)},
+                // a tumbling window stays a tumbling window
+                {createCountWindowConfig(10, null), createCountWindowConfig(20, null),
+                        createCountWindowConfig(20, 20)},
+                {createDurationWindowConfig(1000L, null), createDurationWindowConfig(2000L, null),
+                        createDurationWindowConfig(2000L, 2000L)},
+                {createCountWindowConfig(10, null), createCountWindowConfig(20, 5), createCountWindowConfig(20, 5)},
+                // the other window type drops the old length and sliding interval
+                {createSlidingCountWindowConfig(), createDurationWindowConfig(1000L, null),
+                        createSlidingCountWindowConfig().setWindowLengthCount(null).setSlidingIntervalCount(null)
+                                .setWindowLengthDurationMs(1000L).setSlidingIntervalDurationMs(1000L)},
+                {createDurationWindowConfig(1000L, 500L), createCountWindowConfig(10, 5),
+                        createCountWindowConfig(10, 5)}
+        };
+    }
+
+    @Test(dataProvider = "windowConfigUpdates")
+    public void testMergeWindowConfig(WindowConfig registered, WindowConfig update, WindowConfig expected) {
+        FunctionConfig existingConfig = registerWindowFunction(registered);
+        FunctionConfig mergedConfig =
+                FunctionConfigUtils.validateUpdate(existingConfig, createWindowConfigUpdate(update));
+        assertThat(mergedConfig).isNotEqualTo(existingConfig);
+
+        FunctionConfigUtils.inferMissingArguments(mergedConfig, false);
+        assertThat(mergedConfig.getWindowConfig()).usingRecursiveComparison()
+                .ignoringFields("actualWindowFunctionClassName", "processingGuarantees").isEqualTo(expected);
+        WindowConfigUtils.validate(mergedConfig.getWindowConfig());
+    }
+
+    @Test
+    public void testMergeUnchangedWindowConfig() {
+        // the worker rejects an update when the merged config equals the existing one
+        FunctionConfig existingConfig = registerWindowFunction(createSlidingCountWindowConfig());
+        assertThat(FunctionConfigUtils.validateUpdate(existingConfig,
+                createWindowConfigUpdate(createSlidingCountWindowConfig()))).isEqualTo(existingConfig);
+
+        FunctionConfig existingTumblingConfig = registerWindowFunction(createCountWindowConfig(10, null));
+        assertThat(FunctionConfigUtils.validateUpdate(existingTumblingConfig,
+                createWindowConfigUpdate(createCountWindowConfig(10, null)))).isEqualTo(existingTumblingConfig);
+    }
+
+    @Test
+    public void testMergeWindowConfigWithBothLengths() {
+        FunctionConfig mergedConfig = FunctionConfigUtils.validateUpdate(
+                registerWindowFunction(createSlidingCountWindowConfig()),
+                createWindowConfigUpdate(createCountWindowConfig(20, null).setWindowLengthDurationMs(1000L)));
+        assertThatThrownBy(() -> WindowConfigUtils.validate(mergedConfig.getWindowConfig()))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Window length for time and count are set");
+    }
+
+    // registered window config, update
+    @DataProvider
+    public Object[][] windowLengthsBelowSlidingInterval() {
+        return new Object[][] {
+                {createCountWindowConfig(10, 5), createCountWindowConfig(3, null)},
+                {createDurationWindowConfig(1000L, 500L), createDurationWindowConfig(300L, null)}
+        };
+    }
+
+    @Test(dataProvider = "windowLengthsBelowSlidingInterval")
+    public void testMergeWindowLengthBelowSlidingInterval(WindowConfig registered, WindowConfig update) {
+        FunctionConfig existingConfig = registerWindowFunction(registered);
+        assertThatThrownBy(() -> FunctionConfigUtils.validateUpdate(existingConfig, createWindowConfigUpdate(update)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Please set the sliding interval too");
+    }
+
+    @Test
+    public void testMergeSlidingIntervalDurationIntoCountWindow() {
+        FunctionConfig existingConfig = registerWindowFunction(createCountWindowConfig(10, 5));
+        assertThatThrownBy(() -> FunctionConfigUtils.validateUpdate(existingConfig,
+                createWindowConfigUpdate(createDurationWindowConfig(null, 1000L))))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Please set the sliding interval count");
+    }
+
+    /**
+     * Returns the config that the worker rebuilds from the details it stores when the function is registered.
+     */
+    private FunctionConfig registerWindowFunction(WindowConfig windowConfig) {
+        FunctionConfig functionConfig = createFunctionConfig();
+        functionConfig.setClassName(WordCountWindowFunction.class.getName());
+        functionConfig.setWindowConfig(windowConfig);
+        FunctionConfigUtils.inferMissingArguments(functionConfig, false);
+        return FunctionConfigUtils.convertFromDetails(FunctionConfigUtils.convert(functionConfig));
+    }
+
+    private FunctionConfig createWindowConfigUpdate(WindowConfig windowConfig) {
+        FunctionConfig functionConfig = new FunctionConfig();
+        functionConfig.setTenant("test-tenant");
+        functionConfig.setNamespace("test-namespace");
+        functionConfig.setName("test-function");
+        functionConfig.setWindowConfig(windowConfig);
+        return functionConfig;
     }
 
     @Test
@@ -1034,6 +1343,41 @@ public class FunctionConfigUtilsTest {
         assertThat(FunctionConfigUtils.convertFromDetails(functionDetails).getClientApi()).isNull();
     }
 
+    @DataProvider(name = "nonJavaRuntimes")
+    public Object[][] nonJavaRuntimes() {
+        return new Object[][] {{PYTHON}, {GO}};
+    }
+
+    @Test(dataProvider = "nonJavaRuntimes")
+    public void testMergeTypeClassNames(FunctionConfig.Runtime runtime) {
+        FunctionConfig functionConfig = createFunctionConfig();
+        functionConfig.setRuntime(runtime);
+        functionConfig.setInputTypeClassName("old.Input");
+        functionConfig.setOutputTypeClassName("old.Output");
+        // An update starts from the config read back from the metadata.
+        FunctionConfig existingConfig =
+                FunctionConfigUtils.convertFromDetails(FunctionConfigUtils.convert(functionConfig));
+        assertThat(existingConfig.getInputTypeClassName()).isEqualTo("old.Input");
+        assertThat(existingConfig.getOutputTypeClassName()).isEqualTo("old.Output");
+
+        FunctionConfig update = createFunctionConfig();
+        update.setRuntime(runtime);
+        FunctionConfig mergedConfig = FunctionConfigUtils.validateUpdate(existingConfig, update);
+        assertThat(mergedConfig.getInputTypeClassName()).isEqualTo("old.Input");
+        assertThat(mergedConfig.getOutputTypeClassName()).isEqualTo("old.Output");
+
+        update.setInputTypeClassName("new.Input");
+        mergedConfig = FunctionConfigUtils.validateUpdate(existingConfig, update);
+        assertThat(mergedConfig.getInputTypeClassName()).isEqualTo("new.Input");
+        assertThat(mergedConfig.getOutputTypeClassName()).isEqualTo("old.Output");
+
+        update.setOutputTypeClassName("new.Output");
+        FunctionDetails functionDetails =
+                FunctionConfigUtils.convert(FunctionConfigUtils.validateUpdate(existingConfig, update));
+        assertThat(functionDetails.getSource().getTypeClassName()).isEqualTo("new.Input");
+        assertThat(functionDetails.getSink().getTypeClassName()).isEqualTo("new.Output");
+    }
+
     @Test
     public void testMergeClientApi() {
         FunctionConfig functionConfig = createFunctionConfig();
@@ -1044,5 +1388,37 @@ public class FunctionConfigUtilsTest {
         functionConfig.setClientApi(FunctionConfig.ClientApi.V5);
         mergedConfig = FunctionConfigUtils.validateUpdate(functionConfig, createFunctionConfig());
         assertThat(mergedConfig.getClientApi()).isEqualTo(FunctionConfig.ClientApi.V5);
+    }
+
+    @Test
+    public void testMergeBatchBuilder() {
+        FunctionConfig functionConfig = createFunctionConfig();
+        functionConfig.setProducerConfig(ProducerConfig.builder().maxPendingMessages(100).build());
+        // An update starts from the config read back from the metadata.
+        FunctionConfig existingConfig =
+                FunctionConfigUtils.convertFromDetails(FunctionConfigUtils.convert(functionConfig));
+
+        FunctionConfig mergedConfig = FunctionConfigUtils.validateUpdate(existingConfig,
+                createUpdatedFunctionConfig("batchBuilder", "KEY_BASED"));
+        assertThat(mergedConfig).isNotEqualTo(existingConfig);
+        ProducerSpec producerSpec = FunctionConfigUtils.convert(mergedConfig).getSink().getProducerSpec();
+        assertThat(producerSpec.getBatchBuilder()).isEqualTo("KEY_BASED");
+        assertThat(producerSpec.getMaxPendingMessages()).isEqualTo(100);
+
+        mergedConfig = FunctionConfigUtils.validateUpdate(existingConfig,
+                createUpdatedFunctionConfig("batchBuilder", "DEFAULT"));
+        assertThat(mergedConfig).isEqualTo(existingConfig);
+    }
+
+    @Test
+    public void testMergeBatchBuilderTakesPrecedenceOverProducerConfig() {
+        FunctionConfig existingConfig =
+                FunctionConfigUtils.convertFromDetails(FunctionConfigUtils.convert(createFunctionConfig()));
+        FunctionConfig newConfig = createUpdatedFunctionConfig("batchBuilder", "KEY_BASED");
+        newConfig.setProducerConfig(ProducerConfig.builder().batchBuilder("DEFAULT").build());
+
+        FunctionConfig mergedConfig = FunctionConfigUtils.validateUpdate(existingConfig, newConfig);
+        assertThat(FunctionConfigUtils.convert(mergedConfig).getSink().getProducerSpec().getBatchBuilder())
+                .isEqualTo("KEY_BASED");
     }
 }

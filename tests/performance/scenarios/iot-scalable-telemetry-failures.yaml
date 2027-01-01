@@ -1,0 +1,43 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# Messages whose processing fails, on scalable topics: 5,000 msg/s to three topics of 16 segments, read by 4
+# applications of 10 pods with queue consumers. 5 % of the messages fail twice and then succeed, as when another
+# service doesn't answer for a moment, and 0.1 % fail every time and end in the application's dead letter topic. A
+# failed message is acknowledged negatively and comes again after 2 s. It measures the latency of the other messages,
+# which the same pods receive from the same segments, and the time until a failed message comes again. It checks that
+# exactly the messages that fail every time are in the dead letter topics, each once. To see what the failures cost
+# the other messages, compare it with the same run without them: --set
+# workloads.iotTelemetry.behaviors.processingFailures=null
+extends: iot-scalable-telemetry-failures-control.yaml
+workloads:
+  iotTelemetry:
+    topics:
+      partitions: null
+      prefix: topic://public/default/iot-fleet-telemetry-
+      scalable:
+        initialSegments: 16
+    gateways:
+      producer:
+        # The V5 client's own routing
+        keyRouting: null
+    applications:
+      # The type of the consumer decides what the subscription type does for the v4 client
+      subscriptionType: null
+      scalableConsumer: queue
+      client:
+        maxTotalReceiverQueueSize: null

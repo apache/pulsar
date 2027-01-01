@@ -25,6 +25,7 @@ import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.TimeUnit;
 import org.apache.pulsar.client.api.AuthenticationDataProvider;
 import org.apache.pulsar.client.api.KeyStoreParams;
 import org.apache.pulsar.client.api.v5.PulsarClient;
@@ -365,11 +366,11 @@ final class PulsarClientBuilderV5 implements PulsarClientBuilder {
 
     @Override
     public PulsarClientBuilder connectionPolicy(ConnectionPolicy policy) {
-        conf.setConnectionTimeoutMs((int) policy.connectionTimeout().toMillis());
+        conf.setConnectionTimeoutMs((int) V5Utils.toMillisKeepingPositive(policy.connectionTimeout()));
         conf.setConnectionsPerBroker(policy.connectionsPerBroker());
         conf.setUseTcpNoDelay(policy.enableTcpNoDelay());
-        conf.setKeepAliveIntervalSeconds((int) policy.keepAliveInterval().toSeconds());
-        conf.setConnectionMaxIdleSeconds((int) policy.connectionMaxIdleTime().toSeconds());
+        conf.setKeepAliveIntervalSeconds((int) V5Utils.toSecondsKeepingPositive(policy.keepAliveInterval()));
+        conf.setConnectionMaxIdleSeconds((int) V5Utils.toSecondsKeepingPositive(policy.connectionMaxIdleTime()));
         conf.setNumIoThreads(policy.ioThreads());
         conf.setNumListenerThreads(policy.callbackThreads());
         if (policy.proxyServiceUrl() != null) {
@@ -398,7 +399,8 @@ final class PulsarClientBuilderV5 implements PulsarClientBuilder {
                     + "%); custom multiplier and jitter are not yet carried to the client");
         }
         conf.setInitialBackoffIntervalNanos(backoff.initialInterval().toNanos());
-        conf.setMaxBackoffIntervalNanos(backoff.maxInterval().toNanos());
+        // Backoff ignores a maximum below 1 ms when limiting the initial delay.
+        conf.setMaxBackoffIntervalNanos(Math.max(TimeUnit.MILLISECONDS.toNanos(1), backoff.maxInterval().toNanos()));
     }
 
     @Override
