@@ -478,9 +478,10 @@ public class PerformanceLauncher implements Callable<Integer> {
         // The gateways' measurement start and the backlog check's answer are only in the first cluster's too
         if (remote != null && (iotScenario.applications().drainCheckSeconds() != null
                 || iotScenario.behaviors().podRestarts().startSeconds() != null
-                || iotScenario.behaviors().podCrash() != null || iotScenario.splits() != null)) {
+                || iotScenario.behaviors().podCrash() != null || iotScenario.splits() != null
+                || iotScenario.behaviors().podStall() != null)) {
             throw new IllegalArgumentException("applications.drainCheckSeconds, behaviors.podRestarts.startSeconds,"
-                    + " behaviors.podCrash and topics.scalable.splits don't support cluster.remote");
+                    + " behaviors.podCrash and podStall, and topics.scalable.splits don't support cluster.remote");
         }
         IotScenario.AcknowledgmentBatch acknowledgmentBatch = iotScenario.applications().acknowledgmentBatch();
         if (acknowledgmentBatch != null && acknowledgmentBatch.transactionClient()
@@ -614,6 +615,7 @@ public class PerformanceLauncher implements Callable<Integer> {
         BacklogCheck backlogCheck = null;
         SegmentSplits segmentSplits = null;
         BrokerRestarts brokerRestarts = null;
+        NewTopics newTopics = null;
         OxiaRecord oxiaRecord = null;
         Exception networkCleanupFailure = null;
         Instant gatewaysStarted = null;
@@ -800,9 +802,10 @@ public class PerformanceLauncher implements Callable<Integer> {
             if (restartSettings != null) {
                 Set<String> sources = (layouts != null ? layouts.segmentNames() : partitionNames(iotScenario)).values()
                         .stream().flatMap(List::stream).collect(Collectors.toSet());
+                newTopics = restartSettings.newTopics() ? new NewTopics(cluster.getHttpServiceUrl(), adminToken,
+                        iotScenario, runOutput, PerformanceLauncher::status) : null;
                 brokerRestarts = new BrokerRestarts(List.copyOf(cluster.getBrokers()), adminToken, iotScenario, sources,
-                        BrokerRestarts.shutdownTimeoutMillis(clusterSettings), runOutput, coordinationDirectory, runId,
-                        PerformanceLauncher::status);
+                        runOutput, coordinationDirectory, runId, PerformanceLauncher::status, newTopics);
                 brokerRestarts.start();
             }
             startWorkload(producer, ".*CONTROL_READY.*", "The gateways", producerOutput.resolve(CONTAINER_LOG));
@@ -873,6 +876,8 @@ public class PerformanceLauncher implements Callable<Integer> {
                         .resolve(GATEWAYS_DIRECTORY).resolve("gateways-summary.json").toFile()),
                         "measurementEndEpochMs"), TimeUnit.MINUTES.toMillis(1));
                 SegmentSplits.verifyReceipts(splits, iotScenario, runOutput.resolve(APPLICATIONS_DIRECTORY),
+                        PerformanceLauncher::status);
+                SegmentSplits.verifyRepublished(splits, iotScenario, runOutput.resolve(APPLICATIONS_DIRECTORY),
                         PerformanceLauncher::status);
             }
             if (brokerRestarts != null) {
@@ -1199,6 +1204,11 @@ public class PerformanceLauncher implements Callable<Integer> {
             status("The run failed to remove its network impairments: " + networkCleanupFailure.getMessage());
             return 1;
         }
+        if (newTopics != null && !newTopics.missing().isEmpty()) {
+            status("Not every pod was seen with a consumer on each new topic, see " + RunReport.NEW_TOPICS_FILE + ": "
+                    + String.join("; ", newTopics.missing()));
+            return 1;
+        }
         if (!keepLauncherLog) {
             if (deliveredIncorrectly(loader.mapper(), runOutput.resolve(APPLICATIONS_DIRECTORY), workload,
                     applications) || remoteWorkload != null && deliveredIncorrectly(loader.mapper(),
@@ -1344,6 +1354,10 @@ public class PerformanceLauncher implements Callable<Integer> {
             try {
                 admin.namespaces().createNamespace(namespace, bundles);
             } catch (PulsarAdminException.ConflictException e) {
+                if (scenario.scalable() && scenario.topics().scalable().byNamespace()) {
+                    throw new IllegalStateException("The namespace " + namespace + " exists already. Applications that"
+                            + " subscribe to it would receive from its topics too", e);
+                }
                 int existing = admin.namespaces().getBundles(namespace).getNumBundles();
                 if (existing != bundles) {
                     throw new IllegalStateException("The namespace " + namespace + " exists with " + existing
@@ -1588,14 +1602,19 @@ public class PerformanceLauncher implements Callable<Integer> {
         }
     }
 
-    // Diagnostics too. An interrupt during an admin request arrives as a failed request, with the thread interrupted
+    // Diagnostics too, except for consumers of a namespace, which can lack topics. An interrupt during an admin request
+    // arrives as a failed request, with the thread interrupted
     private static void recordConsumers(PulsarCluster cluster, String adminToken, ScalableTopicLayouts layouts,
                                         IotScenario scenario) throws InterruptedException {
         try (PulsarAdmin admin = JwtSettings.adminBuilder(cluster.getHttpServiceUrl(), adminToken).build()) {
-            layouts.recordConsumers(admin, IntStream.range(0, scenario.applicationCount())
-                    .filter(application -> scenario.joinSeconds(application) == 0)
-                    .mapToObj(scenario::subscriptionName).toList(), scenario.podsPerApplication());
+            layouts.recordConsumers(admin, scenario);
+            if (scenario.topics().scalable().byNamespace()) {
+                layouts.requireEveryConsumer(scenario);
+            }
         } catch (IOException | PulsarAdminException e) {
+            if (scenario.topics().scalable().byNamespace()) {
+                throw new IllegalStateException("Couldn't read whether every pod has a consumer on each topic", e);
+            }
             status("Couldn't read the consumers' segments: " + e);
         }
     }
@@ -1710,6 +1729,8 @@ public class PerformanceLauncher implements Callable<Integer> {
         applications.remove("skipMessages");
         applications.remove("unloadBeforeJoin");
         applications.remove("resetToMillis");
+        applications.remove("lateReceiveRate");
+        applications.remove("lateReceiverQueueSize");
         if (remote.applications().env() != null) {
             applications.set("env", new ObjectMapper().valueToTree(remote.applications().env()));
         }
