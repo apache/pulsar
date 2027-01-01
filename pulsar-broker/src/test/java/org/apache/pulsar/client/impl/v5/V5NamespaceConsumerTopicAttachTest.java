@@ -79,6 +79,8 @@ import org.testng.annotations.Test;
  *   <li>a topic that leaves the matching set while it is being attached, because its properties stop
  *       matching the filter or because it is deleted, is not attached once the attach completes, and is
  *       not retried;</li>
+ *   <li>a stream subscribe that times out after the consumer closes or the topic leaves the matching
+ *       set leaves no member holding segments on the broker;</li>
  *   <li>messages of a topic that is still being attached can be acknowledged.</li>
  * </ul>
  *
@@ -321,24 +323,38 @@ public class V5NamespaceConsumerTopicAttachTest extends V5ClientBaseTest {
                 .subscriptionName("sub")
                 .consumerName("c1")
                 .subscribe()) {
-            // The broker has assigned the segments, but the subscribe response hasn't reached the session.
-            topic = newScalableTopic(2);
-            Awaitility.await().untilAsserted(() -> {
-                var sub = admin.scalableTopics().getStats(topic).getSubscriptions().get("sub");
-                assertThat(sub).isNotNull();
-                assertThat(sub.getConsumers()).singleElement()
-                        .satisfies(member -> assertThat(member.getSegmentIds()).hasSize(2));
-            });
+            topic = newTopicWithPendingAssignment(Map.of());
         } finally {
             // The namespace consumer is closed, so no retry will take over the registration.
             deliverAssignment.completeExceptionally(new PulsarClientException.TimeoutException("Subscribe timed out"));
         }
+        awaitNoMembers(topic);
+    }
 
-        Awaitility.await().untilAsserted(() -> {
-            var sub = admin.scalableTopics().getStats(topic).getSubscriptions().get("sub");
-            assertThat(sub == null ? List.of() : sub.getConsumers())
-                    .as("members left by the closed namespace consumer").isEmpty();
-        });
+    @Test
+    public void testStreamConsumerLeavesNoMemberWhenSubscribeTimesOutAfterTopicLeavesFilter() throws Exception {
+        Map<String, String> filter = Map.of("team", "a");
+        CompletableFuture<Void> deliverAssignment = new CompletableFuture<>();
+        PulsarClientV5 client = newFaultyClient(false, deliverAssignment);
+        FaultyClient faulty = (FaultyClient) client.v4Client();
+        @Cleanup
+        StreamConsumer<String> consumer = client.newStreamConsumer(Schema.string())
+                .namespace(getNamespace(), filter)
+                .subscriptionName("sub")
+                .consumerName("c1")
+                .subscribe();
+
+        String topic;
+        try {
+            topic = newTopicWithPendingAssignment(filter);
+            setProperties(topic, Map.of("team", "b"));
+            awaitRemovedFromMatchingSet(faulty, topic);
+        } finally {
+            // Run after the watcher has notified the consumer on the client's single I/O thread.
+            faulty.eventLoopGroup().next().execute(() -> deliverAssignment.completeExceptionally(
+                    new PulsarClientException.TimeoutException("Subscribe timed out")));
+        }
+        awaitNoMembers(topic);
     }
 
     @Test
@@ -875,6 +891,27 @@ public class V5NamespaceConsumerTopicAttachTest extends V5ClientBaseTest {
         String topic = newScalableTopicName();
         admin.scalableTopics().createScalableTopic(topic, 1, properties);
         return topic;
+    }
+
+    /** Wait for the broker to assign both segments while the client holds back the subscribe response. */
+    private String newTopicWithPendingAssignment(Map<String, String> properties) throws Exception {
+        String topic = newScalableTopicName();
+        admin.scalableTopics().createScalableTopic(topic, 2, properties);
+        Awaitility.await().untilAsserted(() -> {
+            var sub = admin.scalableTopics().getStats(topic).getSubscriptions().get("sub");
+            assertThat(sub).isNotNull();
+            assertThat(sub.getConsumers()).singleElement()
+                    .satisfies(member -> assertThat(member.getSegmentIds()).hasSize(2));
+        });
+        return topic;
+    }
+
+    private void awaitNoMembers(String topic) {
+        Awaitility.await().untilAsserted(() -> {
+            var sub = admin.scalableTopics().getStats(topic).getSubscriptions().get("sub");
+            assertThat(sub == null ? List.of() : sub.getConsumers())
+                    .as("members left by the timed-out subscribe").isEmpty();
+        });
     }
 
     /**
