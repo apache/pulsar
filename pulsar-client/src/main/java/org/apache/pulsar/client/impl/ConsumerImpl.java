@@ -96,6 +96,8 @@ import org.apache.pulsar.client.api.Message;
 import org.apache.pulsar.client.api.MessageCrypto;
 import org.apache.pulsar.client.api.MessageId;
 import org.apache.pulsar.client.api.MessageIdAdv;
+import org.apache.pulsar.client.api.MessagePayload;
+import org.apache.pulsar.client.api.MessagePayloadContext;
 import org.apache.pulsar.client.api.Messages;
 import org.apache.pulsar.client.api.Producer;
 import org.apache.pulsar.client.api.ProducerBuilder;
@@ -132,6 +134,7 @@ import org.apache.pulsar.common.api.proto.CommandAck.AckType;
 import org.apache.pulsar.common.api.proto.CommandAck.ValidationError;
 import org.apache.pulsar.common.api.proto.CommandMessage;
 import org.apache.pulsar.common.api.proto.CommandSubscribe.InitialPosition;
+import org.apache.pulsar.common.api.proto.CommandSubscribe.SubType;
 import org.apache.pulsar.common.api.proto.CompressionType;
 import org.apache.pulsar.common.api.proto.EncryptionKeys;
 import org.apache.pulsar.common.api.proto.KeyValue;
@@ -210,6 +213,8 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
     private final int priorityLevel;
     private final SubscriptionMode subscriptionMode;
     private volatile MessageIdAdv startMessageId;
+    // A position for creating a cursor, with no corresponding client-side filter. Guarded by this.
+    private MessageIdAdv reconnectPosition;
 
     private volatile MessageIdAdv seekMessageId;
     @VisibleForTesting
@@ -292,6 +297,10 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
     private final Counter consumerNacksCounter;
 
     private final Counter consumerDlqMessagesCounter;
+
+    // Guarded by this. Incomplete while an unsubscribe waits for the broker's answer. The state is Closing during that
+    // time, but unlike in a close, the consumer goes back to Ready if the broker rejects the unsubscribe.
+    private CompletableFuture<Void> unsubscribeAnswered = CompletableFuture.completedFuture(null);
 
     private final AtomicReference<ClientCnx> clientCnxUsedForConsumerRegistration = new AtomicReference<>();
     private final AtomicInteger previousExceptionCount = new AtomicInteger();
@@ -572,6 +581,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
     public CompletableFuture<Void> unsubscribeAsync(boolean force) {
         final ClientCnx cnx;
         final long cnxEpoch;
+        final CompletableFuture<Void> answered = new CompletableFuture<>();
         synchronized (this) {
             if (getState() == State.Closing || getState() == State.Closed) {
                 return FutureUtil
@@ -584,6 +594,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                                 + "subscription %s of the topic %s", subscription, topicName.toString())));
             }
             setState(State.Closing);
+            unsubscribeAnswered = answered;
             cnxEpoch = connectionHandler.getEpoch();
         }
         final CompletableFuture<Void> unsubscribeFuture = new CompletableFuture<>();
@@ -596,6 +607,8 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             log.info("Successfully unsubscribed from topic");
             setState(State.Closed);
             closeInterceptors();
+            // Before the application's callbacks, because one of them may wait for a close
+            answered.complete(null);
             // fail all pending-receive futures to notify application, as the close path does
             CompletableFuture.allOf(failPendingReceive(), closeDeadLetterAndRetryProducers())
                     .whenComplete((ignored, ex) -> unsubscribeFuture.complete(null));
@@ -606,18 +619,22 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                 if (getState() == State.Closing) {
                     setState(State.Ready);
                     // This subscription remains usable after a broker rejection. Return credits deferred
-                    // by listener completion or resume(), unless a new connection attempt has replaced it.
-                    if (!connectionHandler.isSupersededAttempt(cnx, cnxEpoch)) {
+                    // by listener completion or resume(), unless a new connection attempt has replaced it, or
+                    // a close that waits for this answer has terminated the queue.
+                    if (!incomingMessages.isTerminated()
+                            && !connectionHandler.isSupersededAttempt(cnx, cnxEpoch)) {
                         flushAvailablePermitsToBroker(cnx);
                     }
                 }
             }
+            // Let a waiting close run before the application's callbacks, because one of them may unsubscribe again
+            answered.complete(null);
             unsubscribeFuture.completeExceptionally(
                     PulsarClientException.wrap(e.getCause(),
                             String.format("Failed to unsubscribe the subscription %s of topic %s",
                                     subscription, topicName.toString())));
             return null;
-        });
+        }).whenComplete((ignore, ex) -> answered.complete(null));
         return unsubscribeFuture;
     }
 
@@ -1153,8 +1170,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         unAckedMessageTracker.remove(MessageIdAdvUtils.discardBatch(message.getMessageId()));
     }
 
-    private boolean startsFromRollbackPosition() {
-        MessageIdAdv startMessageId = this.startMessageId;
+    private boolean startsFromRollbackPosition(MessageIdAdv startMessageId) {
         // A rejected seek leaves seekMessageId set. Successful seeks increment seekCount before clearing the status.
         return startMessageRollbackDurationInSec > 0 && startMessageId != null
                 && startMessageId.equals(initialStartMessageId)
@@ -1190,6 +1206,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
 
         int currentSize;
         long cnxEpoch;
+        final MessageIdAdv startMessageId;
         synchronized (this) {
             currentSize = incomingMessages.size();
             synchronized (receiverQueuePermitLock) {
@@ -1198,6 +1215,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             setClientCnx(cnx);
             cnxEpoch = connectionHandler.getEpoch();
             clearReceiverQueue(true);
+            startMessageId = this.startMessageId != null ? this.startMessageId : reconnectPosition;
             if (possibleSendToDeadLetterTopicMessages != null) {
                 possibleSendToDeadLetterTopicMessages.clear();
                 deadLetterSendsInProgress.clear();
@@ -1228,7 +1246,8 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                 si = AutoConsumeSchema.SCHEMA_INFO;
             }
         }
-        long startMessageRollbackDuration = startsFromRollbackPosition() ? startMessageRollbackDurationInSec : 0;
+        long startMessageRollbackDuration = startsFromRollbackPosition(startMessageId)
+                ? startMessageRollbackDurationInSec : 0;
 
         // synchronized this, because redeliverUnAckMessage eliminate the epoch inconsistency between them
         final CompletableFuture<Void> future = new CompletableFuture<>();
@@ -1437,10 +1456,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         }
     }
 
-    /**
-     * Clear the internal receiver queue and returns the message id of what was the 1st message in the queue that was
-     * not seen by the application.
-     */
+    /** Discard queued messages and, on reconnect, save the position to request on the next subscribe. */
     @VisibleForTesting
     void clearReceiverQueue(boolean updateStartMessageId) {
         List<Message<?>> currentMessageQueue = new ArrayList<>(incomingMessages.size());
@@ -1460,29 +1476,35 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                 internalPinnedExecutor.execute(() -> seekFuture.complete(null));
             }
             return;
-        } else if (subscriptionMode == SubscriptionMode.Durable) {
+        } else if (!updateStartMessageId || subscriptionMode == SubscriptionMode.Durable) {
             return;
         }
 
-        if (nextMessageInQueue != null) {
-            MessageIdAdv previousMessage;
-            if (MessageIdAdvUtils.isBatch(nextMessageInQueue)) {
-                // Get on the previous message within the current batch
-                previousMessage = new BatchMessageIdImpl(nextMessageInQueue.getLedgerId(),
-                        nextMessageInQueue.getEntryId(), nextMessageInQueue.getPartitionIndex(),
-                        nextMessageInQueue.getBatchIndex() - 1);
-            } else {
-                // Get on previous message in previous entry
-                previousMessage = MessageIdAdvUtils.prevMessageId(nextMessageInQueue);
-            }
-            if (updateStartMessageId) {
-                startMessageId = previousMessage;
-            }
-        } else if (updateStartMessageId && !lastDequeuedMessageId.equals(MessageId.earliest)) {
-            // If the queue was empty we need to restart from the message just after the last one that has been dequeued
-            // in the past
-            startMessageId = new BatchMessageIdImpl((MessageIdImpl) lastDequeuedMessageId);
-        } // else: No message was received or dequeued by this consumer. Next message would still be the startMessageId
+        MessageIdAdv position = nextMessageInQueue != null ? nextMessageInQueue : (MessageIdAdv) lastDequeuedMessageId;
+        if (MessageId.earliest.equals(position)) {
+            // No progress since the previous subscribe attempt. Keep its position for the retry.
+            return;
+        }
+        if (topicName.isPersistent() && getSubType() != SubType.Exclusive && !resetIncludeHead
+                && position.getBatchIndex() < 0 && position.getFirstChunkMessageId() == null) {
+            // A new non-durable cursor reads the requested entry inclusively. Ask for the first unread entry
+            // directly. If a peer kept the cursor alive, the broker ignores this position and can redeliver
+            // the preceding entry, which this consumer may never have seen.
+            reconnectPosition = nextMessageInQueue != null ? nextMessageInQueue : new MessageIdImpl(
+                    position.getLedgerId(), position.getEntryId() + 1, position.getPartitionIndex());
+            startMessageId = null;
+            return;
+        }
+
+        if (nextMessageInQueue == null) {
+            startMessageId = new BatchMessageIdImpl(position);
+        } else if (MessageIdAdvUtils.isBatch(position)) {
+            // Get on the previous message within the current batch
+            startMessageId = new BatchMessageIdImpl(position.getLedgerId(), position.getEntryId(),
+                    position.getPartitionIndex(), position.getBatchIndex() - 1);
+        } else {
+            startMessageId = MessageIdAdvUtils.prevMessageId(position);
+        }
     }
 
     /**
@@ -1559,7 +1581,13 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
 
         if (getState() == State.Closing || getState() == State.Closed) {
             closeConsumerTasks();
-            failPendingReceive().whenComplete((r, t) -> closeFuture.complete(null));
+            CompletableFuture<Void> receivesFailed = failPendingReceive();
+            if (unsubscribeAnswered.isDone()) {
+                receivesFailed.whenComplete((r, t) -> closeFuture.complete(null));
+            } else {
+                // The consumer is still open if the broker rejects the unsubscribe, so close it after the answer
+                FutureUtil.completeAfter(closeFuture, unsubscribeAnswered.thenCompose(ignore -> closeAsync(false)));
+            }
             return compositeCloseFuture;
         }
 
@@ -1726,10 +1754,11 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             }
 
             // If the topic is non-persistent, we should not ignore any messages.
-            if (this.topicName.isPersistent() && isSameEntry(messageId) && isPriorBatchIndex(index)) {
+            MessageIdAdv start = startMessageId;
+            if (topicName.isPersistent() && isSameEntry(messageId, start) && isPriorBatchIndex(index, start)) {
                 // If we are receiving a batch message, we need to discard messages that were prior
                 // to the startMessageId
-                log.debug().attr("startMessageId", startMessageId)
+                log.debug().attr("startMessageId", start)
                         .log("Ignoring message from before the startMessageId");
                 return null;
             }
@@ -1908,7 +1937,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                     brokerEntryMetadata, messageMetadata, messageId, this, redeliveryCount, ackSet, consumerEpoch);
             chargedPermits = entryContext.getUnackedMessageCount();
             final BitSet sharedAckSet = entryContext.getAckSetInMessageId();
-            conf.getPayloadProcessor().process(payload, entryContext, schema, message -> {
+            invokePayloadProcessor(payload, entryContext, messageId, schema, message -> {
                 if (message != null) {
                     MessageImpl<T> msgImpl = (MessageImpl<T>) message;
                     // Read before executeNotifyCallback because a pooled message can be released and recycled once
@@ -1964,6 +1993,15 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         }
 
         tryTriggerListener();
+    }
+
+    /**
+     * Run the payload processor on an entry and pass the messages it emits to {@code messageConsumer}.
+     */
+    protected void invokePayloadProcessor(MessagePayload payload, MessagePayloadContext context,
+                                          MessageIdImpl messageId, Schema<T> schema,
+                                          java.util.function.Consumer<Message<T>> messageConsumer) throws Exception {
+        conf.getPayloadProcessor().process(payload, context, schema, messageConsumer);
     }
 
     void messageReceived(CommandMessage cmdMessage, ByteBuf headersAndPayload, ClientCnx cnx) {
@@ -2607,26 +2645,22 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
      */
     boolean isEntryBeforeStart(MessageIdImpl messageId) {
         // If the topic is non-persistent, we should not ignore any messages.
-        if (this.topicName.isPersistent() && isSameEntry(messageId) && isPriorEntryIndex(messageId.getEntryId())) {
-            log.debug().attr("startMessageId", startMessageId)
+        MessageIdAdv start = startMessageId;
+        if (topicName.isPersistent() && !resetIncludeHead && isSameEntry(messageId, start)) {
+            log.debug().attr("startMessageId", start)
                     .log("Ignoring message from before the startMessageId");
             return true;
         }
         return false;
     }
 
-    private boolean isPriorEntryIndex(long idx) {
-        return resetIncludeHead ? idx < startMessageId.getEntryId() : idx <= startMessageId.getEntryId();
+    private boolean isPriorBatchIndex(long idx, MessageIdAdv start) {
+        return resetIncludeHead ? idx < start.getBatchIndex() : idx <= start.getBatchIndex();
     }
 
-    private boolean isPriorBatchIndex(long idx) {
-        return resetIncludeHead ? idx < startMessageId.getBatchIndex() : idx <= startMessageId.getBatchIndex();
-    }
-
-    private boolean isSameEntry(MessageIdImpl messageId) {
-        return startMessageId != null
-                && messageId.getLedgerId() == startMessageId.getLedgerId()
-                && messageId.getEntryId() == startMessageId.getEntryId();
+    private static boolean isSameEntry(MessageIdImpl messageId, MessageIdAdv start) {
+        return start != null && messageId.getLedgerId() == start.getLedgerId()
+                && messageId.getEntryId() == start.getEntryId();
     }
 
     /**
@@ -3983,8 +4017,9 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
 
         // we haven't read yet. use startMessageId for comparison
         if (lastDequeuedMessageId == MessageId.earliest) {
+            final MessageIdAdv startMessageId = this.startMessageId;
             // For a rollback, earliest is a placeholder for the broker's time-based cursor.
-            if (startMessageId == null || startsFromRollbackPosition()) {
+            if (startMessageId == null || startsFromRollbackPosition(startMessageId)) {
                 internalGetLastMessageIdAsync().thenAccept(response -> {
                     lastMessageIdInBroker = response.lastMessageId;
                     completehasMessageAvailableWithValue(booleanFuture,

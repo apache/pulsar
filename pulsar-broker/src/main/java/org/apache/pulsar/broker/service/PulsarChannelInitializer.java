@@ -20,6 +20,7 @@ package org.apache.pulsar.broker.service;
 
 import com.google.common.annotations.VisibleForTesting;
 import io.netty.channel.ChannelInitializer;
+import io.netty.channel.WriteBufferWaterMark;
 import io.netty.channel.socket.SocketChannel;
 import io.netty.handler.flush.FlushConsolidationHandler;
 import io.netty.handler.ssl.SslContext;
@@ -53,6 +54,7 @@ public class PulsarChannelInitializer extends ChannelInitializer<SocketChannel> 
     private final boolean enableTls;
     private final RequestFrameMemoryController requestMemory;
     private final ServiceConfiguration brokerConf;
+    private final WriteBufferWaterMark writeBufferWaterMark;
     // PIP-478 TLS SPI factory (the only server TLS path since PIP-337 removal).
     private PulsarTlsFactory tlsFactory;
     private TlsHandle<SslContext> tlsSubscription;
@@ -71,10 +73,13 @@ public class PulsarChannelInitializer extends ChannelInitializer<SocketChannel> 
         this.defaultBinding = opts.isDefaultBinding();
         this.enableTls = opts.isEnableTLS();
         ServiceConfiguration serviceConfig = pulsar.getConfiguration();
+        this.brokerConf = serviceConfig;
+        this.writeBufferWaterMark = new WriteBufferWaterMark(
+                serviceConfig.getPulsarChannelWriteBufferLowWaterMark(),
+                serviceConfig.getPulsarChannelWriteBufferHighWaterMark());
         if (this.enableTls) {
             initializeTlsFactory(serviceConfig);
         }
-        this.brokerConf = serviceConfig;
         this.requestMemory = enableTls ? null : pulsar.getBrokerService().getRequestFrameMemoryController();
     }
 
@@ -129,8 +134,7 @@ public class PulsarChannelInitializer extends ChannelInitializer<SocketChannel> 
         if (requestMemory != null) {
             ch.config().setAllocator(requestMemory.getPool().allocator());
         }
-        ch.config().setWriteBufferHighWaterMark(pulsar.getConfig().getPulsarChannelWriteBufferHighWaterMark());
-        ch.config().setWriteBufferLowWaterMark(pulsar.getConfig().getPulsarChannelWriteBufferLowWaterMark());
+        ch.config().setWriteBufferWaterMark(writeBufferWaterMark);
         ch.pipeline().addLast("consolidation", new FlushConsolidationHandler(1024, true));
         if (this.enableTls) {
             // PIP-478: build the handler from the current (possibly rotated) factory-owned SslContext, pinning

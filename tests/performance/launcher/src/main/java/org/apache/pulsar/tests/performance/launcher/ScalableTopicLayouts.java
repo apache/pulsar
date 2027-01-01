@@ -28,6 +28,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
 import java.util.concurrent.TimeUnit;
+import java.util.stream.IntStream;
 import org.apache.pulsar.client.admin.PulsarAdmin;
 import org.apache.pulsar.client.admin.PulsarAdminException;
 import org.apache.pulsar.common.naming.TopicName;
@@ -138,7 +139,7 @@ final class ScalableTopicLayouts {
      * Records which segments each consumer has, once every pod's consumer of the subscriptions is connected, those of
      * the applications that don't join later. For a stream subscription, the topic's controller assigned them.
      */
-    void recordConsumers(PulsarAdmin admin, List<String> subscriptions, int podsPerApplication)
+    void recordConsumers(PulsarAdmin admin, IotScenario scenario)
             throws PulsarAdminException, IOException, InterruptedException {
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(CONSUMERS_TIMEOUT_SECONDS);
         List<Topic> recorded = new ArrayList<>();
@@ -146,10 +147,7 @@ final class ScalableTopicLayouts {
             Map<String, Map<String, List<Long>>> consumers;
             while (true) {
                 consumers = consumers(admin.scalableTopics().getStats(topic.topic()));
-                Map<String, Map<String, List<Long>>> latest = consumers;
-                if (subscriptions.stream().allMatch(subscription ->
-                        latest.getOrDefault(subscription, Map.of()).size() == podsPerApplication)
-                        || System.nanoTime() - deadline > 0) {
+                if (hasEveryConsumer(topic, consumers, scenario) || System.nanoTime() - deadline > 0) {
                     break;
                 }
                 Thread.sleep(500);
@@ -158,6 +156,31 @@ final class ScalableTopicLayouts {
         }
         topics = recorded;
         write();
+    }
+
+    /**
+     * Fails unless {@link #recordConsumers} found every pod on every topic. A consumer of a namespace opens without the
+     * topics that it couldn't subscribe to, whose messages the application's other pods would receive.
+     */
+    void requireEveryConsumer(IotScenario scenario) {
+        List<String> incomplete = topics.stream().filter(topic -> topic.consumers() == null
+                || !hasEveryConsumer(topic, topic.consumers(), scenario)).map(Topic::topic).toList();
+        if (!incomplete.isEmpty()) {
+            throw new IllegalStateException("Not every pod was seen with a consumer on " + incomplete.size() + " of "
+                    + topics.size() + " topics, such as " + incomplete.get(0) + ", see " + FILE_NAME);
+        }
+    }
+
+    // A consumer of a namespace has to be on each segment of the topic too: it can be subscribing to them again
+    private static boolean hasEveryConsumer(Topic topic, Map<String, Map<String, List<Long>>> consumers,
+                                            IotScenario scenario) {
+        List<Long> segments = scenario.topics().scalable().byNamespace()
+                ? topic.before().segments().stream().map(Segment::segmentId).toList() : List.of();
+        return IntStream.range(0, scenario.applicationCount())
+                .filter(application -> scenario.joinSeconds(application) == 0)
+                .mapToObj(application -> consumers.getOrDefault(scenario.subscriptionName(application), Map.of()))
+                .allMatch(pods -> pods.size() == scenario.podsPerApplication()
+                        && pods.values().stream().allMatch(ids -> ids.containsAll(segments)));
     }
 
     static Map<String, Map<String, List<Long>>> consumers(ScalableTopicStats stats) {
@@ -201,6 +224,32 @@ final class ScalableTopicLayouts {
                             + " which topics.scalable.autoScale: false doesn't allow: " + describe(topic.before())
                             + " before, " + describe(topic.after()) + " after, see " + FILE_NAME);
                 }
+            }
+        }
+    }
+
+    /** Whether the recorded layouts have every segment that the launcher's splits and merges created. */
+    boolean hasSplits(List<SegmentSplits.Split> splits) {
+        return splits.stream().allMatch(split -> topics.stream().filter(topic -> topic.topic().equals(split.topic()))
+                .allMatch(topic -> topic.after().segments().stream().map(Segment::segmentId).toList()
+                        .containsAll(split.children())));
+    }
+
+    /** Fails when a layout has another change than the launcher's splits and merges, or lost a sealed segment. */
+    void verifySplits(List<SegmentSplits.Split> splits) {
+        for (Topic topic : topics) {
+            Map<Long, String> expected = new TreeMap<>();
+            topic.before().segments().forEach(segment -> expected.put(segment.segmentId(), segment.state()));
+            splits.stream().filter(split -> split.topic().equals(topic.topic())).forEach(split -> {
+                expected.put(split.segmentId(), "SEALED");
+                split.children().forEach(child -> expected.put(child, "ACTIVE"));
+            });
+            Map<Long, String> states = new TreeMap<>();
+            topic.after().segments().forEach(segment -> states.put(segment.segmentId(), segment.state()));
+            if (!states.equals(expected)) {
+                throw new IllegalStateException("The segments of " + topic.topic() + " aren't those that the splits"
+                        + " made: " + describe(topic.after()) + ", expected " + expected + ". The broker removes a"
+                        + " sealed segment that every subscription has read when the namespace's retention ends");
             }
         }
     }
