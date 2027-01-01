@@ -404,6 +404,71 @@ public class ConsumerBatchReceiveTest extends SharedPulsarBaseTest {
         testBatchReceiveAndRedelivery(topic, batchReceivePolicy, batchProduce, receiverQueueSize, isEnableAckReceipt);
     }
 
+    @DataProvider(name = "batchReceivePermitLimits")
+    public Object[][] batchReceivePermitLimits() {
+        return new Object[][] {
+                {10, BatchReceivePolicy.builder().maxNumMessages(9).build(), 100, 9},
+                {10, BatchReceivePolicy.builder().maxNumMessages(-1).maxNumBytes(8000).build(), 1000, 8}
+        };
+    }
+
+    @Test(dataProvider = "batchReceivePermitLimits", timeOut = 60000)
+    public void testBatchReceiveReturnsHeldPermits(int receiverQueueSize, BatchReceivePolicy policy,
+                                                   int messageSize, int expectedBatchSize) throws Exception {
+        final String topic = newTopicName();
+        @Cleanup
+        Consumer<byte[]> consumer = pulsarClient.newConsumer()
+                .topic(topic)
+                .subscriptionName("my-sub")
+                .subscriptionInitialPosition(SubscriptionInitialPosition.Earliest)
+                .receiverQueueSize(receiverQueueSize)
+                .autoScaledReceiverQueueSizeEnabled(false)
+                .batchReceivePolicy(policy)
+                .subscribe();
+        @Cleanup
+        Producer<byte[]> producer = pulsarClient.newProducer()
+                .topic(topic)
+                .enableBatching(false)
+                .create();
+        for (int i = 0; i < 100; i++) {
+            producer.send(new byte[messageSize]);
+        }
+
+        Messages<byte[]> first = consumer.batchReceiveAsync().get(10, TimeUnit.SECONDS);
+        Assert.assertEquals(first.size(), expectedBatchSize);
+        consumer.acknowledge(first);
+        Messages<byte[]> second = consumer.batchReceiveAsync().get(10, TimeUnit.SECONDS);
+        Assert.assertEquals(second.size(), expectedBatchSize);
+    }
+
+    @Test(timeOut = 60000)
+    public void testBatchReceiveAfterSingleReceivesReturnsHeldPermits() throws Exception {
+        final String topic = newTopicName();
+        @Cleanup
+        Consumer<byte[]> consumer = pulsarClient.newConsumer()
+                .topic(topic)
+                .subscriptionName("my-sub")
+                .subscriptionInitialPosition(SubscriptionInitialPosition.Earliest)
+                .receiverQueueSize(10)
+                .autoScaledReceiverQueueSizeEnabled(false)
+                .batchReceivePolicy(BatchReceivePolicy.builder().maxNumMessages(10).build())
+                .subscribe();
+        @Cleanup
+        Producer<byte[]> producer = pulsarClient.newProducer()
+                .topic(topic)
+                .enableBatching(false)
+                .create();
+        for (int i = 0; i < 100; i++) {
+            producer.send(new byte[100]);
+        }
+        for (int i = 0; i < 4; i++) {
+            Assert.assertNotNull(consumer.receive(10, TimeUnit.SECONDS));
+        }
+
+        Messages<byte[]> batch = consumer.batchReceiveAsync().get(10, TimeUnit.SECONDS);
+        Assert.assertEquals(batch.size(), 10);
+    }
+
     @Test
     public void verifyBatchSizeIsEqualToPolicyConfiguration() throws Exception {
         final int muxNumMessages = 100;

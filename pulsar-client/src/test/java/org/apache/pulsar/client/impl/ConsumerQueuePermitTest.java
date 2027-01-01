@@ -458,13 +458,14 @@ public class ConsumerQueuePermitTest {
 
     @DataProvider
     public Object[][] batchDrainModes() {
-        return new Object[][] {{false}, {true}};
+        return new Object[][] {{false, true}, {true, true}, {false, false}, {true, false}};
     }
 
     @Test(dataProvider = "batchDrainModes")
-    public void testBatchDrainCoalescesPermitsForPendingReceive(boolean secondPending) throws Exception {
+    public void testBatchDrainCoalescesPermitsForPendingReceive(boolean secondPending, boolean autoScaled)
+            throws Exception {
         var policy = BatchReceivePolicy.builder().maxNumMessages(10).build();
-        try (TestConsumer fixture = new TestConsumer(false, false, 10, policy)) {
+        try (TestConsumer fixture = new TestConsumer(false, false, 10, policy, autoScaled)) {
             Connection connection = new Connection();
             var opened = fixture.consumer.connectionOpened(connection.cnx);
             connection.subscribeReply.complete(null);
@@ -495,6 +496,30 @@ public class ConsumerQueuePermitTest {
         }
     }
 
+    @Test(timeOut = 120000)
+    public void testFixedQueueBatchReceiveFlushesOnlyWhenBatchCannotFit() throws Exception {
+        var policy = BatchReceivePolicy.builder().maxNumMessages(5).build();
+        try (TestConsumer fixture = new TestConsumer(false, false, 10, policy, false)) {
+            Connection connection = new Connection();
+            var opened = fixture.consumer.connectionOpened(connection.cnx);
+            connection.subscribeReply.complete(null);
+            opened.get(5, TimeUnit.SECONDS);
+            connection.sentCommands.clear();
+
+            var batch = fixture.consumer.batchReceiveAsync();
+            fixture.internalExecutor.submit(() -> { }).get(5, TimeUnit.SECONDS);
+            fixture.consumer.increaseAvailablePermits(connection.cnx, 2);
+            assertThat(connection.sentCommands).as("a full batch still fits while holding two permits").isEmpty();
+            assertThat(fixture.consumer.getAvailablePermits()).isEqualTo(2);
+
+            fixture.consumer.increaseAvailablePermits(connection.cnx, 4);
+            assertThat(connection.sentCommands).hasSize(1);
+            assertThat(connection.sentCommands.get(0).getFlow().getMessagePermits()).isEqualTo(6);
+            assertThat(fixture.consumer.getAvailablePermits()).isZero();
+            assertThat(batch.cancel(false)).isTrue();
+        }
+    }
+
     private static final class TestConsumer implements AutoCloseable {
         private final ExecutorProvider executorProvider = new ExecutorProvider(1, "queue-permit-test");
         private final ExecutorService internalExecutor = Executors.newSingleThreadExecutor();
@@ -520,6 +545,11 @@ public class ConsumerQueuePermitTest {
         }
 
         TestConsumer(boolean hasParentConsumer, boolean startPaused, int receiverQueueSize, BatchReceivePolicy policy) {
+            this(hasParentConsumer, startPaused, receiverQueueSize, policy, true);
+        }
+
+        TestConsumer(boolean hasParentConsumer, boolean startPaused, int receiverQueueSize, BatchReceivePolicy policy,
+                     boolean autoScaled) {
             client = ClientTestFixtures.createPulsarClientMock(executorProvider, internalExecutor);
             client.getConfiguration().setStatsIntervalSeconds(0);
             when(client.instrumentProvider()).thenReturn(InstrumentProvider.NOOP);
@@ -531,7 +561,7 @@ public class ConsumerQueuePermitTest {
             conf.setSubscriptionName("queue-permit-test");
             conf.setSubscriptionMode(SubscriptionMode.NonDurable);
             conf.setReceiverQueueSize(receiverQueueSize);
-            conf.setAutoScaledReceiverQueueSizeEnabled(true);
+            conf.setAutoScaledReceiverQueueSizeEnabled(autoScaled);
             conf.setStartPaused(startPaused);
             if (policy != null) {
                 conf.setBatchReceivePolicy(policy);
