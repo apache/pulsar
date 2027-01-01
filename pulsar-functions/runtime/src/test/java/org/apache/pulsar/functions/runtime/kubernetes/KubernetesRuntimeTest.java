@@ -1626,14 +1626,21 @@ public class KubernetesRuntimeTest {
         second.stop();
     }
 
-    @Test
-    public void testStartWithStatefulSetOfAnotherFunction() throws Exception {
+    @DataProvider
+    public static Object[][] failingReads() {
+        return new Object[][] {{0}, {1}};
+    }
+
+    @Test(dataProvider = "failingReads")
+    public void testStartWithStatefulSetOfAnotherFunction(int failingReads) throws Exception {
         factory = createKubernetesRuntimeFactory(null, 10, 1.0, 1.0);
         KubernetesResources resources = new KubernetesResources();
         V1StatefulSet statefulSet = createRuntime(resources, "a-b", "c", "fn").createStatefulSet();
         resources.statefulSets.put(SHARED_RESOURCE_NAME, statefulSet);
 
         KubernetesRuntime runtime = createRuntime(resources, "a", "b-c", "fn");
+        // a read that fails is retried
+        resources.failingReads = failingReads;
         assertThatThrownBy(runtime::start).hasMessageContaining("Failed to create statefulset for function a/b-c/fn");
         assertThat(resources.statefulSets).containsOnly(Map.entry(SHARED_RESOURCE_NAME, statefulSet));
         // the service created for this function is removed
@@ -1651,6 +1658,31 @@ public class KubernetesRuntimeTest {
         KubernetesRuntime runtime = createRuntime(resources, "a", "b-c", "fn");
         assertThatThrownBy(runtime::start).hasMessageContaining("Failed to create service for function a/b-c/fn");
         assertThat(resources.services).containsOnly(Map.entry(SHARED_RESOURCE_NAME, service));
+    }
+
+    @DataProvider
+    public static Object[][] identityLabels() {
+        return new Object[][] {{"tenant"}, {"namespace"}, {"name"}};
+    }
+
+    @Test(dataProvider = "identityLabels")
+    public void testExistingResourcesWithOneDifferentLabelAreKept(String label) throws Exception {
+        factory = createKubernetesRuntimeFactory(null, 10, 1.0, 1.0);
+        KubernetesResources resources = new KubernetesResources();
+        KubernetesRuntime runtime = createRuntime(resources, "a", "b-c", "fn");
+        Map<String, String> selector = new HashMap<>(runtime.createService().getSpec().getSelector());
+        selector.put(label, "other");
+        V1Service service = runtime.createService();
+        service.getSpec().selector(selector);
+        V1StatefulSet statefulSet = runtime.createStatefulSet();
+        statefulSet.getSpec().getSelector().matchLabels(selector);
+        resources.services.put(SHARED_RESOURCE_NAME, service);
+        resources.statefulSets.put(SHARED_RESOURCE_NAME, statefulSet);
+
+        assertThatThrownBy(runtime::start).hasMessageContaining("Failed to create service for function a/b-c/fn");
+        runtime.stop();
+        assertThat(resources.services).containsOnly(Map.entry(SHARED_RESOURCE_NAME, service));
+        assertThat(resources.statefulSets).containsOnly(Map.entry(SHARED_RESOURCE_NAME, statefulSet));
     }
 
     @DataProvider
