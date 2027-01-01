@@ -162,8 +162,11 @@ public class PulsarChannelInitializer extends ChannelInitializer<SocketChannel> 
         // Read the current factory once for this connection; a concurrent AutoClusterFailover swap only affects
         // connections established after it (existing connections and this one keep the factory read here).
         PulsarTlsFactory factory = this.clientTlsFactory;
+        // Use the host exactly as given: getHostName() would do a reverse lookup for an address without a host name,
+        // and the address would cache the result.
+        String peerHost = sniHost.getHostString();
         return TlsContextAcquisition.acquireNettyContext(factory, TlsPurpose.CLIENT_DEFAULT,
-                        new TlsEndpoint(sniHost.getHostName(), sniHost.getPort()), tlsSynthesisSpec)
+                        new TlsEndpoint(peerHost, sniHost.getPort()), tlsSynthesisSpec)
                 .thenCompose(optHandle -> {
                     CompletableFuture<Channel> future = new CompletableFuture<>();
                     try {
@@ -174,7 +177,7 @@ public class PulsarChannelInitializer extends ChannelInitializer<SocketChannel> 
                                         "Client TLS factory supplied no Netty SslContext for purpose "
                                                 + TlsPurpose.CLIENT_DEFAULT));
                                 SslHandler handler = handle.get()
-                                        .newHandler(ch.alloc(), sniHost.getHostName(), sniHost.getPort());
+                                        .newHandler(ch.alloc(), peerHost, sniHost.getPort());
                                 ch.pipeline().addFirst(TLS_HANDLER, handler);
                                 // Release the retained one-shot context when this connection closes.
                                 TlsHandle<SslContext> acquired = handle;
