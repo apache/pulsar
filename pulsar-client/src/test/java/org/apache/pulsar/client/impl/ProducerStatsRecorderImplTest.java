@@ -18,15 +18,16 @@
  */
 package org.apache.pulsar.client.impl;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
-import static org.testng.Assert.assertTrue;
 import io.netty.util.HashedWheelTimer;
 import io.netty.util.Timer;
 import java.util.concurrent.TimeUnit;
 import lombok.Cleanup;
+import org.apache.pulsar.client.api.ProducerStats;
 import org.apache.pulsar.client.impl.conf.ClientConfigurationData;
 import org.apache.pulsar.client.impl.conf.ProducerConfigurationData;
 import org.testng.annotations.Test;
@@ -84,14 +85,20 @@ public class ProducerStatsRecorderImplTest {
     }
 
     @Test
-    public void testPartitionTopicAggegationStats() {
-        ProducerStatsRecorderImpl recorder1 = spy(new ProducerStatsRecorderImpl());
-        PartitionedTopicProducerStatsRecorderImpl recorder2 = new PartitionedTopicProducerStatsRecorderImpl();
-        when(recorder1.getSendMsgsRate()).thenReturn(1000.0);
-        when(recorder1.getSendBytesRate()).thenReturn(1000.0);
-        recorder2.updateCumulativeStats("test", recorder1);
-        assertTrue(recorder2.getSendBytesRate() > 0);
-        assertTrue(recorder2.getSendMsgsRate() > 0);
+    public void testPartitionedProducerSendRatesAfterReset() {
+        ProducerStats partition = mock(ProducerStats.class);
+        when(partition.getSendMsgsRate()).thenReturn(10.0, 3.0);
+        when(partition.getSendBytesRate()).thenReturn(128.0, 32.0);
+        PartitionedTopicProducerStatsRecorderImpl recorder = new PartitionedTopicProducerStatsRecorderImpl();
+
+        recorder.updateCumulativeStats("p0", partition);
+        assertThat(recorder.getSendMsgsRate()).isEqualTo(10.0);
+        assertThat(recorder.getSendBytesRate()).isEqualTo(128.0);
+
+        recorder.reset();
+        recorder.updateCumulativeStats("p0", partition);
+        assertThat(recorder.getSendMsgsRate()).isEqualTo(3.0);
+        assertThat(recorder.getSendBytesRate()).isEqualTo(32.0);
     }
 
     @Test
