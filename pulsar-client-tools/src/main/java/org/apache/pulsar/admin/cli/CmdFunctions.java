@@ -964,7 +964,7 @@ public class CmdFunctions extends CmdBase {
 
         @Override
         void runCmd() throws Exception {
-            if (isNotBlank(instanceId)) {
+            if (instanceId != null) {
                 try {
                     getAdmin().functions()
                             .restartFunction(tenant, namespace, functionName, Integer.parseInt(instanceId));
@@ -987,7 +987,7 @@ public class CmdFunctions extends CmdBase {
 
         @Override
         void runCmd() throws Exception {
-            if (isNotBlank(instanceId)) {
+            if (instanceId != null) {
                 try {
                     getAdmin().functions().stopFunction(tenant, namespace, functionName, Integer.parseInt(instanceId));
                 } catch (NumberFormatException e) {
@@ -1009,7 +1009,7 @@ public class CmdFunctions extends CmdBase {
 
         @Override
         void runCmd() throws Exception {
-            if (isNotBlank(instanceId)) {
+            if (instanceId != null) {
                 try {
                     getAdmin().functions().startFunction(tenant, namespace, functionName, Integer.parseInt(instanceId));
                 } catch (NumberFormatException e) {

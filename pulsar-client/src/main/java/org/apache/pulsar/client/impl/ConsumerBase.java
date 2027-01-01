@@ -1133,11 +1133,14 @@ public abstract class ConsumerBase<T> extends HandlerState implements Consumer<T
     }
 
     protected void notifyPendingBatchReceivedCallBack() {
-        OpBatchReceive<T> opBatchReceive = nextBatchReceive();
-        if (opBatchReceive == null) {
-            return;
-        }
-        notifyPendingBatchReceivedCallBack(opBatchReceive.future);
+        // A message that didn't fit in one batch can already fill the next one.
+        do {
+            OpBatchReceive<T> opBatchReceive = nextBatchReceive();
+            if (opBatchReceive == null) {
+                return;
+            }
+            notifyPendingBatchReceivedCallBack(opBatchReceive.future);
+        } while (hasNextBatchReceive() && !incomingMessages.isEmpty() && hasEnoughMessagesForBatchReceive());
     }
 
     private boolean hasNextBatchReceive() {
@@ -1219,7 +1222,7 @@ public abstract class ConsumerBase<T> extends HandlerState implements Consumer<T
     void resumeBatchReceiveTimeout() {
         // Recheck the original deadlines if the timer fired while unsubscribe was in flight.
         Timeout timeout = batchReceiveTimeout;
-        if (timeout != null && timeout.isExpired()) {
+        if (timeout != null && timeout.isExpired() && !incomingMessages.isTerminated()) {
             try {
                 pendingBatchReceiveTask(timeout);
             } catch (RejectedExecutionException e) {

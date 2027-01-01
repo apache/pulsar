@@ -20,6 +20,7 @@ package org.apache.pulsar.tests.performance.tools;
 
 import java.time.Duration;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 import java.util.function.LongSupplier;
 import org.apache.pulsar.client.api.v5.MessageBuilder;
 import org.apache.pulsar.client.api.v5.Producer;
@@ -29,11 +30,18 @@ import org.apache.pulsar.client.api.v5.Transaction;
 import org.apache.pulsar.client.api.v5.async.AsyncProducer;
 import org.apache.pulsar.client.api.v5.config.BatchingPolicy;
 import org.apache.pulsar.client.api.v5.schema.Schema;
+import org.apache.pulsar.client.impl.v5.V5Interop;
 
 /**
  * The gateways' V5 clients, whose producers publish to scalable topics. A producer routes a device's messages by its
  * key to one segment. It has the settings of the v4 producer: the same name, no send timeout, blocking while the
  * client's memory limit is reached, and the same batching limits, which are the default of both clients.
+ *
+ * <p>Each client's timer runs from the start. A client starts that thread, which wakes up every millisecond, with its
+ * first timeout: a partitioned v4 producer sets one when it's created, and a V5 producer with the default send timeout
+ * with its first message. Without a send timeout and without transactions, the V5 clients would have it only once a
+ * producer has to connect again, and use less CPU than the v4 ones until then. A long send timeout isn't used for that,
+ * since it would change the delays with which producers connect again.
  */
 final class ScalableGatewayClients implements GatewayClients {
     private final IotScenario scenario;
@@ -49,9 +57,19 @@ final class ScalableGatewayClients implements GatewayClients {
         // In mode plain too, so that the clients are the same
         IotScenario.SendTransactions transactions = settings.transactions();
         Duration transactionTimeout = transactions != null ? Duration.ofSeconds(transactions.timeoutSeconds()) : null;
-        return new ScalableGatewayClients(scenario, ScalableClients.open(scenario, scenario.gateways().clientCount(),
-                settings.ioThreads(), settings.listenerThreads(), settings.memoryLimitMb(),
-                transactionTimeout));
+        int clientCount = scenario.gateways().clientCount();
+        ScalableClients clients = ScalableClients.open(scenario, clientCount, settings.ioThreads(),
+                settings.listenerThreads(), settings.memoryLimitMb(), transactionTimeout);
+        try {
+            for (int i = 0; i < clientCount; i++) {
+                V5Interop.v4Client(clients.client(i)).orElseThrow().timer().newTimeout(timeout -> { }, 1,
+                        TimeUnit.MILLISECONDS);
+            }
+            return new ScalableGatewayClients(scenario, clients);
+        } catch (RuntimeException | Error e) {
+            new Cleanup(e).close(clients).finish();
+            throw e;
+        }
     }
 
     @Override
