@@ -21,10 +21,18 @@ package org.apache.pulsar.tests.performance.tools;
 import static org.assertj.core.api.Assertions.assertThat;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.Test;
 
 public class SourceGapsTest {
-    private final long start = System.currentTimeMillis();
+    private long start;
+
+    // Not when TestNG creates the class: other tests can run for longer than the 20 s until the stops here, whose times
+    // would then be before the ones that SourceGaps counts from
+    @BeforeMethod
+    public void setStart() {
+        start = System.currentTimeMillis();
+    }
 
     @Test
     public void writesTheGapsInTheOrderOfTheReceipts() throws Exception {
