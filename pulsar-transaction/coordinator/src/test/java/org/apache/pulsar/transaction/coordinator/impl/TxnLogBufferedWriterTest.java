@@ -329,6 +329,8 @@ public class TxnLogBufferedWriterTest extends MockedBookKeeperTestCase {
          * Note2: Verify that all entry was written in strict order.
          */
         if (BookieErrorType.NO_ERROR == bookieErrorType) {
+            // Verifying thousands of entries one at a time would accumulate the mock delay on every read.
+            bkc.setDefaultReadEntriesDelayMillis(0);
             Iterator<Position> callbackPositionIterator = positionsOfCallback.keySet().iterator();
             List<String> dataArrayWrite = dataSerializer.getGeneratedJsonArray();
             int entryCounter = 0;

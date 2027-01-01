@@ -1037,4 +1037,10 @@ public class ResourceGroupService implements AutoCloseable{
     boolean isSchedulersRunning() {
         return schedulersRunning.get();
     }
+
+    @VisibleForTesting
+    boolean isInitialResourceGroupLoadComplete() {
+        // The namespace listener is installed only after the initial group list has been applied.
+        return rgConfigListener.getRgNamespaceConfigListener() != null;
+    }
 }
