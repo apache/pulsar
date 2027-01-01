@@ -77,6 +77,7 @@ import org.apache.pulsar.broker.loadbalance.impl.ModularLoadManagerWrapper;
 import org.apache.pulsar.broker.loadbalance.impl.SimpleLoadManagerImpl;
 import org.apache.pulsar.broker.namespace.NamespaceEphemeralData;
 import org.apache.pulsar.broker.namespace.NamespaceService;
+import org.apache.pulsar.broker.resources.NamespaceResources;
 import org.apache.pulsar.broker.service.persistent.PersistentTopic;
 import org.apache.pulsar.broker.stats.TopicInternalInfo;
 import org.apache.pulsar.broker.testcontext.PulsarTestContext;
@@ -4204,6 +4205,29 @@ public class AdminApiTest extends MockedPulsarServiceBaseTest {
         assertThrows(NotFoundException.class, () -> admin.topics().grantPermission(topic,
                 subject, Set.of(AuthAction.produce)));
         assertThrows(NotFoundException.class, () -> admin.topics().revokePermissions(topic, subject));
+    }
+
+    @Test
+    public void testGetPermissionsWhenPoliciesAreReadOnly() throws Exception {
+        String namespace = "prop-xyz/ns1";
+        String topic = "persistent://" + namespace + "/permissions";
+        admin.topics().createNonPartitionedTopic(topic);
+        admin.namespaces().grantPermissionOnNamespace(namespace, "role", Set.of(AuthAction.consume));
+        admin.namespaces().grantPermissionOnSubscription(namespace, "sub", Set.of("role"));
+        admin.topics().grantPermission(topic, "role", Set.of(AuthAction.produce));
+
+        var store = pulsar.getConfigurationMetadataStore();
+        store.put(NamespaceResources.POLICIES_READONLY_FLAG_PATH, new byte[0], Optional.empty()).join();
+        try {
+            assertThrows(ConflictException.class, () ->
+                    admin.namespaces().grantPermissionOnNamespace(namespace, "role", Set.of(AuthAction.produce)));
+            assertThat(admin.namespaces().getPermissions(namespace)).containsEntry("role", Set.of(AuthAction.consume));
+            assertThat(admin.namespaces().getPermissionOnSubscription(namespace)).containsEntry("sub", Set.of("role"));
+            assertThat(admin.topics().getPermissions(topic))
+                    .containsEntry("role", Set.of(AuthAction.consume, AuthAction.produce));
+        } finally {
+            store.delete(NamespaceResources.POLICIES_READONLY_FLAG_PATH, Optional.empty()).join();
+        }
     }
 
     @Test

@@ -21,6 +21,7 @@ package org.apache.pulsar.client.impl.v5;
 import java.time.Duration;
 import java.util.HashSet;
 import java.util.Map;
+import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import org.apache.pulsar.client.api.HashingScheme;
@@ -68,7 +69,10 @@ final class ProducerBuilderV5<T> implements ProducerBuilder<T> {
 
     @Override
     public CompletableFuture<Producer<T>> createAsync() {
-        String topicStr = conf.getTopicName();
+        // The producer reads its configuration for each new segment. With a copy, the builder can be changed and used
+        // again meanwhile.
+        ProducerConfigurationData producerConf = conf.clone();
+        String topicStr = producerConf.getTopicName();
         if (topicStr == null || topicStr.isEmpty()) {
             return CompletableFuture.failedFuture(
                     new PulsarClientException.InvalidConfigurationException("Topic name is required"));
@@ -82,7 +86,7 @@ final class ProducerBuilderV5<T> implements ProducerBuilder<T> {
         return dagWatch.start()
                 .thenCompose(initialLayout -> {
                     ScalableTopicProducer<T> producer = new ScalableTopicProducer<>(
-                            client, v5Schema, conf, dagWatch, initialLayout);
+                            client, v5Schema, producerConf, dagWatch, initialLayout);
                     client.registerProducer(producer);
                     // For exclusive access modes, claim every active segment up front so
                     // a collision surfaces here instead of being deferred to first send.
@@ -125,6 +129,10 @@ final class ProducerBuilderV5<T> implements ProducerBuilder<T> {
 
     @Override
     public ProducerBuilderV5<T> sendTimeout(Duration timeout) {
+        Objects.requireNonNull(timeout, "sendTimeout must not be null");
+        if (timeout.isNegative()) {
+            throw new IllegalArgumentException("sendTimeout must not be negative");
+        }
         conf.setSendTimeoutMs(V5Utils.toMillisKeepingPositive(timeout));
         return this;
     }

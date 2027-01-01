@@ -51,6 +51,7 @@ import org.apache.pulsar.metadata.api.extended.CreateOption;
 import org.apache.pulsar.metadata.api.extended.MetadataStoreExtended;
 import org.apache.pulsar.metadata.coordination.impl.CoordinationServiceImpl;
 import org.apache.pulsar.metadata.impl.FaultInjectionMetadataStore;
+import org.apache.pulsar.policies.data.loadbalancer.LoadReport;
 import org.awaitility.Awaitility;
 import org.testng.annotations.Test;
 
@@ -438,5 +439,34 @@ public class LockManagerTest extends BaseMetadataStoreTest {
         release.join();
         assertEquals(lockManager.readLock(key).join(), Optional.empty());
         assertTrue(lock.getLockExpiredFuture().isDone());
+    }
+
+    @Test
+    public void restartedBrokerTakesOverItsLoadReportLock() throws Exception {
+        // The killed broker: its session hasn't expired yet, so its ephemeral node is still there
+        @Cleanup
+        MetadataStoreExtended oldStore = MetadataStoreExtended.create(zks.getConnectionString(),
+                MetadataStoreConfig.builder().build());
+        String key = newKey();
+        LoadReport oldReport = new LoadReport("http://broker-1:8080", null, "pulsar://broker-1:6650", null);
+        oldReport.setTimestamp(1);
+        oldStore.put(key, ObjectMapperFactory.getMapper().writer().writeValueAsBytes(oldReport),
+                Optional.of(-1L), EnumSet.of(CreateOption.Ephemeral)).join();
+
+        // The same broker after the restart, with a new load report
+        @Cleanup
+        MetadataStoreExtended newStore = MetadataStoreExtended.create(zks.getConnectionString(),
+                MetadataStoreConfig.builder().build());
+        @Cleanup
+        CoordinationService coordinationService = new CoordinationServiceImpl(newStore);
+        @Cleanup
+        LockManager<LoadReport> lockManager = coordinationService.getLockManager(LoadReport.class);
+        LoadReport newReport = new LoadReport("http://broker-1:8080", null, "pulsar://broker-1:6650", null);
+        newReport.setTimestamp(2);
+        ResourceLock<LoadReport> lock = lockManager.acquireLock(key, newReport).get(10, TimeUnit.SECONDS);
+
+        assertFalse(lock.getLockExpiredFuture().isDone());
+        assertTrue(newStore.get(key).join().orElseThrow().getStat().isCreatedBySelf());
+        assertEquals(lockManager.readLock(key).join().orElseThrow().getTimestamp(), 2);
     }
 }

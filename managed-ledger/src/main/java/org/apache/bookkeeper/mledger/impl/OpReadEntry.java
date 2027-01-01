@@ -37,6 +37,7 @@ import org.apache.bookkeeper.mledger.AsyncCallbacks.ReadEntriesCallback;
 import org.apache.bookkeeper.mledger.AsyncCallbacks.ReadEntriesWithStartCallback;
 import org.apache.bookkeeper.mledger.Entry;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
+import org.apache.bookkeeper.mledger.ManagedLedgerException.NoMoreEntriesToReadException;
 import org.apache.bookkeeper.mledger.ManagedLedgerException.NonRecoverableLedgerException;
 import org.apache.bookkeeper.mledger.ManagedLedgerException.TooManyRequestsException;
 import org.apache.bookkeeper.mledger.Position;
@@ -212,6 +213,19 @@ class OpReadEntry implements ReadEntriesCallback {
         fail(exception, ctx);
     }
 
+    void endOfTopic() {
+        // A wait-only read never incremented pendingReadOps. Release it before the callback can reenter.
+        ReadEntriesCallback observer = callback;
+        Object context = ctx;
+        recycle();
+        try {
+            observer.readEntriesFailed(new NoMoreEntriesToReadException("Topic was terminated"), context);
+        } catch (Throwable error) {
+            // An observer failure is not a second completion of the terminal read.
+            log.debug().exception(error).log("Terminal read callback failed");
+        }
+    }
+
     void internalReadEntriesFailed(Collection<Entry> ret, ManagedLedgerException exception, Object ctx) {
         if (CollectionUtils.isNotEmpty(ret)) {
             entries.addAll(ret);
@@ -326,6 +340,10 @@ class OpReadEntry implements ReadEntriesCallback {
         }
     }
 
+    Position getNextReadPosition() {
+        return nextReadPosition;
+    }
+
     void updateReadPosition(Position newReadPosition) {
         nextReadPosition = newReadPosition;
         cursor.setReadPosition(nextReadPosition);
@@ -355,6 +373,10 @@ class OpReadEntry implements ReadEntriesCallback {
 
     public int getNumberOfEntriesToRead() {
         return count - entries.size();
+    }
+
+    boolean hasReadEntries() {
+        return !entries.isEmpty();
     }
 
     private final Handle<OpReadEntry> recyclerHandle;

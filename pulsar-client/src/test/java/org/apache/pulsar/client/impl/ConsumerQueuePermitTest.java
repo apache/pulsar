@@ -48,11 +48,13 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import org.apache.pulsar.client.api.BatchReceivePolicy;
 import org.apache.pulsar.client.api.Consumer;
 import org.apache.pulsar.client.api.Message;
 import org.apache.pulsar.client.api.PulsarClientException;
 import org.apache.pulsar.client.api.Schema;
 import org.apache.pulsar.client.api.SubscriptionMode;
+import org.apache.pulsar.client.api.SubscriptionType;
 import org.apache.pulsar.client.impl.conf.ConsumerConfigurationData;
 import org.apache.pulsar.client.impl.metrics.InstrumentProvider;
 import org.apache.pulsar.client.util.ExecutorProvider;
@@ -358,6 +360,47 @@ public class ConsumerQueuePermitTest {
         }
     }
 
+    @DataProvider
+    public Object[][] redeliverySubscriptionTypes() {
+        return new Object[][] {{SubscriptionType.Failover}, {SubscriptionType.Exclusive},
+                {SubscriptionType.Shared}, {SubscriptionType.Key_Shared}};
+    }
+
+    @Test(dataProvider = "redeliverySubscriptionTypes", timeOut = 120000)
+    public void testFailedUnsubscribeSendsPendingRedeliveryBeforePermits(SubscriptionType type) throws Exception {
+        try (TestConsumer fixture = new TestConsumer(false, false, 2, null, type)) {
+            Connection connection = new Connection();
+            var opened = fixture.consumer.connectionOpened(connection.cnx);
+            connection.subscribeReply.complete(null);
+            opened.get(5, TimeUnit.SECONDS);
+            connection.sentCommands.clear();
+            fixture.consumer.enqueueMessageAndCheckBatchReceive(new MessageImpl<>(fixture.consumer.getTopic(),
+                    new MessageIdImpl(1, 1, -1), new MessageMetadata(), Unpooled.EMPTY_BUFFER,
+                    connection.cnx, Schema.BYTES));
+            assertThat(fixture.consumer.numMessagesInQueue()).isOne();
+
+            var unsubscribe = fixture.consumer.unsubscribeAsync(false);
+            assertThat(unsubscribe).isNotDone();
+            fixture.consumer.redeliverUnacknowledgedMessages();
+            fixture.consumer.redeliverUnacknowledgedMessages();
+            assertThat(fixture.consumer.numMessagesInQueue()).isZero();
+            assertThat(connection.sentCommands).as("UNSUBSCRIBE is still pending").isEmpty();
+
+            connection.unsubscribeReply.completeExceptionally(
+                    new PulsarClientException.BrokerMetadataException("Unsubscribe rejected"));
+            assertThat(unsubscribe.isCompletedExceptionally()).isTrue();
+            assertThat(fixture.consumer.getState()).isEqualTo(HandlerState.State.Ready);
+            assertThat(connection.sentCommands).extracting(BaseCommand::getType)
+                    .containsExactly(BaseCommand.Type.REDELIVER_UNACKNOWLEDGED_MESSAGES, BaseCommand.Type.FLOW);
+            long expectedEpoch = connection.subscribeEpochs.get(0)
+                    + (type == SubscriptionType.Failover || type == SubscriptionType.Exclusive ? 2 : 0);
+            assertThat(connection.sentCommands.get(0).getRedeliverUnacknowledgedMessages().getConsumerEpoch())
+                    .isEqualTo(expectedEpoch);
+            assertThat(connection.sentCommands.get(1).getFlow().getMessagePermits())
+                    .as("only the discarded message returns a permit").isOne();
+        }
+    }
+
     @Test(dataProvider = "pausedModes", timeOut = 120000)
     public void testMemoryShrinkDuringFailedUnsubscribeRetainsPermitDebt(boolean paused) throws Exception {
         try (TestConsumer fixture = new TestConsumer()) {
@@ -455,6 +498,45 @@ public class ConsumerQueuePermitTest {
         }
     }
 
+    @DataProvider
+    public Object[][] batchDrainModes() {
+        return new Object[][] {{false}, {true}};
+    }
+
+    @Test(dataProvider = "batchDrainModes")
+    public void testBatchDrainCoalescesPermitsForPendingReceive(boolean secondPending) throws Exception {
+        var policy = BatchReceivePolicy.builder().maxNumMessages(10).build();
+        try (TestConsumer fixture = new TestConsumer(false, false, 10, policy)) {
+            Connection connection = new Connection();
+            var opened = fixture.consumer.connectionOpened(connection.cnx);
+            connection.subscribeReply.complete(null);
+            opened.get(5, TimeUnit.SECONDS);
+            connection.sentCommands.clear();
+            for (int i = 0; i < 4; i++) {
+                fixture.consumer.enqueueMessageAndCheckBatchReceive(new MessageImpl<>(fixture.consumer.getTopic(),
+                        new MessageIdImpl(1, i, -1), new MessageMetadata(), Unpooled.EMPTY_BUFFER,
+                        connection.cnx, Schema.BYTES));
+            }
+
+            var batch = fixture.consumer.batchReceiveAsync();
+            if (secondPending) {
+                var next = fixture.consumer.batchReceiveAsync();
+                fixture.internalExecutor.submit(() -> fixture.consumer.notifyPendingBatchReceivedCallBack())
+                        .get(5, TimeUnit.SECONDS);
+                assertThat(next.cancel(false)).isTrue();
+            } else {
+                // The timeout task removes the request only after draining its partial batch.
+                fixture.internalExecutor.submit(() -> {
+                    fixture.consumer.completeOpBatchReceive(fixture.consumer.pendingBatchReceives.element());
+                    fixture.consumer.pendingBatchReceives.remove();
+                }).get(5, TimeUnit.SECONDS);
+            }
+            assertThat(batch.get(5, TimeUnit.SECONDS).size()).isEqualTo(4);
+            assertThat(connection.sentCommands).hasSize(1);
+            assertThat(connection.sentCommands.get(0).getFlow().getMessagePermits()).isEqualTo(4);
+        }
+    }
+
     private static final class TestConsumer implements AutoCloseable {
         private final ExecutorProvider executorProvider = new ExecutorProvider(1, "queue-permit-test");
         private final ExecutorService internalExecutor = Executors.newSingleThreadExecutor();
@@ -476,6 +558,15 @@ public class ConsumerQueuePermitTest {
         }
 
         TestConsumer(boolean hasParentConsumer, boolean startPaused, int receiverQueueSize) {
+            this(hasParentConsumer, startPaused, receiverQueueSize, null);
+        }
+
+        TestConsumer(boolean hasParentConsumer, boolean startPaused, int receiverQueueSize, BatchReceivePolicy policy) {
+            this(hasParentConsumer, startPaused, receiverQueueSize, policy, SubscriptionType.Exclusive);
+        }
+
+        TestConsumer(boolean hasParentConsumer, boolean startPaused, int receiverQueueSize, BatchReceivePolicy policy,
+                     SubscriptionType type) {
             client = ClientTestFixtures.createPulsarClientMock(executorProvider, internalExecutor);
             client.getConfiguration().setStatsIntervalSeconds(0);
             when(client.instrumentProvider()).thenReturn(InstrumentProvider.NOOP);
@@ -486,9 +577,13 @@ public class ConsumerQueuePermitTest {
             ConsumerConfigurationData<byte[]> conf = new ConsumerConfigurationData<>();
             conf.setSubscriptionName("queue-permit-test");
             conf.setSubscriptionMode(SubscriptionMode.NonDurable);
+            conf.setSubscriptionType(type);
             conf.setReceiverQueueSize(receiverQueueSize);
             conf.setAutoScaledReceiverQueueSizeEnabled(true);
             conf.setStartPaused(startPaused);
+            if (policy != null) {
+                conf.setBatchReceivePolicy(policy);
+            }
             subscribeFuture = new CompletableFuture<>() {
                 @Override
                 public boolean complete(Consumer<byte[]> value) {
