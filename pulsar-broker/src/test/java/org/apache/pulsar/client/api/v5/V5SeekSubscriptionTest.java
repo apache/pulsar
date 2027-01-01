@@ -18,6 +18,7 @@
  */
 package org.apache.pulsar.client.api.v5;
 
+import static org.assertj.core.api.SoftAssertions.assertSoftly;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertNull;
@@ -26,8 +27,10 @@ import java.time.Duration;
 import java.util.HashSet;
 import java.util.Set;
 import lombok.Cleanup;
+import org.apache.pulsar.client.admin.PulsarAdminException;
 import org.apache.pulsar.client.api.v5.config.SubscriptionInitialPosition;
 import org.apache.pulsar.client.api.v5.schema.Schema;
+import org.apache.pulsar.common.policies.data.ScalableSubscriptionType;
 import org.awaitility.Awaitility;
 import org.testng.annotations.Test;
 
@@ -38,6 +41,73 @@ import org.testng.annotations.Test;
  * controller-level mock-based tests do not cover.
  */
 public class V5SeekSubscriptionTest extends V5ClientBaseTest {
+
+    @Test
+    public void testSubscriptionAndSegmentOperationsOnMissingTopic() {
+        String topic = "topic://" + getNamespace() + "/missing";
+        var topics = admin.scalableTopics();
+
+        assertSoftly(softly -> {
+            softly.assertThatThrownBy(() -> topics.seekSubscription(topic, "sub", System.currentTimeMillis()))
+                    .as("seek").isInstanceOf(PulsarAdminException.NotFoundException.class);
+            softly.assertThatThrownBy(() -> topics.clearBacklog(topic, "sub"))
+                    .as("skip-all").isInstanceOf(PulsarAdminException.NotFoundException.class);
+            softly.assertThatThrownBy(() -> topics.splitSegment(topic, 0))
+                    .as("split").isInstanceOf(PulsarAdminException.NotFoundException.class);
+            softly.assertThatThrownBy(() -> topics.rebucketSegment(topic, 0, 4))
+                    .as("rebucket").isInstanceOf(PulsarAdminException.NotFoundException.class);
+            softly.assertThatThrownBy(() -> topics.mergeSegments(topic, 0, 1))
+                    .as("merge").isInstanceOf(PulsarAdminException.NotFoundException.class);
+        });
+    }
+
+    @Test
+    public void testMissingSubscriptionReturnsNotFound() throws Exception {
+        String topic = newScalableTopic(1);
+        var topics = admin.scalableTopics();
+
+        assertSoftly(softly -> {
+            softly.assertThatThrownBy(() -> topics.seekSubscription(topic, "typo", System.currentTimeMillis()))
+                    .as("seek").isInstanceOf(PulsarAdminException.NotFoundException.class);
+            softly.assertThatThrownBy(() -> topics.clearBacklog(topic, "typo"))
+                    .as("skip-all").isInstanceOf(PulsarAdminException.NotFoundException.class);
+            softly.assertThatThrownBy(() -> topics.deleteSubscription(topic, "typo"))
+                    .as("delete").isInstanceOf(PulsarAdminException.NotFoundException.class);
+        });
+    }
+
+    @Test
+    public void testClearBacklogCreatesCursorOnSealedSegmentForLateSubscription() throws Exception {
+        String topic = newScalableTopic(1);
+        @Cleanup
+        Producer<String> producer = v5Client.newProducer(Schema.string())
+                .topic(topic)
+                .create();
+        for (int i = 0; i < 10; i++) {
+            producer.newMessage().key("k-" + i).value("v-" + i).send();
+        }
+        admin.scalableTopics().splitSegment(topic, 0);
+        Awaitility.await().untilAsserted(() -> {
+            long active = admin.scalableTopics().getMetadata(topic).getSegments().values().stream()
+                    .filter(segment -> segment.isActive())
+                    .count();
+            assertEquals(active, 2, "split must produce 2 active children");
+        });
+
+        admin.scalableTopics().createSubscription(topic, "late", ScalableSubscriptionType.STREAM);
+        admin.scalableTopics().clearBacklog(topic, "late");
+
+        assertTrue(admin.scalableTopics().getSegmentStats(topic, 0L).getSubscriptions().containsKey("late"),
+                "clear-backlog must create the cursor on the sealed segment the subscription missed");
+        @Cleanup
+        StreamConsumer<String> consumer = v5Client.newStreamConsumer(Schema.string())
+                .topic(topic)
+                .subscriptionName("late")
+                .subscriptionInitialPosition(SubscriptionInitialPosition.EARLIEST)
+                .subscribe();
+        assertNull(consumer.receive(Duration.ofSeconds(2)),
+                "messages skipped by clearBacklog must not be delivered");
+    }
 
     @Test
     public void testSeekRewindsCursorAcrossSingleSegment() throws Exception {
