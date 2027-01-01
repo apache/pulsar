@@ -30,6 +30,7 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.function.Function;
 import lombok.CustomLog;
 import lombok.Getter;
@@ -103,9 +104,14 @@ public class ResourceGroupService implements AutoCloseable{
      */
     public void resourceGroupCreate(String rgName, org.apache.pulsar.common.policies.data.ResourceGroup rgConfig)
       throws PulsarAdminException {
-        this.checkRGCreateParams(rgName, rgConfig);
-        ResourceGroup rg = new ResourceGroup(this, rgName, rgConfig);
-        resourceGroupsMap.put(rgName, rg);
+        groupLifecycleLock.writeLock().lock();
+        try {
+            this.checkRGCreateParams(rgName, rgConfig);
+            ResourceGroup rg = new ResourceGroup(this, rgName, rgConfig);
+            resourceGroupsMap.put(rgName, rg);
+        } finally {
+            groupLifecycleLock.writeLock().unlock();
+        }
     }
 
     /**
@@ -117,9 +123,14 @@ public class ResourceGroupService implements AutoCloseable{
                                     org.apache.pulsar.common.policies.data.ResourceGroup rgConfig,
                                     ResourceUsagePublisher rgPublisher,
                                     ResourceUsageConsumer rgConsumer) throws PulsarAdminException {
-        this.checkRGCreateParams(rgName, rgConfig);
-        ResourceGroup rg = new ResourceGroup(this, rgName, rgConfig, rgPublisher, rgConsumer);
-        resourceGroupsMap.put(rgName, rg);
+        groupLifecycleLock.writeLock().lock();
+        try {
+            this.checkRGCreateParams(rgName, rgConfig);
+            ResourceGroup rg = new ResourceGroup(this, rgName, rgConfig, rgPublisher, rgConsumer);
+            resourceGroupsMap.put(rgName, rg);
+        } finally {
+            groupLifecycleLock.writeLock().unlock();
+        }
     }
 
     /**
@@ -167,24 +178,29 @@ public class ResourceGroupService implements AutoCloseable{
      * @throws if RG with that name does not exist, or if the RG exists but is still in use.
      */
     public void resourceGroupDelete(String name) throws PulsarAdminException {
-        ResourceGroup rg = this.getResourceGroupInternal(name);
-        if (rg == null) {
-            throw new PulsarAdminException("Resource group does not exist: " + name);
-        }
+        groupLifecycleLock.writeLock().lock();
+        try {
+            ResourceGroup rg = this.getResourceGroupInternal(name);
+            if (rg == null) {
+                throw new PulsarAdminException("Resource group does not exist: " + name);
+            }
 
-        long tenantRefCount = rg.getResourceGroupNumOfTenantRefs();
-        long nsRefCount = rg.getResourceGroupNumOfNSRefs();
-        if ((tenantRefCount + nsRefCount) > 0) {
-            String errMesg = "Resource group " + name + " still has " + tenantRefCount + " tenant refs";
-            errMesg += " and " + nsRefCount + " namespace refs on it";
-            throw new PulsarAdminException(errMesg);
-        }
+            long tenantRefCount = rg.getResourceGroupNumOfTenantRefs();
+            long nsRefCount = rg.getResourceGroupNumOfNSRefs();
+            if ((tenantRefCount + nsRefCount) > 0) {
+                String errMesg = "Resource group " + name + " still has " + tenantRefCount + " tenant refs";
+                errMesg += " and " + nsRefCount + " namespace refs on it";
+                throw new PulsarAdminException(errMesg);
+            }
 
-        rg.markDeleted();
-        rg.resourceGroupPublishLimiter = null;
-        resourceGroupsMap.remove(name);
-        rg.removeRemoteUsageMetrics();
-        removeMetricSeries(name);
+            rg.markDeleted();
+            rg.resourceGroupPublishLimiter = null;
+            resourceGroupsMap.remove(name);
+            rg.removeRemoteUsageMetrics();
+            removeMetricSeries(name);
+        } finally {
+            groupLifecycleLock.writeLock().unlock();
+        }
     }
 
     /**
@@ -221,31 +237,36 @@ public class ResourceGroupService implements AutoCloseable{
      * @throws if the RG does not exist, or if the NS already references the RG.
      */
     public void registerTenant(String resourceGroupName, String tenantName) throws PulsarAdminException {
-        ResourceGroup rg = checkResourceGroupExists(resourceGroupName);
+        groupLifecycleLock.readLock().lock();
+        try {
+            ResourceGroup rg = checkResourceGroupExists(resourceGroupName);
 
-        // Check that the tenant-name doesn't already have a RG association.
-        // [If it does, that should be unregistered before putting a different association.]
-        ResourceGroup oldRG = this.tenantToRGsMap.get(tenantName);
-        if (oldRG != null) {
-            String errMesg = "Tenant " + tenantName + " already references a resource group: " + oldRG.getID();
-            throw new PulsarAdminException(errMesg);
-        }
+            // Check that the tenant-name doesn't already have a RG association.
+            // [If it does, that should be unregistered before putting a different association.]
+            ResourceGroup oldRG = this.tenantToRGsMap.get(tenantName);
+            if (oldRG != null) {
+                String errMesg = "Tenant " + tenantName + " already references a resource group: " + oldRG.getID();
+                throw new PulsarAdminException(errMesg);
+            }
 
-        ResourceGroupOpStatus status = rg.registerUsage(tenantName, ResourceGroupRefTypes.Tenants, true,
-                                                        this.resourceUsageTransportManagerMgr);
-        if (status == ResourceGroupOpStatus.Exists) {
-            String errMesg = "Tenant " + tenantName + " already references the resource group " + resourceGroupName;
-            errMesg += "; this is unexpected";
-            throw new PulsarAdminException(errMesg);
-        }
+            ResourceGroupOpStatus status = rg.registerUsage(tenantName, ResourceGroupRefTypes.Tenants, true,
+                                                            this.resourceUsageTransportManagerMgr);
+            if (status == ResourceGroupOpStatus.Exists) {
+                String errMesg = "Tenant " + tenantName + " already references the resource group " + resourceGroupName;
+                errMesg += "; this is unexpected";
+                throw new PulsarAdminException(errMesg);
+            }
 
-        synchronized (schedulersLock) {
-            // Associate this tenant name with the RG.
-            this.tenantToRGsMap.put(tenantName, rg);
-            rgTenantRegisters.labelValues(resourceGroupName).inc();
+            synchronized (schedulersLock) {
+                // Associate this tenant name with the RG.
+                this.tenantToRGsMap.put(tenantName, rg);
+                rgTenantRegisters.labelValues(resourceGroupName).inc();
 
-            // Ensure schedulers are started if this is the first registration.
-            maybeStartSchedulers();
+                // Ensure schedulers are started if this is the first registration.
+                maybeStartSchedulers();
+            }
+        } finally {
+            groupLifecycleLock.readLock().unlock();
         }
     }
 
@@ -257,22 +278,27 @@ public class ResourceGroupService implements AutoCloseable{
      * @throws if the RG does not exist, or if the tenant does not references the RG yet.
      */
     public void unRegisterTenant(String resourceGroupName, String tenantName) throws PulsarAdminException {
-        ResourceGroup rg = checkResourceGroupExists(resourceGroupName);
+        groupLifecycleLock.readLock().lock();
+        try {
+            ResourceGroup rg = checkResourceGroupExists(resourceGroupName);
 
-        ResourceGroupOpStatus status = rg.registerUsage(tenantName, ResourceGroupRefTypes.Tenants, false,
-                                                        this.resourceUsageTransportManagerMgr);
-        if (status == ResourceGroupOpStatus.DoesNotExist) {
-            String errMesg = "Tenant " + tenantName + " does not yet reference resource group " + resourceGroupName;
-            throw new PulsarAdminException(errMesg);
-        }
+            ResourceGroupOpStatus status = rg.registerUsage(tenantName, ResourceGroupRefTypes.Tenants, false,
+                                                            this.resourceUsageTransportManagerMgr);
+            if (status == ResourceGroupOpStatus.DoesNotExist) {
+                String errMesg = "Tenant " + tenantName + " does not yet reference resource group " + resourceGroupName;
+                throw new PulsarAdminException(errMesg);
+            }
 
-        synchronized (schedulersLock) {
-            // Dissociate this tenant name from the RG.
-            this.tenantToRGsMap.remove(tenantName, rg);
-            rgTenantUnRegisters.labelValues(resourceGroupName).inc();
+            synchronized (schedulersLock) {
+                // Dissociate this tenant name from the RG.
+                this.tenantToRGsMap.remove(tenantName, rg);
+                rgTenantUnRegisters.labelValues(resourceGroupName).inc();
 
-            // If this was the last registration (tenant or namespace), stop schedulers.
-            maybeStopSchedulersIfIdle();
+                // If this was the last registration (tenant or namespace), stop schedulers.
+                maybeStopSchedulersIfIdle();
+            }
+        } finally {
+            groupLifecycleLock.readLock().unlock();
         }
     }
 
@@ -284,31 +310,37 @@ public class ResourceGroupService implements AutoCloseable{
      * @throws if the RG does not exist, or if the NS already references the RG.
      */
     public void registerNameSpace(String resourceGroupName, NamespaceName fqNamespaceName) throws PulsarAdminException {
-        ResourceGroup rg = checkResourceGroupExists(resourceGroupName);
+        groupLifecycleLock.readLock().lock();
+        try {
+            ResourceGroup rg = checkResourceGroupExists(resourceGroupName);
 
-        // Check that the NS-name doesn't already have a RG association.
-        // [If it does, that should be unregistered before putting a different association.]
-        ResourceGroup oldRG = this.namespaceToRGsMap.get(fqNamespaceName);
-        if (oldRG != null) {
-            String errMesg = "Namespace " + fqNamespaceName + " already references a resource group: " + oldRG.getID();
-            throw new PulsarAdminException(errMesg);
-        }
+            // Check that the NS-name doesn't already have a RG association.
+            // [If it does, that should be unregistered before putting a different association.]
+            ResourceGroup oldRG = this.namespaceToRGsMap.get(fqNamespaceName);
+            if (oldRG != null) {
+                String errMesg = "Namespace " + fqNamespaceName + " already references a resource group: "
+                        + oldRG.getID();
+                throw new PulsarAdminException(errMesg);
+            }
 
-        ResourceGroupOpStatus status = rg.registerUsage(fqNamespaceName.toString(), ResourceGroupRefTypes.Namespaces,
-                true, this.resourceUsageTransportManagerMgr);
-        if (status == ResourceGroupOpStatus.Exists) {
-            String errMesg = String.format("Namespace %s already references the target resource group %s",
-                    fqNamespaceName, resourceGroupName);
-            throw new PulsarAdminException(errMesg);
-        }
+            ResourceGroupOpStatus status = rg.registerUsage(fqNamespaceName.toString(),
+                    ResourceGroupRefTypes.Namespaces, true, this.resourceUsageTransportManagerMgr);
+            if (status == ResourceGroupOpStatus.Exists) {
+                String errMesg = String.format("Namespace %s already references the target resource group %s",
+                        fqNamespaceName, resourceGroupName);
+                throw new PulsarAdminException(errMesg);
+            }
 
-        synchronized (schedulersLock) {
-            // Associate this NS-name with the RG.
-            this.namespaceToRGsMap.put(fqNamespaceName, rg);
-            rgNamespaceRegisters.labelValues(resourceGroupName).inc();
+            synchronized (schedulersLock) {
+                // Associate this NS-name with the RG.
+                this.namespaceToRGsMap.put(fqNamespaceName, rg);
+                rgNamespaceRegisters.labelValues(resourceGroupName).inc();
 
-            // Ensure schedulers are started if this is the first registration.
-            maybeStartSchedulers();
+                // Ensure schedulers are started if this is the first registration.
+                maybeStartSchedulers();
+            }
+        } finally {
+            groupLifecycleLock.readLock().unlock();
         }
     }
 
@@ -321,23 +353,28 @@ public class ResourceGroupService implements AutoCloseable{
      */
     public void unRegisterNameSpace(String resourceGroupName, NamespaceName fqNamespaceName)
             throws PulsarAdminException {
-        ResourceGroup rg = checkResourceGroupExists(resourceGroupName);
+        groupLifecycleLock.readLock().lock();
+        try {
+            ResourceGroup rg = checkResourceGroupExists(resourceGroupName);
 
-        ResourceGroupOpStatus status = rg.registerUsage(fqNamespaceName.toString(), ResourceGroupRefTypes.Namespaces,
-                false, this.resourceUsageTransportManagerMgr);
-        if (status == ResourceGroupOpStatus.DoesNotExist) {
-            String errMesg = String.format("Namespace %s does not yet reference resource group %s",
-                    fqNamespaceName, resourceGroupName);
-            throw new PulsarAdminException(errMesg);
-        }
+            ResourceGroupOpStatus status = rg.registerUsage(fqNamespaceName.toString(),
+                    ResourceGroupRefTypes.Namespaces, false, this.resourceUsageTransportManagerMgr);
+            if (status == ResourceGroupOpStatus.DoesNotExist) {
+                String errMesg = String.format("Namespace %s does not yet reference resource group %s",
+                        fqNamespaceName, resourceGroupName);
+                throw new PulsarAdminException(errMesg);
+            }
 
-        synchronized (schedulersLock) {
-            // Dissociate this NS-name from the RG.
-            this.namespaceToRGsMap.remove(fqNamespaceName, rg);
-            rgNamespaceUnRegisters.labelValues(resourceGroupName).inc();
+            synchronized (schedulersLock) {
+                // Dissociate this NS-name from the RG.
+                this.namespaceToRGsMap.remove(fqNamespaceName, rg);
+                rgNamespaceUnRegisters.labelValues(resourceGroupName).inc();
 
-            // If this was the last registration (tenant or namespace), stop schedulers.
-            maybeStopSchedulersIfIdle();
+                // If this was the last registration (tenant or namespace), stop schedulers.
+                maybeStopSchedulersIfIdle();
+            }
+        } finally {
+            groupLifecycleLock.readLock().unlock();
         }
     }
 
@@ -890,6 +927,10 @@ public class ResourceGroupService implements AutoCloseable{
 
     // rgConfigListener is used only through its side effects in the ctors, to set up RG/NS loading in config-listeners.
     private final ResourceGroupConfigListener rgConfigListener;
+
+    // Keep a group in the map for the whole registration or unregistration, including transport changes.
+    // Create and delete take the write lock. Reference changes share the read lock and take schedulersLock last.
+    private final ReentrantReadWriteLock groupLifecycleLock = new ReentrantReadWriteLock();
 
     // Given a RG-name, get the resource-group
     private ConcurrentHashMap<String, ResourceGroup> resourceGroupsMap = new ConcurrentHashMap<>();
