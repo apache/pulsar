@@ -1,0 +1,39 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# The control of iot-scalable-telemetry-broker-restarts-backlog.yaml: a rolling upgrade of the brokers under telemetry
+# on partitioned topics, while one of three applications with Shared subscriptions reads a backlog. That one joins 80 s
+# into the measurement, is 100 s behind then, and receives 6,300 msg/s at most, so it is still about 66 s behind
+# when the second broker stops, and less with the partitions that it reads fastest.
+# iot-scalable-telemetry-broker-restarts-backlog.yaml extends this and changes only the topics' type and the client.
+# Recommended memory available to Docker: about 14 GB.
+extends: iot-scalable-telemetry-broker-restarts-control.yaml
+workloads:
+  iotTelemetry:
+    rate: 5000
+    measurement:
+      seconds: 300
+    applications:
+      count: 3
+      joinSeconds: [0, 0, 80]
+      lateReceiveRate: 6300
+      # With the default of 1,000 for each of its 768 consumers, its clients could hold the whole backlog, and a
+      # broker's stop wouldn't interrupt it. With 8 they hold about a second of its rate
+      lateReceiverQueueSize: 8
+    behaviors:
+      brokerRestarts:
+        startSeconds: 150

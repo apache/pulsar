@@ -171,8 +171,9 @@ compare those as if they were the same measure.
   Report and investigate a change in duplicates rather than assuming the warning means a delivery failure.
 - Don't claim a performance change from a single run: compare revisions as
   [Comparing revisions](docs/comparing-revisions.md) describes.
-- A run that fails writes no report. Find the cause as [When a run fails](docs/run-reports.md#when-a-run-fails)
-  describes, and tell the user rather than using the run.
+- A run that fails writes no report, unless the failure is found after it's written, so check that the launcher ended
+  without an error too. Find the cause as [When a run fails](docs/run-reports.md#when-a-run-fails) describes, and tell
+  the user rather than using the run.
 - Don't use the measurement results of a run that wrote heap dumps: the dumps stop the JVM.
 - Don't use a profiled run's measurement results for latency and throughput improvement claims; use comparisons
   between matching profiled runs to investigate the cause instead.
@@ -370,8 +371,9 @@ commit segment can be absent). Use the exact recording names linked from the pro
 | `gateways/gateways-latency.hdr`, `applications/<application>/application-latency.hdr` | The latency interval logs | `renderHdrHistograms`, HistogramLogAnalyzer |
 | `topic-stats.csv` | The broker's topic stats, sampled once per second, or every topics / 100 seconds with more than 100 topics: backlog, message counters and entries in replay per subscription. With scalable topics, a row per segment, where an empty value couldn't be sampled: don't read it as 0 | DuckDB, or any CSV reader |
 | `scalable-topics.json` | With scalable topics, each topic's epoch and segments before and after the workloads; `changed` tells whether the broker split or merged them; `consumers` has each consumer's segments | jq |
-| `segment-splits.json` | With `topics.scalable.splits`, each split: the topic, the segment, its new segments, and when the launcher sent the request and had the answer | `jq` |
+| `segment-splits.json` | With `topics.scalable.splits`, each split: the topic, the segment, its new segments, and when the launcher sent the request and had the answer. A merge has an entry for each of its two old segments | `jq` |
 | `applications/<application>/segment-receipts.csv` | With `topics.scalable.splits`, the measured messages that the application received from each segment and when the first and the last one arrived, redeliveries aside | DuckDB, or any CSV reader |
+| `applications/<application>/republished-segments.csv` | With `topics.scalable.splits`, how many further copies of messages that were stored more than once the application received, by the segments of the copies | DuckDB, or any CSV reader |
 | `metadata-store.json` | With `cluster.metadataStore: oxia`, Oxia's image, version, revision, shards and write-ahead log syncing, and the disk use of its database and write-ahead log at the workloads' start and end | `jq` |
 | `metadata-operations.csv` | With `topicStats.source: metrics`, all the brokers' gets, puts and deletes in their metadata stores, the configuration metadata store included, since they started, and the puts and deletes that failed; other operations, such as range scans, aren't counted. One row per sample, with the times when its requests started and ended. The columns are `startEpochMillis`, `endEpochMillis`, `gets`, `puts`, `deletes`, `failedPuts` and `failedDeletes` | DuckDB, or any CSV reader |
 | `messages-per-partition.csv` | With `topicStats.source: metrics`, the messages published to each partition or segment, which shows a skew; an empty count is unknown | |

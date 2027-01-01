@@ -159,10 +159,11 @@ public class PrimitiveSchemaTest {
     }
 
     @DataProvider
-    public Object[][] fixedWidthSchemas() {
+    public Object[][] readerIndexSchemas() {
         return new Object[][] {
                 {BooleanSchema.of(), true},
                 {ByteSchema.of(), (byte) 42},
+                {ByteBufferSchema.of(), ByteBuffer.wrap(new byte[] {1, 2, 3})},
                 {ShortSchema.of(), (short) -1234},
                 {IntSchema.of(), 123456},
                 {LongSchema.of(), -123456789L},
@@ -172,7 +173,7 @@ public class PrimitiveSchemaTest {
         };
     }
 
-    @Test(dataProvider = "fixedWidthSchemas")
+    @Test(dataProvider = "readerIndexSchemas")
     public <T> void testDecodeFromReaderIndex(AbstractSchema<T> schema, T value) {
         byte[] encoded = schema.encode(value);
         ByteBuf buffer = Unpooled.buffer();

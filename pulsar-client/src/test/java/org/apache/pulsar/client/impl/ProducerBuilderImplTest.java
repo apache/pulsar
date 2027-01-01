@@ -543,7 +543,9 @@ public class ProducerBuilderImplTest {
     @Test
     public void testCreateAsyncFailsWhenBatchingAndChunkingEnabled() {
         producerBuilderImpl = new ProducerBuilderImpl<>(client, Schema.BYTES);
+        ProducerInterceptor interceptor = mock();
         CompletableFuture<Producer<byte[]>> future = producerBuilderImpl.topic(TOPIC_NAME)
+                .intercept(interceptor)
                 .enableBatching(true)
                 .enableChunking(true)
                 .createAsync();
@@ -555,6 +557,7 @@ public class ProducerBuilderImplTest {
         } catch (CompletionException e) {
             assertTrue(e.getCause() instanceof IllegalArgumentException);
         }
+        verify(interceptor).close();
     }
 
     private class CustomMessageRouter implements MessageRouter {
