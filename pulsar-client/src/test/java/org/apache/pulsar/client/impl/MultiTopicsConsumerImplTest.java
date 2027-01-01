@@ -598,11 +598,11 @@ public class MultiTopicsConsumerImplTest {
         // The receive tasks that the seek started run on the pinned executor before this task
         impl.internalPinnedExecutor.submit(() -> { }).get();
 
-        // The seek dropped the message of the partition that sought, and refilled the receiver queue of its consumer:
-        // the refill covers the message's permit, so giving it back too would credit it twice
+        // The seek dropped the message of the partition that sought and returned its permit to that consumer once,
+        // without refilling its receiver queue.
         assertEquals(listenedMessages.get(), 0);
-        verify(soughtConsumer, never()).increaseAvailablePermits(any(MessageImpl.class));
-        verify(soughtConsumer).increaseAvailablePermits(cnx, receiverQueueSize);
+        verify(soughtConsumer).increaseAvailablePermits(any(MessageImpl.class));
+        verify(soughtConsumer, never()).increaseAvailablePermits(any(ClientCnx.class), anyInt());
         // The message of the skipped partition stays queued, still holding its permit
         assertEquals(impl.getTotalIncomingMessages(), 1);
         verify(skippedConsumer, never()).increaseAvailablePermits(any(MessageImpl.class));
@@ -923,6 +923,35 @@ public class MultiTopicsConsumerImplTest {
     }
 
     @Test(timeOut = 10000)
+    public void testSeekReturnsPermitsForListenerBatchInTransit() throws Exception {
+        String topic = "persistent://public/default/topic-partition-0";
+        ConsumerConfigurationData<byte[]> conf = new ConsumerConfigurationData<>();
+        conf.setSubscriptionName("subscriptionName");
+        AtomicInteger delivered = new AtomicInteger();
+        conf.setMessageListenerExecutor((message, runnable) -> runnable.run());
+        conf.setMessageListener((consumer, message) -> delivered.incrementAndGet());
+        MultiTopicsConsumerImpl<byte[]> parent = createMultiTopicsConsumer(conf);
+        ConsumerImpl<byte[]> child = addPartitionConsumer(parent, topic, null, 2);
+        List<CompletableFuture<?>> receives = recordReceives(child);
+        CompletableFuture<Void> childSeek = new CompletableFuture<>();
+        when(child.seekAsyncAtPosition(MessageId.earliest)).thenReturn(childSeek);
+
+        // Hand over the batch before the seek, but let the parent process it only after the seek starts.
+        CompletableFuture<Void> seek = parent.internalPinnedExecutor.submit(() -> {
+            parent.receiveMessageFromConsumer(child, true);
+            completeBatchReceive(receives.get(0), topic, 0, 2);
+            return parent.seekAsync(MessageId.earliest);
+        }).get();
+        parent.internalPinnedExecutor.submit(() -> { }).get();
+        assertThat(seek).isNotDone();
+        assertEquals(parent.getTotalIncomingMessages(), 0);
+        assertEquals(delivered.get(), 0);
+        verify(child, times(2)).increaseAvailablePermits(any(MessageImpl.class));
+        childSeek.complete(null);
+        seek.get();
+    }
+
+    @Test(timeOut = 10000)
     @SuppressWarnings("unchecked")
     public void testSeekRemovesChunkMappingsOfDiscardedMessages() throws Exception {
         String topic = "persistent://public/default/topic-partition-0";
@@ -1005,7 +1034,7 @@ public class MultiTopicsConsumerImplTest {
     }
 
     @Test(timeOut = 10000, dataProvider = "seekByFunction")
-    public void testSelectiveSeekRefillsOnlySoughtPartition(boolean seekByFunction) throws Exception {
+    public void testSelectiveSeekDoesNotRefillSoughtPartition(boolean seekByFunction) throws Exception {
         String soughtTopic = "persistent://public/default/topic-partition-0";
         String skippedTopic = "persistent://public/default/topic-partition-1";
         int receiverQueueSize = 10;
@@ -1022,9 +1051,10 @@ public class MultiTopicsConsumerImplTest {
         // The receive tasks that the seek started run on the pinned executor before this task
         impl.internalPinnedExecutor.submit(() -> { }).get();
 
-        // The consumer that sought gets a full receiver queue of permits. The consumer that the seek skipped kept its
-        // permits and its connection, and kept receiving: the seek gives it nothing.
-        verify(soughtConsumer).increaseAvailablePermits(cnx, receiverQueueSize);
+        // The consumer that sought gets no full receiver queue of permits: discarded messages return their own
+        // permits, and a persistent consumer resets them when it reconnects. The consumer that the seek skipped kept
+        // its permits and its connection, and kept receiving: the seek gives it nothing.
+        verify(soughtConsumer, never()).increaseAvailablePermits(any(ClientCnx.class), anyInt());
         verify(skippedConsumer, never()).seekAsyncAtPosition(any());
         verify(skippedConsumer, never()).increaseAvailablePermits(any(ClientCnx.class), anyInt());
         verify(skippedConsumer, never()).batchReceiveAsync();
@@ -1248,13 +1278,13 @@ public class MultiTopicsConsumerImplTest {
         seek.get();
         impl.internalPinnedExecutor.submit(() -> { }).get();
 
-        // The seek neither restarts nor refills the replaced consumer, nor the replacement, which got its permits when
-        // it subscribed. It refills the other consumer that sought.
+        // The seek neither restarts nor refills the replaced consumer, the replacement, which got its permits when
+        // it subscribed, or the other consumer that sought.
         assertEquals(replacedReceives.size(), 1);
         verify(replacedConsumer, never()).increaseAvailablePermits(any(ClientCnx.class), anyInt());
         assertEquals(replacementReceives.size(), 2);
         verify(replacement, never()).increaseAvailablePermits(any(ClientCnx.class), anyInt());
-        verify(slowConsumer).increaseAvailablePermits(cnx, receiverQueueSize);
+        verify(slowConsumer, never()).increaseAvailablePermits(any(ClientCnx.class), anyInt());
     }
 
     // Seek one partition only: by a message id of the partition, or by a function that gives no position for the other

@@ -39,6 +39,7 @@ import org.apache.pulsar.client.api.PulsarClientException;
 import org.apache.pulsar.client.api.Schema;
 import org.apache.pulsar.client.api.SubscriptionInitialPosition;
 import org.apache.pulsar.client.api.SubscriptionType;
+import org.apache.pulsar.common.naming.TopicName;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
@@ -135,6 +136,46 @@ public class ConsumerQueuePermitCompatibilityTest extends SharedPulsarBaseTest {
                 consumer.seek(MessageId.earliest);
                 assertThat(receiveRound(consumer, expected.size())).containsExactlyInAnyOrderElementsOf(expected);
             }
+        }
+    }
+
+    @Test(timeOut = 30000)
+    public void testFailoverStandbySeekReturnsQueuedPermits() throws Exception {
+        String topic = newTopicName();
+        admin.topics().createPartitionedTopic(topic, 2);
+        String partition = TopicName.get(topic).getPartition(1).toString();
+        int queueSize = 10;
+        var builder = pulsarClient.newConsumer(Schema.STRING).topic(topic).subscriptionName(SUBSCRIPTION)
+                .subscriptionType(SubscriptionType.Failover).receiverQueueSize(queueSize).poolMessages(true);
+        try (Producer<String> producer = pulsarClient.newProducer(Schema.STRING).topic(partition)
+                     .enableBatching(false).create();
+             MultiTopicsConsumerImpl<String> first = (MultiTopicsConsumerImpl<String>)
+                     builder.clone().consumerName("a").subscribe()) {
+            // Fill the parent queue first so the next queue of messages stays with the partition consumer.
+            for (int i = 0; i < queueSize; i++) {
+                producer.send("parent-" + i);
+            }
+            await().untilAsserted(() -> assertThat(first.getTotalIncomingMessages()).isEqualTo(queueSize));
+            for (int i = 0; i < queueSize; i++) {
+                producer.send("child-" + i);
+            }
+            await().untilAsserted(() -> {
+                assertThat(first.numMessagesInQueue()).isEqualTo(2 * queueSize);
+                assertThat(brokerConsumer(partition).getAvailablePermits()).isZero();
+            });
+
+            // Only the active consumer disconnects on seek. The standby gets no new grant when it takes over.
+            try (var second = builder.consumerName("b").subscribe()) {
+                await().untilAsserted(() -> assertThat(admin.topics().getStats(partition).getSubscriptions()
+                        .get(SUBSCRIPTION).getActiveConsumerName()).isEqualTo(second.getConsumerName()));
+                first.seek(MessageId.latest);
+                // Let the active consumer resubscribe before closing it to trigger a normal failback.
+                await().until(second::isConnected);
+            }
+            await().untilAsserted(() -> assertThat(brokerConsumer(partition).getAvailablePermits())
+                    .isEqualTo(queueSize));
+            List<String> expected = sendRound(List.of(producer), "after-seek");
+            assertThat(receiveRound(first, expected.size())).containsExactlyElementsOf(expected);
         }
     }
 

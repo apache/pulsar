@@ -1865,7 +1865,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             if (stale == null) {
                 break;
             }
-            discardKnownStaleQueuedMessage((MessageImpl<T>) stale);
+            discardKnownStaleQueuedMessage(stale);
         }
         return super.hasEnoughMessagesForBatchReceive();
     }
@@ -1896,9 +1896,9 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         return true;
     }
 
-    private void discardKnownStaleQueuedMessage(MessageImpl<T> message) {
+    private void discardKnownStaleQueuedMessage(Message<T> message) {
         MessageId messageId = message.getMessageId();
-        ClientCnx msgCnx = message.getCnx();
+        ClientCnx msgCnx = message instanceof MessageImpl<?> impl ? impl.getCnx() : null;
         removeChunkMapping(messageId);
         discardIncomingMessage(message);
         ClientCnx currentCnx = cnx();
@@ -3934,10 +3934,10 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
     void clearIncomingMessagesOnSeek() {
         // Messages already delivered to the application can still be acknowledged after the seek and keep their
         // chunk mappings. The queued ones are discarded here and can never be acknowledged, so drop theirs.
+        // Non-persistent consumers and persistent Failover standbys can keep their connection across a seek.
         Message<T> queued;
         while ((queued = incomingMessages.poll()) != null) {
-            unAckedChunkedMessageIdSequenceMap.remove(queued.getMessageId());
-            discardIncomingMessage(queued);
+            discardKnownStaleQueuedMessage(queued);
         }
     }
 
