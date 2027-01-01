@@ -162,7 +162,7 @@ public abstract class ConsumerBase<T> extends HandlerState implements Consumer<T
                            int receiverQueueSize, ExecutorProvider executorProvider,
                            CompletableFuture<Consumer<T>> subscribeFuture, Schema<T> schema,
                            ConsumerInterceptors<T> interceptors, String parentConsumerInstanceId) {
-        super(client, topic);
+        super(client, normalizeTopicName(topic));
         this.maxReceiverQueueSize = receiverQueueSize;
         this.subscription = conf.getSubscriptionName();
         this.conf = conf;

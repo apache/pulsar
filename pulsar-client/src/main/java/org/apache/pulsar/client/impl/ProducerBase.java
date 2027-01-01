@@ -48,7 +48,7 @@ public abstract class ProducerBase<T> extends HandlerState implements Producer<T
 
     protected ProducerBase(PulsarClientImpl client, String topic, ProducerConfigurationData conf,
             CompletableFuture<Producer<T>> producerCreatedFuture, Schema<T> schema, ProducerInterceptors interceptors) {
-        super(client, topic);
+        super(client, normalizeTopicName(topic));
         this.producerCreatedFuture = producerCreatedFuture;
         this.conf = conf;
         this.schema = schema;

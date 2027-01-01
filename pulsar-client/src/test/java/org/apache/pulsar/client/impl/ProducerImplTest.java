@@ -786,6 +786,17 @@ public class ProducerImplTest {
     }
 
     @Test
+    public void testTopicDomainIsNormalized() {
+        PulsarClientImpl client = mockedPulsarClient();
+        when(client.getConnection(Mockito.anyString(), Mockito.anyInt())).thenReturn(new CompletableFuture<>());
+
+        ProducerImpl<byte[]> producer = new ProducerImpl<>(client, "PERSISTENT://public/default/domain-case",
+                new ProducerConfigurationData(), new CompletableFuture<>(), 0, Schema.BYTES, null, Optional.empty());
+
+        assertThat(producer.getTopic()).isEqualTo("persistent://public/default/domain-case");
+    }
+
+    @Test
     @SuppressWarnings("unchecked")
     public void testAutoProduceBytesWithoutSchemaUsesFeatureFlag() throws IllegalAccessException {
         PulsarClientImpl client = mockedPulsarClient();

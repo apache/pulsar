@@ -23,6 +23,7 @@ import java.net.URISyntaxException;
 import java.util.concurrent.atomic.AtomicReferenceFieldUpdater;
 import java.util.function.UnaryOperator;
 import org.apache.commons.lang3.StringUtils;
+import org.apache.pulsar.common.naming.TopicName;
 
 abstract class HandlerState {
     protected final PulsarClientImpl client;
@@ -51,6 +52,15 @@ abstract class HandlerState {
         this.client = client;
         this.topic = topic;
         STATE_UPDATER.set(this, State.Uninitialized);
+    }
+
+    /**
+     * Returns a full topic name in the form that {@link TopicName} gives it, so that lookups, the commands sent to
+     * the broker and the names derived from {@link TopicName} all use the same name. Other names, such as short
+     * topic names, are returned as they are.
+     */
+    static String normalizeTopicName(String topic) {
+        return topic != null && topic.contains("://") ? TopicName.get(topic).toString() : topic;
     }
 
     protected void setRedirectedClusterURI(String serviceUrl, String serviceUrlTls) throws URISyntaxException {
