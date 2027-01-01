@@ -58,6 +58,9 @@ PULSAR_TEST_IMAGE_NAME=apachepulsar/java-test-image:latest \
   ./pulsar-build/run_integration_group_gradle.sh UPGRADE --tests PulsarUpgradeDowngradeTest
 ```
 
+The `--tests` filter applies within the `pulsar-upgrade.xml` suite. Omit `--tests PulsarUpgradeDowngradeTest`
+to run the entire upgrade suite.
+
 To run the whole suite, use
 [Personal CI](../CONTRIBUTING.md#running-the-full-ci-pipeline-personal-ci).
 
