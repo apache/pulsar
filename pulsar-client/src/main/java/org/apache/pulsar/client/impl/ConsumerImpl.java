@@ -228,6 +228,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
     // order with the seek response: each message records the count when it arrives, so a message that arrived before
     // a seek can be told apart from one that arrived after it, wherever it is when the seek completes.
     private final AtomicLong seekCount = new AtomicLong();
+    private volatile long seekCountAtLastDelivery = -1;
 
     private final MessageIdAdv initialStartMessageId;
 
@@ -1487,7 +1488,14 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                 internalPinnedExecutor.execute(() -> seekFuture.complete(null));
             }
             return;
-        } else if (!updateStartMessageId || subscriptionMode == SubscriptionMode.Durable) {
+        } else if (!updateStartMessageId) {
+            return;
+        } else if (subscriptionMode == SubscriptionMode.Durable) {
+            // A cursor reset reconnects the consumer at the broker's position. A previous seek must not
+            // filter that replay, but keep its boundary if we reconnected before the first delivery.
+            if (seekCountAtLastDelivery == seekCount.get()) {
+                startMessageId = null;
+            }
             return;
         }
 
@@ -2020,6 +2028,12 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
     }
 
     void messageReceived(CommandMessage cmdMessage, ByteBuf headersAndPayload, ClientCnx cnx) {
+        if (subscriptionMode == SubscriptionMode.Durable && startMessageId != null) {
+            long currentSeek = seekCount.get();
+            if (seekCountAtLastDelivery != currentSeek && cnx == cnx()) {
+                seekCountAtLastDelivery = currentSeek;
+            }
+        }
         long[] ackSet = EMPTY_ACK_SET;
         if (cmdMessage.getAckSetsCount() > 0) {
             ackSet = new long[cmdMessage.getAckSetsCount()];
