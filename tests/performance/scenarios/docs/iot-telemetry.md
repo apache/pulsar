@@ -300,6 +300,7 @@ workloads:
       resetToMillis: []        # not set in the base file: the publish time each late application resets to, in ms
       # failOnRepublishedDuplicates: true  # fail the run when a message was persisted twice
       # deliveryGapMillis: 100  # record the times of at least this long without a message from a topic or partition
+      # slowMessageMillis: 100  # list the messages with at least this end-to-end latency, with their topic or segment
       # drainCheckSeconds: 60  # keep the pods open until no subscription has a backlog, at most this long
     behaviors:
       podRestarts:             # each application restarts this fraction of its pods every intervalSeconds
@@ -461,6 +462,16 @@ counts the receipts that came too late to be put in order. It should be 0; other
 reliable. A source's last receiver counts as the pod that had it,
 which says something with Failover subscriptions and stream consumers only.
 
+`applications.slowMessageMillis` lists, for each application, the measured messages whose end-to-end latency was at
+least that long, in `slow-messages.csv`: the topic, partition or segment, the pod that received the message, the latency
+and the time of the receipt. The latency log counts the same first receipts, but doesn't tell where the messages came
+from; near the threshold, its three significant digits can make the counts differ. The pod is the one that received the
+message, which after a restart needn't be the one that had the segment before. The threshold is between 1 ms and an
+hour, the log's maximum; set it well above the usual latency. It needs `applications.mode: subscription`. The list is
+off by default, and has the first 100,000 slow messages that an application records, so that a run in which most
+messages are slow doesn't fill the heap. The summary and the report's Slow messages section have the number of all slow
+messages, and the report says when a list is cut off.
+
 `behaviors.podPauses` stalls pods as a garbage collection, a slow downstream or a debugger would: every
 `intervalSeconds`, each application pauses a random `fraction` of its pods' consumers for `pauseMillis`, shorter than
 the interval, and resumes them. A paused consumer stops asking for messages once it has received the ones it already
@@ -555,6 +566,7 @@ setting, so `receiverQueueSize` is for queue consumers only.
 | `iot-scalable-telemetry-broker-crashes.yaml` | `iot-scalable-telemetry-broker-crashes-control.yaml` | Queue consumers and Shared subscriptions at 5,000 msg/s, 192 segments or partitions on two brokers, while each broker's process is killed once |
 | `iot-scalable-telemetry-stream-broker-crashes.yaml` | `iot-scalable-telemetry-stream-broker-crashes-control.yaml` | Stream consumers and Failover subscriptions, one application of 16 pods, during the same crashes |
 | `iot-scalable-telemetry-reconnects.yaml` | `iot-scalable-telemetry-reconnects-control.yaml` | Queue consumers and Shared subscriptions, 4 applications of 10 pods, while every connection of the clients is reset at once |
+| `iot-scalable-telemetry-many-topics.yaml` | `iot-scalable-telemetry-many-topics-control.yaml` | Queue consumers and Shared subscriptions at 5,000 msg/s, 4 applications of 2 pods, on 1,000 topics of one segment or partition |
 | `iot-scalable-telemetry-stuck-pod.yaml` | `iot-scalable-telemetry-stuck-pod-control.yaml` | Queue consumers and Shared subscriptions, 4 applications of 10 pods, of which one pod processes nothing for 30 s |
 | `iot-scalable-telemetry-failures.yaml` | `iot-scalable-telemetry-failures-control.yaml` | Queue consumers and Shared subscriptions, 4 applications of 10 pods, of whose messages 5 % fail twice and 0.1 % every time |
 
@@ -607,6 +619,11 @@ match the two:
   applications' threads, not the client or the broker, were the limit.
 - With `stream`, one thread receives from each consumer, since more would lose the order. At the maximum rate, its control
   has one listener thread per pod.
+
+- A pod with more than 64 receiving threads, as with many topics, uses `receiveAsync()` after all, and processes the
+  messages on `applications.client.listenerThreads` threads. Each of the threads would wake up 10 times a second, which
+  costs more than handing the messages over does. A pod with `acknowledgmentBatch` or `lateReceiveRate` keeps its
+  threads.
 
 ### Restarting pods
 
@@ -663,6 +680,19 @@ interruptions with their times, and `network-events.jsonl` the time of the reset
   broker. That's why the pair has only 4 applications of 10 pods: on a 16-core host, a run then used at most 11.3 cores
   in any of these seconds, and with 10 applications of 20 pods, 15.5. Look at the host's CPU in `host-io.csv` before
   comparing the two sides.
+
+### Many small topics
+
+`iot-scalable-telemetry-many-topics.yaml` and its control send to 1,000 topics of one segment or partition. Compare the
+brokers' and ZooKeeper's CPU use, not the applications': each message of the V5 applications passes through one more
+thread, since these pods receive with `receiveAsync()`, see [How the applications receive](#how-the-applications-receive).
+That's how the workload receives, not a cost of the V5 client in an application with few topics.
+
+- `--set workloads.iotTelemetry.rate=500` shows what the topics cost with hardly any messages.
+- The brokers' metrics and the topics' stats are read once a minute, which costs both sides the same. For the smallest
+  loads, turn both off with `--no-metrics --set topicStats.source=none`.
+- The first two minutes of the measurement still have work from opening the topics. Take the CPU use of the other three
+  from `container-stats.csv`.
 
 ### A pod that hangs
 
@@ -1102,7 +1132,9 @@ subscription, from one request of each broker's Prometheus metrics per sample. T
 doesn't have a segment's message counters. A value that couldn't be read is empty, and the report and its charts leave out
 a sum that lacks one, rather than count it as 0. With `autoScale` or `splits`, a sample in which a topic's layout changed, or couldn't
 be read, has nothing of the topic. The broker that answers can have an older layout in its cache for a while after a
-split, so the samples just after one can lack the new segments without showing it.
+split, so the samples just after one can lack the new segments without showing it. With more than 64 topics, a
+sample reads at most 64 layouts, of the topics whose segments in the metrics aren't the known ones, and has nothing of a
+topic with a new segment until its layout has it.
 
 The report's backlog when the gateways finished is that of the first sample afterwards, up to an interval later, by
 which time the applications may have received much of it. The report shows how much later the sample was: compare the

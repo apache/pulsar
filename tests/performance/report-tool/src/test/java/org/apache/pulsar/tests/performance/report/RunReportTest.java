@@ -230,6 +230,25 @@ public class RunReportTest {
     }
 
     @Test
+    public void showsTheSlowMessagesAndWhetherAListIsCutOff() throws Exception {
+        JsonNode workload = mapper.readTree("{\"applications\": {\"subscriptionPrefix\": \"app-\"}}");
+        JsonNode complete = mapper.readTree("{\"applicationIndex\": 0, \"slowMessages\": {\"thresholdMillis\": 100,"
+                + " \"messages\": 1560, \"listed\": 1560}}");
+        JsonNode cutOff = mapper.readTree("{\"applicationIndex\": 1, \"slowMessages\": {\"thresholdMillis\": 100,"
+                + " \"messages\": 2500000, \"listed\": 100000}}");
+        StringBuilder report = new StringBuilder();
+        RunReport.appendSlowMessages(report, "Slow messages", workload, List.of(complete));
+        assertThat(report.toString()).contains("## Slow messages", "at least 100 ms", "| app-0 | 1,560 | 1,560 |")
+                .doesNotContain("cut off");
+        RunReport.appendSlowMessages(report, "Slow messages", workload, List.of(complete, cutOff));
+        assertThat(report.toString()).contains("| app-1 | 2,500,000 | 100,000 |", "**A list is cut off**");
+        StringBuilder without = new StringBuilder();
+        RunReport.appendSlowMessages(without, "Slow messages", workload,
+                List.of(mapper.readTree("{\"applicationIndex\": 0}")));
+        assertThat(without.toString()).isEmpty();
+    }
+
+    @Test
     public void showsTheMessagesThatLateApplicationsSkipped() throws Exception {
         JsonNode workload = mapper.readTree("{\"applications\": {\"subscriptionPrefix\": \"app-\"}}");
         long start = 1_000_000;
@@ -1055,7 +1074,8 @@ public class RunReportTest {
         Path remote = run.resolve(RunReport.REMOTE_APPLICATIONS_DIRECTORY).resolve("iot-application-0");
         Files.createDirectories(remote);
         Files.writeString(remote.resolve("application-summary.json"), "{\"applicationIndex\": 0,"
-                + " \"uniqueMessages\": 130466, \"duplicates\": 0, \"orderingViolations\": 4253}");
+                + " \"uniqueMessages\": 130466, \"duplicates\": 0, \"orderingViolations\": 4253, \"slowMessages\":"
+                + " {\"thresholdMillis\": 100, \"messages\": 250000, \"listed\": 100000}}");
         Files.writeString(run.resolve("replication-stats.csv"), "epochMs,topic\n");
         JsonNode workload = mapper.readTree("{\"applications\": {\"subscriptionPrefix\": \"iot-application-\"}}");
 
@@ -1063,7 +1083,9 @@ public class RunReportTest {
         RunReport.appendRemoteApplications(report, run, workload, mapper);
 
         assertThat(report.toString()).contains("## Remote applications", "| iot-application-0 | 130,466 | 0 | 4,253 |",
-                "**Duplicates, ordering violations or invalid messages were received.**", "replication-stats.csv");
+                "**Duplicates, ordering violations or invalid messages were received.**", "replication-stats.csv",
+                "## Slow messages of the remote applications", "| iot-application-0 | 250,000 | 100,000 |",
+                "**A list is cut off**");
     }
 
     @Test

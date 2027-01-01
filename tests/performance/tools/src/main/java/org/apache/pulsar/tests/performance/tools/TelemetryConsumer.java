@@ -318,7 +318,7 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
     }
 
     /** An application: its subscription, the pods that consume it, and the checks of what it received. */
-    private static final class Application {
+    static final class Application {
         private final IotScenario scenario;
         private final int index;
         private final Path output;
@@ -394,6 +394,8 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
         private volatile long openedEpochMs;
         // With applications.deliveryGapMillis; null without it
         private final DeliveryGaps gaps;
+        // With applications.slowMessageMillis; null without it
+        private final SlowMessages slowMessages;
         // With behaviors.podCrash without reconnect, the gate of the pod that crashes, which closes with the crash
         private final ReceiptGate crashReceipts;
         // With pod restarts and the v4 client, the gate of each pod that was opened, which closes before its consumer
@@ -431,11 +433,13 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
             pods = new ArrayList<>(scenario.podsPerApplication());
             Integer deliveryGapMillis = scenario.applications().deliveryGapMillis();
             gaps = deliveryGapMillis != null ? new DeliveryGaps(deliveryGapMillis) : null;
+            Integer slowMessageMillis = scenario.applications().slowMessageMillis();
+            slowMessages = slowMessageMillis != null ? new SlowMessages(slowMessageMillis) : null;
             segments = scenario.splits() != null ? new SegmentReceipts() : null;
             sourceGaps = scenario.behaviors().brokerRestarts() != null
                     ? new SourceGaps(scenario.catchUpSources(), scenario.measurementMessageCount()) : null;
-            phases = PhaseReceipts.ofPhases(catchUp, sourceGaps, gaps, segments, scenario.catchUpSources(),
-                    scenario.warmupMessageCount(), deliveryGapMillis);
+            phases = PhaseReceipts.ofPhases(catchUp, sourceGaps, gaps, segments, slowMessages,
+                    scenario.catchUpSources(), scenario.warmupMessageCount(), deliveryGapMillis);
             uniqueMessages = tracker::uniqueMessages;
             IotScenario.PodCrash crash = scenario.behaviors().podCrash();
             crashReceipts = crash != null && !crash.reconnect() ? new ReceiptGate() : null;
@@ -842,6 +846,10 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
             if (gaps != null) {
                 gapsResult.write(output);
             }
+            SlowMessages.Result slowResult = slowMessages != null ? slowMessages.result() : null;
+            if (slowMessages != null) {
+                slowResult.write(output.resolve(SlowMessages.FILE_NAME));
+            }
             Files.writeString(output.resolve("application-summary.json"), "{\n"
                     + "  \"applicationIndex\": " + index + ",\n"
                     + "  \"uniqueMessages\": " + summary.uniqueMessages() + ",\n"
@@ -868,6 +876,7 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
                     + "  \"messagesWhenCaughtUp\": " + catchUp.messagesWhenCaughtUp() + ",\n"
                     + "  \"podRestarts\": " + restarts.toJson() + ",\n"
                     + (gaps != null ? "  \"deliveryGaps\": " + gapsResult.toJson() + ",\n" : "")
+                    + (slowMessages != null ? "  \"slowMessages\": " + slowResult.toJson() + ",\n" : "")
                     + (gaps != null && gaps.hasCrash() ? "  \"podCrash\": " + gapsResult.crashJson() + ",\n" : "")
                     + (stall != null ? "  \"podStall\": " + stall.toJson() + ",\n" : "")
                     + failedMessages.toJsonFields(expectedDeadLetters)
@@ -1168,6 +1177,7 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
             if (first) {
                 phase.received(receivedEpochMs);
                 receiveLatency.recordMillis(latencyMillis, decoded.phase());
+                phase.delivered(message.getTopicName(), podIndex, latencyMillis, receivedEpochMs);
                 if (healthyLatency != null && !scenario.behaviors().processingFailures()
                         .fails(decoded.deviceId(), decoded.sequence(), 0)) {
                     healthyLatency.recordMillis(latencyMillis, decoded.phase());
@@ -1195,7 +1205,7 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
         }
 
         // Processes a message of a scalable topic, and returns whether it is valid
-        private boolean receivedScalable(Message<byte[]> message, int podIndex, DeliveryDetails.Recent recent,
+        boolean receivedScalable(Message<byte[]> message, int podIndex, DeliveryDetails.Recent recent,
                                          long receivedNanos) {
             long receivedEpochMs = System.currentTimeMillis();
             try {

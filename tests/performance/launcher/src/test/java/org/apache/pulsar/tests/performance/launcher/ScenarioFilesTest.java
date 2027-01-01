@@ -281,6 +281,7 @@ public class ScenarioFilesTest {
                 {"iot-scalable-telemetry-broker-crashes", "queue"},
                 {"iot-scalable-telemetry-stream-broker-crashes", "stream"},
                 {"iot-scalable-telemetry-reconnects", "queue"},
+                {"iot-scalable-telemetry-many-topics", "queue"},
                 {"iot-scalable-telemetry-stuck-pod", "queue"}, {"iot-scalable-telemetry-failures", "queue"}};
     }
 
@@ -315,6 +316,20 @@ public class ScenarioFilesTest {
             ((ObjectNode) workload.path("applications").path("client")).remove("maxTotalReceiverQueueSize");
         }
         assertThat(scalable).isEqualTo(control);
+    }
+
+    @Test
+    public void theManyTopicsScenariosHaveAThousandSmallTopics() throws IOException {
+        // The partitions are the initial segments of the other one, which the test above checks
+        ObjectNode control = resolve(SCENARIOS.resolve("iot-scalable-telemetry-many-topics-control.yaml"), List.of());
+        IotScenario workload = workload(control);
+        assertThat(workload.topicCount()).isEqualTo(1_000);
+        assertThat(workload.topics().partitions()).isEqualTo(1);
+        assertThat(workload.rate()).isEqualTo(5_000);
+        assertThat(workload.applicationCount()).isEqualTo(4);
+        assertThat(workload.podsPerApplication()).isEqualTo(2);
+        assertThat(control.at("/topicStats/intervalSeconds").asInt()).isEqualTo(60);
+        assertThat(control.at("/metrics/intervalSeconds").asInt()).isEqualTo(60);
     }
 
     @Test
