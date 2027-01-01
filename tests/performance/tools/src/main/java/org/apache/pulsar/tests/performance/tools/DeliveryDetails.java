@@ -60,6 +60,8 @@ final class DeliveryDetails implements AutoCloseable {
     enum Outcome {
         /** It had acknowledged it, and wasn't closing. */
         WENT_ON,
+        /** It had acknowledged it, and had crashed. */
+        CRASHED,
         /** It had acknowledged it before it began to close, and was closing or closed. */
         CLOSED_LATER,
         /** Its call to acknowledge it ended after it had begun to close. */
@@ -74,9 +76,10 @@ final class DeliveryDetails implements AutoCloseable {
         UNKNOWN
     }
 
-    /** When a pod began to close. */
+    /** When a pod began to close, or crashed, after which it never closes. */
     static final class PodClose {
         private volatile boolean begun;
+        private volatile boolean crashed;
         private volatile long nanos;
 
         void begin() {
@@ -86,8 +89,17 @@ final class DeliveryDetails implements AutoCloseable {
             }
         }
 
+        void crash() {
+            nanos = System.nanoTime();
+            crashed = true;
+        }
+
         boolean begun() {
             return begun;
+        }
+
+        boolean crashed() {
+            return crashed;
         }
     }
 
@@ -490,8 +502,11 @@ final class DeliveryDetails implements AutoCloseable {
             return first.acknowledged() || first.settled() ? Outcome.ACKNOWLEDGING : Outcome.UNKNOWN;
         }
         PodClose close = first.close();
-        if (!close.begun() || close.nanos - secondNanos >= 0) {
+        if (!close.begun() && !close.crashed || close.nanos - secondNanos >= 0) {
             return Outcome.WENT_ON;
+        }
+        if (close.crashed) {
+            return Outcome.CRASHED;
         }
         return first.acknowledgedNanos() - close.nanos >= 0 ? Outcome.CLOSING : Outcome.CLOSED_LATER;
     }
@@ -538,7 +553,7 @@ final class DeliveryDetails implements AutoCloseable {
                 + epochMicros(delivery.receivedNanos()) + ","
                 + (delivery.called() ? epochMicros(delivery.calledNanos()) : "") + ","
                 + (delivery.acknowledged() ? epochMicros(delivery.acknowledgedNanos()) : "") + ","
-                + (close != null && close.begun() ? epochMicros(close.nanos) : "");
+                + (close != null && (close.begun() || close.crashed) ? epochMicros(close.nanos) : "");
     }
 
     private long epochMicros(long nanos) {

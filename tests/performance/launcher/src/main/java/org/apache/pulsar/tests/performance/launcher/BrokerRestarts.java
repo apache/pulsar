@@ -18,6 +18,7 @@
  */
 package org.apache.pulsar.tests.performance.launcher;
 
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.SerializationFeature;
 import java.io.BufferedReader;
@@ -44,6 +45,7 @@ import java.util.concurrent.TimeoutException;
 import java.util.function.Consumer;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import java.util.stream.IntStream;
 import java.util.zip.CRC32;
 import org.apache.pulsar.client.admin.PulsarAdmin;
 import org.apache.pulsar.client.admin.PulsarAdminException;
@@ -58,7 +60,10 @@ import org.apache.pulsar.tests.performance.tools.MeasurementStartMarker;
 /**
  * Stops each broker once and starts it again, one after the other, as {@code behaviors.brokerRestarts} sets. The next
  * one stops only when the last is ready and every application has received a message published after its stop from
- * every partition or segment. A stop that ends with a kill, or a restart that takes too long, fails the run.
+ * every partition or segment, except those that join later, which read a backlog. A stop that ends with a kill, or a
+ * restart that takes too long, fails the run. With
+ * {@code kill}, each broker's process is killed instead, and started again only when these applications receive from
+ * every partition or segment without it.
  */
 final class BrokerRestarts implements AutoCloseable {
     /** The part of the brokers' supervisor that replaces the image's. */
@@ -67,13 +72,16 @@ final class BrokerRestarts implements AutoCloseable {
     static final String GAPS_FILE = "source-gaps.csv";
     // Of each step that isn't the stop
     private static final long STEP_TIMEOUT_SECONDS = 90;
+    // The other brokers take over once a killed broker's metadata session has expired, 30 s by default, and the clients
+    // that wait between two attempts by then come back later
+    private static final long RECOVERY_WITHOUT_BROKER_SECONDS = 180;
     // The windows go on for this long after the last source has delivered again
     private static final long AFTER_RECOVERY_MILLIS = 10_000;
-    private static final long DEADLINE_TOLERANCE_MILLIS = 1_000;
     private static final String SUPERVISOR_LOG = "/var/log/supervisord.log";
     private static final String BROKER_LOG = "/var/log/pulsar/broker.log";
     private static final Pattern UNLOADED = Pattern.compile("closeTopicsTimeSeconds\\W+([0-9.]+)");
     private static final Pattern EXIT = Pattern.compile("stopped: broker \\(exit status (\\d+)");
+    private static final String KILLED = "exited: broker (terminated by SIGKILL";
     private static final Pattern CLOSED = Pattern.compile(
             "PulsarService - (Closed(?: \\(shutdown \\w+\\)| with errors)?)(?: \\{.*)?$", Pattern.MULTILINE);
     private static final ObjectMapper MAPPER = new ObjectMapper().enable(SerializationFeature.INDENT_OUTPUT);
@@ -84,7 +92,8 @@ final class BrokerRestarts implements AutoCloseable {
      * @param signalEpochMs just before the supervisor was asked to stop the broker
      * @param stoppedEpochMs when the process had ended
      * @param readyEpochMs when the new process was ready and the other brokers listed it
-     * @param recoveredEpochMs when the last source of the last application had delivered again
+     * @param recoveredEpochMs when the last source of the last application that was there from the start had
+     *                         delivered again
      * @param exit how the stop ended, by the supervisor's and the broker's logs
      * @param unloadSeconds how long unloading the bundles took by the broker's log, null if it doesn't tell
      * @param bundles the bundles of the topics' namespace that the broker had before, -1 if unknown
@@ -92,13 +101,17 @@ final class BrokerRestarts implements AutoCloseable {
      * @param sources the partitions or segments that the broker had
      * @param gaps the sources' longest times without a message, over all the applications, around the restart
      * @param undisturbed the same in as long a time before the first restart, null if that is too short
+     * @param lateGaps the {@code gaps} of the applications that joined later, which the others don't include; null
+     *                 without any
+     * @param lateUndisturbed the same before the first restart, null if they hadn't received a measured message
+     *                        from every source at that time's start
      */
     record Restart(String broker, long signalEpochMs, long stoppedEpochMs, long readyEpochMs, long recoveredEpochMs,
                    String exit, Double unloadSeconds, int bundles, int loadedBundles, int sources, Gaps gaps,
-                   Gaps undisturbed) {
-        private Restart withGaps(Gaps gaps, Gaps undisturbed) {
+                   Gaps undisturbed, Gaps lateGaps, Gaps lateUndisturbed) {
+        private Restart withGaps(Gaps gaps, Gaps undisturbed, Gaps lateGaps, Gaps lateUndisturbed) {
             return new Restart(broker, signalEpochMs, stoppedEpochMs, readyEpochMs, recoveredEpochMs, exit,
-                    unloadSeconds, bundles, loadedBundles, sources, gaps, undisturbed);
+                    unloadSeconds, bundles, loadedBundles, sources, gaps, undisturbed, lateGaps, lateUndisturbed);
         }
     }
 
@@ -106,12 +119,13 @@ final class BrokerRestarts implements AutoCloseable {
      * Percentiles over each application's sources.
      *
      * @param count the sources of all the applications that had delivered before the window's end
+     * @param longestCutOff whether the longest time went on at the window's end, so that it was longer
      */
-    record Gaps(int count, long medianMillis, long p99Millis, long longestMillis) {
-        static Gaps of(List<Long> millis) {
+    record Gaps(int count, long medianMillis, long p99Millis, long longestMillis, boolean longestCutOff) {
+        static Gaps of(List<Long> millis, boolean longestCutOff) {
             long[] sorted = millis.stream().mapToLong(Long::longValue).sorted().toArray();
-            return sorted.length == 0 ? new Gaps(0, 0, 0, 0) : new Gaps(sorted.length, percentile(sorted, 50),
-                    percentile(sorted, 99), sorted[sorted.length - 1]);
+            return sorted.length == 0 ? new Gaps(0, 0, 0, 0, false) : new Gaps(sorted.length, percentile(sorted, 50),
+                    percentile(sorted, 99), sorted[sorted.length - 1], longestCutOff);
         }
 
         private static long percentile(long[] sorted, int percentile) {
@@ -126,25 +140,26 @@ final class BrokerRestarts implements AutoCloseable {
     private final String adminToken;
     private final IotScenario scenario;
     private final Set<String> sources;
-    private final long shutdownTimeoutMillis;
     private final Path runOutput;
     private final Path coordinationDirectory;
     private final String runId;
     private final Consumer<String> status;
+    private final NewTopics newTopics;
     private final HttpClient http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(2)).build();
     private final CompletableFuture<Void> failure = new CompletableFuture<>();
     private final CompletableFuture<List<Restart>> made = new CompletableFuture<>();
     private volatile boolean closing;
     private Thread thread;
 
+    /** @param newTopics creates a topic at the start and after each restart; null for none */
     BrokerRestarts(List<BrokerContainer> brokers, String adminToken, IotScenario scenario, Set<String> sources,
-                   long shutdownTimeoutMillis, Path runOutput, Path coordinationDirectory, String runId,
-                   Consumer<String> status) {
+                   Path runOutput, Path coordinationDirectory, String runId, Consumer<String> status,
+                   NewTopics newTopics) {
+        this.newTopics = newTopics;
         this.brokers = brokers;
         this.adminToken = adminToken;
         this.scenario = scenario;
         this.sources = sources;
-        this.shutdownTimeoutMillis = shutdownTimeoutMillis;
         this.runOutput = runOutput;
         this.coordinationDirectory = coordinationDirectory;
         this.runId = runId;
@@ -173,7 +188,7 @@ final class BrokerRestarts implements AutoCloseable {
         return file;
     }
 
-    /** How long a broker lets its own stop take, before it ends itself. */
+    /** How long a broker waits for its services to close. */
     static long shutdownTimeoutMillis(ClusterSettings settings) {
         Map<String, String> env = settings.brokers().env();
         return Long.parseLong(env.getOrDefault("PULSAR_PREFIX_brokerShutdownTimeoutMs",
@@ -191,7 +206,7 @@ final class BrokerRestarts implements AutoCloseable {
                     + " cluster.brokers.bootstrap all, and doesn't support cluster.remote, tls and jwt, profiling the"
                     + " brokers or PULSAR_PROCESS_USER");
         }
-        if (TimeUnit.SECONDS.toMillis(restarts.stopTimeoutSeconds()) <= shutdownMillis) {
+        if (!restarts.kill() && TimeUnit.SECONDS.toMillis(restarts.stopTimeoutSeconds()) <= shutdownMillis) {
             throw new IllegalArgumentException("behaviors.brokerRestarts.stopTimeoutSeconds must be more than the"
                     + " brokers' brokerShutdownTimeoutMs, " + shutdownMillis + " ms, or a slow stop ends with a kill");
         }
@@ -212,6 +227,10 @@ final class BrokerRestarts implements AutoCloseable {
             long measurementStart = MeasurementStartMarker.await(coordinationDirectory, runId,
                     System.nanoTime() + TimeUnit.DAYS.toNanos(1));
             long next = measurementStart + TimeUnit.SECONDS.toMillis(settings.startSeconds());
+            long measurementEnd = measurementStart + scenario.plannedMeasurementMillis();
+            if (newTopics != null) {
+                newTopics.add(0, measurementEnd);
+            }
             for (int i = 0; i < brokers.size(); i++) {
                 Thread.sleep(Math.max(0, next - System.currentTimeMillis()));
                 Restart restart = restart(i);
@@ -224,6 +243,10 @@ final class BrokerRestarts implements AutoCloseable {
                         seconds(restart.signalEpochMs(), restart.stoppedEpochMs()),
                         seconds(restart.signalEpochMs(), restart.readyEpochMs()),
                         seconds(restart.signalEpochMs(), restart.recoveredEpochMs())));
+                if (newTopics != null) {
+                    Thread.sleep(Math.max(0, windowEnd(restart) - System.currentTimeMillis()));
+                    newTopics.add(i + 1, measurementEnd);
+                }
             }
             made.complete(restarts);
         } catch (Exception e) {
@@ -258,30 +281,41 @@ final class BrokerRestarts implements AutoCloseable {
         long supervisorLines = lines(broker, SUPERVISOR_LOG);
         long brokerLines = lines(broker, BROKER_LOG);
         long signal = System.currentTimeMillis();
-        // Returns once the process has ended
-        execute(broker, scenario.behaviors().brokerRestarts().stopTimeoutSeconds() + STEP_TIMEOUT_SECONDS,
-                "supervisorctl", "stop", "broker");
+        long killDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(RECOVERY_WITHOUT_BROKER_SECONDS);
+        boolean kill = scenario.behaviors().brokerRestarts().kill();
+        if (kill) {
+            execute(broker, STEP_TIMEOUT_SECONDS, "supervisorctl", "signal", "KILL", "broker");
+            awaitExit(broker, supervisorLines);
+        } else {
+            // Returns once the process has ended
+            execute(broker, scenario.behaviors().brokerRestarts().stopTimeoutSeconds() + STEP_TIMEOUT_SECONDS,
+                    "supervisorctl", "stop", "broker");
+        }
         long stopped = System.currentTimeMillis();
         BrokerRestartMarkers.markStopped(coordinationDirectory, runId, index, stopped);
         // The stop's part of the logs, before anything else can fail
         String supervisorLog = after(broker, SUPERVISOR_LOG, supervisorLines);
         String brokerLog = after(broker, BROKER_LOG, brokerLines);
         Files.writeString(runOutput.resolve("broker-stop-" + index + ".log.txt"), supervisorLog + "\n" + brokerLog);
-        String exit = outcome(supervisorLog, brokerLog, stopped - signal, shutdownTimeoutMillis);
+        String exit = kill ? killOutcome(supervisorLog, brokerLog) : outcome(supervisorLog, brokerLog);
         if (exit == null) {
-            throw new IllegalStateException("The stop of " + name + " ended with a kill, or it isn't known how:"
+            throw new IllegalStateException((kill ? "The kill of " + name + " didn't end its process, or the broker"
+                    + " was closing already:" : "The stop of " + name + " ended with a kill, or it isn't known how:")
                     + " see broker-stop-" + index + ".log.txt");
+        }
+        long recovered = 0;
+        if (kill) {
+            recovered = awaitRecovered(index, killDeadline, RECOVERY_WITHOUT_BROKER_SECONDS + " s of the kill");
         }
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(STEP_TIMEOUT_SECONDS);
         execute(broker, STEP_TIMEOUT_SECONDS, "supervisorctl", "start", "broker");
         awaitReady(index, deadline);
         long ready = System.currentTimeMillis();
-        long recovered = 0;
-        for (int application = 0; application < scenario.applicationCount(); application++) {
-            recovered = Math.max(recovered, awaitRecovered(index, application, deadline));
+        if (!kill) {
+            recovered = awaitRecovered(index, deadline, STEP_TIMEOUT_SECONDS + " s of the start");
         }
         return new Restart(name, signal, stopped, ready, recovered, exit, unloadSeconds(brokerLog), owned.bundles(),
-                owned.loadedBundles(), owned.sources(), null, null);
+                owned.loadedBundles(), owned.sources(), null, null, null, null);
     }
 
     private static String execute(BrokerContainer broker, long timeoutSeconds, String... command) throws Exception {
@@ -292,6 +326,18 @@ final class BrokerRestarts implements AutoCloseable {
                     + " didn't end within " + timeoutSeconds + " s");
         } catch (ExecutionException e) {
             throw e.getCause() instanceof ContainerExecException failed ? failed : e;
+        }
+    }
+
+    // The supervisor logs the end of a process that it didn't stop
+    private static void awaitExit(BrokerContainer broker, long supervisorLines) throws Exception {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(STEP_TIMEOUT_SECONDS);
+        while (!after(broker, SUPERVISOR_LOG, supervisorLines).contains("exited: broker")) {
+            if (System.nanoTime() - deadline > 0) {
+                throw new IllegalStateException("The process of " + broker.getHostName() + " didn't end within "
+                        + STEP_TIMEOUT_SECONDS + " s of its kill");
+            }
+            Thread.sleep(100);
         }
     }
 
@@ -307,23 +353,19 @@ final class BrokerRestarts implements AutoCloseable {
      * How the broker's stop ended, or null when it was killed, ended in a way that isn't known, or the logs don't tell.
      * One that ran out of the broker's own time, or closed with errors, is a result of the run, not a failure.
      */
-    static String outcome(String supervisorLog, String brokerLog, long stopMillis, long shutdownTimeoutMillis) {
+    static String outcome(String supervisorLog, String brokerLog) {
         Matcher exit = EXIT.matcher(supervisorLog);
-        if (supervisorLog.contains("SIGKILL") || !exit.find()) {
+        Matcher closed = CLOSED.matcher(brokerLog);
+        // 143 is a JVM's status after SIGTERM
+        if (supervisorLog.contains("SIGKILL") || !exit.find() || !exit.group(1).equals("143") || !closed.find()) {
             return null;
         }
-        Matcher closed = CLOSED.matcher(brokerLog);
-        String close = closed.find() ? closed.group(1) : null;
-        return switch (exit.group(1)) {
-            // A JVM's status after SIGTERM
-            case "143" -> close == null ? null : close.equals("Closed") ? "graceful" : close;
-            // A broker that ends itself at its deadline has this status, and doesn't log why. So do other failures. A
-            // timeout of 0 is none
-            case "1" -> shutdownTimeoutMillis > 0 && stopMillis >= shutdownTimeoutMillis
-                    - Math.min(DEADLINE_TOLERANCE_MILLIS, shutdownTimeoutMillis / 10)
-                    && (close == null || close.contains("timeout")) ? "halted at the broker's deadline" : null;
-            default -> null;
-        };
+        return closed.group(1).equals("Closed") ? "graceful" : closed.group(1);
+    }
+
+    /** How a broker ended that was to be killed, or null when something else ended it, or it had begun to close. */
+    static String killOutcome(String supervisorLog, String brokerLog) {
+        return supervisorLog.contains(KILLED) && !brokerLog.contains("Closing PulsarService") ? "killed" : null;
     }
 
     /** How long the broker unloaded its bundles by its log, or null when it doesn't tell. */
@@ -356,7 +398,19 @@ final class BrokerRestarts implements AutoCloseable {
                 + STEP_TIMEOUT_SECONDS + " s of its start: " + last);
     }
 
-    private long awaitRecovered(int restart, int application, long deadline) throws Exception {
+    /**
+     * Waits until the last application that was there from the start receives from every source again, and returns when
+     * it did. One that joined later gets what was published after the stop only at the end of its backlog.
+     */
+    private long awaitRecovered(int restart, long deadline, String limit) throws Exception {
+        long recovered = 0;
+        for (int application : applications(scenario, false)) {
+            recovered = Math.max(recovered, awaitRecovered(restart, application, deadline, limit));
+        }
+        return recovered;
+    }
+
+    private long awaitRecovered(int restart, int application, long deadline, String limit) throws Exception {
         boolean inTime;
         do {
             inTime = System.nanoTime() - deadline < 0;
@@ -367,7 +421,7 @@ final class BrokerRestarts implements AutoCloseable {
             Thread.sleep(100);
         } while (inTime);
         throw new IllegalStateException(scenario.subscriptionName(application) + " didn't receive from every partition"
-                + " or segment within " + STEP_TIMEOUT_SECONDS + " s of the start of "
+                + " or segment within " + limit + " of "
                 + brokers.get(restart).getHostName());
     }
 
@@ -432,7 +486,8 @@ final class BrokerRestarts implements AutoCloseable {
             throws Exception {
         List<Restart> restarts;
         try {
-            restarts = made.get(1, TimeUnit.SECONDS);
+            // The request that asks for a new topic's stats at the measurement's end may take longer
+            restarts = made.get(newTopics != null ? 20 : 1, TimeUnit.SECONDS);
         } catch (TimeoutException e) {
             throw new IllegalStateException("The workloads finished before every restart of behaviors.brokerRestarts");
         }
@@ -441,24 +496,91 @@ final class BrokerRestarts implements AutoCloseable {
             throw new IllegalStateException("The measurement ended less than " + AFTER_RECOVERY_MILLIS / 1000
                     + " s after the last broker's restart: make it longer");
         }
-        List<Path> files = new ArrayList<>();
-        for (int application = 0; application < scenario.applicationCount(); application++) {
-            files.add(applicationsDirectory.resolve(scenario.subscriptionName(application)).resolve(GAPS_FILE));
+        // The undisturbed time doesn't include the wait for the first new topic
+        write(withGaps(restarts, scenario, sources.size(), newTopics != null ? newTopics.firstEndedEpochMs()
+                : measurementStartEpochMs, applicationsDirectory));
+        requireBacklogRead(restarts, scenario, sources.size(), applicationsDirectory);
+    }
+
+    /**
+     * Fails unless each application that joined later read its backlog during all the stops: at the first one it had
+     * received a measured message from every source, and at the last one it hadn't caught up with any.
+     */
+    static void requireBacklogRead(List<Restart> restarts, IotScenario scenario, int sources,
+                                   Path applicationsDirectory) throws IOException {
+        long first = restarts.get(0).signalEpochMs();
+        for (int application : applications(scenario, true)) {
+            String name = scenario.subscriptionName(application);
+            Path directory = applicationsDirectory.resolve(name);
+            JsonNode summary = MAPPER.readTree(directory.resolve("application-summary.json").toFile());
+            long opened = summary.path("openedEpochMs").asLong();
+            if (opened == 0 || opened > first || !received(List.of(directory.resolve(GAPS_FILE)), sources, first)) {
+                throw new IllegalStateException(name + " hadn't opened its pods and received a measured message from"
+                        + " every partition or segment before the first broker's stop: have it join earlier, since it"
+                        + " reads the warmup's messages first");
+            }
+            requireBehind(name, summary, restarts.get(restarts.size() - 1).signalEpochMs());
         }
+    }
+
+    // Whether each file has every source, with a measured message until then
+    private static boolean received(List<Path> files, int sources, long epochMs) throws IOException {
+        return gaps(files, epochMs, epochMs).count() == files.size() * sources;
+    }
+
+    // The applications that join later, or those that are there from the start
+    private static List<Integer> applications(IotScenario scenario, boolean late) {
+        return IntStream.range(0, scenario.applicationCount())
+                .filter(application -> scenario.joinSeconds(application) > 0 == late).boxed().toList();
+    }
+
+    /**
+     * Fails when an application that joined later had caught up with a source before the last broker's stop, which then
+     * didn't interrupt the reading of its backlog.
+     */
+    static void requireBehind(String application, JsonNode summary, long lastSignalEpochMs) {
+        JsonNode firstCaughtUp = summary.path("firstCaughtUpEpochMs");
+        long caughtUp = firstCaughtUp.asLong();
+        if (!summary.path("tracksCatchUp").asBoolean() || !firstCaughtUp.isIntegralNumber()
+                || caughtUp > 0 && caughtUp <= lastSignalEpochMs) {
+            throw new IllegalStateException(application + " had caught up with a partition or segment "
+                    + (lastSignalEpochMs - caughtUp) + " ms before the last broker's stop, or it isn't known when:"
+                    + " lower applications.lateReceiveRate, or have it join later");
+        }
+    }
+
+    /** Adds the sources' gaps, separately for the applications that joined later. */
+    static List<Restart> withGaps(List<Restart> restarts, IotScenario scenario, int sources,
+                                  long measurementStartEpochMs, Path applicationsDirectory) throws IOException {
+        List<Path> files = files(scenario, false, applicationsDirectory);
+        List<Path> lateFiles = files(scenario, true, applicationsDirectory);
         long first = restarts.get(0).signalEpochMs();
         List<Restart> complete = new ArrayList<>();
         for (Restart restart : restarts) {
             long end = windowEnd(restart);
             long before = first - (end - restart.signalEpochMs());
-            Gaps gaps = gaps(files, restart.signalEpochMs(), end);
-            if (gaps.count() != files.size() * sources.size()) {
-                throw new IllegalStateException("The applications recorded " + gaps.count() + " sources, not "
-                        + files.size() * sources.size());
-            }
-            complete.add(restart.withGaps(gaps,
-                    before >= measurementStartEpochMs ? gaps(files, before, first) : null));
+            complete.add(restart.withGaps(allGaps(files, sources, restart.signalEpochMs(), end),
+                    before >= measurementStartEpochMs ? gaps(files, before, first) : null,
+                    // Without every source, the run fails once this is written
+                    lateFiles.isEmpty() ? null : gaps(lateFiles, restart.signalEpochMs(), end),
+                    !lateFiles.isEmpty() && received(lateFiles, sources, before)
+                            ? gaps(lateFiles, before, first) : null));
         }
-        write(complete);
+        return complete;
+    }
+
+    private static List<Path> files(IotScenario scenario, boolean late, Path applicationsDirectory) {
+        return applications(scenario, late).stream().map(application -> applicationsDirectory
+                .resolve(scenario.subscriptionName(application)).resolve(GAPS_FILE)).toList();
+    }
+
+    private static Gaps allGaps(List<Path> files, int sources, long startEpochMs, long endEpochMs) throws IOException {
+        Gaps gaps = gaps(files, startEpochMs, endEpochMs);
+        if (gaps.count() != files.size() * sources) {
+            throw new IllegalStateException("The applications recorded " + gaps.count() + " sources, not "
+                    + files.size() * sources);
+        }
+        return gaps;
     }
 
     /**
@@ -467,6 +589,8 @@ final class BrokerRestarts implements AutoCloseable {
      */
     static Gaps gaps(List<Path> files, long startEpochMs, long endEpochMs) throws IOException {
         List<Long> longest = new ArrayList<>();
+        long longestEnded = 0;
+        long longestCutOff = 0;
         for (Path file : files) {
             try (BufferedReader reader = Files.newBufferedReader(file)) {
                 reader.readLine();
@@ -477,21 +601,27 @@ final class BrokerRestarts implements AutoCloseable {
                     if (received > endEpochMs) {
                         continue;
                     }
-                    long most = 0;
+                    long ended = 0;
+                    long cutOff = 0;
                     StringTokenizer gaps = new StringTokenizer(line.substring(gapsAt + 1), " ");
                     while (gaps.hasMoreTokens() && received < endEpochMs) {
                         long next = received + Long.parseLong(gaps.nextToken());
-                        if (next > startEpochMs) {
-                            most = Math.max(most, Math.min(next, endEpochMs) - received);
+                        if (next > endEpochMs) {
+                            cutOff = endEpochMs - received;
+                        } else if (next > startEpochMs) {
+                            ended = Math.max(ended, next - received);
                         }
                         received = next;
                     }
-                    // After its last message
-                    longest.add(Math.max(most, endEpochMs - received));
+                    // Or after its last message
+                    cutOff = Math.max(cutOff, endEpochMs - received);
+                    longest.add(Math.max(ended, cutOff));
+                    longestEnded = Math.max(longestEnded, ended);
+                    longestCutOff = Math.max(longestCutOff, cutOff);
                 }
             }
         }
-        return Gaps.of(longest);
+        return Gaps.of(longest, longestCutOff > 0 && longestCutOff >= longestEnded);
     }
 
     /** Completes exceptionally when a restart fails. */
