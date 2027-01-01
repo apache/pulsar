@@ -42,12 +42,15 @@ final class CatchUpTracker {
     private record Result(long epochMs, long messages) {
     }
 
+    /**
+     * @param topicCount how many topics there are, or 0 when it isn't known, with which nothing is tracked
+     */
     CatchUpTracker(int topicCount, long thresholdMillis) {
         this.topicCount = topicCount;
         this.thresholdMillis = thresholdMillis;
     }
 
-    /** How many topics, partitions or segments have to catch up. */
+    /** How many topics, partitions or segments have to catch up, or 0 when it isn't known. */
     int topics() {
         return topicCount;
     }
@@ -62,17 +65,22 @@ final class CatchUpTracker {
         return caughtUpTopics.values().stream().mapToLong(Long::longValue).min().orElse(0);
     }
 
+    /** Whether it can tell when the application has caught up. */
+    boolean tracks() {
+        return topicCount > 0;
+    }
+
     void joined(long epochMs) {
         joinEpochMs.set(epochMs);
     }
 
     /**
-     * Records a received measured message.
+     * Records a received message of the phase that this tracks.
      *
      * @param messages the application's received messages, read when it has caught up
      */
     void received(String topic, long publishEpochMs, long receivedEpochMs, LongSupplier messages) {
-        if (joinEpochMs.get() == 0 || caughtUp.get() != null
+        if (joinEpochMs.get() == 0 || topicCount == 0 || caughtUp.get() != null
                 || receivedEpochMs - publishEpochMs > thresholdMillis) {
             return;
         }

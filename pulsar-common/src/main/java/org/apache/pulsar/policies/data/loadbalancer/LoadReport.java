@@ -23,6 +23,7 @@ import com.fasterxml.jackson.databind.annotation.JsonDeserialize;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.TreeMap;
@@ -83,6 +84,28 @@ public class LoadReport implements LoadManagerReport {
         numConsumers = 0;
         numProducers = 0;
         numBundles = 0;
+    }
+
+    /**
+     * Since the load report is also used as a lock for the broker, we need to have a stable comparison
+     * operator that is not affected by the actual load on the broker.
+     */
+    @Override
+    public boolean equals(Object o) {
+        if (o instanceof LoadReport) {
+            LoadReport other = (LoadReport) o;
+            return Objects.equals(webServiceUrl, other.webServiceUrl)
+                    && Objects.equals(webServiceUrlTls, other.webServiceUrlTls)
+                    && Objects.equals(pulsarServiceUrl, other.pulsarServiceUrl)
+                    && Objects.equals(pulsarServiceUrlTls, other.pulsarServiceUrlTls);
+        }
+
+        return false;
+    }
+
+    @Override
+    public int hashCode() {
+        return Objects.hash(webServiceUrl, webServiceUrlTls, pulsarServiceUrl, pulsarServiceUrlTls);
     }
 
     /**

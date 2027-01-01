@@ -1,0 +1,50 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# Splits and merges under load: 5,000 msg/s to three topics of 16 segments, read by 4 applications of 10 pods with queue
+# consumers. 40 s into the measurement one segment of each topic is split, and 40 s later the two new segments of each
+# split are merged again. It measures what the gateways and the applications notice, and checks that no message is lost
+# or stays unacknowledged. A message that a gateway had in flight at such a change can be stored twice, since the broker
+# deduplicates within a segment. The launcher counts the further copies that each application received of a device's
+# latest message, and fails the run when no split or merge explains one.
+# Its control is the same run without the changes, in which no message may be stored twice:
+# --set workloads.iotTelemetry.topics.scalable.splits=null
+# --set workloads.iotTelemetry.applications.failOnRepublishedDuplicates=true
+extends: iot-scalable-telemetry.yaml
+cluster:
+  brokers:
+    env:
+      # So that the broker keeps the segments that every subscription has read until the end of the run, which the
+      # check of the segments needs
+      defaultRetentionTimeInMinutes: "60"
+      defaultRetentionSizeInMB: "-1"
+workloads:
+  iotTelemetry:
+    topics:
+      scalable:
+        splits:
+          # One of each topic, as when a topic grows step by step. All 48 at once, with segmentsPerTopic=16, is the
+          # extreme case: it fills a 16-core host for some seconds
+          startSeconds: 40
+          segmentsPerTopic: 1
+          mergeAfterSeconds: 40
+    applications:
+      # Fewer than iot-scalable-telemetry.yaml's 10 of 20, so that a 16-core host keeps cores free
+      count: 4
+      podsPerApplication: 10
+      deliveryGapMillis: 100
+      drainCheckSeconds: 60
