@@ -1,0 +1,41 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# A rolling deployment of applications on scalable topics: iot-scalable-telemetry.yaml's telemetry, 5,000 msg/s to three
+# topics of 16 segments, while each of the 10 applications restarts 2 of its 20 pods every 30 s, whose queue consumers
+# close and open again. The other pods take over the messages that the closed ones had received ahead. It measures what
+# that adds to the latency, and checks that no message is lost or stays unacknowledged. The clients stay open, as they
+# are shared, so it isn't about new connections.
+# Set the segments with --set workloads.iotTelemetry.topics.scalable.initialSegments=<n>.
+extends: iot-scalable-telemetry-restarts-control.yaml
+workloads:
+  iotTelemetry:
+    topics:
+      partitions: null
+      prefix: topic://public/default/iot-fleet-telemetry-
+      scalable:
+        initialSegments: 16
+    gateways:
+      producer:
+        # The V5 client's own routing
+        keyRouting: null
+    applications:
+      # The type of the consumer decides what the subscription type does for the v4 client
+      subscriptionType: null
+      scalableConsumer: queue
+      client:
+        maxTotalReceiverQueueSize: null

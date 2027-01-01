@@ -46,6 +46,15 @@ import org.testng.annotations.Test;
 
 @Test(groups = "broker")
 public class CompactedFailoverCursorResetTest extends SharedPulsarBaseTest {
+    /**
+     * A compaction request that arrives while the transaction buffer recovers makes the topic keep a placeholder as its
+     * last position. The compaction then takes the topic for empty and succeeds without compacting, and its cursor
+     * keeps the ledger that the tests trim. The wait can be removed once the broker no longer keeps the placeholder.
+     */
+    private static void awaitTransactionBufferRecovery(PersistentTopic topic) throws Exception {
+        topic.checkIfTransactionBufferRecoverCompletely().get(10, TimeUnit.SECONDS);
+    }
+
     @DataProvider
     public Object[][] resetPositions() {
         return new Object[][] {{true}, {false}};
@@ -69,6 +78,7 @@ public class CompactedFailoverCursorResetTest extends SharedPulsarBaseTest {
             retainedMessage = (MessageIdAdv) producer.newMessage().key("new-key").value("new").send();
         }
         assertThat(trimmedMessage.getLedgerId()).isNotEqualTo(retainedMessage.getLedgerId());
+        awaitTransactionBufferRecovery(persistentTopic);
         admin.topics().triggerCompaction(topic);
         Awaitility.await().untilAsserted(() -> assertThat(admin.topics().compactionStatus(topic).status)
                 .isEqualTo(LongRunningProcessStatus.Status.SUCCESS));
@@ -123,6 +133,7 @@ public class CompactedFailoverCursorResetTest extends SharedPulsarBaseTest {
             trimmedMessage = (MessageIdAdv) producer.newMessage().key("old-key").value("old").send();
             retainedMessage = (MessageIdAdv) producer.newMessage().key("new-key").value("new").send();
         }
+        awaitTransactionBufferRecovery(persistentTopic);
         admin.topics().triggerCompaction(topic);
         Awaitility.await().untilAsserted(() -> assertThat(admin.topics().compactionStatus(topic).status)
                 .isEqualTo(LongRunningProcessStatus.Status.SUCCESS));

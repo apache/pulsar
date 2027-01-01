@@ -567,9 +567,12 @@ public class GatewaySendersTransactionsTest {
     public void endsEverySegmentOnceOutsideTransactions() throws Exception {
         try (GatewaySenders senders = senders(2, 100, 0,
                 new IotScenario.SendTransactions("transaction", 10, false, 0, 60), new Broker() { })) {
-            senders.send(200, true, null);
-            long next = sent.stream().filter(message -> message.gateway() == 0).count();
-            assertThat(next).isPositive();
+            // The markers go through gateway 0. Its thread may start late and get none of a round's groups
+            long next;
+            do {
+                senders.send(200, true, null);
+                next = sent.stream().filter(message -> message.gateway() == 0).count();
+            } while (next == 0);
             sent.clear();
             long completed = senders.completed();
             Map<Integer, Long> ends = new HashMap<>();
@@ -602,7 +605,8 @@ public class GatewaySendersTransactionsTest {
                 new IotScenario.Topics(1, "topic://public/default/iot-", null, null,
                         new IotScenario.Scalable(SEGMENTS)),
                 new IotScenario.Applications(1, 2, "app-", new IotScenario.Client(1, 1), null, null, null, null,
-                        false, null, null, null, 1, null, IotScenario.Applications.STREAM_CONSUMER, null, null),
+                        false, null, null, null, 1, null, IotScenario.Applications.STREAM_CONSUMER, null, null, null,
+                        false, null, null, null, null),
                 null, 300);
         return new GatewaySenders(scenario, new GatewayProducer[GATEWAYS], (gateway, topic) -> new GatewayProducer() {
             @Override
