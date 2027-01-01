@@ -153,8 +153,6 @@ public class KubernetesRuntime implements Runtime {
     private String functionInstanceClassPath;
     private String downloadDirectory;
     private final String kubernetesServiceDomainSuffix;
-    // set when a resource already exists and its labels couldn't be read
-    private boolean existingResourceUnknown;
 
     KubernetesRuntime(AppsV1Api appsClient,
                       CoreV1Api coreClient,
@@ -298,10 +296,9 @@ public class KubernetesRuntime implements Runtime {
     @Override
     public void start() throws Exception {
 
+        boolean createdService = false;
         try {
-            existingResourceUnknown = false;
-            submitService();
-            existingResourceUnknown = false;
+            createdService = submitService();
             submitStatefulSet();
 
         } catch (Exception e) {
@@ -309,9 +306,16 @@ public class KubernetesRuntime implements Runtime {
                     .attr("namespace", instanceConfig.getFunctionDetails().getNamespace())
                     .attr("name", instanceConfig.getFunctionDetails().getName())
                     .exception(e).log("Failed start function in Kubernetes");
-            // the existing resources can be a running deployment of this function, keep them when it isn't known
-            if (!existingResourceUnknown) {
-                stop();
+            // remove only what this start created: the existing resources can be a running deployment of this function
+            if (createdService) {
+                try {
+                    deleteService();
+                } catch (Exception cleanupFailure) {
+                    if (cleanupFailure instanceof InterruptedException) {
+                        Thread.currentThread().interrupt();
+                    }
+                    e.addSuppressed(cleanupFailure);
+                }
             }
             throw e;
         }
@@ -469,7 +473,10 @@ public class KubernetesRuntime implements Runtime {
         return true;
     }
 
-    private void submitService() throws Exception {
+    /**
+     * Submits the service and returns whether this call created it, rather than finding it already present.
+     */
+    private boolean submitService() throws Exception {
         final V1Service service = createService();
         log.info().attr("service", JSON.serialize(service))
                 .log("Submitting the following service to k8");
@@ -477,6 +484,7 @@ public class KubernetesRuntime implements Runtime {
         String fqfn = FunctionCommon.getFullyQualifiedName(instanceConfig.getFunctionDetails());
         String serviceName = createJobName(instanceConfig.getFunctionDetails(), this.jobName);
 
+        AtomicBoolean created = new AtomicBoolean(false);
         Actions.Action createService = Actions.Action.builder()
                 .actionName(String.format("Submitting service for function %s", fqfn))
                 .numRetries(KubernetesRuntimeFactory.numRetries)
@@ -484,6 +492,7 @@ public class KubernetesRuntime implements Runtime {
                 .supplier(() -> {
                     try {
                         coreClient.createNamespacedService(jobNamespace, service).execute();
+                        created.set(true);
                     } catch (ApiException e) {
                         // already exists
                         if (e.getCode() == HTTP_CONFLICT) {
@@ -515,6 +524,7 @@ public class KubernetesRuntime implements Runtime {
         if (!success.get()) {
             throw new RuntimeException(String.format("Failed to create service for function %s", fqfn));
         }
+        return created.get();
     }
 
     @VisibleForTesting
@@ -1058,17 +1068,14 @@ public class KubernetesRuntime implements Runtime {
     private Actions.ActionResult checkExistingResource(String resourceType,
                                                        Callable<Map<String, String>> ownerLabelsSupplier) {
         String errorMsg;
-        existingResourceUnknown = false;
         try {
             if (hasLabelsOfFunction(ownerLabelsSupplier.call())) {
                 return Actions.ActionResult.builder().success(true).build();
             }
             errorMsg = resourceType + " already present with labels that do not match the function";
         } catch (ApiException e) {
-            existingResourceUnknown = e.getCode() != HTTP_NOT_FOUND;
             errorMsg = e.getResponseBody() != null ? e.getResponseBody() : e.getMessage();
         } catch (Exception e) {
-            existingResourceUnknown = true;
             errorMsg = e.getMessage();
         }
         return Actions.ActionResult.builder().success(false).errorMsg(errorMsg).build();

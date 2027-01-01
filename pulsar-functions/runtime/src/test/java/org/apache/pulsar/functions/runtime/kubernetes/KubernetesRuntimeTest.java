@@ -1654,6 +1654,28 @@ public class KubernetesRuntimeTest {
     }
 
     @DataProvider
+    public static Object[][] serviceOwners() {
+        return new Object[][] {{true}, {false}};
+    }
+
+    @Test(dataProvider = "serviceOwners")
+    public void testFailedStartKeepsExistingResources(boolean serviceOfSameFunction) throws Exception {
+        factory = createKubernetesRuntimeFactory(null, 10, 1.0, 1.0);
+        KubernetesResources resources = new KubernetesResources();
+        KubernetesRuntime other = createRuntime(resources, "a-b", "c", "fn");
+        KubernetesRuntime runtime = createRuntime(resources, "a", "b-c", "fn");
+        V1Service service = (serviceOfSameFunction ? runtime : other).createService();
+        V1StatefulSet statefulSet = (serviceOfSameFunction ? other : runtime).createStatefulSet();
+        resources.services.put(SHARED_RESOURCE_NAME, service);
+        resources.statefulSets.put(SHARED_RESOURCE_NAME, statefulSet);
+
+        assertThatThrownBy(runtime::start).hasMessageContaining("Failed to create "
+                + (serviceOfSameFunction ? "statefulset" : "service") + " for function a/b-c/fn");
+        assertThat(resources.services).containsOnly(Map.entry(SHARED_RESOURCE_NAME, service));
+        assertThat(resources.statefulSets).containsOnly(Map.entry(SHARED_RESOURCE_NAME, statefulSet));
+    }
+
+    @DataProvider
     public static Object[][] metadataTenants() {
         return new Object[][] {{"a", true}, {"a-b", false}};
     }
