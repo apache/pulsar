@@ -120,6 +120,20 @@ public class RunReportTest {
     }
 
     @Test
+    public void showsHowManyPartitionsCaughtUp() throws Exception {
+        JsonNode workload = mapper.readTree("{\"applications\": {\"subscriptionPrefix\": \"app-\"}}");
+        ObjectNode behind = (ObjectNode) late(1, 60_000, 0, 1_000, 120_000);
+        behind.put("catchUpTopics", 16);
+        behind.put("caughtUpTopics", 15);
+        ObjectNode split = (ObjectNode) late(2, 60_000, 0, 1_000, 120_000);
+        split.put("tracksCatchUp", false);
+        StringBuilder report = new StringBuilder();
+        RunReport.appendCatchUp(report, workload, List.of(behind, split), null, 0, 120_000);
+        assertThat(report.toString()).contains("| `app-1` | 60.0 s | – | not caught up (15 of 16) |")
+                .contains("| `app-2` | 60.0 s | – | not tracked |");
+    }
+
+    @Test
     public void showsTheRestartedPodsOfEachApplication() throws Exception {
         JsonNode workload = mapper.readTree("{\"applications\": {\"subscriptionPrefix\": \"app-\"}}");
         String none = "\"podRestarts\": {\"restarted\": 0, \"scheduled\": 0}";
@@ -141,6 +155,81 @@ public class RunReportTest {
         RunReport.appendPodRestarts(without, workload, List.of(mapper.readTree("{\"applicationIndex\": 0}"),
                 mapper.readTree("{\"applicationIndex\": 1, " + none + "}")));
         assertThat(without.toString()).isEmpty();
+    }
+
+    @Test
+    public void showsTheBrokerRestarts() throws Exception {
+        StringBuilder report = new StringBuilder();
+        RunReport.appendBrokerRestarts(report, mapper.readTree("[{\"broker\": \"pulsar-broker-0\","
+                + " \"signalEpochMs\": 61000, \"stoppedEpochMs\": 64500, \"readyEpochMs\": 73000,"
+                + " \"recoveredEpochMs\": 66000, \"exit\": \"exit status 143\", \"unloadSeconds\": 2.25,"
+                + " \"bundles\": 64, \"loadedBundles\": 50, \"sources\": 97, \"gaps\": {\"count\": 768,"
+                + " \"medianMillis\": 120, \"p99Millis\": 2400, \"longestMillis\": 3100}, \"undisturbed\": null},"
+                + " {\"broker\": \"pulsar-broker-1\", \"bundles\": -1, \"unloadSeconds\": null}]"), 1_000);
+        assertThat(report.toString()).contains("## Broker restarts",
+                "| pulsar-broker-0 | 60.0 s | 97 | 50 of 64 | 3.5 s | exit status 143 | 2.3 s | 12.0 s | 5.0 s |",
+                "| pulsar-broker-0 | Restart | 120 ms | 2,400 ms | 3,100 ms |",
+                "| pulsar-broker-0 | Undisturbed | – | – | – |", "| pulsar-broker-1 | -1.0 s | – | – |")
+                .doesNotContain("killed");
+        assertThat(report.toString()).doesNotContain("applications that read a backlog |");
+        StringBuilder late = new StringBuilder();
+        RunReport.appendBrokerRestarts(late, mapper.readTree("[{\"broker\": \"b\", \"gaps\": {\"medianMillis\": 1},"
+                + " \"lateGaps\": {\"medianMillis\": 20, \"p99Millis\": 30, \"longestMillis\": 40,"
+                + " \"longestCutOff\": true}}]"), 0);
+        assertThat(late.toString()).contains("| b | Restart | 1 ms |",
+                "| b | Restart, applications that read a backlog | 20 ms | 30 ms | ≥ 40 ms |",
+                "| b | Undisturbed, applications that read a backlog | – | – | – |");
+        StringBuilder killed = new StringBuilder();
+        RunReport.appendBrokerRestarts(killed, mapper.readTree("[{\"exit\": \"killed\"}]"), 0);
+        assertThat(killed.toString()).contains("**The brokers' processes were killed**", "| killed |");
+    }
+
+    @Test
+    public void showsTheNewTopicsAndWhetherEveryPodFoundThem() throws Exception {
+        String found = "{\"topic\": \"topic://public/sites/iot-3\", \"restarts\": 0, \"createdEpochMs\": 1500,"
+                + " \"attachedMillis\": 1234, \"missing\": []}";
+        StringBuilder report = new StringBuilder();
+        RunReport.appendNewTopics(report, mapper.readTree("[" + found + "]"), 1_000);
+        assertThat(report.toString()).contains("## New topics",
+                "| `topic://public/sites/iot-3` | 0.5 s | 0 | 1,234 ms |").doesNotContain("The run failed");
+        StringBuilder failed = new StringBuilder();
+        RunReport.appendNewTopics(failed, mapper.readTree("[" + found + ", {\"topic\": \"topic://public/sites/iot-4\","
+                + " \"restarts\": 1, \"createdEpochMs\": 61000, \"attachedMillis\": null,"
+                + " \"missing\": [\"app-0/a\", \"app-0/b\"], \"error\": null},"
+                + " {\"topic\": \"topic://public/sites/iot-5\","
+                + " \"attachedMillis\": null, \"missing\": [\"app-0/a\"],"
+                + " \"error\": \"refused | HTTP 500\\n\\tat a.B\"}]"), 1_000);
+        assertThat(failed.toString()).contains("| 0.5 s | 0 | 1,234 ms |",
+                "| `topic://public/sites/iot-4` | 60.0 s | 1 | not seen, 2 missing |",
+                "| unknown, `refused \\| HTTP 500` |\n",
+                "**The run failed**");
+    }
+
+    @Test
+    public void showsWhatThePodBeforeDidWithADuplicate() throws Exception {
+        JsonNode workload = mapper.readTree("{\"applications\": {\"subscriptionPrefix\": \"app-\"}}");
+        List<JsonNode> consumers = List.of(mapper.readTree("{\"applicationIndex\": 0}"));
+        Path run = Files.createTempDirectory("delivery-details");
+        StringBuilder without = new StringBuilder();
+        RunReport.appendDeliveryDetails(without, run, workload, consumers);
+        assertThat(without).isEmpty();
+        Path application = Files.createDirectories(run.resolve("applications/app-0"));
+        String topic = ",\"t,1\",7,0,";
+        Files.write(application.resolve("delivery-details.csv"), List.of("kind,outcome,topic",
+                "DUPLICATE,WENT_ON" + topic, "DUPLICATE,CRASHED" + topic, "DUPLICATE,WENT_ON" + topic,
+                "DUPLICATE,CRASHED" + topic, "DUPLICATE,CRASHED" + topic, "DUPLICATE,CRASHED" + topic,
+                "DUPLICATE,CLOSED_LATER" + topic,
+                "DUPLICATE,CLOSING" + topic, "DUPLICATE,CLOSING" + topic, "DUPLICATE,CLOSING" + topic,
+                "DUPLICATE,ACKNOWLEDGING" + topic, "DUPLICATE,ACKNOWLEDGED_LATER" + topic,
+                "DUPLICATE,NEVER" + topic, "DUPLICATE,UNKNOWN" + topic,
+                "OUT_OF_ORDER,NEVER" + topic));
+        StringBuilder report = new StringBuilder();
+        RunReport.appendDeliveryDetails(report, run, workload, consumers);
+        assertThat(report.toString()).contains("| Application | Kind | Recorded | Pod went on | Pod crashed |"
+                        + " Pod closed later | Pod was closing | Acknowledging | Acknowledged later |"
+                        + " Never acknowledged | Unknown |\n|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n",
+                "| app-0 | Duplicates | 14 | 2 | 4 | 1 | 3 | 1 | 1 | 1 | 1 |",
+                "| app-0 | Out of order | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 0 |");
     }
 
     @Test
@@ -169,6 +258,25 @@ public class RunReportTest {
         List<JsonNode> older = List.of(mapper.readTree("{\"applicationIndex\": 0}"));
         RunReport.appendPodCrashes(without, workload, older, 1_000);
         RunReport.appendDeliveryGaps(without, workload, older);
+        assertThat(without.toString()).isEmpty();
+    }
+
+    @Test
+    public void showsTheSlowMessagesAndWhetherAListIsCutOff() throws Exception {
+        JsonNode workload = mapper.readTree("{\"applications\": {\"subscriptionPrefix\": \"app-\"}}");
+        JsonNode complete = mapper.readTree("{\"applicationIndex\": 0, \"slowMessages\": {\"thresholdMillis\": 100,"
+                + " \"messages\": 1560, \"listed\": 1560}}");
+        JsonNode cutOff = mapper.readTree("{\"applicationIndex\": 1, \"slowMessages\": {\"thresholdMillis\": 100,"
+                + " \"messages\": 2500000, \"listed\": 100000}}");
+        StringBuilder report = new StringBuilder();
+        RunReport.appendSlowMessages(report, "Slow messages", workload, List.of(complete));
+        assertThat(report.toString()).contains("## Slow messages", "at least 100 ms", "| app-0 | 1,560 | 1,560 |")
+                .doesNotContain("cut off");
+        RunReport.appendSlowMessages(report, "Slow messages", workload, List.of(complete, cutOff));
+        assertThat(report.toString()).contains("| app-1 | 2,500,000 | 100,000 |", "**A list is cut off**");
+        StringBuilder without = new StringBuilder();
+        RunReport.appendSlowMessages(without, "Slow messages", workload,
+                List.of(mapper.readTree("{\"applicationIndex\": 0}")));
         assertThat(without.toString()).isEmpty();
     }
 
@@ -963,13 +1071,16 @@ public class RunReportTest {
                 + " \"warmupMessages\": 20000, \"measurementStartEpochMs\": " + START
                 + ", \"measurementEndEpochMs\": " + (START + 120_000) + "}");
 
+        Files.writeString(run.resolve("segment-splits.json"), "[]");
+
         Path file = RunReport.write(run, new RunReport.Run("scenario.yaml", "run-1", "image:tag",
                 json(CLUSTER),
                 json("{\"applications\": {\"count\": 1}, \"measurement\": {\"messages\": 0},"
                         + " \"warmup\": {\"messages\": 0},"
                         + " \"rate\": 1000}"), null, null, List.of()), mapper);
 
-        assertThat(Files.readString(file)).contains("| Messages | 120,000 measured, 20,000 warmup |");
+        assertThat(Files.readString(file)).contains("| Messages | 120,000 measured, 20,000 warmup |")
+                .contains("## Splits and merges");
     }
 
     private JsonNode json(String text) throws IOException {
@@ -995,7 +1106,8 @@ public class RunReportTest {
         Path remote = run.resolve(RunReport.REMOTE_APPLICATIONS_DIRECTORY).resolve("iot-application-0");
         Files.createDirectories(remote);
         Files.writeString(remote.resolve("application-summary.json"), "{\"applicationIndex\": 0,"
-                + " \"uniqueMessages\": 130466, \"duplicates\": 0, \"orderingViolations\": 4253}");
+                + " \"uniqueMessages\": 130466, \"duplicates\": 0, \"orderingViolations\": 4253, \"slowMessages\":"
+                + " {\"thresholdMillis\": 100, \"messages\": 250000, \"listed\": 100000}}");
         Files.writeString(run.resolve("replication-stats.csv"), "epochMs,topic\n");
         JsonNode workload = mapper.readTree("{\"applications\": {\"subscriptionPrefix\": \"iot-application-\"}}");
 
@@ -1003,7 +1115,9 @@ public class RunReportTest {
         RunReport.appendRemoteApplications(report, run, workload, mapper);
 
         assertThat(report.toString()).contains("## Remote applications", "| iot-application-0 | 130,466 | 0 | 4,253 |",
-                "**Duplicates, ordering violations or invalid messages were received.**", "replication-stats.csv");
+                "**Duplicates, ordering violations or invalid messages were received.**", "replication-stats.csv",
+                "## Slow messages of the remote applications", "| iot-application-0 | 250,000 | 100,000 |",
+                "**A list is cut off**");
     }
 
     @Test
@@ -1045,6 +1159,45 @@ public class RunReportTest {
         JsonNode defaults = mapper.readTree("{\"topics\": {\"count\": 1}, \"applications\": {}}");
         assertThat(RunReport.topicDivision(defaults.path("topics"))).isEmpty();
         assertThat(RunReport.consumerType(defaults)).isEqualTo("Key_Shared");
+    }
+
+    @Test
+    public void reportsHowLongTheNewSegmentsOfSplitsAndMergesTook() throws IOException {
+        JsonNode workload = mapper.readTree("{\"applications\": {\"count\": 3, \"subscriptionPrefix\": \"app-\"}}");
+        StringBuilder report = new StringBuilder();
+        RunReport.appendSegmentSplits(report, run, workload, mapper, 1_000);
+        assertThat(report).isEmpty();
+        String split = "{\"topic\": \"a,b\", \"segmentId\": %d, \"children\": %s, \"requestedEpochMs\": %d,"
+                + " \"completedEpochMs\": %d, \"round\": %d}";
+        Files.writeString(run.resolve("segment-splits.json"), "[" + String.join(",",
+                split.formatted(0, "[2, 3]", 11_000, 11_100, 1), split.formatted(1, "[4, 5]", 11_200, 11_500, 1),
+                split.formatted(2, "[6]", 16_000, 16_040, 1), split.formatted(3, "[6]", 16_000, 16_040, 1),
+                split.formatted(6, "[7, 8]", 31_010, 31_030, 2)) + "]");
+        String header = "topic,segmentId,messages,firstReceivedEpochMs,lastReceivedEpochMs\n";
+        for (int application = 0; application < 2; application++) {
+            Path directory = RunReport.applicationDirectory(run, workload, application);
+            Files.createDirectories(directory);
+            // The second application waits longer, and gets nothing from segments 5 and later
+            int later = application * 5_000;
+            List<String> receipts = List.of("0,9,1500,11050", "2,9," + (11_150 + later) + ",1",
+                    "3,9," + (11_160 + later) + ",1", "4,9," + (11_600 + later) + ",1",
+                    "5,9,13200,1", "6,9,16070,1");
+            Files.writeString(directory.resolve("segment-receipts.csv"), header + "\"a,b\","
+                    + String.join("\n\"a,b\",", receipts.subList(0, application == 0 ? 6 : 4)) + "\n");
+        }
+        // Whether the third one received something isn't known
+        Files.createDirectories(RunReport.applicationDirectory(run, workload, 2));
+        RunReport.appendSegmentSplits(report, run, workload, mapper, 1_000);
+        assertThat(report.toString()).contains(
+                "| Splits, round 1 | 10.0 s | 2 | 0.5 s | 100 ms | 300 ms |\n"
+                + "| Merges, round 1 | 15.0 s | 1 | 0.0 s | 40 ms | 40 ms |\n"
+                + "| Splits, round 2 | 30.0 s | 1 | 0.0 s | 20 ms | 20 ms |\n",
+                "| Splits, round 1 | 0 | 160 ms | 2,000 ms | 0 of 4 |\n"
+                + "| Splits, round 1 | 1 | 5,160 ms | 5,400 ms | 1 of 4 |\n"
+                + "| Merges, round 1 | 0 | 70 ms | 70 ms | 0 of 1 |\n"
+                + "| Merges, round 1 | 1 | – | – | 1 of 1 |\n"
+                + "| Splits, round 2 | 0 | – | – | 2 of 2 |\n"
+                + "| Splits, round 2 | 1 | – | – | 2 of 2 |\n");
     }
 
     @Test

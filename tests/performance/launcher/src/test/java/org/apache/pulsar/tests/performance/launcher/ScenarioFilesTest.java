@@ -20,11 +20,13 @@ package org.apache.pulsar.tests.performance.launcher;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.entry;
+import static org.assertj.core.api.Assertions.tuple;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
@@ -273,7 +275,16 @@ public class ScenarioFilesTest {
         return new Object[][] {{"iot-scalable-telemetry", "queue"}, {"iot-scalable-telemetry-max-rate", "queue"},
                 {"iot-scalable-telemetry-stream-max-rate", "stream"},
                 {"iot-scalable-telemetry-restarts", "queue"}, {"iot-scalable-telemetry-stream-restarts", "stream"},
-                {"iot-scalable-telemetry-stream-crash", "stream"}};
+                {"iot-scalable-telemetry-stream-crash", "stream"}, {"iot-scalable-telemetry-catch-up", "queue"},
+                {"iot-scalable-telemetry-broker-restarts", "queue"},
+                {"iot-scalable-telemetry-broker-restarts-backlog", "queue"},
+                {"iot-scalable-telemetry-stream-broker-restarts", "stream"},
+                {"iot-scalable-telemetry-broker-crashes", "queue"},
+                {"iot-scalable-telemetry-stream-broker-crashes", "stream"},
+                {"iot-scalable-telemetry-reconnects", "queue"},
+                {"iot-scalable-telemetry-many-topics", "queue"},
+                {"iot-scalable-telemetry-namespace-consumers", "queue"},
+                {"iot-scalable-telemetry-stuck-pod", "queue"}, {"iot-scalable-telemetry-failures", "queue"}};
     }
 
     @Test(dataProvider = "scalableScenarios")
@@ -302,11 +313,76 @@ public class ScenarioFilesTest {
             ObjectNode workload = (ObjectNode) loader.select(resolved, "workloads.iotTelemetry");
             ((ObjectNode) workload.path("gateways").path("producer")).remove("keyRouting");
             ((ObjectNode) workload.path("topics")).remove(List.of("prefix", "partitions", "scalable"));
+            if (scalableWorkload.topics().scalable().byNamespace()) {
+                ((ObjectNode) workload.path("topics")).remove("patternDiscoverySeconds");
+            }
             ((ObjectNode) workload.path("applications")).remove(List.of("subscriptionType", "acknowledgment",
                     "scalableConsumer", "receiveThreads"));
             ((ObjectNode) workload.path("applications").path("client")).remove("maxTotalReceiverQueueSize");
         }
         assertThat(scalable).isEqualTo(control);
+    }
+
+    @Test
+    public void theManyTopicsScenariosHaveAThousandSmallTopics() throws IOException {
+        // The partitions are the initial segments of the other one, which the test above checks
+        ObjectNode control = resolve(SCENARIOS.resolve("iot-scalable-telemetry-many-topics-control.yaml"), List.of());
+        IotScenario workload = workload(control);
+        assertThat(workload.topicCount()).isEqualTo(1_000);
+        assertThat(workload.topics().partitions()).isEqualTo(1);
+        assertThat(workload.rate()).isEqualTo(5_000);
+        assertThat(workload.applicationCount()).isEqualTo(4);
+        assertThat(workload.podsPerApplication()).isEqualTo(2);
+        assertThat(control.at("/topicStats/intervalSeconds").asInt()).isEqualTo(60);
+        assertThat(control.at("/metrics/intervalSeconds").asInt()).isEqualTo(60);
+    }
+
+    @Test
+    public void theNamespaceConsumerScenariosHaveTimeForEachNewTopic() throws IOException {
+        for (String scenario : List.of("iot-scalable-telemetry-namespace-consumers",
+                "iot-scalable-telemetry-namespace-consumers-control")) {
+            ObjectNode resolved = resolve(SCENARIOS.resolve(scenario + ".yaml"), List.of());
+            IotScenario workload = workload(resolved);
+            assertThat(workload.topics().patternDiscoverySeconds()).as(scenario)
+                    .isEqualTo(workload.scalable() ? null : 60);
+            assertThat(!workload.scalable() || workload.topics().scalable().byNamespace()).as(scenario).isTrue();
+            assertThat(workload.topicNamespace()).as(scenario).isEqualTo("public/broker-restarts");
+            IotScenario.BrokerRestarts restarts = workload.behaviors().brokerRestarts();
+            assertThat(restarts).as(scenario).isEqualTo(new IotScenario.BrokerRestarts(120, 120, 90, false, true));
+            // The next stop comes after a restart of 40 s, the 10 s after its recovery, and the 70 s that a new topic
+            // may take. The measurement has two restarts
+            int expected = 40 + 10 + 70;
+            assertThat(restarts.intervalSeconds()).as(scenario).isGreaterThanOrEqualTo(expected);
+            assertThat(resolved.at("/cluster/brokers/replicas").asInt()).as(scenario).isEqualTo(2);
+            assertThat(workload.measurement().seconds()).as(scenario).isGreaterThanOrEqualTo(120 + 120 + expected);
+            // The launcher turns it off only for the topics of the workload
+            assertThat(resolved.at("/cluster/brokers/env/PULSAR_PREFIX_scalableTopicAutoScaleEnabled").asText())
+                    .as(scenario).isEqualTo("false");
+        }
+    }
+
+    @Test
+    public void onePodHangsInTheStuckPodScenarios() throws IOException {
+        for (String scenario : List.of("iot-scalable-telemetry-stuck-pod",
+                "iot-scalable-telemetry-stuck-pod-control")) {
+            assertThat(workload(resolve(SCENARIOS.resolve(scenario + ".yaml"), List.of())).behaviors().podStall())
+                    .isEqualTo(new IotScenario.PodStall(30, 30));
+        }
+    }
+
+    @Test
+    public void theFailuresScenariosFailMessagesAndCheckTheDeadLetters() throws IOException {
+        for (String scenario : List.of("iot-scalable-telemetry-failures", "iot-scalable-telemetry-failures-control")) {
+            ObjectNode resolved = resolve(SCENARIOS.resolve(scenario + ".yaml"), List.of());
+            IotScenario workload = workload(resolved);
+            assertThat(workload.behaviors().processingFailures())
+                    .isEqualTo(new IotScenario.ProcessingFailures(0.05, 0.001, "negativeAck", 2000, 3));
+            assertThat(workload.applications().failOnRepublishedDuplicates()).isTrue();
+            assertThat(workload.applications().drainCheckSeconds()).isEqualTo(60);
+            // The same run without them, to compare with
+            loader.set(resolved, "workloads.iotTelemetry.behaviors.processingFailures=null");
+            assertThat(workload(resolved).behaviors().processingFailures().enabled()).isFalse();
+        }
     }
 
     @Test
@@ -321,6 +397,138 @@ public class ScenarioFilesTest {
             assertThat(restarts.fraction() * workload.podsPerApplication()).as(scenario)
                     .isEqualTo(scenario.contains("stream") ? 1 : 2);
             assertThat(workload.backlogCheckSeconds()).as(scenario).isEqualTo(60);
+        }
+    }
+
+    @Test
+    public void theSplitScenarioMergesTheSegmentsAgain() throws IOException {
+        IotScenario workload = workload(resolve(SCENARIOS.resolve("iot-scalable-telemetry-splits.yaml"), List.of()));
+        assertThat(workload.splits()).isEqualTo(new IotScenario.Splits(40, 1, 1, 0, 40));
+        assertThat(workload.streamConsumers()).isFalse();
+        assertThat(workload.backlogCheckSeconds()).isEqualTo(60);
+        // Deduplication works within a segment, so the launcher tells which ones the splits and merges explain
+        assertThat(workload.applications().failOnRepublishedDuplicates()).isFalse();
+        ObjectNode control = resolve(SCENARIOS.resolve("iot-scalable-telemetry-splits.yaml"), List.of());
+        loader.set(control, "workloads.iotTelemetry.topics.scalable.splits=null");
+        loader.set(control, "workloads.iotTelemetry.applications.failOnRepublishedDuplicates=true");
+        assertThat(workload(control).splits()).isNull();
+        assertThat(workload(control).applications().failOnRepublishedDuplicates()).isTrue();
+    }
+
+    @Test
+    public void theReconnectScenariosResetEveryClientOnceWithinTheMeasurement() throws IOException {
+        for (String scenario : List.of("iot-scalable-telemetry-reconnects",
+                "iot-scalable-telemetry-reconnects-control")) {
+            ObjectNode resolved = resolve(SCENARIOS.resolve(scenario + ".yaml"), List.of());
+            NetworkSettings network = NetworkSettings.read(resolved.path("network"),
+                    ClusterSettings.read(loader.mapper(), resolved.path("cluster")).topology(),
+                    PerformanceLauncher.measurementSeconds(loader.select(resolved, "workloads.iotTelemetry")));
+            assertThat(network.impairments()).as(scenario)
+                    .extracting(NetworkSettings.Impairment::name, NetworkSettings.Impairment::kind,
+                            NetworkSettings.Impairment::from, NetworkSettings.Impairment::to,
+                            NetworkSettings.Impairment::anchor, NetworkSettings.Impairment::start)
+                    .containsExactly(
+                            tuple("reset-clients-warmup", NetworkSettings.Kind.RESET, List.of("clients"),
+                                    List.of("brokers"),
+                                    NetworkSettings.Anchor.RUN, Duration.ofSeconds(12)),
+                            tuple("reset-clients", NetworkSettings.Kind.RESET, List.of("clients"),
+                                    List.of("brokers"),
+                                    NetworkSettings.Anchor.MEASUREMENT, Duration.ofSeconds(60)));
+            IotScenario workload = workload(resolved);
+            assertThat(workload.applications().deliveryGapMillis()).as(scenario).isEqualTo(100);
+            assertThat(workload.backlogCheckSeconds()).as(scenario).isEqualTo(60);
+            assertThat(workload.applications().failOnRepublishedDuplicates()).as(scenario).isTrue();
+        }
+    }
+
+    @Test
+    public void theBacklogRestartScenariosStopBothBrokersBeforeTheLateApplicationHasCaughtUp() throws IOException {
+        for (String scenario : List.of("iot-scalable-telemetry-broker-restarts-backlog",
+                "iot-scalable-telemetry-broker-restarts-backlog-control")) {
+            ObjectNode resolved = resolve(SCENARIOS.resolve(scenario + ".yaml"), List.of());
+            IotScenario workload = workload(resolved);
+            IotScenario.BrokerRestarts restarts = workload.behaviors().brokerRestarts();
+            // With a third broker, the times below would be wrong
+            assertThat(resolved.at("/cluster/brokers/replicas").asInt()).as(scenario).isEqualTo(2);
+            assertThat(workload.applications().joinSeconds()).as(scenario).containsExactly(0, 0, 80);
+            assertThat(workload.receiverQueueSize(0)).as(scenario).isNull();
+            assertThat(workload.receiverQueueSize(2)).as(scenario).isEqualTo(8);
+            // Behind by the time before the join and the warmup, of which it reads a part in each second
+            double gained = (double) workload.applications().lateReceiveRate() / workload.rate() - 1;
+            int secondStop = restarts.startSeconds() + restarts.intervalSeconds();
+            double behind = 80 + 20 - gained * (secondStop - 80);
+            // It has read the warmup's messages by the start of the undisturbed time before the first stop
+            double warmupRead = 80 + 20.0 * workload.rate() / workload.applications().lateReceiveRate();
+            assertThat(warmupRead).as(scenario).isLessThan(restarts.startSeconds() - 50);
+            assertThat(restarts).as(scenario).isEqualTo(new IotScenario.BrokerRestarts(150, 60, 90));
+            assertThat(workload.warmupMessageCount()).as(scenario).isEqualTo(20L * workload.rate());
+            assertThat(behind).as(scenario).isGreaterThan(60);
+            assertThat(workload.measurement().seconds()).as(scenario).isGreaterThanOrEqualTo(secondStop + 90);
+        }
+    }
+
+    @Test
+    public void theBrokerRestartScenariosRestartBothBrokersWithinTheMeasurement() throws IOException {
+        for (String scenario : List.of("iot-scalable-telemetry-broker-restarts",
+                "iot-scalable-telemetry-broker-restarts-control", "iot-scalable-telemetry-stream-broker-restarts",
+                "iot-scalable-telemetry-stream-broker-restarts-control")) {
+            ObjectNode resolved = resolve(SCENARIOS.resolve(scenario + ".yaml"), List.of());
+            IotScenario workload = workload(resolved);
+            IotScenario.BrokerRestarts restarts = workload.behaviors().brokerRestarts();
+            // The pair with stream consumers, whose control has Failover subscriptions
+            boolean stream = scenario.contains("-stream-");
+            int start = stream ? 75 : 60;
+            assertThat(restarts).as(scenario).isEqualTo(new IotScenario.BrokerRestarts(start, 60, 90));
+            BrokerRestarts.requireSupported(restarts,
+                    ClusterSettings.read(loader.mapper(), resolved.path("cluster")), false);
+            assertThat(resolved.at("/cluster/brokers/replicas").asInt()).as(scenario).isEqualTo(2);
+            // A restart, with the 10 s after the recovery, is expected to take no longer than startSeconds: the
+            // undisturbed time that the report compares it with has to fit before the first stop. The steps' timeouts
+            // would allow for more. The second broker stops after the first one's restart, and after intervalSeconds
+            int expected = restarts.startSeconds();
+            assertThat(workload.measurement().seconds()).as(scenario).isGreaterThanOrEqualTo(
+                    restarts.startSeconds() + Math.max(restarts.intervalSeconds(), expected) + expected);
+            assertThat(workload.topicNamespace()).as(scenario).isEqualTo("public/broker-restarts");
+            // Several applications of stream consumers that start together on new topics can fail at their start, and
+            // the control has as many as its scenario
+            assertThat(workload.applicationCount()).as(scenario).isEqualTo(stream ? 1 : 4);
+            assertThat(workload.applicationCount() * workload.podsPerApplication()).as(scenario).isEqualTo(16);
+            assertThat(workload.topics().namespaceBundles()).as(scenario).isEqualTo(128);
+            assertThat(workload.backlogCheckSeconds()).as(scenario).isEqualTo(60);
+        }
+    }
+
+    @Test
+    public void theBrokerCrashScenariosKillBothBrokersOfTheRestartScenarios() throws IOException {
+        for (String kind : List.of("", "stream-")) {
+            for (String side : List.of("", "-control")) {
+                String scenario = "iot-scalable-telemetry-" + kind + "broker-crashes" + side;
+                ObjectNode resolved = resolve(SCENARIOS.resolve(scenario + ".yaml"), List.of());
+                IotScenario workload = workload(resolved);
+                IotScenario.BrokerRestarts restarts = workload.behaviors().brokerRestarts();
+                assertThat(restarts).as(scenario).isEqualTo(new IotScenario.BrokerRestarts(120, 60, 90, true, false));
+                BrokerRestarts.requireSupported(restarts,
+                        ClusterSettings.read(loader.mapper(), resolved.path("cluster")), false);
+                assertThat(workload.rate()).as(scenario).isEqualTo(5_000);
+                assertThat(resolved.at("/cluster/brokers/replicas").asInt()).as(scenario).isEqualTo(2);
+                // Each kill has up to 180 s until every application receives without the broker
+                assertThat(workload.measurement().seconds()).as(scenario).isEqualTo(480);
+                assertThat(workload.timeoutSeconds()).as(scenario).isEqualTo(1_200);
+                // 60 s of the rate, and a device has at most one message in flight
+                assertThat(workload.gateways().producer().maxOutstanding()).as(scenario).isEqualTo(300_000)
+                        .isEqualTo(workload.deviceCount());
+                // Each client has room for its part of them, and half as much again since the parts differ. A V5 client
+                // counts 1,024 bytes besides the payload
+                assertThat(workload.gateways().producer().memoryLimitMb() * 1024L * 1024).as(scenario)
+                        .isGreaterThan(300_000L / workload.gateways().clientCount()
+                                * (1_024 + workload.payload().size()) * 3 / 2);
+                assertThat(resolved.at("/workloads/iotTelemetry/gateways/env/PULSAR_MEM").asText()).as(scenario)
+                        .contains("-Xmx1536m");
+                IotScenario restartScenario = workload(resolve(SCENARIOS.resolve(
+                        scenario.replace("crashes", "restarts") + ".yaml"), List.of()));
+                assertThat(workload.topics()).as(scenario).isEqualTo(restartScenario.topics());
+                assertThat(workload.applications()).as(scenario).isEqualTo(restartScenario.applications());
+            }
         }
     }
 

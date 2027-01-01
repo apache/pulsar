@@ -327,3 +327,46 @@ func TestStatsTimestampsAreMillis(t *testing.T) {
 	metrics := gi.getMetrics()
 	assert.Equal(t, status.LastInvocationTime, metrics.LastInvocation)
 }
+
+func TestGetFunctionStatusWhileRecordingExceptions(t *testing.T) {
+	gi := newGoInstance()
+	t.Cleanup(gi.close)
+
+	userErr := errors.New("user error")
+	sysErr := errors.New("system error")
+	recordExceptions := func() {
+		gi.stats.addUserException(userErr)
+		gi.stats.addSysException(sysErr)
+	}
+
+	// Fill both histories so that every subsequent write evicts an entry.
+	for range 10 {
+		recordExceptions()
+	}
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			recordExceptions()
+			select {
+			case <-stop:
+				return
+			default:
+			}
+		}
+	}()
+
+	status := gi.getFunctionStatus()
+	close(stop)
+	<-done
+
+	assert.Len(t, status.LatestUserExceptions, 10)
+	for _, ex := range status.LatestUserExceptions {
+		assert.Equal(t, userErr.Error(), ex.ExceptionString)
+	}
+	assert.Len(t, status.LatestSystemExceptions, 10)
+	for _, ex := range status.LatestSystemExceptions {
+		assert.Equal(t, sysErr.Error(), ex.ExceptionString)
+	}
+}

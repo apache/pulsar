@@ -221,7 +221,8 @@ final class MultiTopicStreamConsumer<T> implements StreamConsumer<T> {
         return session.start()
                 .thenCompose(initialAssignment -> ScalableStreamConsumer.createAsyncImpl(
                         client, v5Schema, perTopicConf(topicName), session,
-                        topicName, initialAssignment, sink))
+                        topicName, initialAssignment, sink,
+                        sc -> !closed && state.consumer.complete(sc)))
                 .whenComplete((consumer, ex) -> {
                     if (ex != null) {
                         // The broker may still register a timed-out subscribe. Unsubscribe even if
@@ -230,20 +231,18 @@ final class MultiTopicStreamConsumer<T> implements StreamConsumer<T> {
                     }
                 })
                 .thenAccept(sc -> {
-                    // closeTopic cancels the state when the topic leaves the matching set
-                    // while this attempt is in flight: close what it opened.
-                    if (closed || !state.consumer.complete(sc)) {
-                        sc.closeAsync();
-                        return;
+                    if (state.attachedConsumer() == sc) {
+                        log.info().attr("topic", topicName).log("Per-topic stream consumer attached");
                     }
-                    log.info().attr("topic", topicName).log("Per-topic stream consumer attached");
                 })
                 .exceptionally(ex -> {
                     Throwable cause = ex instanceof CompletionException ce && ce.getCause() != null
                             ? ce.getCause() : ex;
-                    // No retry once the topic has left the matching set: it may be gone for good.
-                    if (!closed && !state.consumer.isDone()) {
-                        scheduleRetry(topicName, state);
+                    // Starting delivery can fail after publication. Give the retry a fresh future, but
+                    // only if this attempt still owns the topic (it may have left and rejoined).
+                    PerTopic<T> retry = new PerTopic<>();
+                    if (!closed && perTopic.replace(topicName, state, retry)) {
+                        scheduleRetry(topicName, retry);
                     }
                     log.warn().attr("topic", topicName).exceptionMessage(cause)
                             .log("Per-topic stream subscribe failed");
@@ -531,15 +530,15 @@ final class MultiTopicStreamConsumer<T> implements StreamConsumer<T> {
     // --- Per-topic state ---
 
     /**
-     * Per-topic bookkeeping, from when the topic joins the matching set until it leaves it.
+     * Per-topic bookkeeping for one attach attempt, including any backoff before it starts.
      * Messages flow into the shared mux directly via the sink installed on the per-topic
      * consumer at create-time, so there's no pump thread to manage — this is just a holder
      * for ack routing and clean shutdown, and for the pending retry while attaching fails.
      */
     private static final class PerTopic<T> {
         /**
-         * Completes with the per-topic consumer once an attempt attaches it. Cancelled by
-         * {@code closeTopic} if the topic leaves the matching set first, which stops the attempts.
+         * Completes with the per-topic consumer before it starts delivery. Cancelled by
+         * {@code closeTopic} if the topic leaves the matching set or the namespace consumer closes first.
          */
         private final CompletableFuture<ScalableStreamConsumer<T>> consumer = new CompletableFuture<>();
         private volatile Timeout retry;
