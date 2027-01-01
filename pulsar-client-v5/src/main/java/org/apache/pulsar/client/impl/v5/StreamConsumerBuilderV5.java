@@ -19,6 +19,7 @@
 package org.apache.pulsar.client.impl.v5;
 
 import java.time.Duration;
+import java.util.LinkedHashSet;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
@@ -73,15 +74,18 @@ final class StreamConsumerBuilderV5<T> implements StreamConsumerBuilder<T> {
             return CompletableFuture.failedFuture(
                     new PulsarClientException.InvalidConfigurationException("Subscription name is required"));
         }
-        // Default the consumer name to a stable random when the user didn't set one —
-        // ScalableConsumerClient uses it as the registration key with the controller.
-        if (conf.getConsumerName() == null || conf.getConsumerName().isEmpty()) {
-            conf.setConsumerName("v5-stream-" + V5RandomIds.randomAlphanumeric(8));
+
+        // The consumer reads its configuration for each new segment. With a copy, the builder can be changed and used
+        // again meanwhile. It has no topic names: the consumer of each segment sets its own.
+        ConsumerConfigurationData<T> consumerConf = conf.cloneForSubscribe(new LinkedHashSet<>());
+        // Only reconnects of this consumer should reuse its generated registration name.
+        if (consumerConf.getConsumerName() == null || consumerConf.getConsumerName().isEmpty()) {
+            consumerConf.setConsumerName("v5-stream-" + V5RandomIds.randomAlphanumeric(8));
         }
 
         if (namespaceSet) {
             return MultiTopicStreamConsumer.createAsync(
-                            client, v5Schema, conf, namespaceName, propertyFilters)
+                            client, v5Schema, consumerConf, namespaceName, propertyFilters)
                     .exceptionallyCompose(V5ExceptionMappings::failWithV5Exception);
         }
 
@@ -89,13 +93,13 @@ final class StreamConsumerBuilderV5<T> implements StreamConsumerBuilder<T> {
         ScalableConsumerClient session = new ScalableConsumerClient(
                 client.v4Client(),
                 topic,
-                conf.getSubscriptionName(),
-                conf.getConsumerName(),
+                consumerConf.getSubscriptionName(),
+                consumerConf.getConsumerName(),
                 ScalableConsumerType.STREAM);
 
         return session.start()
                 .thenCompose(initialAssignment -> ScalableStreamConsumer.createAsync(
-                        client, v5Schema, conf, session, topic.toString(), initialAssignment))
+                        client, v5Schema, consumerConf, session, topic.toString(), initialAssignment))
                 .whenComplete((consumer, ex) -> {
                     if (ex != null) {
                         // An abandoned subscribe must not leave a controller registration

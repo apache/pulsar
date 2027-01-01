@@ -1043,6 +1043,10 @@ public abstract class ConsumerBase<T> extends HandlerState implements Consumer<T
         return true;
     }
 
+    protected boolean discardStaleMessage(Message<T> message) {
+        return false;
+    }
+
     protected boolean enqueueMessageAndCheckBatchReceive(Message<T> message) {
         int messageSize = message.size();
         // synchronize redeliverUnacknowledgedMessages().
@@ -1128,11 +1132,14 @@ public abstract class ConsumerBase<T> extends HandlerState implements Consumer<T
     }
 
     protected void notifyPendingBatchReceivedCallBack() {
-        OpBatchReceive<T> opBatchReceive = nextBatchReceive();
-        if (opBatchReceive == null) {
-            return;
-        }
-        notifyPendingBatchReceivedCallBack(opBatchReceive.future);
+        // A message that didn't fit in one batch can already fill the next one.
+        do {
+            OpBatchReceive<T> opBatchReceive = nextBatchReceive();
+            if (opBatchReceive == null) {
+                return;
+            }
+            notifyPendingBatchReceivedCallBack(opBatchReceive.future);
+        } while (hasNextBatchReceive() && !incomingMessages.isEmpty() && hasEnoughMessagesForBatchReceive());
     }
 
     private boolean hasNextBatchReceive() {
@@ -1166,6 +1173,9 @@ public abstract class ConsumerBase<T> extends HandlerState implements Consumer<T
         drainingBatch = true;
         try {
             while ((msg = incomingMessages.pollIf(m -> canAddToBatchReceive(messages, m))) != null) {
+                if (discardStaleMessage(msg)) {
+                    continue;
+                }
                 messageProcessed(msg);
                 Message<T> interceptMsg = beforeConsume(msg);
                 messages.add(interceptMsg);
@@ -1493,15 +1503,23 @@ public abstract class ConsumerBase<T> extends HandlerState implements Consumer<T
     // If message consumer epoch is smaller than consumer epoch present that
     // it has been sent to the client before the user calls redeliverUnacknowledgedMessages, this message is invalid.
     // so we should release this message and receive again
-    protected boolean isValidConsumerEpoch(MessageImpl<T> message) {
-        if ((getSubType() == CommandSubscribe.SubType.Failover
+    protected boolean isConsumerEpochValid(MessageImpl<T> message) {
+        return !((getSubType() == CommandSubscribe.SubType.Failover
                 || getSubType() == CommandSubscribe.SubType.Exclusive)
                 && message.getConsumerEpoch() != DEFAULT_CONSUMER_EPOCH
-                && message.getConsumerEpoch() < CONSUMER_EPOCH.get(this)) {
-            log.info().attr("messageId", message.getMessageId())
-                    .attr("messageConsumerEpoch", message.getConsumerEpoch())
-                    .attr("consumerEpoch", consumerEpoch)
-                    .log("Consumer filter old epoch message");
+                && message.getConsumerEpoch() < CONSUMER_EPOCH.get(this));
+    }
+
+    protected void logInvalidConsumerEpoch(MessageImpl<T> message) {
+        log.info().attr("messageId", message.getMessageId())
+                .attr("messageConsumerEpoch", message.getConsumerEpoch())
+                .attr("consumerEpoch", consumerEpoch)
+                .log("Consumer filter old epoch message");
+    }
+
+    protected boolean isValidConsumerEpoch(MessageImpl<T> message) {
+        if (!isConsumerEpochValid(message)) {
+            logInvalidConsumerEpoch(message);
             message.release();
             return false;
         }

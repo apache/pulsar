@@ -18,7 +18,9 @@
  */
 package org.apache.pulsar.broker.service.nonpersistent;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.within;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNotNull;
@@ -44,6 +46,7 @@ import org.apache.pulsar.broker.service.PulsarCommandSender;
 import org.apache.pulsar.broker.service.ServerCnx;
 import org.apache.pulsar.broker.service.SubscriptionOption;
 import org.apache.pulsar.broker.service.TransportCnx;
+import org.apache.pulsar.client.admin.GetStatsOptions;
 import org.apache.pulsar.client.admin.PulsarAdminException;
 import org.apache.pulsar.client.api.Consumer;
 import org.apache.pulsar.client.api.InjectedClientCnxClientBuilder;
@@ -62,6 +65,8 @@ import org.apache.pulsar.common.api.proto.CommandTopicMigrated;
 import org.apache.pulsar.common.api.proto.CommandTopicMigrated.ResourceType;
 import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.policies.data.ClusterPolicies.ClusterUrl;
+import org.apache.pulsar.common.policies.data.NonPersistentPublisherStats;
+import org.apache.pulsar.common.policies.data.NonPersistentTopicStats;
 import org.apache.pulsar.common.policies.data.TopicStats;
 import org.awaitility.Awaitility;
 import org.mockito.Mockito;
@@ -157,6 +162,45 @@ public class NonPersistentTopicTest extends BrokerTestBase {
         assertEquals(statsAfterUnsubscribe.getMsgInCounter(), statsBeforeUnsubscribe.getMsgInCounter());
         assertEquals(statsAfterUnsubscribe.getBytesOutCounter(), statsBeforeUnsubscribe.getBytesOutCounter());
         assertEquals(statsAfterUnsubscribe.getMsgOutCounter(), statsBeforeUnsubscribe.getMsgOutCounter());
+    }
+
+    @Test
+    public void testTopicDropRateSumsPublisherRates() throws Exception {
+        String topicName = "non-persistent://" + newTopicName();
+        admin.topics().createPartitionedTopic(topicName, 2);
+        @Cleanup
+        Producer<byte[]> first = pulsarClient.newProducer().topic(topicName)
+                .enableLazyStartPartitionedProducers(false).create();
+        @Cleanup
+        Producer<byte[]> second = pulsarClient.newProducer().topic(topicName)
+                .enableLazyStartPartitionedProducers(false).create();
+
+        BrokerService brokerService = pulsar.getBrokerService();
+        // Keep the periodic stats update from resetting the rates between samples.
+        synchronized (brokerService.getPulsarStats()) {
+            double expectedTotal = 0;
+            for (int i = 0; i < 2; i++) {
+                String partition = TopicName.get(topicName).getPartition(i).toString();
+                var topic = brokerService.getTopicReference(partition).orElseThrow();
+                topic.getProducers().values().forEach(producer -> {
+                    producer.recordMessageDrop(1);
+                    producer.updateRates();
+                });
+
+                var stats = (NonPersistentTopicStats) admin.topics().getStats(partition);
+                assertThat(stats.getPublishers()).hasSize(2).allMatch(p -> p.getMsgDropRate() > 0);
+                // Both publishers here are local. Remote publishers count toward the topic total but are not listed.
+                double expected = stats.getPublishers().stream()
+                        .mapToDouble(NonPersistentPublisherStats::getMsgDropRate).sum();
+                assertThat(stats.getMsgDropRate()).isCloseTo(expected, within(1e-6));
+                expectedTotal += expected;
+            }
+
+            var options = GetStatsOptions.builder().excludePublishers(true).build();
+            var aggregate = (NonPersistentTopicStats) admin.topics().getPartitionedStats(topicName, false, options);
+            assertThat(aggregate.getPublishers()).isEmpty();
+            assertThat(aggregate.getMsgDropRate()).isCloseTo(expectedTotal, within(1e-6));
+        }
     }
 
     @Test
@@ -588,5 +632,91 @@ public class NonPersistentTopicTest extends BrokerTestBase {
         producer.close();
         userCreatedProducerCount = (int) field.get(topic);
         assertEquals(userCreatedProducerCount, 0);
+    }
+
+    @DataProvider
+    public Object[][] sharedSubscriptionTypes() {
+        return new Object[][] {{SubscriptionType.Shared}, {SubscriptionType.Key_Shared}};
+    }
+
+    /** As when the broker disconnects a consumer while its client closes it. */
+    @Test(dataProvider = "sharedSubscriptionTypes", timeOut = 60_000)
+    public void testConsumerClosedTwiceIsCountedOnce(SubscriptionType subscriptionType) throws Exception {
+        String topicName = "non-persistent://prop/ns-abc/closed-twice-" + UUID.randomUUID();
+        @Cleanup
+        Producer<String> producer = pulsarClient.newProducer(Schema.STRING).topic(topicName).create();
+        NonPersistentTopic topic =
+                (NonPersistentTopic) pulsar.getBrokerService().getTopicReference(topicName).orElseThrow();
+        @Cleanup
+        Consumer<String> closed = pulsarClient.newConsumer(Schema.STRING).topic(topicName)
+                .subscriptionName("sub").subscriptionType(subscriptionType).subscribe();
+        var closedInBroker = topic.getSubscription("sub").getConsumers().get(0);
+        @Cleanup
+        Consumer<String> remaining = pulsarClient.newConsumer(Schema.STRING).topic(topicName)
+                .subscriptionName("sub").subscriptionType(subscriptionType).subscribe();
+        NonPersistentDispatcher dispatcher = topic.getSubscriptions().get("sub").getDispatcher();
+        Awaitility.await().untilAsserted(() -> {
+            assertThat(dispatcher.getConsumers()).allMatch(consumer -> consumer.getAvailablePermits() > 0);
+            assertThat(availablePermits(dispatcher)).isEqualTo(permitsOfConsumers(dispatcher));
+        });
+
+        closedInBroker.close();
+        closedInBroker.close();
+
+        // The producer and the remaining consumer
+        assertThat(topic.currentUsageCount()).isEqualTo(2);
+        assertThat(availablePermits(dispatcher)).isEqualTo(permitsOfConsumers(dispatcher)).isPositive();
+        producer.send("message");
+        assertThat(remaining.receive(10, TimeUnit.SECONDS)).isNotNull();
+
+        closed.close();
+        remaining.close();
+        assertThatThrownBy(() -> admin.topics().delete(topicName))
+                .isInstanceOf(PulsarAdminException.PreconditionFailedException.class);
+        producer.close();
+        assertThat(topic.currentUsageCount()).isZero();
+        admin.topics().delete(topicName);
+    }
+
+    private static int availablePermits(NonPersistentDispatcher dispatcher) {
+        return NonPersistentDispatcherMultipleConsumers.TOTAL_AVAILABLE_PERMITS_UPDATER.get(
+                (NonPersistentDispatcherMultipleConsumers) dispatcher);
+    }
+
+    private static int permitsOfConsumers(NonPersistentDispatcher dispatcher) {
+        return dispatcher.getConsumers().stream().mapToInt(consumer -> consumer.getAvailablePermits()).sum();
+    }
+
+    @Test(timeOut = 60_000)
+    public void testSecondCloseOfConsumerAndEmptySubscription() throws Exception {
+        String topicName = "non-persistent://prop/ns-abc/second-close-" + UUID.randomUUID();
+        @Cleanup
+        Consumer<byte[]> first = pulsarClient.newConsumer().topic(topicName).subscriptionName("sub")
+                .subscriptionType(SubscriptionType.Shared).subscribe();
+        NonPersistentTopic topic =
+                (NonPersistentTopic) pulsar.getBrokerService().getTopicReference(topicName).orElseThrow();
+        NonPersistentSubscription subscription = topic.getSubscriptions().get("sub");
+        var firstInBroker = subscription.getConsumers().get(0);
+        @Cleanup
+        Consumer<byte[]> second = pulsarClient.newConsumer().topic(topicName).subscriptionName("sub")
+                .subscriptionType(SubscriptionType.Shared).subscribe();
+
+        firstInBroker.close();
+        // As when a STICKY range is rejected: the dispatcher drops the consumer without a close
+        var secondInBroker = subscription.getConsumers().get(0);
+        subscription.getDispatcher().removeConsumer(secondInBroker);
+        assertThat(topic.getSubscription("sub")).isSameAs(subscription);
+
+        firstInBroker.close();
+        assertThat(topic.getSubscription("sub")).as("no subscription without consumers is left").isNull();
+        assertThat(topic.currentUsageCount()).isEqualTo(1);
+
+        // A new subscription, whose first consumer isn't added yet
+        NonPersistentSubscription replacement = new NonPersistentSubscription(topic, "sub", Collections.emptyMap());
+        topic.getSubscriptions().put("sub", replacement);
+        secondInBroker.close();
+        assertThat(topic.getSubscription("sub")).isSameAs(replacement);
+        assertThat(topic.currentUsageCount()).isZero();
+        topic.getSubscriptions().remove("sub");
     }
 }
