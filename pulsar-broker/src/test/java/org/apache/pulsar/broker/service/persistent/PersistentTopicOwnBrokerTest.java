@@ -980,6 +980,24 @@ public class PersistentTopicOwnBrokerTest extends BrokerTestBase {
     }
 
     @Test
+    public void testMigrationUsesTenantThatExistsAtMigrationCluster() throws Exception {
+        @Cleanup("stop")
+        WireMockServer destination = new WireMockServer(0);
+        destination.start();
+        destination.stubFor(WireMock.get("/admin/v2/tenants/prop").willReturn(WireMock.okJson(
+                "{\"adminRoles\":[],\"allowedClusters\":[]}")));
+        destination.stubFor(WireMock.put("/admin/v2/tenants/prop").willReturn(WireMock.unauthorized()));
+        destination.stubFor(WireMock.put("/admin/v2/namespaces/prop/ns-abc").willReturn(WireMock.noContent()));
+        Topic topic = prepareTopicForMigration(destination.baseUrl());
+
+        topic.checkClusterMigration().get(5, TimeUnit.SECONDS);
+
+        destination.verify(0, WireMock.putRequestedFor(WireMock.urlEqualTo("/admin/v2/tenants/prop")));
+        destination.verify(1, WireMock.putRequestedFor(WireMock.urlEqualTo("/admin/v2/namespaces/prop/ns-abc")));
+        assertThat(topic.shouldProducerMigrate()).isTrue();
+    }
+
+    @Test
     public void testMigrationContinuesAfterWrappedTenantConflict() throws Exception {
         PulsarAdmin pulsarAdmin = mockMigrationAdmin();
         Topic topic = prepareTopicForMigration("http://destination.invalid");
@@ -1053,6 +1071,8 @@ public class PersistentTopicOwnBrokerTest extends BrokerTestBase {
 
     private PulsarAdmin mockMigrationAdmin() {
         PulsarAdmin pulsarAdmin = mock(PulsarAdmin.class, RETURNS_DEEP_STUBS);
+        when(pulsarAdmin.tenants().getTenantInfoAsync(any())).thenReturn(CompletableFuture.failedFuture(
+                new PulsarAdminException.NotFoundException(null, "Tenant does not exist", 404)));
         BrokerService broker = spy(pulsar.getBrokerService());
         doReturn(pulsarAdmin).when(broker).getClusterPulsarAdmin(eq("migration-cluster"), any());
         doReturn(broker).when(pulsar).getBrokerService();

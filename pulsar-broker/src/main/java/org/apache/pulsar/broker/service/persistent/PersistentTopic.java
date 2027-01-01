@@ -198,6 +198,7 @@ import org.apache.pulsar.common.policies.data.Policies;
 import org.apache.pulsar.common.policies.data.PublishTraceResponse.Result;
 import org.apache.pulsar.common.policies.data.RetentionPolicies;
 import org.apache.pulsar.common.policies.data.SubscribeRate;
+import org.apache.pulsar.common.policies.data.TenantInfo;
 import org.apache.pulsar.common.policies.data.TopicPolicies;
 import org.apache.pulsar.common.policies.data.TransactionBufferStats;
 import org.apache.pulsar.common.policies.data.TransactionInBufferStats;
@@ -4083,20 +4084,19 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                         if (!tenantInfo.isPresent()) {
                             return CompletableFuture.completedFuture(null);
                         }
-                        return admin.tenants().createTenantAsync(tenant, tenantInfo.get()).handle((__, ex) -> {
-                            Throwable cause = FutureUtil.unwrapCompletionException(ex);
-                            if (ex == null || cause instanceof ConflictException) {
-                                log.info()
-                                        .attr("tenant", tenant)
-                                        .log("successfully created tenant for migration");
-                                return null;
-                            }
-                            log.warn()
-                                    .attr("tenant", tenant)
-                                    .exceptionMessage(cause)
-                                    .log("Failed to create tenant on migration cluster");
-                            throw FutureUtil.wrapToCompletionException(ex);
-                        });
+                        // Creating a tenant requires a super user: look it up first, so that a tenant that
+                        // already exists doesn't need more than the tenant admin role at the migration cluster.
+                        return admin.tenants().getTenantInfoAsync(tenant)
+                                .handle((__, ex) -> ex == null)
+                                .thenCompose(exists -> {
+                                    if (exists) {
+                                        log.info()
+                                                .attr("tenant", tenant)
+                                                .log("tenant for migration already exists");
+                                        return CompletableFuture.completedFuture(null);
+                                    }
+                                    return createTenantForMigration(admin, tenant, tenantInfo.get());
+                                });
                     }).thenCompose(t -> brokerService.getPulsar().getPulsarResources().getNamespaceResources()
                             .getPoliciesAsync(ns).thenCompose(policies -> {
                                 if (!policies.isPresent()) {
@@ -4140,6 +4140,24 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                                 });
                                 return Futures.waitForAll(subResults);
                             }));
+        });
+    }
+
+    private CompletableFuture<Void> createTenantForMigration(PulsarAdmin admin, String tenant,
+                                                             TenantInfo tenantInfo) {
+        return admin.tenants().createTenantAsync(tenant, tenantInfo).handle((__, ex) -> {
+            Throwable cause = FutureUtil.unwrapCompletionException(ex);
+            if (ex == null || cause instanceof ConflictException) {
+                log.info()
+                        .attr("tenant", tenant)
+                        .log("successfully created tenant for migration");
+                return null;
+            }
+            log.warn()
+                    .attr("tenant", tenant)
+                    .exceptionMessage(cause)
+                    .log("Failed to create tenant on migration cluster");
+            throw FutureUtil.wrapToCompletionException(ex);
         });
     }
 
