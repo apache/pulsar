@@ -108,3 +108,5 @@ jobs:
           export GO111MODULE=on
           ./bin/golangci-lint run -c ./golangci.yml ./pf
           go test -v $(go list ./... | grep -v examples)
+          # The status assertions can pass even when reads and writes to the exception histories race.
+          go test -race -v ./pf -run '^TestGetFunctionStatusWhileRecordingExceptions$' -count=1

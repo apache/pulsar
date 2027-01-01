@@ -41,6 +41,7 @@ import org.apache.bookkeeper.mledger.Entry;
 import org.apache.bookkeeper.mledger.ManagedLedgerConfig;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
 import org.apache.bookkeeper.mledger.ManagedLedgerFactoryConfig;
+import org.apache.bookkeeper.mledger.Position;
 import org.apache.bookkeeper.mledger.PositionFactory;
 import org.apache.bookkeeper.mledger.impl.cache.EntryCache;
 import org.apache.bookkeeper.mledger.impl.cache.EntryCacheDisabled;
@@ -461,6 +462,61 @@ public class InflightReadsLimiterIntegrationTest extends MockedBookKeeperTestCas
 
             Assert.assertEquals(failure.join().getMessage(), "Expected read failure");
             Mockito.verify(readHandle).closeAsync();
+        } finally {
+            factory.shutdown();
+        }
+    }
+
+    @DataProvider
+    public Object[][] continuationReadPaths() {
+        return new Object[][]{{false, false}, {false, true}, {true, false}, {true, true}};
+    }
+
+    @Test(dataProvider = "continuationReadPaths")
+    public void testContinuationReadDoesNotWaitForItsOwnPermits(boolean cacheEnabled, boolean splitContinuation)
+            throws Exception {
+        int entrySize = 1000;
+        ManagedLedgerFactoryConfig factoryConfig = new ManagedLedgerFactoryConfig();
+        factoryConfig.setMaxCacheSize(cacheEnabled ? 1024 * 1024 : 0);
+        factoryConfig.setManagedLedgerMaxReadsInFlightSize(
+                2L * (entrySize + RangeEntryCacheImpl.BOOKKEEPER_READ_OVERHEAD_PER_ENTRY));
+        factoryConfig.setManagedLedgerMaxReadsInFlightPermitsAcquireTimeoutMillis(30_000);
+        ManagedLedgerFactoryImpl factory = new ManagedLedgerFactoryImpl(metadataStore, bkc, factoryConfig);
+        try {
+            ManagedLedgerConfig config = defaultConfig();
+            config.setBatchReadEnabled(false);
+            config.setReadAheadEnabled(false);
+            ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open("continuation_permits", config);
+            List<Position> positions = new ArrayList<>();
+            for (int i = 0; i < 10; i++) {
+                positions.add(ledger.addEntry(new byte[entrySize]));
+            }
+            ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("c1", InitialPosition.Earliest);
+            // The first window delivers [0, 1] and holds all permits. The continuation at [5, 7]
+            // either reads sequentially or splits into [5] and [7] around the acknowledged entry.
+            for (int i = 2; i <= 4; i++) {
+                cursor.delete(positions.get(i));
+            }
+            if (splitContinuation) {
+                cursor.delete(positions.get(6));
+            }
+
+            HoldingReadEntriesCallback callback = new HoldingReadEntriesCallback();
+            cursor.asyncReadEntries(5, callback, null, PositionFactory.LATEST);
+            try {
+                List<Entry> prefix = callback.entries.get(5, TimeUnit.SECONDS);
+                Assert.assertEquals(prefix.stream().map(Entry::getPosition).toList(), positions.subList(0, 2));
+                Assert.assertEquals(cursor.getReadPosition(), positions.get(5));
+            } finally {
+                callback.entries.thenAccept(entries -> entries.forEach(Entry::release));
+            }
+
+            List<Entry> nextEntries = cursor.readEntries(1);
+            try {
+                Assert.assertEquals(nextEntries.stream().map(Entry::getPosition).toList(), List.of(positions.get(5)));
+            } finally {
+                nextEntries.forEach(Entry::release);
+            }
         } finally {
             factory.shutdown();
         }

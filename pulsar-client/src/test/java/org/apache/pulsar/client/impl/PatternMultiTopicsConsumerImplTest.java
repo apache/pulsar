@@ -35,6 +35,7 @@ import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.timeout;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import com.google.common.collect.Sets;
@@ -526,6 +527,33 @@ public class PatternMultiTopicsConsumerImplTest {
     }
 
     @Test
+    public void testCloseDuringFailedUnsubscribeClosesTopicConsumers() throws Exception {
+        String topic = "persistent://tenant/namespace/topic1";
+        PatternMultiTopicsConsumerImpl<byte[]> consumer = createPatternMultiTopicsConsumer(TopicsPatternFactory.create(
+                "persistent://tenant/namespace/.*", TopicsPattern.RegexImplementation.JDK));
+        CompletableFuture<Void> topicUnsubscribe = new CompletableFuture<>();
+        ConsumerImpl<byte[]> topicConsumer = mock();
+        when(topicConsumer.getTopic()).thenReturn(topic);
+        when(topicConsumer.unsubscribeAsync(false)).thenReturn(topicUnsubscribe);
+        when(topicConsumer.closeAsync()).thenReturn(CompletableFuture.completedFuture(null));
+        consumer.consumers.put(topic, topicConsumer);
+
+        CompletableFuture<Void> unsubscribe = consumer.unsubscribeAsync(false);
+        verify(topicConsumer, timeout(5000)).unsubscribeAsync(false);
+        CompletableFuture<Void> close = consumer.closeAsync();
+        assertThat(close).isNotDone();
+
+        topicUnsubscribe.completeExceptionally(
+                new PulsarClientException.BrokerMetadataException("Unsubscribe rejected"));
+        assertThatThrownBy(() -> unsubscribe.get(5, TimeUnit.SECONDS))
+                .hasCauseInstanceOf(PulsarClientException.BrokerMetadataException.class);
+
+        close.get(5, TimeUnit.SECONDS);
+        verify(topicConsumer).closeAsync();
+        assertThat(consumer.getState()).isEqualTo(HandlerState.State.Closed);
+    }
+
+    @Test
     public void testPatternSubscribeWithoutWatcher() throws Exception {
         TopicsPattern topicsPattern =
                 TopicsPatternFactory.create("persistent://tenant/namespace/.*", TopicsPattern.RegexImplementation.JDK);
@@ -569,11 +597,11 @@ public class PatternMultiTopicsConsumerImplTest {
         consumerConfData.setPatternAutoDiscoveryPeriod(5);
         Timer timer = mock(Timer.class);
         when(clientMock.timer()).thenReturn(timer);
-        Deque<TimerTask> tasks = new ConcurrentLinkedDeque<>();
         doAnswer(invocationOnMock -> {
             TimerTask task = invocationOnMock.getArgument(0);
-            tasks.add(task);
-            return mock(Timeout.class);
+            Timeout timeout = mock(Timeout.class);
+            when(timeout.task()).thenReturn(task);
+            return timeout;
         }).when(timer).newTimeout(any(), anyLong(), any());
         CopyOnWriteArrayList<String> topics = new CopyOnWriteArrayList<>();
         topics.add("persistent://tenant/namespace/topic1");
@@ -604,8 +632,10 @@ public class PatternMultiTopicsConsumerImplTest {
         assertThat(consumer.getWatcherFuture()).succeedsWithin(Duration.ofSeconds(5));
         Awaitility.await().untilAsserted(() -> {
             assertThat(consumer.getPartitions()).containsExactlyInAnyOrder("persistent://tenant/namespace/topic1");
+            assertThat(consumer.getRecheckPatternTimeout()).isNotNull();
         });
-        runTimerTasks(tasks);
+        runScheduledRecheck(consumer);
+        assertThat(invocationCount.get()).isEqualTo(2);
         topics.add("persistent://tenant/namespace/topic2");
         CommandWatchTopicUpdate update = new CommandWatchTopicUpdate();
         TopicListWatcher topicListWatcher = consumer.getTopicListWatcher();
@@ -617,8 +647,8 @@ public class PatternMultiTopicsConsumerImplTest {
             assertThat(consumer.getPartitions()).containsExactlyInAnyOrder("persistent://tenant/namespace/topic1",
                     "persistent://tenant/namespace/topic2");
         });
-        runTimerTasks(tasks);
-        runTimerTasks(tasks);
+        runScheduledRecheck(consumer);
+        runScheduledRecheck(consumer);
         assertThat(invocationCount.get()).isEqualTo(4);
         ConsumerImpl<byte[]> removed = consumer.consumers.get("persistent://tenant/namespace/topic1");
         ConsumerImpl<byte[]> retained = consumer.consumers.get("persistent://tenant/namespace/topic2");
@@ -640,7 +670,7 @@ public class PatternMultiTopicsConsumerImplTest {
         assertConsumerDeregistered(cnx, removed);
         assertConsumerRegistered(cnx, retained);
         assertThat(invocationCount.get()).isEqualTo(4);
-        runTimerTasks(tasks);
+        runScheduledRecheck(consumer);
         assertThat(invocationCount.get()).isEqualTo(5);
     }
 
@@ -966,6 +996,49 @@ public class PatternMultiTopicsConsumerImplTest {
             assertThat(healthyChild.getState()).isEqualTo(HandlerState.State.Ready);
             assertThat(consumer.partitionedTopics).containsEntry(base, partitionTopics.size());
             assertThat(consumer.allTopicPartitionsNumber.get()).isEqualTo(1);
+        } finally {
+            firstSubscribe.complete(mock(ProducerResponse.class));
+            consumer.closeAsync().get(5, TimeUnit.SECONDS);
+        }
+    }
+
+    @Test
+    public void testPartitionThatIsStillSubscribingIsStartedAfterwards() throws Exception {
+        String base = "persistent://tenant/namespace/partition-pending";
+        String pendingPartition = base + "-partition-0";
+        String otherPartition = base + "-partition-1";
+        TopicsPattern pattern = TopicsPatternFactory.create("persistent://tenant/namespace/.*",
+                TopicsPattern.RegexImplementation.JDK);
+        ConsumerConfigurationData<byte[]> conf = createConsumerConfigurationData();
+        conf.setAutoUpdatePartitions(false);
+        PatternMultiTopicsConsumerImpl<byte[]> consumer = createPatternMultiTopicsConsumer(conf, pattern);
+        consumer.partitionedTopics.put(base, 2);
+        CompletableFuture<ProducerResponse> firstSubscribe = new CompletableFuture<>();
+        AtomicBoolean firstRequest = new AtomicBoolean(true);
+        doAnswer(invocation -> {
+            invocation.<ByteBuf>getArgument(0).release();
+            return firstRequest.compareAndSet(true, false)
+                    ? firstSubscribe : CompletableFuture.completedFuture(mock(ProducerResponse.class));
+        }).when(cnx).sendRequestWithId(any(), anyLong());
+        clientMock.getConfiguration().setOperationTimeoutMs(0);
+        try {
+            CompletableFuture<Void> adding = consumer.topicsChangeListener.onTopicsAdded(List.of(pendingPartition));
+            Awaitility.await().untilAsserted(() -> assertThat(firstRequest).isFalse());
+            consumer.topicsChangeListener.onTopicsAdded(List.of(otherPartition)).get(5, TimeUnit.SECONDS);
+            ConsumerImpl<byte[]> pendingChild = consumer.consumers.get(pendingPartition);
+            ConsumerImpl<byte[]> otherChild = consumer.consumers.get(otherPartition);
+            Awaitility.await().untilAsserted(() -> assertThat(otherChild.pendingReceives).hasSize(1));
+            assertThat(pendingChild.subscribeFuture()).isNotDone();
+
+            firstSubscribe.complete(mock(ProducerResponse.class));
+            adding.get(5, TimeUnit.SECONDS);
+
+            // A loop that was started too early would have failed, and no receive would be waiting
+            Awaitility.await().atMost(Duration.ofSeconds(5)).during(Duration.ofSeconds(1)).untilAsserted(() ->
+                    assertThat(List.of(pendingChild, otherChild)).allSatisfy(child -> {
+                        assertThat(child.pendingBatchReceives).isEmpty();
+                        assertThat(child.pendingReceives).hasSize(1);
+                    }));
         } finally {
             firstSubscribe.complete(mock(ProducerResponse.class));
             consumer.closeAsync().get(5, TimeUnit.SECONDS);
@@ -1400,16 +1473,12 @@ public class PatternMultiTopicsConsumerImplTest {
         }
     }
 
-    private static void runTimerTasks(Deque<TimerTask> tasks) throws Exception {
-        // first drain the queue to a list to avoid an infinite loop
-        List<TimerTask> taskList = new ArrayList<>();
-        while (!tasks.isEmpty()) {
-            taskList.add(tasks.poll());
-        }
-        // now run the tasks
-        for (TimerTask task : taskList) {
-            task.run(mock(Timeout.class));
-        }
+    private static void runScheduledRecheck(PatternMultiTopicsConsumerImpl<?> consumer) throws Exception {
+        Timeout timeout = consumer.getRecheckPatternTimeout();
+        timeout.task().run(timeout);
+        // The recheck may be queued behind a subscription even after its partition is visible.
+        Awaitility.await().pollDelay(Duration.ZERO).untilAsserted(() ->
+                assertThat(consumer.getRecheckPatternTimeout()).isNotNull().isNotSameAs(timeout));
     }
 
     private PatternMultiTopicsConsumerImpl<byte[]> createPatternMultiTopicsConsumer(TopicsPattern topicsPattern) {

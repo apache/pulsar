@@ -23,6 +23,8 @@ import static org.apache.pulsar.broker.service.persistent.PersistentTopic.MESSAG
 import static org.apache.pulsar.common.protocol.Commands.DEFAULT_CONSUMER_EPOCH;
 import com.google.common.annotations.VisibleForTesting;
 import io.github.merlimat.slog.Logger;
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Optional;
@@ -40,6 +42,8 @@ import org.apache.bookkeeper.mledger.ManagedLedgerException.ConcurrentWaitCallba
 import org.apache.bookkeeper.mledger.ManagedLedgerException.NoMoreEntriesToReadException;
 import org.apache.bookkeeper.mledger.ManagedLedgerException.TooManyRequestsException;
 import org.apache.bookkeeper.mledger.Position;
+import org.apache.bookkeeper.mledger.PositionFactory;
+import org.apache.bookkeeper.mledger.impl.NonDurableCursorImpl;
 import org.apache.commons.lang3.tuple.Pair;
 import org.apache.pulsar.broker.service.AbstractDispatcherSingleActiveConsumer;
 import org.apache.pulsar.broker.service.Consumer;
@@ -52,6 +56,7 @@ import org.apache.pulsar.broker.service.SendMessageInfo;
 import org.apache.pulsar.broker.service.Subscription;
 import org.apache.pulsar.broker.transaction.exception.buffer.TransactionBufferException;
 import org.apache.pulsar.client.api.MessageId;
+import org.apache.pulsar.common.api.proto.CommandAck.AckType;
 import org.apache.pulsar.common.api.proto.CommandSubscribe.SubType;
 import org.apache.pulsar.common.util.Codec;
 import org.apache.pulsar.common.util.FutureUtil;
@@ -78,6 +83,7 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
     // epoch still matches, so a completion whose read was disowned by a redeliver-driven rewind + re-arm
     // is ignored instead of clearing havePendingRead for the newer outstanding read. Guarded by "this".
     private long readOpEpoch = 0L;
+    private Position cursorResetPosition;
 
     protected volatile int readBatchSize;
     protected final DispatcherReadFailureBackoff readFailureBackoff;
@@ -103,6 +109,10 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
         this.initializeDispatchRateLimiterIfNeeded();
     }
 
+    boolean isFirstRead() {
+        return isFirstRead;
+    }
+
     protected synchronized void scheduleReadOnActiveConsumer() {
         cancelPendingRead();
 
@@ -116,7 +126,7 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
         if (subscriptionType != SubType.Failover || serviceConfig.getActiveConsumerFailoverDelayTimeMillis() <= 0) {
             log.debug("Rewind cursor and read more entries without delay");
             Consumer activeConsumer = getActiveConsumer();
-            cursor.rewind(activeConsumer != null && activeConsumer.readCompacted());
+            rewindCursor(activeConsumer != null && activeConsumer.readCompacted());
 
             notifyActiveConsumerChanged(activeConsumer);
             readMoreEntries(activeConsumer);
@@ -138,7 +148,7 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
                         .log("Rewind cursor and read more entries after ms delay");
                 Consumer activeConsumer = getActiveConsumer();
                 try {
-                    cursor.rewind(activeConsumer != null && activeConsumer.readCompacted());
+                    rewindCursor(activeConsumer != null && activeConsumer.readCompacted());
                 } finally {
                     // Keep the handoff marker set until the cursor has been rewound. This prevents a concurrent
                     // FLOW callback from issuing a read from the old cursor position between marker cleanup and
@@ -152,6 +162,14 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
 
     }
 
+    private void rewindCursor(boolean readCompacted) {
+        cursor.rewind(readCompacted);
+        // The compacted ledger can have unacknowledged messages before the mark-delete position, because a new cursor
+        // starts at the first retained ledger. The first read starts before them, so repeat it. readMoreEntries
+        // doesn't repeat it if the mark-delete position has moved by then.
+        isFirstRead = true;
+    }
+
     @Override
     protected boolean isConsumersExceededOnSubscription() {
         return isConsumersExceededOnSubscription(topic, consumers.size());
@@ -162,6 +180,12 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
         if (havePendingRead && cursor.cancelPendingReadRequest()) {
             havePendingRead = false;
         }
+    }
+
+    @Override
+    public synchronized void cursorIsReset(Position position) {
+        // Adding the next consumer initializes the read state when the dispatcher is empty.
+        cursorResetPosition = consumers.isEmpty() ? null : position;
     }
 
     synchronized void readEntriesComplete(List<Entry> entries, Consumer readConsumer, long epoch,
@@ -215,40 +239,32 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
             initConsumerAvgMessagesPerEntry(entries, currentConsumer);
         }
 
-        if (isKeyHashRangeFiltered) {
-            Iterator<Entry> iterator = entries.iterator();
-            while (iterator.hasNext()) {
-                Entry entry = iterator.next();
-                Consumer consumer = stickyKeyConsumerSelector.select(
-                        stickyKeyConsumerSelector.makeStickyKeyHashOfKeyHash(peekStickyKeyHash(entry)));
-                // Skip the entry if it's not for current active consumer.
-                if (consumer == null || currentConsumer != consumer) {
-                    entry.release();
-                    iterator.remove();
-                }
-            }
-        }
-
         boolean activeConsumerChanged = readConsumer != currentConsumer
                 || readConsumerGeneration != getActiveConsumerGeneration();
-        if (currentConsumer == null || activeConsumerChanged || topic.isTransferring()) {
+        if (currentConsumer == null || !consumers.contains(currentConsumer)
+                || activeConsumerChanged || topic.isTransferring()) {
             readFailureBackoff.reduceToHalf();
             // Active consumer has changed since the read request has been issued, or the topic is being transferred to
             // another broker. We need to rewind the cursor and re-issue the read request for the new consumer.
             if (currentConsumer == null) {
                 log.debug("rewind because no available consumer found");
+            } else if (!consumers.contains(currentConsumer)) {
+                log.debug("rewind because consumer is no longer connected");
             } else if (activeConsumerChanged) {
                 log.debug("rewind because active consumer changed");
             } else {
                 log.debug("rewind because topic is transferring");
             }
             entries.forEach(Entry::release);
-            cursor.rewind(currentConsumer != null ? currentConsumer.readCompacted() : readConsumer.readCompacted());
-            if (currentConsumer != null) {
+            rewindCursor(currentConsumer != null ? currentConsumer.readCompacted() : readConsumer.readCompacted());
+            if (currentConsumer != null && consumers.contains(currentConsumer)) {
                 notifyActiveConsumerChanged(currentConsumer);
                 readMoreEntries(currentConsumer);
             }
         } else {
+            if (isKeyHashRangeFiltered) {
+                dropEntriesOutsideOfKeyHashRange(entries, currentConsumer);
+            }
             EntryBatchSizes batchSizes = EntryBatchSizes.get(entries.size());
             SendMessageInfo sendMessageInfo = SendMessageInfo.getThreadLocal();
             EntryBatchIndexesAcks batchIndexesAcks = EntryBatchIndexesAcks.get(entries.size());
@@ -274,6 +290,36 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
     }
 
     /**
+     * Release and remove the entries that are outside of the key hash range of the active consumer.
+     * <p>
+     * The consumer never gets these entries, so it can't acknowledge them. The ones after the last message in its
+     * range would stay in the backlog, and the end of a terminated topic would never be reported. So they are
+     * acknowledged here, except for:
+     * <ul>
+     * <li>A durable cursor, because the next consumer of the subscription can have another range.
+     * <li>A consumer that reads compacted data, because the backlog doesn't count the compacted messages of trimmed
+     * ledgers. The end could be reported before the consumer has read them.
+     * </ul>
+     */
+    private void dropEntriesOutsideOfKeyHashRange(List<Entry> entries, Consumer currentConsumer) {
+        List<Position> droppedPositions = new ArrayList<>();
+        Iterator<Entry> iterator = entries.iterator();
+        while (iterator.hasNext()) {
+            Entry entry = iterator.next();
+            Consumer consumer = stickyKeyConsumerSelector.select(
+                    stickyKeyConsumerSelector.makeStickyKeyHashOfKeyHash(peekStickyKeyHash(entry)));
+            if (consumer != currentConsumer) {
+                droppedPositions.add(entry.getPosition());
+                entry.release();
+                iterator.remove();
+            }
+        }
+        if (!droppedPositions.isEmpty() && !cursor.isDurable() && !currentConsumer.readCompacted()) {
+            subscription.acknowledgeMessageAsync(droppedPositions, AckType.Individual, Collections.emptyMap());
+        }
+    }
+
+    /**
      * Release the entries of a read that failed while filtering, and read them again after the read failure
      * backoff. The entries the filter handling already settled (they are null in the list) were acknowledged or
      * scheduled for redelivery by the filter handling itself, so only the entries that still hold memory are read
@@ -291,7 +337,8 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
             }
         }
         if (firstUndispatchedPosition != null) {
-            cursor.seek(firstUndispatchedPosition);
+            // A compacted entry can precede the mark-delete position if its original ledger was trimmed.
+            cursor.seek(firstUndispatchedPosition, currentConsumer.readCompacted());
         }
         scheduleReadEntriesWithDelay(currentConsumer, readFailureBackoff.next().toMillis());
     }
@@ -373,7 +420,7 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
         }
         cursor.cancelPendingReadRequest();
         havePendingRead = false;
-        cursor.rewind(consumer.readCompacted());
+        rewindCursor(consumer.readCompacted());
         log.debug()
                 .attr("consumer", consumer)
                 .log("Cursor rewound, redelivering unacknowledged messages.");
@@ -418,6 +465,12 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
                             .log("Cancel the readMoreEntries because consumer is no longer the active consumer");
                     return;
                 }
+                if (!consumers.contains(consumer)) {
+                    log.info()
+                            .attr("consumerName", consumer.consumerName())
+                            .log("Cancel the readMoreEntries because consumer is no longer connected");
+                    return;
+                }
                 if (havePendingRead) {
                     log.debug("Skipping read due to pending read");
                     return;
@@ -438,6 +491,17 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
                     return;
                 }
 
+                if (cursorResetPosition != null) {
+                    // Apply the reset after any earlier read has finished. An explicit position at the start of
+                    // the first retained ledger can have the same mark-delete position as an earliest reset.
+                    isFirstRead = PositionFactory.EARLIEST.equals(cursorResetPosition);
+                    // After a reset to the earliest position, this is the first read that later rewinds repeat. After
+                    // a reset to another position they repeat none, as no mark-delete position equals EARLIEST.
+                    firstReadMarkDeletePosition = isFirstRead ? null : PositionFactory.EARLIEST;
+                    originalLedgerReadPosition = null;
+                    cursorResetPosition = null;
+                }
+
                 // Schedule read
                 log.debug()
                         .attr("consumer", consumer)
@@ -453,10 +517,26 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
                 final var epoch = consumer.readCompacted() ? DEFAULT_CONSUMER_EPOCH : consumer.getConsumerEpoch();
                 final CompletableFuture<List<Entry>> entriesFuture;
                 final AtomicReference<Position> originalLedgerRead = new AtomicReference<>();
+                if (isFirstRead) {
+                    Position markDeletePosition = cursor.getMarkDeletedPosition();
+                    if (firstReadMarkDeletePosition == null) {
+                        firstReadMarkDeletePosition = markDeletePosition;
+                    } else if (!firstReadMarkDeletePosition.equals(markDeletePosition)) {
+                        // The position can move after the rewind, while the consumer has no permits. A repeated first
+                        // read would then deliver acknowledged messages again.
+                        isFirstRead = false;
+                    }
+                }
                 if (consumer.readCompacted()) {
-                    boolean readFromEarliest = isFirstRead && MessageId.earliest.equals(consumer.getStartMessageId())
+                    // A rejected or concurrent rollback can leave a time position on a reused subscription.
+                    boolean resetByTimestamp = isFirstRead && cursor instanceof NonDurableCursorImpl reader
+                            && reader.isResetByTimestamp()
+                            && (consumer.isRollbackRequested()
+                                || reader.wasResetFor(consumer.cnx(), consumer.consumerId()));
+                    boolean readFromEarliest = isFirstRead && !resetByTimestamp
+                            && MessageId.earliest.equals(consumer.getStartMessageId())
                             && (!cursor.isDurable() || cursor.getName().equals(Compactor.COMPACTION_SUBSCRIPTION)
-                            || hasValidMarkDeletePosition(cursor));
+                            || isInitialMarkDeletePosition(cursor));
                     entriesFuture = CompactedTopicUtils.asyncReadCompactedEntries(topic.getTopicCompactionService(),
                             cursor, messagesToRead, bytesToRead, topic.getMaxReadPosition(), readFromEarliest, true,
                             originalLedgerReadPosition, originalLedgerRead::set);
@@ -480,11 +560,9 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
         }
     }
 
-    private boolean hasValidMarkDeletePosition(ManagedCursor cursor) {
-        // If `markDeletedPosition.entryID == -1L` then the md-position is an invalid position,
-        // since the initial md-position of the consumer will be set to it.
-        // See ManagedLedgerImpl#asyncOpenCursor and ManagedLedgerImpl#getFirstPosition
-        return cursor.getMarkDeletedPosition() != null && cursor.getMarkDeletedPosition().getEntryId() == -1L;
+    private boolean isInitialMarkDeletePosition(ManagedCursor cursor) {
+        Position position = cursor.getMarkDeletedPosition();
+        return position != null && position.getEntryId() == -1 && !position.isAcknowledgedLedgerBoundary();
     }
 
     @Override
@@ -602,12 +680,12 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
                 checkAndApplyReachedEndOfTopicOrTopicMigration(consumers);
             }
         } else if (exception.getCause() instanceof TransactionBufferException.TransactionNotSealedException
-                || exception.getCause() instanceof ManagedLedgerException.OffloadReadHandleClosedException) {
+                || exception instanceof ManagedLedgerException.OffloadReadHandleClosedException) {
             waitTimeMillis = 1;
             log.debug()
                     .exceptionMessage(exception)
                     .attr("retryInSeconds", waitTimeMillis / 1000.0)
-                    .log("Error reading transaction entries - Retrying to read");
+                    .log("Error reading entries - Retrying to read");
         } else if (!(exception instanceof TooManyRequestsException)) {
             log.error()
                     .attr("consumer", consumer)
