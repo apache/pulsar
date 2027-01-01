@@ -60,6 +60,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -75,6 +76,7 @@ import org.apache.pulsar.common.api.proto.ProtocolVersion;
 import org.apache.pulsar.common.protocol.Commands;
 import org.awaitility.Awaitility;
 import org.mockito.stubbing.Answer;
+import org.testng.ITestResult;
 import org.testng.annotations.AfterClass;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeClass;
@@ -121,13 +123,38 @@ public class AcknowledgementsGroupingTrackerTest {
     }
 
     @AfterMethod(alwaysRun = true)
-    public void drainEventLoopAfterTest() throws Exception {
+    public void drainEventLoopAfterTest(ITestResult result) {
         // Ensure tasks scheduled during close() (such as failUnsentAckReceipts) finish before the next test starts.
-        drainEventLoop();
+        String testName = result != null ? result.getName() : "unknown";
+        drainEventLoop("after test " + testName);
     }
 
-    private void drainEventLoop() throws Exception {
-        eventLoopGroup.submit(() -> { }).get(10, TimeUnit.SECONDS);
+    private void drainEventLoop(String context) {
+        drainEventLoop(eventLoopGroup, context, 10, TimeUnit.SECONDS);
+    }
+
+    private static void drainEventLoop(EventLoopGroup group, String context, long timeout, TimeUnit unit) {
+        List<Future<?>> barriers = new ArrayList<>();
+        for (EventExecutor loop : group) {
+            barriers.add(loop.submit(() -> { }));
+        }
+        long deadlineNanos = System.nanoTime() + unit.toNanos(timeout);
+        for (Future<?> barrier : barriers) {
+            long remainingNanos = Math.max(0L, deadlineNanos - System.nanoTime());
+            try {
+                barrier.get(remainingNanos, TimeUnit.NANOSECONDS);
+            } catch (TimeoutException e) {
+                throw new AssertionError("The event loop did not drain within " + timeout + " "
+                        + unit.toString().toLowerCase() + " (" + context + "); a task queued by close() or "
+                        + "periodic flush is still pending, so subsequent cleanup or test stubbing could race "
+                        + "with the event loop", e);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new AssertionError("Interrupted while waiting for event loop to drain (" + context + ")", e);
+            } catch (ExecutionException e) {
+                throw new AssertionError("Event loop drain barrier failed (" + context + ")", e.getCause());
+            }
+        }
     }
 
     @AfterClass(alwaysRun = true)
@@ -924,8 +951,8 @@ public class AcknowledgementsGroupingTrackerTest {
             CompletableFuture<Void> receipt =
                     tracker.addAcknowledgment(new MessageIdImpl(5, 1, 0), AckType.Individual, Collections.emptyMap());
             tracker.close();
-            // The close fails the receipts of unsent acks on this event loop, which has a single thread
-            drainEventLoop();
+            // Drain all event loop executors so unsent ack receipt failure callbacks finish deterministically
+            drainEventLoop("after tracker.close() in testCloseKeepsReceiptsOfQueuedAcks");
             assertFalse(receipt.isDone());
             queued.get().run();
             receipt.get(10, TimeUnit.SECONDS);
@@ -1075,7 +1102,7 @@ public class AcknowledgementsGroupingTrackerTest {
             assertFailsWithAlreadyClosed(cumulative);
 
             // Drain failUnsentAckReceipts() before re-stubbing closingConsumer on the test thread.
-            drainEventLoop();
+            drainEventLoop("after tracker.close() in testCloseWhileDisconnectedFailsAckReceipts");
 
             // An ack that passed the consumer's state check before the close
             doReturn(cnx).when(closingConsumer).getClientCnx();
@@ -1263,7 +1290,7 @@ public class AcknowledgementsGroupingTrackerTest {
             blocker.get(10, TimeUnit.SECONDS);
 
             // Draining ensures failUnsentAckReceipts() finishes reading getTopic()/getSubscription() before stubbing.
-            drainEventLoop();
+            drainEventLoop("after tracker.close() in testCloseWithAckReceiptsDrainsEventLoopBeforeMockStubbing");
             verify(consumer).getTopic();
             verify(consumer).getSubscription();
             doReturn(false).when(consumer).isAckReceiptEnabled();
