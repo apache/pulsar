@@ -222,7 +222,8 @@ public record IotScenario(String serviceUrl, Warmup warmup, Measurement measurem
      * @param patternDiscoverySeconds the applications subscribe to the topics by a pattern, the prefix followed by
      *                                the index, rather than by their names, so they discover the topics as the
      *                                gateways' producers create them: through the broker's topic list watcher, and
-     *                                every this many seconds by a lookup; null to subscribe by the names
+     *                                every this many seconds by comparing the list; null to subscribe by the names. The
+     *                                launcher creates partitioned topics before the workloads start
      * @param scalable makes each topic a scalable topic, {@code topic://}, which the launcher creates before the
      *                 workloads start and the workloads use through the V5 client; null for other topics
      * @param namespaceBundles has the launcher create the prefix's namespace with this many bundles; null for a
@@ -286,8 +287,14 @@ public record IotScenario(String serviceUrl, Warmup warmup, Measurement measurem
      *                  Without it, the default, the launcher turns the policy off for each topic, and a run whose
      *                  segments changed fails, since it measured another topic than the scenario says
      * @param splits the splits that the launcher makes during the measurement, without {@code autoScale}; null for none
+     * @param byNamespace whether each pod subscribes to the topics' namespace with one queue consumer, rather than to
+     *                    each topic by its name. The namespace may only have the scenario's topics
      */
-    public record Scalable(int initialSegments, boolean autoScale, Splits splits) {
+    public record Scalable(int initialSegments, boolean autoScale, Splits splits, boolean byNamespace) {
+        public Scalable(int initialSegments, boolean autoScale, Splits splits) {
+            this(initialSegments, autoScale, splits, false);
+        }
+
         public Scalable(int initialSegments, boolean autoScale) {
             this(initialSegments, autoScale, null);
         }
@@ -656,8 +663,12 @@ public record IotScenario(String serviceUrl, Warmup warmup, Measurement measurem
      * @param kill whether each broker's process is killed instead of stopped, as in a crash, and started again only
      *             when every application, except those that join later, receives from every partition or segment
      *             without it
+     * @param newTopics whether the launcher creates an empty topic when the measurement starts, and one after each
+     *                  restart, and measures how long it takes until every pod has a consumer on it. Needs applications
+     *                  that subscribe by a pattern or by the namespace
      */
-    public record BrokerRestarts(int startSeconds, int intervalSeconds, Integer stopTimeoutSeconds, boolean kill) {
+    public record BrokerRestarts(int startSeconds, int intervalSeconds, Integer stopTimeoutSeconds, boolean kill,
+                                 boolean newTopics) {
         public BrokerRestarts {
             if (stopTimeoutSeconds == null) {
                 stopTimeoutSeconds = 90;
@@ -665,7 +676,7 @@ public record IotScenario(String serviceUrl, Warmup warmup, Measurement measurem
         }
 
         public BrokerRestarts(int startSeconds, int intervalSeconds, Integer stopTimeoutSeconds) {
-            this(startSeconds, intervalSeconds, stopTimeoutSeconds, false);
+            this(startSeconds, intervalSeconds, stopTimeoutSeconds, false, false);
         }
     }
 
@@ -993,9 +1004,11 @@ public record IotScenario(String serviceUrl, Warmup warmup, Measurement measurem
         }
         require(applications.drainCheckSeconds() == null || applications.drainCheckSeconds() >= 1 && batch == null
                         && Applications.SUBSCRIPTION_MODE.equals(applications.mode())
-                        && !behaviors.processingFailures().usesRetryTopic() && !topics.subscribedByPattern(),
+                        && !behaviors.processingFailures().usesRetryTopic()
+                        && (!topics.subscribedByPattern() || topics.partitioned()),
                 "applications.drainCheckSeconds must be at least 1, needs applications.mode subscription, and doesn't"
-                        + " support topics.subscription pattern, behaviors.processingFailures.retry retryTopic or"
+                        + " support topics.patternDiscoverySeconds without topics.partitions,"
+                        + " behaviors.processingFailures.retry retryTopic or"
                         + " applications.acknowledgmentBatch, which has a check of its own");
         require(!applications.failOnRepublishedDuplicates()
                         || Applications.SUBSCRIPTION_MODE.equals(applications.mode())
@@ -1125,17 +1138,19 @@ public record IotScenario(String serviceUrl, Warmup warmup, Measurement measurem
         require(topics.partitions() >= 0, "topics.partitions must not be negative");
         // A pattern subscription creates its subscription on a topic when it discovers it, and the client subscribes
         // to the retry topic only with the topics' names
-        require(!topics.subscribedByPattern() || topics.patternDiscoverySeconds() >= 1 && !topics.partitioned()
+        require(!topics.subscribedByPattern() || topics.patternDiscoverySeconds() >= 1
                         && !applications.readsCompacted() && !behaviors.processingFailures().enabled()
                         && applications.joinSeconds().stream().allMatch(seconds -> seconds == null || seconds == 0)
                         && !topics.prefix().matches(".*[.*+?^$|()\\[\\]{}\\\\].*"),
                 "topics.patternDiscoverySeconds must be at least 1, needs a topics.prefix without regular expression"
-                        + " characters, and doesn't support topics.partitions,"
+                        + " characters, and doesn't support"
                         + " applications.mode compactedReaders, applications.joinSeconds or"
                         + " behaviors.processingFailures");
         require(!topics.partitioned() || !topics.prefix().startsWith("non-persistent://")
-                        || applications.joinSeconds().stream().allMatch(seconds -> seconds == null || seconds == 0),
-                "topics.partitions with applications.joinSeconds needs persistent topics, which keep a backlog");
+                        || !topics.subscribedByPattern()
+                        && applications.joinSeconds().stream().allMatch(seconds -> seconds == null || seconds == 0),
+                "topics.partitions with applications.joinSeconds or topics.patternDiscoverySeconds needs persistent"
+                        + " topics, which keep a backlog, and which a pattern finds");
         // The launcher prepares a join with each topic's stats, which a partitioned topic keeps per partition
         require(!topics.partitioned() || !applications.unloadBeforeJoin()
                         && applications.skipMessages().stream().allMatch(skipped -> skipped == null || skipped == 0)
@@ -1291,6 +1306,14 @@ public record IotScenario(String serviceUrl, Warmup warmup, Measurement measurem
                         || applications.joinSeconds().get(i) == 0).count() <= 1,
                 "behaviors.brokerRestarts supports only one application of stream consumers from the start:"
                         + " several that subscribe to new topics at once can be refused");
+        require(brokerRestarts == null || !brokerRestarts.newTopics() || topics.subscribedByPattern()
+                        || topics.scalable() != null && topics.scalable().byNamespace() && latestJoinSeconds == 0,
+                "behaviors.brokerRestarts.newTopics needs topics.patternDiscoverySeconds or"
+                        + " topics.scalable.byNamespace, and doesn't support applications.joinSeconds");
+        // The new topics are like the others, and the stats have one time for all of a consumer's segments
+        require(brokerRestarts == null || !brokerRestarts.newTopics()
+                        || (topics.scalable() != null ? topics.scalable().initialSegments() : topics.partitions()) == 1,
+                "behaviors.brokerRestarts.newTopics needs topics of one segment or partition");
         require(topics.namespaceBundles() == null || topics.namespaceBundles() >= 1,
                 "topics.namespaceBundles must be at least 1");
         require(podPauses.intervalSeconds() >= 0 && podPauses.fraction() >= 0 && podPauses.fraction() <= 1
@@ -1388,6 +1411,11 @@ public record IotScenario(String serviceUrl, Warmup warmup, Measurement measurem
                         && Applications.SCALABLE_CONSUMERS.contains(applications.scalableConsumer()),
                 "topics.scalable needs applications.scalableConsumer, one of " + Applications.SCALABLE_CONSUMERS
                         + ", not " + applications.scalableConsumer());
+        // The dead letter topics would be in the namespace too, and public/default can have other topics
+        require(!topics.scalable().byNamespace() || Applications.QUEUE_CONSUMER.equals(applications.scalableConsumer())
+                        && topics.namespaceBundles() != null && !behaviors.processingFailures().enabled(),
+                "topics.scalable.byNamespace needs applications.scalableConsumer queue and topics.namespaceBundles,"
+                        + " and doesn't support behaviors.processingFailures");
         require(applications.subscriptionType() == null && applications.acknowledgment() == null,
                 "topics.scalable doesn't support applications.subscriptionType and acknowledgment, which"
                         + " applications.scalableConsumer decides");
@@ -1485,6 +1513,11 @@ public record IotScenario(String serviceUrl, Warmup warmup, Measurement measurem
         return Applications.STREAM_CONSUMER.equals(applications.scalableConsumer());
     }
 
+    /** The V5 consumers of a pod: one for each topic, or a single one for the namespace. */
+    int scalableConsumersPerPod() {
+        return topics.scalable().byNamespace() ? 1 : topics.count();
+    }
+
     /** The subscription type of the applications' consumers, on topics that aren't scalable. */
     public SubscriptionType subscriptionType() {
         return SubscriptionType.valueOf(applications.subscriptionType());
@@ -1563,7 +1596,7 @@ public record IotScenario(String serviceUrl, Warmup warmup, Measurement measurem
     }
 
     /** How long the measurement takes at the rate, in milliseconds; needs a rate. */
-    long plannedMeasurementMillis() {
+    public long plannedMeasurementMillis() {
         return plannedMeasurementMillis(measurement, rate);
     }
 
@@ -1706,6 +1739,11 @@ public record IotScenario(String serviceUrl, Warmup warmup, Measurement measurem
     /** The topic with the index, from 0 to {@code topics.count} - 1. */
     public String topicName(int topicIndex) {
         return topics.prefix() + topicIndex;
+    }
+
+    /** The name of a pod's consumers. A V5 consumer of a namespace adds each topic's name to it. */
+    public static String podName(int applicationIndex, int podIndex) {
+        return "iot-application-" + applicationIndex + "-pod-" + podIndex;
     }
 
     public String subscriptionName(int applicationIndex) {

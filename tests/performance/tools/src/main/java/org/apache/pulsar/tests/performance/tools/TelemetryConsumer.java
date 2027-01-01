@@ -425,7 +425,8 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
                     ? new LatestValueTracker(scenario.deviceCount()) : null;
             tracker = new DeviceSequenceTracker(scenario.deviceCount(), scenario.startsAtFirstSequence(index),
                     scenario.keepsDeviceOrder(), scenario.splits() != null);
-            details = new DeliveryDetails(scenario.podsPerApplication() * scenario.topicNames().size()
+            details = new DeliveryDetails(scenario.podsPerApplication()
+                    * (scenario.scalable() ? scenario.scalableConsumersPerPod() : scenario.topicCount())
                     * scenario.applications().receiveThreads());
             // Unknown until the launcher has reset the subscription, which it tells with the prepared join
             expectedMessages = scenario.resetToMillis(index) >= 0 ? -1 : scenario.expectedMessageCount(index);
@@ -1128,7 +1129,7 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
                     builder.topics(scenario.topicNames());
                 }
                 builder.subscriptionName(scenario.subscriptionName(index))
-                        .consumerName("iot-application-" + index + "-pod-" + podIndex)
+                        .consumerName(IotScenario.podName(index, podIndex))
                         .subscriptionType(scenario.subscriptionType())
                         .subscriptionInitialPosition(SubscriptionInitialPosition.Earliest)
                         .receiverQueueSize(receiverQueueSize());
@@ -1171,7 +1172,7 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
         private void startReceivingAtPace(Consumer<byte[]> consumer, MessageListener<byte[]> listener,
                                           ReceivePace pace, int podIndex) {
             Thread thread = new Thread(() -> receiveAtPace(consumer, listener, pace, stopping, receiveFailure),
-                    "iot-application-" + index + "-pod-" + podIndex + "-receive");
+                    IotScenario.podName(index, podIndex) + "-receive");
             thread.setDaemon(true);
             thread.start();
         }

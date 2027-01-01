@@ -63,9 +63,10 @@ On a machine that runs the tests for others, serve the reports root over HTTP an
 
 ### When a run fails
 
-A run that fails writes no report. The launcher stops the run as soon as the gateways' or the applications' container
-exits with an error, prints the failure in one line with its cause from the container's log, then shuts the cluster
-down, and the Gradle task fails:
+A run that fails writes no report, unless the failure is found after it's written, as when a pod didn't find a topic of
+`behaviors.brokerRestarts.newTopics`, which that report says. The launcher stops the run as soon as the gateways' or the
+applications' container exits with an error, prints the failure in one line with its cause from the container's log,
+then shuts the cluster down, and the Gradle task fails:
 
 ```
 00:41:42 The run failed: The applications exited with status 1: IllegalStateException: Cannot restart IoT client, caused by ... (log: .../applications/container.log.txt)
@@ -215,6 +216,7 @@ beside it, rendered with [commonmark-java](https://github.com/commonmark/commonm
 | `scalable-topics.json` | With scalable topics, each topic's layout epoch and segments before and after the workloads, the segments' entry buckets and each consumer's segments, see [Scalable topics](../scenarios/docs/iot-telemetry.md#scalable-topics) |
 | `segment-splits.json` | With `topics.scalable.splits`, each split: the topic, the segment, its new segments, when the launcher sent the request and had the answer, and the round. A merge has an entry for each of its two old segments. The report's Splits and merges section has a row for each round, and one for each round and application with the time until the new segments' first messages |
 | `broker-restarts.json`, `broker-stop-<n>.log.txt` | With `behaviors.brokerRestarts`, each broker's restart, with its times, bundles and the longest times without a message, and what the supervisor and the broker logged during the n-th stop. `broker-supervisor.conf` is the supervisor's settings that the run used |
+| `new-topics.json` | With `behaviors.brokerRestarts.newTopics`, each topic that the launcher added, the restarts before it, and the milliseconds from its creation until the last pod's consumer connected, or the pods that weren't seen on it and whether stats were lacking |
 | `metadata-store.json` | With `cluster.metadataStore: oxia`, Oxia's image, version, revision, shards and write-ahead log syncing, and the disk use of its database and write-ahead log at the workloads' start and end |
 | `metadata-operations.csv` | With `topicStats.source: metrics`, all the brokers' gets, puts and deletes in their metadata stores, the configuration metadata store included, since they started, and the puts and deletes that failed; other operations, such as range scans, aren't counted. One row per sample, with the times when its requests started and ended. The columns are `startEpochMillis`, `endEpochMillis`, `gets`, `puts`, `deletes`, `failedPuts` and `failedDeletes` |
 | `messages-per-partition.csv` | With `topicStats.source: metrics`, the messages published to each partition or segment, warmup included, from the brokers' counters after the run. An empty count is unknown. Not with `behaviors.brokerRestarts`, since a broker's counters begin anew with its restart |

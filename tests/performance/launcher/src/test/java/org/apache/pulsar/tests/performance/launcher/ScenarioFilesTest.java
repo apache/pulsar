@@ -283,6 +283,7 @@ public class ScenarioFilesTest {
                 {"iot-scalable-telemetry-stream-broker-crashes", "stream"},
                 {"iot-scalable-telemetry-reconnects", "queue"},
                 {"iot-scalable-telemetry-many-topics", "queue"},
+                {"iot-scalable-telemetry-namespace-consumers", "queue"},
                 {"iot-scalable-telemetry-stuck-pod", "queue"}, {"iot-scalable-telemetry-failures", "queue"}};
     }
 
@@ -312,6 +313,9 @@ public class ScenarioFilesTest {
             ObjectNode workload = (ObjectNode) loader.select(resolved, "workloads.iotTelemetry");
             ((ObjectNode) workload.path("gateways").path("producer")).remove("keyRouting");
             ((ObjectNode) workload.path("topics")).remove(List.of("prefix", "partitions", "scalable"));
+            if (scalableWorkload.topics().scalable().byNamespace()) {
+                ((ObjectNode) workload.path("topics")).remove("patternDiscoverySeconds");
+            }
             ((ObjectNode) workload.path("applications")).remove(List.of("subscriptionType", "acknowledgment",
                     "scalableConsumer", "receiveThreads"));
             ((ObjectNode) workload.path("applications").path("client")).remove("maxTotalReceiverQueueSize");
@@ -331,6 +335,30 @@ public class ScenarioFilesTest {
         assertThat(workload.podsPerApplication()).isEqualTo(2);
         assertThat(control.at("/topicStats/intervalSeconds").asInt()).isEqualTo(60);
         assertThat(control.at("/metrics/intervalSeconds").asInt()).isEqualTo(60);
+    }
+
+    @Test
+    public void theNamespaceConsumerScenariosHaveTimeForEachNewTopic() throws IOException {
+        for (String scenario : List.of("iot-scalable-telemetry-namespace-consumers",
+                "iot-scalable-telemetry-namespace-consumers-control")) {
+            ObjectNode resolved = resolve(SCENARIOS.resolve(scenario + ".yaml"), List.of());
+            IotScenario workload = workload(resolved);
+            assertThat(workload.topics().patternDiscoverySeconds()).as(scenario)
+                    .isEqualTo(workload.scalable() ? null : 60);
+            assertThat(!workload.scalable() || workload.topics().scalable().byNamespace()).as(scenario).isTrue();
+            assertThat(workload.topicNamespace()).as(scenario).isEqualTo("public/broker-restarts");
+            IotScenario.BrokerRestarts restarts = workload.behaviors().brokerRestarts();
+            assertThat(restarts).as(scenario).isEqualTo(new IotScenario.BrokerRestarts(120, 120, 90, false, true));
+            // The next stop comes after a restart of 40 s, the 10 s after its recovery, and the 70 s that a new topic
+            // may take. The measurement has two restarts
+            int expected = 40 + 10 + 70;
+            assertThat(restarts.intervalSeconds()).as(scenario).isGreaterThanOrEqualTo(expected);
+            assertThat(resolved.at("/cluster/brokers/replicas").asInt()).as(scenario).isEqualTo(2);
+            assertThat(workload.measurement().seconds()).as(scenario).isGreaterThanOrEqualTo(120 + 120 + expected);
+            // The launcher turns it off only for the topics of the workload
+            assertThat(resolved.at("/cluster/brokers/env/PULSAR_PREFIX_scalableTopicAutoScaleEnabled").asText())
+                    .as(scenario).isEqualTo("false");
+        }
     }
 
     @Test
@@ -478,7 +506,7 @@ public class ScenarioFilesTest {
                 ObjectNode resolved = resolve(SCENARIOS.resolve(scenario + ".yaml"), List.of());
                 IotScenario workload = workload(resolved);
                 IotScenario.BrokerRestarts restarts = workload.behaviors().brokerRestarts();
-                assertThat(restarts).as(scenario).isEqualTo(new IotScenario.BrokerRestarts(120, 60, 90, true));
+                assertThat(restarts).as(scenario).isEqualTo(new IotScenario.BrokerRestarts(120, 60, 90, true, false));
                 BrokerRestarts.requireSupported(restarts,
                         ClusterSettings.read(loader.mapper(), resolved.path("cluster")), false);
                 assertThat(workload.rate()).as(scenario).isEqualTo(5_000);

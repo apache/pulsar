@@ -144,14 +144,18 @@ final class BrokerRestarts implements AutoCloseable {
     private final Path coordinationDirectory;
     private final String runId;
     private final Consumer<String> status;
+    private final NewTopics newTopics;
     private final HttpClient http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(2)).build();
     private final CompletableFuture<Void> failure = new CompletableFuture<>();
     private final CompletableFuture<List<Restart>> made = new CompletableFuture<>();
     private volatile boolean closing;
     private Thread thread;
 
+    /** @param newTopics creates a topic at the start and after each restart; null for none */
     BrokerRestarts(List<BrokerContainer> brokers, String adminToken, IotScenario scenario, Set<String> sources,
-                   Path runOutput, Path coordinationDirectory, String runId, Consumer<String> status) {
+                   Path runOutput, Path coordinationDirectory, String runId, Consumer<String> status,
+                   NewTopics newTopics) {
+        this.newTopics = newTopics;
         this.brokers = brokers;
         this.adminToken = adminToken;
         this.scenario = scenario;
@@ -223,6 +227,10 @@ final class BrokerRestarts implements AutoCloseable {
             long measurementStart = MeasurementStartMarker.await(coordinationDirectory, runId,
                     System.nanoTime() + TimeUnit.DAYS.toNanos(1));
             long next = measurementStart + TimeUnit.SECONDS.toMillis(settings.startSeconds());
+            long measurementEnd = measurementStart + scenario.plannedMeasurementMillis();
+            if (newTopics != null) {
+                newTopics.add(0, measurementEnd);
+            }
             for (int i = 0; i < brokers.size(); i++) {
                 Thread.sleep(Math.max(0, next - System.currentTimeMillis()));
                 Restart restart = restart(i);
@@ -235,6 +243,10 @@ final class BrokerRestarts implements AutoCloseable {
                         seconds(restart.signalEpochMs(), restart.stoppedEpochMs()),
                         seconds(restart.signalEpochMs(), restart.readyEpochMs()),
                         seconds(restart.signalEpochMs(), restart.recoveredEpochMs())));
+                if (newTopics != null) {
+                    Thread.sleep(Math.max(0, windowEnd(restart) - System.currentTimeMillis()));
+                    newTopics.add(i + 1, measurementEnd);
+                }
             }
             made.complete(restarts);
         } catch (Exception e) {
@@ -474,7 +486,8 @@ final class BrokerRestarts implements AutoCloseable {
             throws Exception {
         List<Restart> restarts;
         try {
-            restarts = made.get(1, TimeUnit.SECONDS);
+            // The request that asks for a new topic's stats at the measurement's end may take longer
+            restarts = made.get(newTopics != null ? 20 : 1, TimeUnit.SECONDS);
         } catch (TimeoutException e) {
             throw new IllegalStateException("The workloads finished before every restart of behaviors.brokerRestarts");
         }
@@ -483,7 +496,9 @@ final class BrokerRestarts implements AutoCloseable {
             throw new IllegalStateException("The measurement ended less than " + AFTER_RECOVERY_MILLIS / 1000
                     + " s after the last broker's restart: make it longer");
         }
-        write(withGaps(restarts, scenario, sources.size(), measurementStartEpochMs, applicationsDirectory));
+        // The undisturbed time doesn't include the wait for the first new topic
+        write(withGaps(restarts, scenario, sources.size(), newTopics != null ? newTopics.firstEndedEpochMs()
+                : measurementStartEpochMs, applicationsDirectory));
         requireBacklogRead(restarts, scenario, sources.size(), applicationsDirectory);
     }
 

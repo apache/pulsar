@@ -185,6 +185,27 @@ public class RunReportTest {
     }
 
     @Test
+    public void showsTheNewTopicsAndWhetherEveryPodFoundThem() throws Exception {
+        String found = "{\"topic\": \"topic://public/sites/iot-3\", \"restarts\": 0, \"createdEpochMs\": 1500,"
+                + " \"attachedMillis\": 1234, \"missing\": []}";
+        StringBuilder report = new StringBuilder();
+        RunReport.appendNewTopics(report, mapper.readTree("[" + found + "]"), 1_000);
+        assertThat(report.toString()).contains("## New topics",
+                "| `topic://public/sites/iot-3` | 0.5 s | 0 | 1,234 ms |").doesNotContain("The run failed");
+        StringBuilder failed = new StringBuilder();
+        RunReport.appendNewTopics(failed, mapper.readTree("[" + found + ", {\"topic\": \"topic://public/sites/iot-4\","
+                + " \"restarts\": 1, \"createdEpochMs\": 61000, \"attachedMillis\": null,"
+                + " \"missing\": [\"app-0/a\", \"app-0/b\"], \"error\": null},"
+                + " {\"topic\": \"topic://public/sites/iot-5\","
+                + " \"attachedMillis\": null, \"missing\": [\"app-0/a\"],"
+                + " \"error\": \"refused | HTTP 500\\n\\tat a.B\"}]"), 1_000);
+        assertThat(failed.toString()).contains("| 0.5 s | 0 | 1,234 ms |",
+                "| `topic://public/sites/iot-4` | 60.0 s | 1 | not seen, 2 missing |",
+                "| unknown, `refused \\| HTTP 500` |\n",
+                "**The run failed**");
+    }
+
+    @Test
     public void showsWhatThePodBeforeDidWithADuplicate() throws Exception {
         JsonNode workload = mapper.readTree("{\"applications\": {\"subscriptionPrefix\": \"app-\"}}");
         List<JsonNode> consumers = List.of(mapper.readTree("{\"applicationIndex\": 0}"));
