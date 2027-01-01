@@ -100,6 +100,7 @@ import org.apache.pulsar.broker.service.persistent.SystemTopic;
 import org.apache.pulsar.client.admin.LongRunningProcessStatus;
 import org.apache.pulsar.client.api.CompressionType;
 import org.apache.pulsar.client.api.Consumer;
+import org.apache.pulsar.client.api.ConsumerBuilder;
 import org.apache.pulsar.client.api.CryptoKeyReader;
 import org.apache.pulsar.client.api.EncryptionKeyInfo;
 import org.apache.pulsar.client.api.Message;
@@ -134,6 +135,8 @@ import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.policies.data.BacklogQuota;
 import org.apache.pulsar.common.policies.data.BacklogQuota.BacklogQuotaType;
 import org.apache.pulsar.common.policies.data.ClusterData;
+import org.apache.pulsar.common.policies.data.InactiveTopicDeleteMode;
+import org.apache.pulsar.common.policies.data.InactiveTopicPolicies;
 import org.apache.pulsar.common.policies.data.PersistentTopicInternalStats;
 import org.apache.pulsar.common.policies.data.RetentionPolicies;
 import org.apache.pulsar.common.policies.data.SubscribeRate;
@@ -3336,6 +3339,52 @@ public class CompactionTest extends MockedPulsarServiceBaseTest {
                 admin.topics().compactionStatus(topic).status, LongRunningProcessStatus.Status.SUCCESS));
     }
 
+    @Test(timeOut = 60000)
+    public void testTombstoneAfterSnapshotLedgerTrim() throws Exception {
+        String topic = newUniqueName("persistent://my-tenant/my-ns/trim-after-snapshot");
+        admin.topics().createNonPartitionedTopic(topic);
+        admin.topics().createSubscription(topic, "hold", MessageId.earliest);
+        @Cleanup
+        Producer<String> producer = pulsarClient.newProducer(Schema.STRING).topic(topic).enableBatching(false).create();
+        producer.newMessage().key("a").value("first").send();
+        producer.newMessage().key("b").value("second").send();
+        triggerAndWaitCompaction(topic);
+
+        @Cleanup
+        Reader<String> reader = pulsarClient.newReader(Schema.STRING).topic(topic).readCompacted(true)
+                .receiverQueueSize(1).startMessageId(MessageId.earliest).create();
+        assertEquals(reader.readNext(10, TimeUnit.SECONDS).getKey(), "a");
+        assertEquals(reader.readNext(10, TimeUnit.SECONDS).getKey(), "b");
+
+        PersistentTopic persistentTopic = (PersistentTopic) pulsar.getBrokerService()
+                .getTopicReference(topic).orElseThrow();
+        ManagedLedgerImpl ml = (ManagedLedgerImpl) persistentTopic.getManagedLedger();
+        ml.getConfig().setMaxEntriesPerLedger(2);
+        ml.getConfig().setMinimumRolloverTime(0, TimeUnit.MILLISECONDS);
+        ml.rollCurrentLedgerIfFull();
+        Awaitility.await().until(() -> ml.getLedgersInfo().size() == 2);
+        ml.getConfig().setMaxEntriesPerLedger(100);
+        admin.topics().deleteSubscription(topic, "hold");
+        Awaitility.await().untilAsserted(() -> {
+            admin.topics().trimTopic(topic);
+            assertEquals(ml.getLedgersInfo().size(), 1);
+        });
+
+        // Fill the receiver queue so the tombstone stays unread until after the second compaction.
+        producer.newMessage().key("c").value("queued").send();
+        producer.newMessage().key("a").send();
+        MessageIdAdv last = (MessageIdAdv) producer.newMessage().key("d").value("last").send();
+        admin.topics().triggerCompaction(topic);
+        Awaitility.await().untilAsserted(() -> assertTrue(persistentTopic.getTopicCompactionService()
+                .getLastCompactedPosition().get().compareTo(last.getLedgerId(), last.getEntryId()) >= 0));
+
+        assertEquals(reader.readNext(10, TimeUnit.SECONDS).getKey(), "c");
+        Message<String> deletion = reader.readNext(10, TimeUnit.SECONDS);
+        assertNotNull(deletion);
+        assertEquals(deletion.getKey(), "a");
+        assertNull(deletion.getValue());
+    }
+
     /**
      * A readCompacted reader that already finished the compacted snapshot must receive the tombstones published
      * afterwards, even when a second compaction removes them before they are read. A reader created after that
@@ -3546,6 +3595,58 @@ public class CompactionTest extends MockedPulsarServiceBaseTest {
         assertEquals(reader.readNext(10, TimeUnit.SECONDS).getValue(), "inside");
     }
 
+    @Test(timeOut = 60000)
+    public void testInactiveTopicWithCompactedReader() throws Exception {
+        String ns = newUniqueName("my-tenant/gc");
+        admin.namespaces().createNamespace(ns, Set.of(configClusterName));
+        var mode = InactiveTopicDeleteMode.delete_when_subscriptions_caught_up;
+        admin.namespaces().setInactiveTopicPolicies(ns, new InactiveTopicPolicies(mode, 0, true));
+        String topic = "persistent://" + ns + "/compacted";
+        PersistentTopic persistentTopic;
+        try (var producer = pulsarClient.newProducer(Schema.STRING).topic(topic).enableBatching(false).create()) {
+            persistentTopic = (PersistentTopic) pulsar.getBrokerService().getTopicReference(topic).orElseThrow();
+            for (int i = 0; i < 4; i++) {
+                producer.newMessage().key("key-" + i).value("value-" + i).send();
+            }
+            var ml = (ManagedLedgerImpl) persistentTopic.getManagedLedger();
+            ml.getConfig().setMaxEntriesPerLedger(4);
+            ml.getConfig().setMinimumRolloverTime(0, TimeUnit.MILLISECONDS);
+            ml.rollCurrentLedgerIfFull();
+            Awaitility.await().untilAsserted(() -> assertEquals(ml.getLedgersInfo().size(), 2));
+            triggerAndWaitCompaction(topic);
+            Awaitility.await().untilAsserted(() -> {
+                var trimmed = new CompletableFuture<Void>();
+                ml.trimConsumedLedgersInBackground(trimmed);
+                trimmed.get();
+                assertEquals(ml.getNumberOfEntries(), 0L);
+            });
+        }
+        Awaitility.await().until(() -> !persistentTopic.isActive(mode));
+        // With no prefetch, the first compacted read has not started yet.
+        try (var reader = pulsarClient.newReader(Schema.STRING).topic(topic).readCompacted(true)
+                .startMessageId(MessageId.earliest).receiverQueueSize(0).create()) {
+            assertTrue(reader.isConnected());
+            assertTrue(persistentTopic.isActive(mode));
+        }
+        Awaitility.await().until(() -> !persistentTopic.isActive(mode));
+        try (var reader = pulsarClient.newReader(Schema.STRING).topic(topic).readCompacted(true)
+                .startMessageId(MessageId.earliest).receiverQueueSize(1).create()) {
+            assertEquals(reader.readNext(5, TimeUnit.SECONDS).getValue(), "value-0");
+            persistentTopic.checkGC();
+            assertFalse(persistentTopic.isFenced());
+            assertTrue(persistentTopic.isActive(mode));
+            // Simulate an inactivity scan that ran before the reader connected.
+            var staleScan = spy(persistentTopic);
+            Mockito.doReturn(false).when(staleScan).isActive(mode);
+            staleScan.checkGC();
+            assertFalse(staleScan.isFenced());
+            for (int i = 1; i < 4; i++) {
+                assertEquals(reader.readNext(5, TimeUnit.SECONDS).getValue(), "value-" + i);
+            }
+            Awaitility.await().until(() -> !persistentTopic.isActive(mode));
+        }
+    }
+
     private ManagedCursorInfo readCursorInfo(String ledgerName, String cursorName) throws InterruptedException {
         MetaStore metaStore =
                 ((ManagedLedgerFactoryImpl) pulsar.getDefaultManagedLedgerFactory()).getMetaStore();
@@ -3754,6 +3855,75 @@ public class CompactionTest extends MockedPulsarServiceBaseTest {
         assertEquals(receiveUntilMarker(consumer, Schema.STRING, "marker"), List.of());
     }
 
+    @Test(timeOut = 60000)
+    public void testLateIndividualAckAfterRewindKeepsCompactedEntries() throws Exception {
+        String topic = newUniqueName("persistent://my-tenant/my-ns/late-ack-rewind-compacted");
+        @Cleanup Producer<String> producer = pulsarClient.newProducer(Schema.STRING).topic(topic)
+                .enableBatching(false).create();
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) ((PersistentTopic) pulsar.getBrokerService()
+                .getTopicIfExists(topic).get().orElseThrow()).getManagedLedger();
+        ledger.getConfig().setRetentionTime(-1, TimeUnit.MINUTES);
+        ledger.getConfig().setRetentionSizeInMB(-1);
+        ledger.getConfig().setMaxEntriesPerLedger(2);
+        ledger.getConfig().setMinimumRolloverTime(0, TimeUnit.MILLISECONDS);
+        for (int i = 0; i < 4; i++) {
+            if (i == 3) {
+                // Keep the second ledger open so only the first one can be trimmed.
+                ledger.getConfig().setMaxEntriesPerLedger(3);
+            }
+            producer.newMessage().key("key-" + i).value("value-" + i).send();
+        }
+        Awaitility.await().untilAsserted(() -> assertEquals(ledger.getLedgersInfo().size(), 2));
+
+        @Cleanup Consumer<String> consumer = pulsarClient.newConsumer(Schema.STRING).topic(topic)
+                .subscriptionName("sub").subscriptionMode(SubscriptionMode.NonDurable)
+                .subscriptionInitialPosition(SubscriptionInitialPosition.Earliest)
+                .readCompacted(true).receiverQueueSize(4)
+                .acknowledgmentGroupTime(0, TimeUnit.MILLISECONDS).isAckReceiptEnabled(true)
+                .startPaused(true).subscribe();
+        triggerAndWaitCompaction(topic);
+        ledger.getConfig().setRetentionTime(0, TimeUnit.MILLISECONDS);
+        ledger.getConfig().setRetentionSizeInMB(0);
+        Awaitility.await().untilAsserted(() -> {
+            CompletableFuture<Void> trimmed = new CompletableFuture<>();
+            ledger.trimConsumedLedgersInBackground(trimmed);
+            trimmed.get();
+            assertEquals(ledger.getLedgersInfo().size(), 1);
+        });
+
+        consumer.resume();
+        Awaitility.await().untilAsserted(() -> assertEquals(((ConsumerImpl<?>) consumer).numMessagesInQueue(), 4));
+        consumer.pause();
+
+        List<Message<String>> received = new ArrayList<>();
+        for (int i = 0; i < 4; i++) {
+            Message<String> message = consumer.receive(10, TimeUnit.SECONDS);
+            assertNotNull(message);
+            assertEquals(message.getKey(), "key-" + i);
+            received.add(message);
+        }
+        consumer.acknowledgeAsync(received.get(3)).get(10, TimeUnit.SECONDS);
+
+        PersistentTopic persistentTopic = (PersistentTopic) pulsar.getBrokerService()
+                .getTopicReference(topic).orElseThrow();
+        PersistentSubscription subscription = persistentTopic.getSubscription("sub");
+        assertNotNull(subscription);
+        MessageIdAdv firstMessageId = (MessageIdAdv) received.get(0).getMessageId();
+        Position firstPosition = PositionFactory.create(firstMessageId.getLedgerId(),
+                firstMessageId.getEntryId());
+        consumer.redeliverUnacknowledgedMessages();
+        Awaitility.await().untilAsserted(() ->
+                assertEquals(subscription.getCursor().getReadPosition(), firstPosition));
+
+        consumer.acknowledgeAsync(received.get(0)).get(10, TimeUnit.SECONDS);
+        consumer.resume();
+        List<String> redelivered = new ArrayList<>();
+        for (Message<String> message : receiveUntilMarker(consumer, Schema.STRING, "marker")) {
+            redelivered.add(message.getKey());
+        }
+        assertEquals(redelivered, List.of("key-1", "key-2"));
+    }
+
     @DataProvider(name = "truncatedBatchValidPrefixCases")
     public Object[][] truncatedBatchValidPrefixCases() {
         return new Object[][] {
@@ -3928,6 +4098,56 @@ public class CompactionTest extends MockedPulsarServiceBaseTest {
         }
     }
 
+    @Test(timeOut = 60000)
+    public void testClearNamespaceBacklogKeepsCompactionCursor() throws Exception {
+        String namespace = "my-tenant/clear-backlog-" + UUID.randomUUID();
+        String topic = "persistent://" + namespace + "/topic";
+        admin.namespaces().createNamespace(namespace, Set.of(configClusterName));
+        try {
+            admin.topics().createNonPartitionedTopic(topic);
+            @Cleanup Producer<String> producer = pulsarClient.newProducer(Schema.STRING)
+                    .topic(topic).enableBatching(false).create();
+            producer.newMessage().key("key").value("value").send();
+            triggerAndWaitCompaction(topic);
+
+            PersistentTopicInternalStats stats = admin.topics().getInternalStats(topic);
+            String compactionPosition = stats.cursors.get(COMPACTION_SUBSCRIPTION).markDeletePosition;
+            Long compactedLedger = stats.cursors.get(COMPACTION_SUBSCRIPTION).properties.get(
+                    Compactor.COMPACTED_TOPIC_LEDGER_PROPERTY);
+            assertNotNull(compactedLedger);
+
+            admin.topics().createSubscription(topic, "sub", MessageId.earliest);
+            producer.newMessage().key("key").value(null).send();
+
+            admin.namespaces().clearNamespaceBacklog(namespace);
+
+            assertEquals(admin.topics().getStats(topic).getSubscriptions().get("sub").getMsgBacklog(), 0);
+            stats = admin.topics().getInternalStats(topic);
+            assertEquals(stats.cursors.get(COMPACTION_SUBSCRIPTION).markDeletePosition, compactionPosition);
+            assertEquals(stats.cursors.get(COMPACTION_SUBSCRIPTION).properties.get(
+                    Compactor.COMPACTED_TOPIC_LEDGER_PROPERTY), compactedLedger);
+
+            admin.topics().unload(topic);
+            @Cleanup Reader<String> reader = pulsarClient.newReader(Schema.STRING)
+                    .topic(topic).readCompacted(true).startMessageId(MessageId.earliest).create();
+            Map<String, String> values = new HashMap<>();
+            while (true) {
+                Message<String> message = reader.readNext(2, TimeUnit.SECONDS);
+                if (message == null) {
+                    break;
+                }
+                if (message.getValue() == null) {
+                    values.remove(message.getKey());
+                } else {
+                    values.put(message.getKey(), message.getValue());
+                }
+            }
+            assertThat(values).isEmpty();
+        } finally {
+            deleteNamespaceWithRetry(namespace, true, admin);
+        }
+    }
+
     private byte[] buildBatchEntry(int batchSize, List<Pair<String, byte[]>> records, Set<Integer> compactedOutIndexes,
                                    CompressionType compressionType, long publishTime, long sequenceId) {
         return buildBatchEntry(batchSize, records, compactedOutIndexes, compressionType, publishTime, sequenceId, -1);
@@ -4097,5 +4317,208 @@ public class CompactionTest extends MockedPulsarServiceBaseTest {
             assertEquals(message.getKey(), key);
         }
         assertNull(consumer.receive(1, TimeUnit.SECONDS));
+    }
+
+    @Test(timeOut = 60000)
+    public void testRedeliverMessagesOfTrimmedLedger() throws Exception {
+        final String topic = newUniqueName("persistent://my-tenant/my-ns/redeliver-trimmed-ledger");
+        publishAndTrimFirstLedger(topic);
+
+        @Cleanup
+        Consumer<String> consumer = compactedConsumer(topic, SubscriptionType.Exclusive).subscribe();
+        assertEquals(receiveKeys(consumer, 3), List.of("key-0", "key-1", "key-2"));
+
+        // Nothing was acknowledged. The second redelivery checks that the first one didn't change the start.
+        for (int i = 0; i < 2; i++) {
+            consumer.redeliverUnacknowledgedMessages();
+            assertEquals(receiveKeys(consumer, 3), List.of("key-0", "key-1", "key-2"));
+        }
+        assertEquals(receiveUntilMarker(consumer, Schema.STRING, "marker"), List.of());
+    }
+
+    @Test(timeOut = 60000)
+    public void testFailoverWithMessagesOfTrimmedLedger() throws Exception {
+        final String topic = newUniqueName("persistent://my-tenant/my-ns/failover-trimmed-ledger");
+        publishAndTrimFirstLedger(topic);
+
+        Consumer<String> consumer1 = compactedConsumer(topic, SubscriptionType.Failover)
+                .consumerName("consumer-1").subscribe();
+        assertEquals(receiveKeys(consumer1, 3), List.of("key-0", "key-1", "key-2"));
+
+        // Whichever consumer is active after the second one subscribes, it is the second one after the close
+        @Cleanup
+        Consumer<String> consumer2 = compactedConsumer(topic, SubscriptionType.Failover)
+                .consumerName("consumer-2").subscribe();
+        consumer1.close();
+        assertEquals(receiveKeys(consumer2, 3), List.of("key-0", "key-1", "key-2"));
+        assertEquals(receiveUntilMarker(consumer2, Schema.STRING, "marker"), List.of());
+    }
+
+    @Test(timeOut = 60000)
+    public void testRedeliverAfterAcknowledgingMessagesOfTrimmedLedger() throws Exception {
+        final String topic = newUniqueName("persistent://my-tenant/my-ns/redeliver-after-ack-trimmed-ledger");
+        ManagedLedgerImpl ml = publishAndTrimFirstLedger(topic);
+        long firstRetainedLedgerId = ml.getLedgersInfo().firstKey();
+
+        @Cleanup
+        Producer<String> producer = pulsarClient.newProducer(Schema.STRING).topic(topic)
+                .enableBatching(false).create();
+        producer.newMessage().key("key-3").value("value-3").send();
+
+        // Acknowledge individually: the client drops messages up to its last cumulative acknowledgment by itself
+        @Cleanup
+        Consumer<String> consumer = compactedConsumer(topic, SubscriptionType.Exclusive).subscribe();
+        for (int i = 0; i < 4; i++) {
+            Message<String> message = consumer.receive(10, TimeUnit.SECONDS);
+            assertNotNull(message);
+            assertEquals(message.getKey(), "key-" + i);
+            consumer.acknowledge(message);
+        }
+
+        producer.newMessage().key("key-4").value("value-4").send();
+        awaitMarkDeleteAtStartOfNextLedger(ml, topic, firstRetainedLedgerId);
+        assertEquals(receiveKeys(consumer, 1), List.of("key-4"));
+
+        consumer.redeliverUnacknowledgedMessages();
+        assertEquals(receiveKeys(consumer, 1), List.of("key-4"));
+        assertEquals(receiveUntilMarker(consumer, Schema.STRING, "marker"), List.of());
+    }
+
+    @Test(timeOut = 60000)
+    public void testAcknowledgeMessagesOfTrimmedLedgerBeforeRedelivery() throws Exception {
+        final String topic = newUniqueName("persistent://my-tenant/my-ns/ack-before-redelivery-trimmed-ledger");
+        ManagedLedgerImpl ml = publishAndTrimFirstLedger(topic);
+        long firstRetainedLedgerId = ml.getLedgersInfo().firstKey();
+
+        @Cleanup
+        Producer<String> producer = pulsarClient.newProducer(Schema.STRING).topic(topic)
+                .enableBatching(false).create();
+        producer.newMessage().key("key-3").value("value-3").send();
+
+        // The paused consumer has no permits left after 4 messages, so the redelivery request only rewinds the cursor
+        @Cleanup
+        Consumer<String> consumer = compactedConsumer(topic, SubscriptionType.Exclusive).receiverQueueSize(4)
+                .subscribe();
+        consumer.pause();
+        List<Message<String>> messages = new ArrayList<>();
+        for (int i = 0; i < 4; i++) {
+            Message<String> message = consumer.receive(10, TimeUnit.SECONDS);
+            assertNotNull(message);
+            assertEquals(message.getKey(), "key-" + i);
+            messages.add(message);
+        }
+        consumer.redeliverUnacknowledgedMessages();
+        ManagedCursor cursor = getCursor(topic);
+        Awaitility.await().untilAsserted(() -> assertEquals(cursor.getReadPosition(),
+                PositionFactory.create(firstRetainedLedgerId, 0)));
+
+        // Everything is acknowledged before the consumer has permits for the next read
+        for (Message<String> message : messages) {
+            consumer.acknowledge(message);
+        }
+        producer.newMessage().key("key-4").value("value-4").send();
+        awaitMarkDeleteAtStartOfNextLedger(ml, topic, firstRetainedLedgerId);
+        consumer.resume();
+        assertEquals(receiveKeys(consumer, 1), List.of("key-4"));
+
+        consumer.redeliverUnacknowledgedMessages();
+        assertEquals(receiveKeys(consumer, 1), List.of("key-4"));
+        assertEquals(receiveUntilMarker(consumer, Schema.STRING, "marker"), List.of());
+    }
+
+    @DataProvider
+    public Object[][] resetToEarliest() {
+        return new Object[][] {{true}, {false}};
+    }
+
+    @Test(timeOut = 60000, dataProvider = "resetToEarliest")
+    public void testRedeliverAfterResetWithStandbyConsumer(boolean resetToEarliest) throws Exception {
+        final String topic = newUniqueName("persistent://my-tenant/my-ns/redeliver-after-reset-trimmed-ledger");
+        publishAndTrimFirstLedger(topic);
+
+        @Cleanup
+        Consumer<String> consumer = compactedConsumer(topic, SubscriptionType.Failover)
+                .consumerName("consumer-1").subscribe();
+        assertEquals(receiveKeys(consumer, 2), List.of("key-0", "key-1"));
+        Message<String> retained = consumer.receive(10, TimeUnit.SECONDS);
+        assertNotNull(retained);
+
+        // With a standby consumer connected, the dispatcher keeps its state across the reset
+        @Cleanup
+        Consumer<String> standby = compactedConsumer(topic, SubscriptionType.Failover)
+                .consumerName("consumer-2").priorityLevel(1).subscribe();
+        admin.topics().resetCursor(topic, "sub", resetToEarliest ? MessageId.earliest : retained.getMessageId());
+
+        // The redelivery doesn't go back further than the reset did
+        List<String> expected = resetToEarliest ? List.of("key-0", "key-1", "key-2") : List.of("key-2");
+        assertEquals(receiveKeys(consumer, expected.size()), expected);
+        consumer.redeliverUnacknowledgedMessages();
+        assertEquals(receiveKeys(consumer, expected.size()), expected);
+        assertEquals(receiveUntilMarker(consumer, Schema.STRING, "marker"), List.of());
+    }
+
+    private ManagedCursor getCursor(String topic) throws Exception {
+        return ((PersistentTopic) pulsar.getBrokerService().getTopicIfExists(topic).get().orElseThrow())
+                .getSubscription("sub").getCursor();
+    }
+
+    /**
+     * When all messages of a ledger are acknowledged, the managed ledger moves the mark-delete position to the start
+     * of the next ledger. It does so on a rollover, which may come before the acknowledgment.
+     */
+    private void awaitMarkDeleteAtStartOfNextLedger(ManagedLedgerImpl ml, String topic, long ledgerId)
+            throws Exception {
+        ManagedCursor cursor = getCursor(topic);
+        Awaitility.await().untilAsserted(() -> {
+            ml.maybeUpdateCursorBeforeTrimmingConsumedLedger().get();
+            assertTrue(cursor.getMarkDeletedPosition().getLedgerId() > ledgerId);
+            assertEquals(cursor.getMarkDeletedPosition().getEntryId(), -1L);
+        });
+    }
+
+    /**
+     * Publishes key-0 to key-2, compacts them and trims the original ledger of key-0 and key-1, so that these two
+     * are only left in the compacted ledger.
+     */
+    private ManagedLedgerImpl publishAndTrimFirstLedger(String topic) throws Exception {
+        @Cleanup
+        Producer<String> producer = pulsarClient.newProducer(Schema.STRING).topic(topic)
+                .enableBatching(false).create();
+        ManagedLedgerImpl ml = (ManagedLedgerImpl) ((PersistentTopic) pulsar.getBrokerService()
+                .getTopicIfExists(topic).get().orElseThrow()).getManagedLedger();
+        ml.getConfig().setRetentionTime(-1, TimeUnit.MINUTES);
+        ml.getConfig().setRetentionSizeInMB(-1);
+        ml.getConfig().setMaxEntriesPerLedger(2);
+        ml.getConfig().setMinimumRolloverTime(0, TimeUnit.MILLISECONDS);
+        for (int i = 0; i < 3; i++) {
+            producer.newMessage().key("key-" + i).value("value-" + i).send();
+        }
+        assertEquals(ml.getLedgersInfo().size(), 2);
+        triggerAndWaitCompaction(topic);
+
+        ml.getConfig().setRetentionTime(0, TimeUnit.MILLISECONDS);
+        ml.getConfig().setRetentionSizeInMB(0);
+        Awaitility.await().untilAsserted(() -> {
+            CompletableFuture<Void> trimFuture = new CompletableFuture<>();
+            ml.trimConsumedLedgersInBackground(trimFuture);
+            trimFuture.get();
+            assertEquals(ml.getLedgersInfo().size(), 1);
+        });
+        return ml;
+    }
+
+    private ConsumerBuilder<String> compactedConsumer(String topic, SubscriptionType subscriptionType) {
+        return pulsarClient.newConsumer(Schema.STRING).topic(topic).subscriptionName("sub")
+                .subscriptionType(subscriptionType).readCompacted(true)
+                .subscriptionInitialPosition(SubscriptionInitialPosition.Earliest);
+    }
+
+    private static List<String> receiveKeys(Consumer<String> consumer, int count) throws PulsarClientException {
+        List<String> keys = new ArrayList<>();
+        Message<String> message;
+        while (keys.size() < count && (message = consumer.receive(10, TimeUnit.SECONDS)) != null) {
+            keys.add(message.getKey());
+        }
+        return keys;
     }
 }
