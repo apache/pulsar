@@ -443,8 +443,11 @@ public class TypedMessageBuilderImplTest {
         var present = new KeyValue<>("k", "v");
         var nullKey = new KeyValue<>(null, "v");
         var nullValue = new KeyValue<>("k", null);
+        var empty = new KeyValue<>("", "");
+        var bothNull = new KeyValue<String, String>(null, null);
         return new Object[][] {
                 {nullKey, present}, {present, nullKey}, {nullValue, present}, {present, nullValue},
+                {bothNull, empty}, {empty, bothNull},
                 {present, null}, {null, present}
         };
     }
@@ -465,7 +468,8 @@ public class TypedMessageBuilderImplTest {
             assertThat(message.getValue()).isEqualTo(expected);
             assertThat(message.hasKey()).isEqualTo(expected.getKey() != null);
             assertThat(message.hasBase64EncodedKey()).isEqualTo(expected.getKey() != null);
-            assertThat(message.getDataBuffer().readableBytes()).isEqualTo(expected.getValue() == null ? 0 : 1);
+            int expectedSize = expected.getValue() == null ? 0 : Schema.STRING.encode(expected.getValue()).length;
+            assertThat(message.getDataBuffer().readableBytes()).isEqualTo(expectedSize);
         } finally {
             message.getDataBuffer().release();
             message.recycle();

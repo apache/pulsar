@@ -482,6 +482,26 @@ public class TopicNameTest {
         // so fromPersistenceNamingEncoding is not applicable for topic://
     }
 
+    @DataProvider
+    public Object[][] segmentParentNames() {
+        return new Object[][] {
+                {"a/b", "a%2Fb"},
+                {"a%2Fb", "a%252Fb"}
+        };
+    }
+
+    @Test(dataProvider = "segmentParentNames")
+    public void testSegmentParentAfterPersistenceRoundTrip(String parentName, String encodedParentName) {
+        String segment = "segment://tenant/ns/" + parentName + "/0000-ffff-1";
+        String ledgerName = TopicName.get(segment).getPersistenceNamingEncoding();
+        assertThat(ledgerName).isEqualTo("tenant/ns/segment/" + encodedParentName + "/0000-ffff-1");
+
+        String restored = TopicName.fromPersistenceNamingEncoding(ledgerName);
+        assertThat(restored).isEqualTo(segment);
+        assertThat(TopicName.get(restored).toScalableTopic())
+                .isEqualTo(TopicName.get("topic://tenant/ns/" + parentName));
+    }
+
     @Test
     public void testScalableTopicSchemaName() {
         // topic:// schema name (uses tenant/namespacePortion/encodedLocalName)

@@ -162,6 +162,20 @@ public class ReaderImplTest {
 
     @Test
     @SuppressWarnings("unchecked")
+    public void testReaderInterceptorsAreIndependentOfInputArray() {
+        ReaderBuilderImpl<byte[]> builder = new ReaderBuilderImpl<>(client, Schema.BYTES);
+        ReaderInterceptor<byte[]> first = mock(ReaderInterceptor.class);
+        ReaderInterceptor<byte[]> second = mock(ReaderInterceptor.class);
+        ReaderInterceptor<byte[]>[] interceptors = new ReaderInterceptor[] {first, second};
+        builder.intercept(interceptors);
+
+        interceptors[0] = second;
+
+        assertThat(builder.getConf().getReaderInterceptorList()).containsExactly(first, second);
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
     public void testReaderKeepsItsRangesAndInterceptors() {
         PulsarClientImpl recordingClient = mock(PulsarClientImpl.class);
         ArgumentCaptor<ReaderConfigurationData<byte[]>> created =
