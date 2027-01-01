@@ -2925,6 +2925,31 @@ public class ConsumerImplTest {
     }
 
     @DataProvider
+    public static Object[][] compactedReadSubscriptions() {
+        return new Object[][] {{"__compaction", 0}, {"test-sub", 1}};
+    }
+
+    @Test(dataProvider = "compactedReadSubscriptions")
+    public void testSeekAcknowledgmentsOnCompactedReads(String subscription, int expectedAcks) {
+        ConsumerConfigurationData<byte[]> conf = new ConsumerConfigurationData<>();
+        conf.setSubscriptionName(subscription);
+        conf.setReadCompacted(true);
+        consumer = ConsumerImpl.newConsumerImpl(consumer.client, PERSISTENT_TOPIC, conf,
+                executorProvider, -1, false, new CompletableFuture<>(), MessageId.earliest, Schema.BYTES, null, true);
+        ClientCnx cnx = ClientTestFixtures.mockClientCnx();
+        consumer.setClientCnx(cnx);
+        consumer.setState(HandlerState.State.Ready);
+
+        assertThat(consumer.seekAsync(new MessageIdImpl(1L, 2L, -1))).isCompleted();
+        List<BaseCommand> commands = captureWrittenCommands();
+        deliverSingleMessage(cnx, 2L);
+
+        assertThat(consumer.getAvailablePermits()).as("the skipped message returns its permit").isOne();
+        assertThat(commands).filteredOn(BaseCommand::hasAck)
+                .as("only the compactor can acknowledge its cursor when it publishes a ledger").hasSize(expectedAcks);
+    }
+
+    @DataProvider
     public static Object[][] startMessageIdInclusive() {
         return new Object[][] {{false}, {true}};
     }
