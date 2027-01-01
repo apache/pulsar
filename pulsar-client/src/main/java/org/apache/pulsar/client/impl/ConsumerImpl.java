@@ -210,6 +210,9 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
     @VisibleForTesting
     final AtomicReference<SeekStatus> seekStatus;
     private volatile CompletableFuture<Void> seekFuture;
+    // Count successful seeks on the connection thread, in order with message delivery.
+    private final AtomicLong seekCount = new AtomicLong();
+    private volatile long seekCountAtLastDelivery = -1;
 
     private final MessageIdAdv initialStartMessageId;
 
@@ -1231,7 +1234,14 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                 internalPinnedExecutor.execute(() -> seekFuture.complete(null));
             }
             return;
-        } else if (!updateStartMessageId || subscriptionMode == SubscriptionMode.Durable) {
+        } else if (!updateStartMessageId) {
+            return;
+        } else if (subscriptionMode == SubscriptionMode.Durable) {
+            // A cursor reset reconnects the consumer at the broker's position. A previous seek must not
+            // filter that replay, but keep its boundary if we reconnected before the first delivery.
+            if (seekCountAtLastDelivery == seekCount.get()) {
+                startMessageId = null;
+            }
             return;
         }
 
@@ -1626,6 +1636,12 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
     }
 
     void messageReceived(CommandMessage cmdMessage, ByteBuf headersAndPayload, ClientCnx cnx) {
+        if (subscriptionMode == SubscriptionMode.Durable && startMessageId != null) {
+            long currentSeek = seekCount.get();
+            if (seekCountAtLastDelivery != currentSeek && cnx == cnx()) {
+                seekCountAtLastDelivery = currentSeek;
+            }
+        }
         long[] ackSet = EMPTY_ACK_SET;
         if (cmdMessage.getAckSetsCount() > 0) {
             ackSet = new long[cmdMessage.getAckSetsCount()];
@@ -3197,6 +3213,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
 
                 lastDequeuedMessageId = MessageId.earliest;
 
+                seekCount.incrementAndGet();
                 clearIncomingMessages();
                 CompletableFuture<Void> future = null;
                 synchronized (this) {
