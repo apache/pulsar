@@ -80,6 +80,7 @@ public class ManagedCursorTerminalReadTest extends MockedBookKeeperTestCase {
     @Test(timeOut = 20000)
     public void delayedCheckAfterCloseCannotFailTheReadAgain() throws Exception {
         try (Fixture fixture = fixture("close-before-delayed-check", true)) {
+            fixture.ledger.terminate();
             Probe probe = new Probe();
             read(fixture.cursor, probe);
             fixture.cursor.close();
@@ -93,6 +94,7 @@ public class ManagedCursorTerminalReadTest extends MockedBookKeeperTestCase {
     @Test(timeOut = 20000)
     public void delayedCheckAfterCloseCannotFailACancelledRead() throws Exception {
         try (Fixture fixture = fixture("cancel-before-close", true)) {
+            fixture.ledger.terminate();
             Probe probe = new Probe();
             read(fixture.cursor, probe);
             assertTrue(fixture.cursor.cancelPendingReadRequest());
@@ -107,6 +109,7 @@ public class ManagedCursorTerminalReadTest extends MockedBookKeeperTestCase {
     @Test(timeOut = 20000)
     public void consecutiveTerminalReadsReleaseWaitOwnership() throws Exception {
         try (Fixture fixture = fixture("terminal-read-sequential", false)) {
+            fixture.ledger.terminate();
             Probe first = new Probe();
             read(fixture.cursor, first);
             ManagedLedgerException firstError = first.failure.get(5, TimeUnit.SECONDS);
@@ -127,6 +130,7 @@ public class ManagedCursorTerminalReadTest extends MockedBookKeeperTestCase {
     @Test(timeOut = 20000)
     public void terminalCallbackCanReenterWithoutCompletingTheNewReadTwice() throws Exception {
         try (Fixture fixture = fixture("terminal-read-reentry", false)) {
+            fixture.ledger.terminate();
             Probe second = new Probe();
             Probe first = new Probe(() -> read(fixture.cursor, second));
             read(fixture.cursor, first);
@@ -144,6 +148,7 @@ public class ManagedCursorTerminalReadTest extends MockedBookKeeperTestCase {
     @Test(timeOut = 20000)
     public void terminalObserverFailureIsNotDeliveredAsAnotherReadFailure() throws Exception {
         try (Fixture fixture = fixture("terminal-read-observer-failure", false)) {
+            fixture.ledger.terminate();
             Probe first = new Probe(() -> {
                 throw new IllegalStateException("injected terminal observer failure");
             });
@@ -161,6 +166,7 @@ public class ManagedCursorTerminalReadTest extends MockedBookKeeperTestCase {
     @Test(timeOut = 20000)
     public void cancelledDelayedTerminalCheckCannotClaimAReplacementRead() throws Exception {
         try (Fixture fixture = fixture("terminal-read-cancel-replace", true)) {
+            fixture.ledger.terminate();
             Probe cancelled = new Probe();
             read(fixture.cursor, cancelled);
             assertTrue(fixture.cursor.hasPendingReadRequest());
@@ -184,6 +190,7 @@ public class ManagedCursorTerminalReadTest extends MockedBookKeeperTestCase {
     @Test(timeOut = 20000)
     public void staleTerminalCheckCannotClaimAReplacementThatReusesItsOperation() throws Exception {
         try (Fixture fixture = fixture("terminal-read-reused-operation", true)) {
+            fixture.ledger.terminate();
             // OpReadEntry pooling is per thread: register on a Netty thread, like the broker's read threads.
             ReusedOperation reused = CompletableFuture.supplyAsync(() -> cancelUntilOperationIsReused(fixture),
                     task -> new FastThreadLocalThread(task).start()).get(10, TimeUnit.SECONDS);
@@ -224,6 +231,7 @@ public class ManagedCursorTerminalReadTest extends MockedBookKeeperTestCase {
                         operation.ctx);
                 return null;
             }).when(fixture.ledger).asyncReadEntries(any(OpReadEntry.class));
+            fixture.ledger.terminate();
             Probe probe = new Probe();
             read(fixture.cursor, probe);
             assertEquals(fixture.checks.size(), 1);
@@ -273,6 +281,7 @@ public class ManagedCursorTerminalReadTest extends MockedBookKeeperTestCase {
                 }
                 return invocation.callRealMethod();
             }).when(fixture.ledger).removeWaitingCursor(fixture.cursor);
+            fixture.ledger.terminate();
             ExecutorService threads = Executors.newFixedThreadPool(2);
             try {
                 Probe first = new Probe();
@@ -316,12 +325,13 @@ public class ManagedCursorTerminalReadTest extends MockedBookKeeperTestCase {
         }
     }
 
+    // Finish stubbing the spy before termination. The metadata callback can still call
+    // maybeOffloadInBackground on this ledger after terminate() returns.
     private Fixture fixture(String name, boolean delayed) throws Exception {
         ManagedLedgerConfig config = initManagedLedgerConfig(defaultConfig());
         config.setNewEntriesCheckDelayInMillis(delayed ? 1 : 0);
         ManagedLedgerImpl ledger = spy((ManagedLedgerImpl) factory.open(name, config));
         ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("cursor", InitialPosition.Earliest);
-        ledger.terminate();
         List<Runnable> checks = new ArrayList<>();
         if (delayed) {
             doAnswer(invocation -> {
