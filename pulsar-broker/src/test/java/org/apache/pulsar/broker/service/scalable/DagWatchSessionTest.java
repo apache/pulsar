@@ -28,6 +28,7 @@ import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertTrue;
+import static org.testng.Assert.expectThrows;
 import static org.testng.Assert.fail;
 import io.netty.buffer.ByteBuf;
 import io.netty.channel.Channel;
@@ -40,8 +41,11 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
+import org.apache.pulsar.broker.PulsarService;
+import org.apache.pulsar.broker.resources.PulsarResources;
 import org.apache.pulsar.broker.resources.ScalableTopicMetadata;
 import org.apache.pulsar.broker.resources.ScalableTopicResources;
+import org.apache.pulsar.broker.resources.TopicResources;
 import org.apache.pulsar.broker.service.BrokerService;
 import org.apache.pulsar.broker.service.ServerCnx;
 import org.apache.pulsar.common.api.proto.BaseCommand;
@@ -54,6 +58,7 @@ import org.apache.pulsar.metadata.api.Notification;
 import org.apache.pulsar.metadata.api.NotificationType;
 import org.mockito.ArgumentCaptor;
 import org.testng.annotations.BeforeMethod;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 /**
@@ -135,6 +140,42 @@ public class DagWatchSessionTest {
             assertTrue(cause instanceof IllegalStateException, "got: " + cause);
             assertTrue(cause.getMessage().contains("not found"), cause.getMessage());
         }
+    }
+
+    @DataProvider
+    public Object[][] regularTopicPartitions() {
+        return new Object[][] {{0}, {3}};
+    }
+
+    @Test(dataProvider = "regularTopicPartitions")
+    public void testStartReadsRegularTopicFromStoreBeforeAutoCreating(int partitions) {
+        // The caches don't have the regular topic yet, the store does.
+        TopicName regular = TopicName.get("persistent://tenant/ns/my-scalable");
+        when(resources.getScalableTopicMetadataAsync(TOPIC, true))
+                .thenReturn(CompletableFuture.completedFuture(Optional.empty()));
+        when(cnx.isAllowAutoTopicCreationAsync(TOPIC))
+                .thenReturn(CompletableFuture.completedFuture(true));
+        when(brokerService.fetchPartitionedTopicMetadataAsync(regular))
+                .thenReturn(CompletableFuture.completedFuture(new PartitionedTopicMetadata(0)));
+        when(brokerService.fetchPartitionedTopicMetadataAsync(regular, true))
+                .thenReturn(CompletableFuture.completedFuture(new PartitionedTopicMetadata(partitions)));
+        PulsarService pulsar = mock(PulsarService.class);
+        PulsarResources pulsarResources = mock(PulsarResources.class);
+        TopicResources topicResources = mock(TopicResources.class);
+        when(brokerService.getPulsar()).thenReturn(pulsar);
+        when(pulsar.getPulsarResources()).thenReturn(pulsarResources);
+        when(pulsarResources.getTopicResources()).thenReturn(topicResources);
+        when(topicResources.persistentTopicExists(regular))
+                .thenReturn(CompletableFuture.completedFuture(false));
+        when(topicResources.persistentTopicExistsInStoreAsync(regular))
+                .thenReturn(CompletableFuture.completedFuture(partitions == 0));
+
+        CompletableFuture<ScalableTopicLayoutResponse> future = session.start();
+
+        ExecutionException e = expectThrows(ExecutionException.class, future::get);
+        assertTrue(e.getCause() instanceof IllegalStateException, "got: " + e.getCause());
+        assertTrue(e.getCause().getMessage().contains("not found"), e.getCause().getMessage());
+        verify(brokerService, never()).getScalableTopicService();
     }
 
     @Test

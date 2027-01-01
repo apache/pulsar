@@ -186,5 +186,9 @@ discarded on abort or timeout.
 
 On connecting a producer or consumer to a non-existent scalable topic, the broker auto-creates it
 (with a single initial segment) **iff** auto-topic-creation policy permits, exactly as for classic
-topics. When policy forbids it, the connect MUST fail with a *not-found* error. A client MUST NOT assume
-a topic exists.
+topics, and no classic `persistent://` topic has the same name. Otherwise the connect MUST fail with a
+*not-found* error. A client MUST NOT assume a topic exists.
+
+The check for a classic topic with the same name is not atomic with the auto-creation of a classic
+topic: when a scalable topic and a classic topic with the same name are both auto-created for the
+first time at the same moment, both can be created.

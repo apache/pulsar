@@ -20,6 +20,7 @@ package org.apache.pulsar.broker.admin;
 
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
+import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.expectThrows;
 import java.util.UUID;
@@ -79,6 +80,16 @@ public class ScalableTopicMigrationTest extends SharedPulsarBaseTest {
         assertTrue(md.getSegments().get(0L).isSealed());
         assertEquals(md.getSegments().get(0L).getLegacyTopicName(), "persistent://" + topic);
         assertTrue(md.getSegments().get(1L).isActive());
+    }
+
+    @Test
+    public void testLookupOfMigratedTopic() throws Exception {
+        String topic = baseName("lookup");
+        admin.topics().createNonPartitionedTopic("persistent://" + topic);
+        admin.scalableTopics().migrateToScalable(topic, false);
+
+        // The terminated regular topic still exists next to the scalable one.
+        assertNotNull(admin.lookups().lookupTopic("topic://" + topic));
     }
 
     @Test

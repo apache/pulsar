@@ -59,10 +59,12 @@ import lombok.CustomLog;
 import org.apache.bookkeeper.mledger.AsyncCallbacks.ManagedLedgerInfoCallback;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
 import org.apache.bookkeeper.mledger.ManagedLedgerInfo;
+import org.apache.pulsar.broker.PulsarServerException;
 import org.apache.pulsar.broker.admin.AdminResource;
 import org.apache.pulsar.broker.admin.impl.TopicListResponseMemoryLimiter;
 import org.apache.pulsar.broker.resources.ScalableTopicMetadata;
 import org.apache.pulsar.broker.resources.ScalableTopicResources;
+import org.apache.pulsar.broker.resources.TopicResources;
 import org.apache.pulsar.broker.service.persistent.PersistentTopic;
 import org.apache.pulsar.broker.service.scalable.AutoScaleConfig;
 import org.apache.pulsar.broker.service.scalable.ScalableTopicController;
@@ -1038,7 +1040,8 @@ public class ScalableTopics extends AdminResource {
                                                     }))
                                     .thenCompose(__ -> resources().deleteScalableTopicAsync(tn))
                                     .thenCompose(__ -> deleteSegmentTopics(tn, latest.orElse(optMd.get()),
-                                            force)))
+                                            force))
+                                    .thenCompose(__ -> deletePartitionedTopicWithoutPartitionsAsync(tn)))
                             .thenCompose(__ -> pulsar().getBrokerService().deleteSchema(tn)
                                     .exceptionally(ex -> {
                                         log.warn().attr("topic", tn).exceptionMessage(ex)
@@ -1682,6 +1685,54 @@ public class ScalableTopics extends AdminResource {
                     .log("Failed to release the controller of the scalable topic being deleted");
             return null;
         });
+    }
+
+    /**
+     * Best-effort delete the partitioned-topic metadata of the {@code persistent://} topic with the name of
+     * the scalable topic, when none of its partitions is left. The partitions of a topic migrated from a
+     * partitioned topic are its legacy segments: deleting the scalable topic, or pruning a drained legacy
+     * segment before, deletes them one by one and would leave the partitioned-topic metadata behind, so that the
+     * name stays taken by a regular topic. This doesn't rely on the segments, which may no longer list pruned
+     * partitions. A partitioned topic that still has a partition is left in place.
+     */
+    private CompletableFuture<Void> deletePartitionedTopicWithoutPartitionsAsync(TopicName scalableName) {
+        if (scalableName.getLocalName().contains("/")) {
+            // Not a valid name in the persistent:// domain.
+            return CompletableFuture.completedFuture(null);
+        }
+        TopicName persistentBase = TopicName.get(TopicDomain.persistent.value(),
+                scalableName.getNamespaceObject(), scalableName.getLocalName());
+        TopicResources topicResources = pulsar().getPulsarResources().getTopicResources();
+        // Read the store, not the caches, which may miss a partition deleted or created on another broker.
+        return pulsar().getBrokerService().fetchPartitionedTopicMetadataAsync(persistentBase, true)
+                .thenCompose(partitionedTopic -> {
+                    if (partitionedTopic.partitions <= 0) {
+                        return CompletableFuture.completedFuture(false);
+                    }
+                    List<CompletableFuture<Boolean>> partitionsExist = IntStream.range(0, partitionedTopic.partitions)
+                            .mapToObj(partition -> topicResources.persistentTopicExistsInStoreAsync(
+                                    persistentBase.getPartition(partition)))
+                            .toList();
+                    return FutureUtil.waitForAll(partitionsExist)
+                            .thenApply(__ -> partitionsExist.stream().noneMatch(CompletableFuture::join));
+                })
+                .thenCompose(withoutPartitions -> {
+                    if (!withoutPartitions) {
+                        return CompletableFuture.<Void>completedFuture(null);
+                    }
+                    try {
+                        return pulsar().getAdminClient().topics()
+                                .deletePartitionedTopicAsync(persistentBase.toString(), false);
+                    } catch (PulsarServerException e) {
+                        return CompletableFuture.<Void>failedFuture(e);
+                    }
+                })
+                .exceptionally(ex -> {
+                    log.warn().attr("topic", persistentBase).exceptionMessage(ex)
+                            .log("Failed to delete the partitioned topic left by the partitions of the scalable"
+                                    + " topic");
+                    return null;
+                });
     }
 
     /**
