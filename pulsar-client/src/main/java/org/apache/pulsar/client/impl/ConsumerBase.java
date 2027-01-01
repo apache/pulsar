@@ -348,7 +348,7 @@ public abstract class ConsumerBase<T> extends HandlerState implements Consumer<T
     // Close may already have drained the pending receives by the time the registration task runs.
     boolean failReceiveIfClosed(CompletableFuture<?> future) {
         if (isTerminalState() || internalPinnedExecutor.isShutdown()) {
-            future.completeExceptionally(new PulsarClientException.AlreadyClosedException("Consumer already closed"));
+            failReceiveOnClose(future);
             return true;
         }
         return false;
@@ -428,19 +428,21 @@ public abstract class ConsumerBase<T> extends HandlerState implements Consumer<T
         }, this::executeCloseTask);
     }
 
+    private void failReceiveOnClose(CompletableFuture<?> future) {
+        if (!future.isDone()) {
+            future.completeExceptionally(new PulsarClientException.AlreadyClosedException(
+                    String.format("The consumer which subscribes the topic %s with subscription name %s "
+                            + "was already closed when cleaning and closing the consumers", topic, subscription)));
+        }
+    }
+
     private void failPendingReceives() {
         while (!pendingReceives.isEmpty()) {
             CompletableFuture<Message<T>> receiveFuture = pendingReceives.poll();
             if (receiveFuture == null) {
                 break;
             }
-            if (!receiveFuture.isDone()) {
-                receiveFuture.completeExceptionally(
-                        new PulsarClientException.AlreadyClosedException(
-                                String.format("The consumer which subscribes the topic %s with subscription name %s "
-                                        + "was already closed when cleaning and closing the consumers",
-                                        topic, subscription)));
-            }
+            failReceiveOnClose(receiveFuture);
         }
     }
 
@@ -450,13 +452,7 @@ public abstract class ConsumerBase<T> extends HandlerState implements Consumer<T
             if (opBatchReceive == null || opBatchReceive.future == null) {
                 break;
             }
-            if (!opBatchReceive.future.isDone()) {
-                opBatchReceive.future.completeExceptionally(
-                        new PulsarClientException.AlreadyClosedException(
-                                String.format("The consumer which subscribes the topic %s with subscription name %s was"
-                                                + " already closed when cleaning and closing the consumers",
-                                        topic, subscription)));
-            }
+            failReceiveOnClose(opBatchReceive.future);
         }
     }
 

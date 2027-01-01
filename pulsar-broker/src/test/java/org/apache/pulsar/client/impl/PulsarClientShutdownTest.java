@@ -20,6 +20,8 @@ package org.apache.pulsar.client.impl;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.SoftAssertions.assertSoftly;
+import java.time.Duration;
+import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -30,6 +32,7 @@ import org.apache.pulsar.client.api.MessageId;
 import org.apache.pulsar.client.api.Messages;
 import org.apache.pulsar.client.api.Producer;
 import org.apache.pulsar.client.api.PulsarClient;
+import org.apache.pulsar.client.api.PulsarClientException;
 import org.apache.pulsar.client.api.Reader;
 import org.apache.pulsar.client.api.Schema;
 import org.testng.annotations.DataProvider;
@@ -103,11 +106,11 @@ public class PulsarClientShutdownTest extends SharedPulsarBaseTest {
 
                 client.shutdown();
 
-                assertSoftly(softly -> {
-                    softly.assertThat(pending).as("registered receive").isCompletedExceptionally();
-                    softly.assertThat(queued).as("queued receive").isCompletedExceptionally();
-                    softly.assertThat(batch).as("queued batch receive").isCompletedExceptionally();
-                });
+                // Closing must report the same failure whether or not the receive task has run yet.
+                assertThat(List.of(pending, queued, batch)).allSatisfy(receive ->
+                        assertThat(receive).failsWithin(Duration.ZERO).withThrowableThat().havingCause()
+                                .isInstanceOf(PulsarClientException.AlreadyClosedException.class)
+                                .withMessageContaining("cleaning and closing the consumers"));
             } finally {
                 release.countDown();
             }
