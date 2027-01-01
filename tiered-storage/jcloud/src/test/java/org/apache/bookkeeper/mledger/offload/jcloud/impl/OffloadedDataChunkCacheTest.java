@@ -282,6 +282,78 @@ public class OffloadedDataChunkCacheTest extends BlobStoreTestBase {
         assertThat(cache.fetches()).isEqualTo(2);
     }
 
+    /** A fetcher that fails once it is released. */
+    private static OffloadedDataChunkCache.Fetcher failingAfter(CountDownLatch release) {
+        return key -> {
+            try {
+                release.await();
+            } catch (InterruptedException e) {
+                throw new IOException(e);
+            }
+            throw new IOException("unavailable");
+        };
+    }
+
+    @Test
+    public void readsThatJoinedAFailedPrefetchFetchTheChunkThemselves() throws Exception {
+        @Cleanup
+        OffloadedDataChunkCache cache = new OffloadedDataChunkCache(1024, 60, 1, 1);
+        CountDownLatch release = new CountDownLatch(1);
+        cache.prefetch(KEY, failingAfter(release));
+        @Cleanup("shutdownNow")
+        ExecutorService readers = Executors.newFixedThreadPool(2);
+        List<Future<OffloadedDataChunkCache.Chunk>> reads = new ArrayList<>();
+        for (int i = 0; i < 2; i++) {
+            reads.add(readers.submit(() -> cache.acquire(KEY, OffloadedDataChunkCacheTest::bytes)));
+        }
+        Awaitility.await().untilAsserted(() -> assertThat(cache.waiters(KEY)).isEqualTo(2));
+        release.countDown();
+        for (Future<OffloadedDataChunkCache.Chunk> read : reads) {
+            OffloadedDataChunkCache.Chunk chunk = read.get(10, TimeUnit.SECONDS);
+            assertThat(chunk.buffer().getByte(3)).isEqualTo((byte) 3);
+            chunk.release();
+        }
+        // the prefetch, and one fetch that the two reads share
+        assertThat(cache.fetches()).isEqualTo(2);
+        assertThat(cache.liveChunks()).isEqualTo(1);
+    }
+
+    @Test
+    public void readsThatJoinedAnotherReadsFailedFetchFailWithIt() throws Exception {
+        @Cleanup
+        OffloadedDataChunkCache cache = new OffloadedDataChunkCache(1024, 60, 1, 1);
+        CountDownLatch release = new CountDownLatch(1);
+        @Cleanup("shutdownNow")
+        ExecutorService readers = Executors.newFixedThreadPool(2);
+        List<Future<OffloadedDataChunkCache.Chunk>> reads = new ArrayList<>();
+        for (int i = 0; i < 2; i++) {
+            reads.add(readers.submit(() -> cache.acquire(KEY, failingAfter(release))));
+        }
+        Awaitility.await().untilAsserted(() -> assertThat(cache.waiters(KEY)).isEqualTo(2));
+        release.countDown();
+        for (Future<OffloadedDataChunkCache.Chunk> read : reads) {
+            assertThatThrownBy(() -> read.get(10, TimeUnit.SECONDS)).hasRootCauseMessage("unavailable");
+        }
+        assertThat(cache.fetches()).isEqualTo(1);
+    }
+
+    @Test
+    public void closingFailsTheReadsThatJoinedAPrefetch() throws Exception {
+        OffloadedDataChunkCache cache = new OffloadedDataChunkCache(1024, 60, 1, 1);
+        cache.prefetch(KEY, failingAfter(new CountDownLatch(1)));
+        // the prefetch is running, so that the close interrupts it
+        Awaitility.await().untilAsserted(() -> assertThat(cache.fetches()).isEqualTo(1));
+        @Cleanup("shutdownNow")
+        ExecutorService readers = Executors.newFixedThreadPool(1);
+        Future<OffloadedDataChunkCache.Chunk> read =
+                readers.submit(() -> cache.acquire(KEY, OffloadedDataChunkCacheTest::bytes));
+        Awaitility.await().untilAsserted(() -> assertThat(cache.waiters(KEY)).isEqualTo(1));
+        cache.close();
+        assertThatThrownBy(() -> read.get(10, TimeUnit.SECONDS)).hasCauseInstanceOf(IOException.class);
+        // the read doesn't fetch the chunk after the close
+        assertThat(cache.fetches()).isEqualTo(1);
+    }
+
     @Test
     public void closingFailsTheReadsThatWaitForAFetch() throws Exception {
         OffloadedDataChunkCache cache = new OffloadedDataChunkCache(1024, 60, 0, 1);

@@ -45,9 +45,10 @@ import org.apache.bookkeeper.mledger.OffloadedReadCacheConfig;
  * handle of the offloader factory: chunks of an object, aligned to the read buffer size, kept within a size budget and
  * dropped when no read has used them for a while. Cursors that read a ledger at different positions each keep their
  * chunk instead of replacing each other's, and a read of a chunk that is being fetched waits for that fetch instead of
- * fetching it again. A read fetches the chunk that it needs itself, on its thread. A reader that moves on to the next
- * chunk has the chunks after it fetched in the background, on the prefetch threads, at most as many at a time as there
- * are threads, so that a prefetch never waits in a queue.
+ * fetching it again; when that fetch is a prefetch and fails, the read fetches the chunk itself. A read fetches the
+ * chunk that it needs itself, on its thread. A reader that moves on to the next chunk has the chunks after it fetched
+ * in the background, on the prefetch threads, at most as many at a time as there are threads, so that a prefetch never
+ * waits in a queue.
  *
  * <p>Chunks are reference counted: the cache, the fetch that is completing it, and each reader using it hold a
  * reference, and the chunk's buffer is released when the last one is released.
@@ -124,17 +125,19 @@ public class OffloadedDataChunkCache implements AutoCloseable {
      */
     private static final class PendingFetch {
         private final CompletableFuture<Chunk> future = new CompletableFuture<>();
+        private final boolean prefetch;
         // Guarded by this
         private int waiters;
         private boolean done;
         private Chunk chunk;
 
         /**
-         * @param waiters 1 for a fetch that a read starts, which is the fetch's first waiter from the start, so that
-         *                it can't miss the chunk; 0 for a prefetch
+         * @param prefetch whether it is a prefetch. Otherwise a read starts the fetch, and is its first waiter from
+         *                 the start, so that it can't miss the chunk
          */
-        PendingFetch(int waiters) {
-            this.waiters = waiters;
+        PendingFetch(boolean prefetch) {
+            this.prefetch = prefetch;
+            this.waiters = prefetch ? 0 : 1;
         }
     }
 
@@ -192,7 +195,8 @@ public class OffloadedDataChunkCache implements AutoCloseable {
 
     /**
      * Returns the chunk with a reference that the caller releases: from the cache, from a fetch of it in progress, or
-     * from a fetch that this call makes on the calling thread.
+     * from a fetch that this call makes on the calling thread. Fails only when a fetch that a read made fails, or when
+     * the cache is closed: after a failed prefetch, the chunk is fetched for the read.
      */
     Chunk acquire(Key key, Fetcher fetcher) throws IOException {
         for (;;) {
@@ -209,7 +213,7 @@ public class OffloadedDataChunkCache implements AutoCloseable {
                     hits.increment();
                     return cached;
                 }
-                PendingFetch created = new PendingFetch(1);
+                PendingFetch created = new PendingFetch(false);
                 pending = pendingFetches.putIfAbsent(key, created);
                 if (pending == null) {
                     // This read is the fetch's first waiter already
@@ -231,7 +235,15 @@ public class OffloadedDataChunkCache implements AutoCloseable {
                     pending.waiters++;
                 }
             }
-            return await(pending);
+            try {
+                return await(pending);
+            } catch (IOException | RuntimeException e) {
+                if (!pending.prefetch || Thread.currentThread().isInterrupted() || isClosed()) {
+                    throw e;
+                }
+                // The prefetch, which the read didn't ask for, failed, and is no longer pending: the read fetches the
+                // chunk itself, or joins another read that already does
+            }
         }
     }
 
@@ -250,7 +262,7 @@ public class OffloadedDataChunkCache implements AutoCloseable {
             prefetchesInProgress.decrementAndGet();
             return;
         }
-        PendingFetch created = new PendingFetch(0);
+        PendingFetch created = new PendingFetch(true);
         if (pendingFetches.putIfAbsent(key, created) != null) {
             prefetchesInProgress.decrementAndGet();
             return;
