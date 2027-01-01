@@ -55,6 +55,7 @@ import org.apache.pulsar.client.api.Messages;
 import org.apache.pulsar.client.api.PulsarClientException;
 import org.apache.pulsar.client.api.Schema;
 import org.apache.pulsar.client.api.SubscriptionMode;
+import org.apache.pulsar.client.api.SubscriptionType;
 import org.apache.pulsar.client.impl.conf.ConsumerConfigurationData;
 import org.apache.pulsar.client.impl.metrics.InstrumentProvider;
 import org.apache.pulsar.client.util.ExecutorProvider;
@@ -360,6 +361,47 @@ public class ConsumerQueuePermitTest {
         }
     }
 
+    @DataProvider
+    public Object[][] redeliverySubscriptionTypes() {
+        return new Object[][] {{SubscriptionType.Failover}, {SubscriptionType.Exclusive},
+                {SubscriptionType.Shared}, {SubscriptionType.Key_Shared}};
+    }
+
+    @Test(dataProvider = "redeliverySubscriptionTypes", timeOut = 120000)
+    public void testFailedUnsubscribeSendsPendingRedeliveryBeforePermits(SubscriptionType type) throws Exception {
+        try (TestConsumer fixture = new TestConsumer(false, false, 2, null, type)) {
+            Connection connection = new Connection();
+            CompletableFuture<Void> opened = fixture.consumer.connectionOpened(connection.cnx);
+            connection.subscribeReply.complete(null);
+            opened.get(5, TimeUnit.SECONDS);
+            connection.sentCommands.clear();
+            fixture.consumer.enqueueMessageAndCheckBatchReceive(new MessageImpl<>(fixture.consumer.getTopic(),
+                    new MessageIdImpl(1, 1, -1), new MessageMetadata(), Unpooled.EMPTY_BUFFER,
+                    connection.cnx, Schema.BYTES));
+            assertThat(fixture.consumer.numMessagesInQueue()).isOne();
+
+            CompletableFuture<Void> unsubscribe = fixture.consumer.unsubscribeAsync(false);
+            assertThat(unsubscribe).isNotDone();
+            fixture.consumer.redeliverUnacknowledgedMessages();
+            fixture.consumer.redeliverUnacknowledgedMessages();
+            assertThat(fixture.consumer.numMessagesInQueue()).isZero();
+            assertThat(connection.sentCommands).as("UNSUBSCRIBE is still pending").isEmpty();
+
+            connection.unsubscribeReply.completeExceptionally(
+                    new PulsarClientException.BrokerMetadataException("Unsubscribe rejected"));
+            assertThat(unsubscribe.isCompletedExceptionally()).isTrue();
+            assertThat(fixture.consumer.getState()).isEqualTo(HandlerState.State.Ready);
+            assertThat(connection.sentCommands).extracting(BaseCommand::getType)
+                    .containsExactly(BaseCommand.Type.REDELIVER_UNACKNOWLEDGED_MESSAGES, BaseCommand.Type.FLOW);
+            long expectedEpoch = connection.subscribeEpochs.get(0)
+                    + (type == SubscriptionType.Failover || type == SubscriptionType.Exclusive ? 2 : 0);
+            assertThat(connection.sentCommands.get(0).getRedeliverUnacknowledgedMessages().getConsumerEpoch())
+                    .isEqualTo(expectedEpoch);
+            assertThat(connection.sentCommands.get(1).getFlow().getMessagePermits())
+                    .as("only the discarded message returns a permit").isOne();
+        }
+    }
+
     @Test(dataProvider = "pausedModes", timeOut = 120000)
     public void testMemoryShrinkDuringFailedUnsubscribeRetainsPermitDebt(boolean paused) throws Exception {
         try (TestConsumer fixture = new TestConsumer()) {
@@ -521,6 +563,11 @@ public class ConsumerQueuePermitTest {
         }
 
         TestConsumer(boolean hasParentConsumer, boolean startPaused, int receiverQueueSize, BatchReceivePolicy policy) {
+            this(hasParentConsumer, startPaused, receiverQueueSize, policy, SubscriptionType.Exclusive);
+        }
+
+        TestConsumer(boolean hasParentConsumer, boolean startPaused, int receiverQueueSize, BatchReceivePolicy policy,
+                     SubscriptionType type) {
             client = ClientTestFixtures.createPulsarClientMock(executorProvider, internalExecutor);
             client.getConfiguration().setStatsIntervalSeconds(0);
             when(client.instrumentProvider()).thenReturn(InstrumentProvider.NOOP);
@@ -531,6 +578,7 @@ public class ConsumerQueuePermitTest {
             ConsumerConfigurationData<byte[]> conf = new ConsumerConfigurationData<>();
             conf.setSubscriptionName("queue-permit-test");
             conf.setSubscriptionMode(SubscriptionMode.NonDurable);
+            conf.setSubscriptionType(type);
             conf.setReceiverQueueSize(receiverQueueSize);
             conf.setAutoScaledReceiverQueueSizeEnabled(true);
             conf.setStartPaused(startPaused);
