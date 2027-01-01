@@ -18,6 +18,8 @@
  */
 package org.apache.bookkeeper.mledger.impl;
 
+import static org.apache.bookkeeper.mledger.impl.ManagedCursorCloseDuringLedgerSwitchTest.openWithOwnershipCheck;
+import static org.apache.bookkeeper.mledger.impl.ManagedCursorCloseDuringLedgerSwitchTest.readCursorInfo;
 import static org.apache.bookkeeper.mledger.util.ManagedLedgerTestUtil.defaultConfig;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
@@ -32,21 +34,26 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 import java.util.function.Supplier;
+import org.apache.bookkeeper.client.BookKeeper;
 import org.apache.bookkeeper.mledger.AsyncCallbacks.CloseCallback;
 import org.apache.bookkeeper.mledger.AsyncCallbacks.DeleteCursorCallback;
 import org.apache.bookkeeper.mledger.AsyncCallbacks.OpenLedgerCallback;
 import org.apache.bookkeeper.mledger.AsyncCallbacks.ResetCursorCallback;
 import org.apache.bookkeeper.mledger.Entry;
+import org.apache.bookkeeper.mledger.ManagedCursor;
 import org.apache.bookkeeper.mledger.ManagedLedger;
+import org.apache.bookkeeper.mledger.ManagedLedgerConfig;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
 import org.apache.bookkeeper.mledger.Position;
 import org.apache.bookkeeper.mledger.PositionFactory;
+import org.apache.bookkeeper.mledger.proto.ManagedCursorInfo;
 import org.apache.bookkeeper.test.MockedBookKeeperTestCase;
 import org.apache.pulsar.metadata.api.MetadataStoreException;
 import org.apache.pulsar.metadata.api.Option;
@@ -103,6 +110,63 @@ public class ManagedCursorCloseDuringPropertyUpdateTest extends MockedBookKeeper
         assertThat(closed).succeedsWithin(10, TimeUnit.SECONDS);
         assertThat(update).succeedsWithin(10, TimeUnit.SECONDS);
         assertAcksAndPropertyRecovered();
+    }
+
+    @Test(timeOut = 30000)
+    public void testCloseDuringPropertyRefreshKeepsCompetingCheckpoint() throws Exception {
+        ownerFactory = new ManagedLedgerFactoryImpl(metadataStore, bkc) {
+            @Override
+            protected ManagedLedgerImpl createManagedLedger(BookKeeper bk, MetaStore metaStore, String ledgerName,
+                    ManagedLedgerConfig config, Supplier<CompletableFuture<Boolean>> ownershipChecker) {
+                return super.createManagedLedger(bk, spy(metaStore), ledgerName, config, ownershipChecker);
+            }
+        };
+        ManagedLedgerImpl local = openWithOwnershipCheck(ownerFactory, LEDGER_NAME, defaultConfig(),
+                () -> CompletableFuture.completedFuture(true));
+        cursor = (ManagedCursorImpl) local.openCursor(CURSOR_NAME);
+        cursor.markDelete(local.addEntry(new byte[1]));
+        local.addEntry(new byte[1]);
+        local.addEntry(new byte[1]);
+        Position fourth = local.addEntry(new byte[1]);
+        local.addEntry(new byte[1]); // Keep the next owner from trimming this ledger after acknowledging entry 3.
+        Awaitility.await().until(() -> cursor.getState().equals("Open"));
+
+        // The next owner has saved entry 3, but the old owner's checker still returns true.
+        ManagedLedger other = factory.open(LEDGER_NAME);
+        ManagedCursor otherCursor = other.openCursor(CURSOR_NAME);
+        otherCursor.putCursorProperty("owner", "other").get(10, TimeUnit.SECONDS);
+        otherCursor.markDelete(fourth);
+        other.close();
+        assertThat(readCursorInfo(local, cursor).getMarkDeleteEntryId()).isEqualTo(fourth.getEntryId());
+
+        // Pause the refresh after the ownership check, while it rebuilds the properties before publishing the stat.
+        CountDownLatch refreshing = new CountDownLatch(1);
+        CountDownLatch resume = new CountDownLatch(1);
+        doAnswer(parse -> {
+            ManagedCursorInfo info = spy((ManagedCursorInfo) parse.callRealMethod());
+            doAnswer(read -> {
+                refreshing.countDown();
+                assertThat(resume.await(10, TimeUnit.SECONDS)).isTrue();
+                return read.callRealMethod();
+            }).when(info).getCursorPropertyAt(0);
+            return info;
+        }).doCallRealMethod().when((MetaStoreImpl) local.getStore()).parseManagedCursorInfo(any(byte[].class));
+        CompletableFuture<Void> update = cursor.putCursorProperty("k", "v");
+        CompletableFuture<Void> closed;
+        try {
+            assertThat(refreshing.await(10, TimeUnit.SECONDS)).isTrue();
+            closed = closeCursor();
+        } finally {
+            resume.countDown();
+        }
+
+        assertThat(update).failsWithin(10, TimeUnit.SECONDS).withThrowableOfType(ExecutionException.class)
+                .withCauseInstanceOf(ManagedLedgerException.BadVersionException.class);
+        Throwable closeError = closed.handle((__, error) -> error).get(10, TimeUnit.SECONDS);
+        assertThat(readCursorInfo(local, cursor).getMarkDeleteEntryId())
+                .as("the competing checkpoint must survive the close").isEqualTo(fourth.getEntryId());
+        assertThat(cursor.getCursorProperties()).doesNotContainKey("owner");
+        assertThat(closeError).isInstanceOf(ManagedLedgerException.BadVersionException.class);
     }
 
     @Test(timeOut = 30000)

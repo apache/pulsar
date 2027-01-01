@@ -622,10 +622,12 @@ public class ManagedCursorImpl implements ManagedCursor {
      * Once the cache has moved past {@code expectedStat}, a record from a different node no longer
      * overrides it: the stores' wall clocks cannot order the two nodes.
      *
+     * @param requireOpen whether the record is another writer's and must not be adopted once close starts
      * @return whether the record was adopted; retained-ledger cleanup and the completion of the
      *         caller's future stay with the caller, outside the lock
      */
-    private boolean adoptCursorInfoIfNotOlder(ManagedCursorInfo cursorInfo, Stat stat, Stat expectedStat) {
+    private boolean adoptCursorInfoIfNotOlder(ManagedCursorInfo cursorInfo, Stat stat, Stat expectedStat,
+                                              boolean requireOpen) {
         // The three fields describe one persisted cursor state: the properties are rebuilt from
         // the info so a version refresh cannot pair a fresh stat with stale properties. The stat
         // is written last: a lock-free reader that observes the new stat then also observes the
@@ -636,6 +638,10 @@ public class ManagedCursorImpl implements ManagedCursor {
             rebuiltProperties.put(property.getName(), property.getValue());
         }
         synchronized (cursorPropertiesLock) {
+            // A waiting close must not use another writer's version to overwrite its checkpoint.
+            if (requireOpen && state.isClosed()) {
+                return false;
+            }
             Stat localStat = this.cursorLedgerStat;
             boolean notOlder;
             if (localStat == null || isSameRecord(localStat, expectedStat)) {
@@ -678,7 +684,7 @@ public class ManagedCursorImpl implements ManagedCursor {
      * @return whether the cached record was updated
      */
     private boolean updateCursorLedgerStat(ManagedCursorInfo cursorInfo, Stat stat, Stat expectedStat) {
-        boolean adopted = adoptCursorInfoIfNotOlder(cursorInfo, stat, expectedStat);
+        boolean adopted = adoptCursorInfoIfNotOlder(cursorInfo, stat, expectedStat, false);
         if (adopted) {
             deleteUnreferencedRetainedCursorLedgers(cursorInfo, stat);
         }
@@ -861,9 +867,7 @@ public class ManagedCursorImpl implements ManagedCursor {
                         // and the publication are atomic, so a concurrent refresh cannot install
                         // a newer snapshot in between; a committed reply too old to adopt still
                         // reports success.
-                        if (adoptCursorInfoIfNotOlder(copy, stat, lastCursorLedgerStat)) {
-                            deleteUnreferencedRetainedCursorLedgers(copy, stat);
-                        }
+                        updateCursorLedgerStat(copy, stat, lastCursorLedgerStat);
                         updateCursorPropertiesResult.complete(result);
                     }
 
@@ -890,9 +894,8 @@ public class ManagedCursorImpl implements ManagedCursor {
                                     // unload gives up the ownership before it closes the cursor, and the closing
                                     // write needs this version. Once the cursor is closed, nothing is adopted,
                                     // unless a deletion is still waiting for the closing write.
-                                    if ((!state.isClosed() || state == State.Closing || closingWriteReserved)
-                                            && adoptCursorInfoIfNotOlder(current, stat, lastCursorLedgerStat)) {
-                                        deleteUnreferencedRetainedCursorLedgers(current, stat);
+                                    if (!state.isClosed() || state == State.Closing || closingWriteReserved) {
+                                        updateCursorLedgerStat(current, stat, lastCursorLedgerStat);
                                     }
                                     updateCursorPropertiesResult.complete(null);
                                     return;
@@ -903,8 +906,8 @@ public class ManagedCursorImpl implements ManagedCursor {
                                     return;
                                 }
                                 FutureUtil.supplySafely(ledger.mlOwnershipChecker).whenComplete((owned, error) -> {
-                                    if (error == null && Boolean.TRUE.equals(owned) && !state.isClosed()
-                                            && adoptCursorInfoIfNotOlder(current, stat, lastCursorLedgerStat)) {
+                                    if (error == null && Boolean.TRUE.equals(owned)
+                                            && adoptCursorInfoIfNotOlder(current, stat, lastCursorLedgerStat, true)) {
                                         deleteUnreferencedRetainedCursorLedgers(current, stat);
                                     }
                                     fail.run();
@@ -4603,7 +4606,11 @@ public class ManagedCursorImpl implements ManagedCursor {
         boolean alreadyClosing;
         Futures.CloseFuture result;
         synchronized (pendingMarkDeleteOps) {
-            State previousState = changeStateIfNotClosed(State.Closing);
+            // Serialize the transition with the check and adoption of a competing property update.
+            State previousState;
+            synchronized (cursorPropertiesLock) {
+                previousState = changeStateIfNotClosed(State.Closing);
+            }
             alreadyClosing = previousState.isClosed();
             if (!alreadyClosing) {
                 closeResult = new Futures.CloseFuture();
