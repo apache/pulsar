@@ -404,6 +404,65 @@ public class ConsumerAckTest extends SharedPulsarBaseTest {
     }
 
     @DataProvider
+    public Object[][] seekSubscriptions() {
+        return new Object[][] {
+                {SubscriptionType.Exclusive, false}, {SubscriptionType.Shared, false},
+                {SubscriptionType.Exclusive, true}, {SubscriptionType.Shared, true}
+        };
+    }
+
+    @Test(timeOut = 60000, dataProvider = "seekSubscriptions")
+    public void testResetCursorReplaysPreviousSeekPosition(SubscriptionType type, boolean batch) throws Exception {
+        String topic = newTopicName();
+        @Cleanup
+        Consumer<Integer> consumer = pulsarClient.newConsumer(Schema.INT32)
+                .topic(topic)
+                .subscriptionName("sub")
+                .subscriptionType(type)
+                .enableBatchIndexAcknowledgment(true)
+                .isAckReceiptEnabled(true)
+                .acknowledgmentGroupTime(0, TimeUnit.MILLISECONDS)
+                .subscribe();
+        List<MessageId> ids = sendAndReceive(topic, consumer, batch);
+        for (MessageId id : ids) {
+            consumer.acknowledge(id);
+        }
+
+        consumer.seek(ids.get(1));
+        Message<Integer> afterSeek = consumer.receive(5, TimeUnit.SECONDS);
+        assertThat(afterSeek).isNotNull();
+        assertThat(afterSeek.getMessageId()).as("exclusive seek skips its target").isEqualTo(ids.get(2));
+        consumer.acknowledge(afterSeek);
+
+        admin.topics().resetCursor(topic, "sub", ids.get(0));
+        for (MessageId id : ids) {
+            Message<Integer> replayed = consumer.receive(5, TimeUnit.SECONDS);
+            assertThat(replayed).as("replay of %s", id).isNotNull();
+            assertThat(replayed.getMessageId()).as("message after cursor reset").isEqualTo(id);
+        }
+    }
+
+    @Test(timeOut = 60000)
+    public void testSeekSurvivesReconnectBeforeDelivery() throws Exception {
+        String topic = newTopicName();
+        @Cleanup
+        ConsumerImpl<Integer> consumer = (ConsumerImpl<Integer>) subscribeWithReceipts(topic, false);
+        List<MessageId> ids = sendAndReceive(topic, consumer, false);
+        consumer.pause();
+        consumer.seek(ids.get(1));
+        Awaitility.await().until(consumer::isConnected);
+
+        // No permits have been sent since the seek. The first delivery still has to skip its target.
+        long epoch = consumer.getConnectionHandler().getEpoch();
+        admin.topics().unload(topic);
+        Awaitility.await().until(() -> consumer.isConnected() && consumer.getConnectionHandler().getEpoch() > epoch);
+        consumer.resume();
+        Message<Integer> message = consumer.receive(5, TimeUnit.SECONDS);
+        assertThat(message).isNotNull();
+        assertThat(message.getMessageId()).isEqualTo(ids.get(2));
+    }
+
+    @DataProvider
     public Object[][] batchIndexAcks() {
         return new Object[][]{{true}, {false}};
     }
