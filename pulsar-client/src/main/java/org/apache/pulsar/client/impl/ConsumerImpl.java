@@ -134,6 +134,7 @@ import org.apache.pulsar.common.api.proto.CommandAck.AckType;
 import org.apache.pulsar.common.api.proto.CommandAck.ValidationError;
 import org.apache.pulsar.common.api.proto.CommandMessage;
 import org.apache.pulsar.common.api.proto.CommandSubscribe.InitialPosition;
+import org.apache.pulsar.common.api.proto.CommandSubscribe.SubType;
 import org.apache.pulsar.common.api.proto.CompressionType;
 import org.apache.pulsar.common.api.proto.EncryptionKeys;
 import org.apache.pulsar.common.api.proto.KeyValue;
@@ -212,6 +213,8 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
     private final int priorityLevel;
     private final SubscriptionMode subscriptionMode;
     private volatile MessageIdAdv startMessageId;
+    // A position for creating a cursor, with no corresponding client-side filter. Guarded by this.
+    private MessageIdAdv reconnectPosition;
 
     private volatile MessageIdAdv seekMessageId;
     @VisibleForTesting
@@ -1167,7 +1170,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         unAckedMessageTracker.remove(MessageIdAdvUtils.discardBatch(message.getMessageId()));
     }
 
-    private boolean startsFromRollbackPosition() {
+    private boolean startsFromRollbackPosition(MessageIdAdv startMessageId) {
         // A rejected seek leaves seekMessageId set. Successful seeks increment seekCount before clearing the status.
         return startMessageRollbackDurationInSec > 0 && startMessageId != null
                 && startMessageId.equals(initialStartMessageId)
@@ -1203,6 +1206,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
 
         int currentSize;
         long cnxEpoch;
+        final MessageIdAdv startMessageId;
         synchronized (this) {
             currentSize = incomingMessages.size();
             synchronized (receiverQueuePermitLock) {
@@ -1211,6 +1215,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             setClientCnx(cnx);
             cnxEpoch = connectionHandler.getEpoch();
             clearReceiverQueue(true);
+            startMessageId = this.startMessageId != null ? this.startMessageId : reconnectPosition;
             if (possibleSendToDeadLetterTopicMessages != null) {
                 possibleSendToDeadLetterTopicMessages.clear();
                 deadLetterSendsInProgress.clear();
@@ -1241,7 +1246,8 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                 si = AutoConsumeSchema.SCHEMA_INFO;
             }
         }
-        long startMessageRollbackDuration = startsFromRollbackPosition() ? startMessageRollbackDurationInSec : 0;
+        long startMessageRollbackDuration = startsFromRollbackPosition(startMessageId)
+                ? startMessageRollbackDurationInSec : 0;
 
         // synchronized this, because redeliverUnAckMessage eliminate the epoch inconsistency between them
         final CompletableFuture<Void> future = new CompletableFuture<>();
@@ -1450,10 +1456,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         }
     }
 
-    /**
-     * Clear the internal receiver queue and returns the message id of what was the 1st message in the queue that was
-     * not seen by the application.
-     */
+    /** Discard queued messages and, on reconnect, save the position to request on the next subscribe. */
     @VisibleForTesting
     void clearReceiverQueue(boolean updateStartMessageId) {
         List<Message<?>> currentMessageQueue = new ArrayList<>(incomingMessages.size());
@@ -1473,29 +1476,35 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                 internalPinnedExecutor.execute(() -> seekFuture.complete(null));
             }
             return;
-        } else if (subscriptionMode == SubscriptionMode.Durable) {
+        } else if (!updateStartMessageId || subscriptionMode == SubscriptionMode.Durable) {
             return;
         }
 
-        if (nextMessageInQueue != null) {
-            MessageIdAdv previousMessage;
-            if (MessageIdAdvUtils.isBatch(nextMessageInQueue)) {
-                // Get on the previous message within the current batch
-                previousMessage = new BatchMessageIdImpl(nextMessageInQueue.getLedgerId(),
-                        nextMessageInQueue.getEntryId(), nextMessageInQueue.getPartitionIndex(),
-                        nextMessageInQueue.getBatchIndex() - 1);
-            } else {
-                // Get on previous message in previous entry
-                previousMessage = MessageIdAdvUtils.prevMessageId(nextMessageInQueue);
-            }
-            if (updateStartMessageId) {
-                startMessageId = previousMessage;
-            }
-        } else if (updateStartMessageId && !lastDequeuedMessageId.equals(MessageId.earliest)) {
-            // If the queue was empty we need to restart from the message just after the last one that has been dequeued
-            // in the past
-            startMessageId = new BatchMessageIdImpl((MessageIdImpl) lastDequeuedMessageId);
-        } // else: No message was received or dequeued by this consumer. Next message would still be the startMessageId
+        MessageIdAdv position = nextMessageInQueue != null ? nextMessageInQueue : (MessageIdAdv) lastDequeuedMessageId;
+        if (MessageId.earliest.equals(position)) {
+            // No progress since the previous subscribe attempt. Keep its position for the retry.
+            return;
+        }
+        if (topicName.isPersistent() && getSubType() != SubType.Exclusive && !resetIncludeHead
+                && position.getBatchIndex() < 0 && position.getFirstChunkMessageId() == null) {
+            // A new non-durable cursor reads the requested entry inclusively. Ask for the first unread entry
+            // directly. If a peer kept the cursor alive, the broker ignores this position and can redeliver
+            // the preceding entry, which this consumer may never have seen.
+            reconnectPosition = nextMessageInQueue != null ? nextMessageInQueue : new MessageIdImpl(
+                    position.getLedgerId(), position.getEntryId() + 1, position.getPartitionIndex());
+            startMessageId = null;
+            return;
+        }
+
+        if (nextMessageInQueue == null) {
+            startMessageId = new BatchMessageIdImpl(position);
+        } else if (MessageIdAdvUtils.isBatch(position)) {
+            // Get on the previous message within the current batch
+            startMessageId = new BatchMessageIdImpl(position.getLedgerId(), position.getEntryId(),
+                    position.getPartitionIndex(), position.getBatchIndex() - 1);
+        } else {
+            startMessageId = MessageIdAdvUtils.prevMessageId(position);
+        }
     }
 
     /**
@@ -1745,10 +1754,11 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             }
 
             // If the topic is non-persistent, we should not ignore any messages.
-            if (this.topicName.isPersistent() && isSameEntry(messageId) && isPriorBatchIndex(index)) {
+            MessageIdAdv start = startMessageId;
+            if (topicName.isPersistent() && isSameEntry(messageId, start) && isPriorBatchIndex(index, start)) {
                 // If we are receiving a batch message, we need to discard messages that were prior
                 // to the startMessageId
-                log.debug().attr("startMessageId", startMessageId)
+                log.debug().attr("startMessageId", start)
                         .log("Ignoring message from before the startMessageId");
                 return null;
             }
@@ -2635,26 +2645,22 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
      */
     boolean isEntryBeforeStart(MessageIdImpl messageId) {
         // If the topic is non-persistent, we should not ignore any messages.
-        if (this.topicName.isPersistent() && isSameEntry(messageId) && isPriorEntryIndex(messageId.getEntryId())) {
-            log.debug().attr("startMessageId", startMessageId)
+        MessageIdAdv start = startMessageId;
+        if (topicName.isPersistent() && !resetIncludeHead && isSameEntry(messageId, start)) {
+            log.debug().attr("startMessageId", start)
                     .log("Ignoring message from before the startMessageId");
             return true;
         }
         return false;
     }
 
-    private boolean isPriorEntryIndex(long idx) {
-        return resetIncludeHead ? idx < startMessageId.getEntryId() : idx <= startMessageId.getEntryId();
+    private boolean isPriorBatchIndex(long idx, MessageIdAdv start) {
+        return resetIncludeHead ? idx < start.getBatchIndex() : idx <= start.getBatchIndex();
     }
 
-    private boolean isPriorBatchIndex(long idx) {
-        return resetIncludeHead ? idx < startMessageId.getBatchIndex() : idx <= startMessageId.getBatchIndex();
-    }
-
-    private boolean isSameEntry(MessageIdImpl messageId) {
-        return startMessageId != null
-                && messageId.getLedgerId() == startMessageId.getLedgerId()
-                && messageId.getEntryId() == startMessageId.getEntryId();
+    private static boolean isSameEntry(MessageIdImpl messageId, MessageIdAdv start) {
+        return start != null && messageId.getLedgerId() == start.getLedgerId()
+                && messageId.getEntryId() == start.getEntryId();
     }
 
     /**
@@ -4011,8 +4017,9 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
 
         // we haven't read yet. use startMessageId for comparison
         if (lastDequeuedMessageId == MessageId.earliest) {
+            final MessageIdAdv startMessageId = this.startMessageId;
             // For a compacted rollback, earliest is a placeholder for the broker's time-based cursor.
-            if (startMessageId == null || (readCompacted && startsFromRollbackPosition())) {
+            if (startMessageId == null || (readCompacted && startsFromRollbackPosition(startMessageId))) {
                 internalGetLastMessageIdAsync().thenAccept(response -> {
                     lastMessageIdInBroker = response.lastMessageId;
                     completehasMessageAvailableWithValue(booleanFuture,
