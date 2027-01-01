@@ -37,6 +37,7 @@ import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertTrue;
+import static org.testng.Assert.expectThrows;
 import io.netty.buffer.ByteBuf;
 import io.netty.channel.ChannelFuture;
 import io.netty.channel.ChannelHandlerContext;
@@ -1295,6 +1296,85 @@ public class AcknowledgementsGroupingTrackerTest {
             verify(consumer).getSubscription();
             doReturn(false).when(consumer).isAckReceiptEnabled();
             assertFalse(consumer.isAckReceiptEnabled());
+        }
+    }
+
+    @Test(timeOut = 30000)
+    public void testDrainEventLoopCoversAllExecutorsInMultiThreadGroup() throws Exception {
+        MultiThreadIoEventLoopGroup multiThreadGroup =
+                new MultiThreadIoEventLoopGroup(2, NioIoHandler.newFactory());
+        try {
+            List<EventExecutor> executors = new ArrayList<>();
+            for (EventExecutor executor : multiThreadGroup) {
+                executors.add(executor);
+            }
+            assertEquals(executors.size(), 2);
+
+            for (int i = 0; i < executors.size(); i++) {
+                EventExecutor targetLoop = executors.get(i);
+                EventExecutor otherLoop = executors.get((i + 1) % executors.size());
+
+                CountDownLatch blocked = new CountDownLatch(1);
+                CountDownLatch release = new CountDownLatch(1);
+                AtomicBoolean followUpCompleted = new AtomicBoolean(false);
+                try {
+                    targetLoop.execute(() -> {
+                        blocked.countDown();
+                        try {
+                            assertTrue(release.await(10, TimeUnit.SECONDS));
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                        }
+                    });
+                    assertTrue(blocked.await(10, TimeUnit.SECONDS));
+                    targetLoop.execute(() -> followUpCompleted.set(true));
+
+                    String context = "multi-executor test loop " + i;
+                    CompletableFuture<Void> drainFuture = CompletableFuture.runAsync(() ->
+                            drainEventLoop(multiThreadGroup, context, 10, TimeUnit.SECONDS));
+                    // Other loop can finish immediately while targetLoop stays blocked, so drain must wait.
+                    otherLoop.submit(() -> { }).get(10, TimeUnit.SECONDS);
+                    assertFalse(drainFuture.isDone());
+                    assertFalse(followUpCompleted.get());
+
+                    release.countDown();
+                    drainFuture.get(10, TimeUnit.SECONDS);
+                    assertTrue(followUpCompleted.get());
+                } finally {
+                    release.countDown();
+                }
+            }
+        } finally {
+            multiThreadGroup.shutdownGracefully().get(10, TimeUnit.SECONDS);
+        }
+    }
+
+    @Test(timeOut = 30000)
+    public void testDrainEventLoopTimeoutIncludesContext() throws Exception {
+        MultiThreadIoEventLoopGroup blockedGroup =
+                new MultiThreadIoEventLoopGroup(1, NioIoHandler.newFactory());
+        CountDownLatch blocked = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        try {
+            blockedGroup.next().execute(() -> {
+                blocked.countDown();
+                try {
+                    assertTrue(release.await(10, TimeUnit.SECONDS));
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            });
+            assertTrue(blocked.await(10, TimeUnit.SECONDS));
+
+            AssertionError error = expectThrows(AssertionError.class, () ->
+                    drainEventLoop(blockedGroup, "after test sampleTest", 50, TimeUnit.MILLISECONDS));
+            assertThat(error.getMessage())
+                    .contains("after test sampleTest")
+                    .contains("50 milliseconds")
+                    .contains("still pending");
+        } finally {
+            release.countDown();
+            blockedGroup.shutdownGracefully().get(10, TimeUnit.SECONDS);
         }
     }
 
