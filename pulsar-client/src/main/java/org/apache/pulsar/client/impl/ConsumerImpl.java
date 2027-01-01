@@ -161,6 +161,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
 
     private static final long[] EMPTY_ACK_SET = new long[0];
     private static final int MAX_REDELIVER_UNACKNOWLEDGED = 1000;
+    private static final String COMPACTION_SUBSCRIPTION = "__compaction";
 
     final long consumerId;
 
@@ -3212,7 +3213,9 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
      */
     void acknowledgeSkippedEntry(MessageIdImpl messageId, ClientCnx deliveryCnx, MessageIdImpl[] chunks,
                                  BitSet batchAckSet) {
-        if (subscriptionMode != SubscriptionMode.Durable || deliveryCnx != cnx()) {
+        // The compaction subscription only accepts a cumulative ack with the new compacted ledger ID.
+        if (subscriptionMode != SubscriptionMode.Durable || COMPACTION_SUBSCRIPTION.equals(subscription)
+                || deliveryCnx != cnx()) {
             return;
         }
         if (chunks != null) {
