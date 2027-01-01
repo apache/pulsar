@@ -1310,9 +1310,12 @@ public class AcknowledgementsGroupingTrackerTest {
             }
             assertEquals(executors.size(), 2);
 
-            for (int i = 0; i < executors.size(); i++) {
-                EventExecutor targetLoop = executors.get(i);
-                EventExecutor otherLoop = executors.get((i + 1) % executors.size());
+            // Check [0, 1, 1] so a single-executor drain fails regardless of fixed index or round-robin parity.
+            int[] targetIndices = new int[] { 0, 1, 1 };
+            for (int attempt = 0; attempt < targetIndices.length; attempt++) {
+                int idx = targetIndices[attempt];
+                EventExecutor targetLoop = executors.get(idx);
+                EventExecutor otherLoop = executors.get((idx + 1) % executors.size());
 
                 CountDownLatch blocked = new CountDownLatch(1);
                 CountDownLatch release = new CountDownLatch(1);
@@ -1329,12 +1332,12 @@ public class AcknowledgementsGroupingTrackerTest {
                     assertTrue(blocked.await(10, TimeUnit.SECONDS));
                     targetLoop.execute(() -> followUpCompleted.set(true));
 
-                    String context = "multi-executor test loop " + i;
+                    String context = "multi-executor test attempt " + attempt + " loop " + idx;
                     CompletableFuture<Void> drainFuture = CompletableFuture.runAsync(() ->
                             drainEventLoop(multiThreadGroup, context, 10, TimeUnit.SECONDS));
                     // Other loop can finish immediately while targetLoop stays blocked, so drain must wait.
                     otherLoop.submit(() -> { }).get(10, TimeUnit.SECONDS);
-                    assertFalse(drainFuture.isDone());
+                    expectThrows(TimeoutException.class, () -> drainFuture.get(100, TimeUnit.MILLISECONDS));
                     assertFalse(followUpCompleted.get());
 
                     release.countDown();
