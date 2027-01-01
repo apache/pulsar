@@ -182,11 +182,17 @@ public class NonPersistentTopicTest extends BrokerTestBase {
         assertThat(stats.getPublishers()).isEmpty();
         assertThat(stats.getReplication()).containsOnlyKeys(remoteCluster);
         ReplicatorStats inbound = stats.getReplication().get(remoteCluster);
+        assertThat(inbound.getMsgInCount()).isEqualTo(1);
+        assertThat(inbound.getBytesInCount()).isPositive().isEqualTo(remoteProducer.getStats().getBytesInCounter());
         assertThat(inbound.getMsgRateIn()).isPositive().isEqualTo(stats.getMsgRateIn());
         assertThat(inbound.getMsgThroughputIn()).isPositive().isEqualTo(stats.getMsgThroughputIn());
         assertThat(inbound.getInboundConnection()).isEqualTo(remoteProducer.getStats().getAddress());
         assertThat(inbound.getInboundConnectedSince()).isEqualTo(remoteProducer.getStats().getConnectedSince());
         assertThat(inbound.isConnected()).isFalse();
+
+        ReplicatorStats next = admin.topics().getStats(topicName).getReplication().get(remoteCluster);
+        assertThat(next.getMsgInCount()).isEqualTo(inbound.getMsgInCount());
+        assertThat(next.getBytesInCount()).isEqualTo(inbound.getBytesInCount());
     }
 
     @Test

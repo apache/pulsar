@@ -1061,6 +1061,8 @@ public class NonPersistentTopic extends AbstractTopic implements Topic, TopicPol
         for (ObjectObjectCursor<String, PublisherStatsImpl> inbound : remotePublishersStats) {
             NonPersistentReplicatorStatsImpl replicatorStats = new NonPersistentReplicatorStatsImpl();
             setInboundReplicationStats(replicatorStats, inbound.value);
+            // Only these new entries need counters. AbstractTopic increments live replicators on publish.
+            replicatorStats.incrementPublishCount(inbound.value.getMsgInCounter(), inbound.value.getBytesInCounter());
             stats.getReplication().put(inbound.key, replicatorStats);
         }
 

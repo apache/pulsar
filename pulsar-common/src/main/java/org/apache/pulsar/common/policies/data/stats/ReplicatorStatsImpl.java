@@ -142,6 +142,10 @@ public class ReplicatorStatsImpl implements ReplicatorStats {
     }
 
     public void incrementPublishCount(int numOfMessages, long msgSizeInBytes) {
+        incrementPublishCount((long) numOfMessages, msgSizeInBytes);
+    }
+
+    public void incrementPublishCount(long numOfMessages, long msgSizeInBytes) {
         msgInCount.add(numOfMessages);
         bytesInCount.add(msgSizeInBytes);
     }
