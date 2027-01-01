@@ -2000,11 +2000,20 @@ public class PersistentSubscription extends AbstractSubscription {
 
     public void checkEndOfTopic() {
         if (topic.getManagedLedger().isTerminated()) {
-            topicTerminated();
+            notifyConsumersIfEndOfTopicReached();
         }
     }
 
+    /** Called once the termination of the topic has completed. */
     void topicTerminated() {
+        // Has to happen before the consumers are notified, so that a consumer that joins at the same time is not missed
+        if (dispatcher instanceof PersistentDispatcherMultipleConsumers multipleConsumersDispatcher) {
+            multipleConsumersDispatcher.topicTerminated();
+        }
+        notifyConsumersIfEndOfTopicReached();
+    }
+
+    private void notifyConsumersIfEndOfTopicReached() {
         Dispatcher currentDispatcher = dispatcher;
         // A compacted reader can still have unread snapshot entries after the original ledger was trimmed.
         boolean preciseBacklog = !(cursor instanceof NonDurableCursorImpl nonDurable && nonDurable.isReadCompacted());
