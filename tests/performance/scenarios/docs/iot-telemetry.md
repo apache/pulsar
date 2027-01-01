@@ -188,6 +188,8 @@ value applies to each of `warmup.rounds`. Every round drains its asynchronous se
 application has uniquely received the cumulative warmup count before `warmup.roundDelaySeconds` begins. The delay after
 the final round gives background JIT compilation and other startup work time to settle before the gateways record the
 measurement boundary. This is a stabilization control, not a guarantee that the JVM has completed compilation.
+With `behaviors.scheduledDelivery`, the warmup messages have no delivery time, so the measured messages are the first to
+run the code for it.
 `gateways-summary.json` records the warmup and measurement counts and the epoch-millisecond boundaries of the
 measurement. Each `application-summary.json` records the first and last measured-message receipt as metadata. The
 launcher uses the gateways' measurement start and the latest last receipt across all backend applications as the JFR
@@ -312,6 +314,9 @@ workloads:
       #   intervalSeconds: 60  # at least this long from one stop to the next
       #   stopTimeoutSeconds: 90  # a broker that takes longer to stop is killed, which fails the run
       #   kill: false          # whether each broker's process is killed instead of stopped, as in a crash
+      # podStall:              # the first application's first pod processes nothing for a time, and then goes on
+      #   startSeconds: 30     # this long after the measurement starts
+      #   seconds: 30          # for how long
       podPauses:               # not set in the base file: each application pauses this fraction of its pods
         intervalSeconds: 0     # every intervalSeconds, for pauseMillis
         fraction: 0.0
@@ -407,7 +412,8 @@ warmup. With `startSeconds`, the first restarts are that long after the measurem
 same ones in every run, so that a scenario and its control restart the same pods in rounds at the same times. The pods of
 a round restart one after the other, so when the later ones do depends on how long the earlier ones take. The run fails
 when a restart didn't happen, or wasn't begun before the next round's time or the measurement's planned end. The last
-round has to be at least 5 s before that end, or 1 s for each pod that it restarts when that's more. The report's
+round has to be at least 5 s before that end, or 1 s for each pod that it restarts when that's more, and with
+`startSeconds`, `intervalSeconds` has to be at least as long. The report's
 Pod restarts section has their number, how long after its round's time the latest one began, and the longest time that
 closing and opening a pod took, and `pod-restarts.csv` in each
 application's directory every restart.
@@ -446,9 +452,10 @@ segment, every time of at least that long without a measured message, in `delive
 after it. `source-receipts.csv` has when each source's first and last measured message arrived, also of segments that
 exist only for a part of the run. `podCrash` needs it, and writes when each source that the crashed pod had delivered
 to another pod, and to the same one, into `pod-crash.csv`. The same pod can still process messages after the crash that
-its client had received before, when the client stays. The report has a Delivery gaps and a Pod crash section. Recording takes a lock for
-each measured message, and 8 KB of the applications' heap for each application and source, however long the run is: it
-keeps a source's latest 1,024 receipts at most, to put them in order, and only the gaps of the older ones. Set it on both
+its client had received before, when the client stays. The report has a Delivery gaps and a Pod crash section. Recording
+takes a lock for each measured message, and up to 16 KB of the applications' heap for each application and source,
+however long the run is: for the warmup and the measurement each, it keeps a source's latest 1,024 receipts at most, to
+put them in order, and only the gaps of the older ones, which come on top. Set it on both
 sides of a comparison: runs with and without it shouldn't be compared with each other. `lateReceipts` in the summary
 counts the receipts that came too late to be put in order. It should be 0; otherwise the report says that the gaps aren't
 reliable. A source's last receiver counts as the pod that had it,
@@ -732,14 +739,16 @@ other behaviors.
   metadata session has expired, 30 s by default, and do so when a client asks for them. The broker is started again only
   when every application receives from every partition or segment without it, at most 180 s after the kill. Any other
   end of the process fails the run. Two kills need a longer measurement than two stops, and a higher `maxOutstanding`:
-  the broker that is killed second can have every topic. The scenarios with `broker-crashes` in their names take all of
+  the broker that is killed second can have every topic. With the V5 client, that also needs a higher
+  `gateways.producer.memoryLimitMb`. The scenarios with `broker-crashes` in their names take all of
   it from [`broker-crashes.yaml`](../configs/broker-crashes.yaml), at 5,000 msg/s.
 - The report's Broker restarts section has the times of each restart, and the longest time that an application received
   nothing new from a partition or segment, next to that of an undisturbed window. That is as long a time right before
   the first restart, so it's missing when the restart and the 10 s after it took longer than `startSeconds`.
   `source-gaps.csv` of each application has every one of each source. For that, an application keeps the times of every
-  measured message in memory, 8 bytes a message with room for a quarter more, allocated before the measurement: 24 MB
-  for each application at 10,000 msg/s and 240 s, 96 MB for the scenario's four, of the 1.5 GB heap that they share.
+  message in memory, the warmup's too, 8 bytes a message with room for a quarter more, allocated before the
+  measurement: 26 MB for each application at 10,000 msg/s, 20 s of warmup and 240 s, 104 MB for the scenario's four, of
+  the 1.5 GB heap that they share.
 - Messages are delivered again after a restart when their acknowledgments weren't stored, so duplicates are normal, and
   their number has no limit. One that the broker stored twice fails the run when the application can tell, which is when it
   is its device's latest message. Lost messages always fail it.
@@ -810,6 +819,9 @@ thread has its own share of the rate, so uneven segments take longer.
 - The run also fails when a split fails or is late, when one completes after the measurement's end, or when the topics
   have other segments or states at the end than the splits made. The scenario sets the namespaces' retention, since the
   broker removes a sealed segment that every subscription has read when the retention ends.
+- The run also fails when an application received a further copy of a message that the splits and merges don't explain,
+  without `failOnRepublishedDuplicates` too, see
+  [Splitting and merging segments under load](#splitting-and-merging-segments-under-load).
 - With splits, the report doesn't tell when a late application has caught up, since the segments that have to deliver
   a recent message change.
 - With `gateways.producer.transactions` or `applications.acknowledgmentBatch`, splits aren't supported.

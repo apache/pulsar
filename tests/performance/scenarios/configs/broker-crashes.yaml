@@ -23,7 +23,7 @@ workloads:
   iotTelemetry:
     rate: 5000
     measurement:
-      seconds: 420
+      seconds: 480
     timeoutSeconds: 1200
     gateways:
       # Without room for the messages of the topics that stand still, the gateways would stop sending to the others too.
@@ -31,8 +31,14 @@ workloads:
       # 300,000 devices has no effect
       producer:
         maxOutstanding: 300000
+        # A V5 client counts 1,024 bytes besides the payload for each of them. With the default of 64 MB, the clients
+        # would block the gateways at about 250,000
+        memoryLimitMb: 128
       env:
         PULSAR_MEM: -Xms1536m -Xmx1536m -XX:MaxDirectMemorySize=768m -XX:+UseTransparentHugePages -XX:+AlwaysPreTouch
     behaviors:
       brokerRestarts:
+        # The report compares a kill with as long an undisturbed time before the first one: until the broker is back and
+        # 10 s more, about 85 s
+        startSeconds: 120
         kill: true

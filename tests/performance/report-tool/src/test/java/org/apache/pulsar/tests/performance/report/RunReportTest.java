@@ -1123,8 +1123,10 @@ public class RunReportTest {
         for (int application = 0; application < 2; application++) {
             Path directory = RunReport.applicationDirectory(run, workload, application);
             Files.createDirectories(directory);
-            // The second application gets nothing from segments 5 and later
-            List<String> receipts = List.of("0,9,1500,11050", "2,9,11150,1", "3,9,11160,1", "4,9,11600,1",
+            // The second application waits longer, and gets nothing from segments 5 and later
+            int later = application * 5_000;
+            List<String> receipts = List.of("0,9,1500,11050", "2,9," + (11_150 + later) + ",1",
+                    "3,9," + (11_160 + later) + ",1", "4,9," + (11_600 + later) + ",1",
                     "5,9,13200,1", "6,9,16070,1");
             Files.writeString(directory.resolve("segment-receipts.csv"), header + "\"a,b\","
                     + String.join("\n\"a,b\",", receipts.subList(0, application == 0 ? 6 : 4)) + "\n");
@@ -1133,9 +1135,15 @@ public class RunReportTest {
         Files.createDirectories(RunReport.applicationDirectory(run, workload, 2));
         RunReport.appendSegmentSplits(report, run, workload, mapper, 1_000);
         assertThat(report.toString()).contains(
-                "| Splits, round 1 | 10.0 s | 2 | 0.5 s | 100 ms | 300 ms | 160 ms | 2,000 ms | 1 of 8 |\n"
-                + "| Merges, round 1 | 15.0 s | 1 | 0.0 s | 40 ms | 40 ms | 70 ms | 70 ms | 1 of 2 |\n"
-                + "| Splits, round 2 | 30.0 s | 1 | 0.0 s | 20 ms | 20 ms | – | – | 4 of 4 |\n");
+                "| Splits, round 1 | 10.0 s | 2 | 0.5 s | 100 ms | 300 ms |\n"
+                + "| Merges, round 1 | 15.0 s | 1 | 0.0 s | 40 ms | 40 ms |\n"
+                + "| Splits, round 2 | 30.0 s | 1 | 0.0 s | 20 ms | 20 ms |\n",
+                "| Splits, round 1 | 0 | 160 ms | 2,000 ms | 0 of 4 |\n"
+                + "| Splits, round 1 | 1 | 5,160 ms | 5,400 ms | 1 of 4 |\n"
+                + "| Merges, round 1 | 0 | 70 ms | 70 ms | 0 of 1 |\n"
+                + "| Merges, round 1 | 1 | – | – | 1 of 1 |\n"
+                + "| Splits, round 2 | 0 | – | – | 2 of 2 |\n"
+                + "| Splits, round 2 | 1 | – | – | 2 of 2 |\n");
     }
 
     @Test

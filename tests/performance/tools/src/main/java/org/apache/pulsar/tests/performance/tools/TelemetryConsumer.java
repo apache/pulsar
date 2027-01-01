@@ -329,7 +329,7 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
         private volatile long expectedMessages;
         private final HdrLatencyRecorder receiveLatency;
         // By phase: the warmup's, which nothing reads, and the measurement's, which has the four trackers below
-        private final PhaseReceipts[] phases = new PhaseReceipts[2];
+        private final PhaseReceipts[] phases;
         private final LongSupplier uniqueMessages;
         // For an application that joins later: when it joined and when it caught up
         private final CatchUpTracker catchUp;
@@ -434,13 +434,8 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
             segments = scenario.splits() != null ? new SegmentReceipts() : null;
             sourceGaps = scenario.behaviors().brokerRestarts() != null
                     ? new SourceGaps(scenario.catchUpSources(), scenario.measurementMessageCount()) : null;
-            phases[TelemetryMessage.MEASUREMENT] = new PhaseReceipts(catchUp, sourceGaps, gaps, segments);
-            phases[TelemetryMessage.WARMUP] = new PhaseReceipts(
-                    new CatchUpTracker(catchUp.topics(), catchUp.thresholdMillis()),
-                    sourceGaps != null
-                            ? new SourceGaps(scenario.catchUpSources(), scenario.warmupMessageCount()) : null,
-                    gaps != null ? new DeliveryGaps(deliveryGapMillis) : null,
-                    segments != null ? new SegmentReceipts() : null);
+            phases = PhaseReceipts.ofPhases(catchUp, sourceGaps, gaps, segments, scenario.catchUpSources(),
+                    scenario.warmupMessageCount(), deliveryGapMillis);
             uniqueMessages = tracker::uniqueMessages;
             IotScenario.PodCrash crash = scenario.behaviors().podCrash();
             crashReceipts = crash != null && !crash.reconnect() ? new ReceiptGate() : null;
@@ -1485,13 +1480,12 @@ final class TelemetryConsumer extends PerformanceTool.ScenarioCommand {
         private void stallPod(long deadlineNanos) {
             IotScenario.PodStall settings = scenario.behaviors().podStall();
             try {
-                stall.run(MeasurementStartMarker.await(coordinationDirectory, runId, deadlineNanos)
-                        + TimeUnit.SECONDS.toMillis(settings.startSeconds()), settings.seconds());
-                System.out.println("STALL application=" + index + " pod=0 seconds=" + settings.seconds());
+                boolean stalled = stall.runInMeasurement(coordinationDirectory, runId, deadlineNanos, settings);
+                System.out.println("STALL application=" + index + (stalled ? " pod=0 seconds=" + settings.seconds()
+                        : " none: the measurement hasn't started"));
             } catch (InterruptedException interrupted) {
                 Thread.currentThread().interrupt();
             } catch (Exception error) {
-                // Also without a measurement: the receive loop's timeout fails the run too
                 if (!stopping.get()) {
                     restartFailure.compareAndSet(null, error);
                 }

@@ -1167,6 +1167,9 @@ public record IotScenario(String serviceUrl, Warmup warmup, Measurement measurem
             // A round's pods restart one after the other, in up to about 1 s each
             long neededSeconds = Math.max(MIN_RESTART_ROUND_SECONDS,
                     podRestarts.podsPerRestart(applications.podsPerApplication()));
+            require(podRestarts.intervalSeconds() >= neededSeconds, String.format(Locale.ROOT,
+                    "behaviors.podRestarts.intervalSeconds is %d, but with startSeconds it must be at least %d, which"
+                            + " a round needs for its pods", podRestarts.intervalSeconds(), neededSeconds));
             long lastSeconds = podRestarts.startSeconds() + (scheduledRestartRounds(podRestarts, measurement, rate)
                     - 1L) * podRestarts.intervalSeconds();
             long leftMillis = plannedMeasurementMillis(measurement, rate) - TimeUnit.SECONDS.toMillis(lastSeconds);
