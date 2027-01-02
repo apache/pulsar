@@ -112,6 +112,12 @@ final class ProducerBuilderV5<T> implements ProducerBuilder<T> {
         return this;
     }
 
+    // For the DLQ producer: the broker creates the subscription before accepting each segment producer.
+    ProducerBuilderV5<T> initialSubscriptionName(String name) {
+        conf.setInitialSubscriptionName(name == null || name.isBlank() ? null : name);
+        return this;
+    }
+
     @Override
     public ProducerBuilderV5<T> accessMode(ProducerAccessMode accessMode) {
         // V5 enum uses SCREAMING_SNAKE_CASE; v4 uses PascalCase, so a literal valueOf(name())

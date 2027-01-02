@@ -31,6 +31,7 @@ import org.apache.pulsar.client.api.v5.config.BackoffPolicy;
 import org.apache.pulsar.client.api.v5.config.DeadLetterPolicy;
 import org.apache.pulsar.client.api.v5.schema.Schema;
 import org.apache.pulsar.client.util.RetryMessageUtil;
+import org.awaitility.Awaitility;
 import org.testng.annotations.Test;
 
 /**
@@ -43,6 +44,41 @@ import org.testng.annotations.Test;
  * from every segment into it.
  */
 public class V5DeadLetterPolicyTest extends V5ClientBaseTest {
+
+    @Test
+    public void testInitialSubscriptionRetainsFirstDlqMessage() throws Exception {
+        String topic = newScalableTopic(1);
+        String dlqTopic = newScalableTopic(1);
+        String dlqSubscription = "dlq-reader";
+
+        @Cleanup
+        Producer<String> producer = v5Client.newProducer(Schema.string()).topic(topic).create();
+        @Cleanup
+        QueueConsumer<String> consumer = v5Client.newQueueConsumer(Schema.string())
+                .topic(topic)
+                .subscriptionName("source-sub")
+                .negativeAckRedeliveryBackoff(BackoffPolicy.exponential(
+                        Duration.ofMillis(200), Duration.ofMillis(200)))
+                .deadLetterPolicy(DeadLetterPolicy.builder()
+                        .maxRedeliverCount(0)
+                        .deadLetterTopic(dlqTopic)
+                        .initialSubscriptionName(dlqSubscription)
+                        .build())
+                .subscribe();
+
+        producer.newMessage().value("dead").send();
+        Message<String> msg = consumer.receive(Duration.ofSeconds(5));
+        assertNotNull(msg);
+        consumer.negativeAcknowledge(msg.id());
+
+        // The source is acknowledged only after forwarding succeeds. No DLQ consumer has attached yet.
+        Awaitility.await().atMost(Duration.ofSeconds(10)).untilAsserted(() ->
+                assertEquals(admin.scalableTopics().getStats(topic).getSubscriptions().get("source-sub")
+                        .getMsgBacklog(), 0L));
+        var subscription = admin.scalableTopics().getStats(dlqTopic).getSubscriptions().get(dlqSubscription);
+        assertNotNull(subscription, "the DLQ producer must create the configured initial subscription");
+        assertEquals(subscription.getMsgBacklog(), 1L);
+    }
 
     @Test
     public void testMessageGoesToScalableDlqWhenExplicitlyConfigured() throws Exception {
