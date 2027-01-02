@@ -117,6 +117,7 @@ import org.apache.pulsar.common.policies.data.PersistencePolicies;
 import org.apache.pulsar.common.policies.data.Policies;
 import org.apache.pulsar.common.policies.data.PolicyName;
 import org.apache.pulsar.common.policies.data.PolicyOperation;
+import org.apache.pulsar.common.policies.data.ResourceQuota;
 import org.apache.pulsar.common.policies.data.RetentionPolicies;
 import org.apache.pulsar.common.policies.data.SubscribeRate;
 import org.apache.pulsar.common.policies.data.TenantInfo;
@@ -1339,6 +1340,30 @@ public class NamespacesTest extends MockedPulsarServiceBaseTest {
         // returns full bundle if policies not present
         assertEquals("0x00000000_0xffffffff", bundle2.getBundleRange());
 
+    }
+
+    @Test
+    public void testDeleteNamespaceClearsBundleResourceQuotas() throws Exception {
+        final String namespace = BrokerTestUtil.newUniqueName(this.testTenant + "/namespace");
+        admin.namespaces().createNamespace(namespace, 4);
+        NamespaceBundle bundle = pulsar.getNamespaceService().getBundle(
+                TopicName.get("persistent://" + namespace + "/topic"));
+        String bundleRange = bundle.getBundleRange();
+
+        ResourceQuota quota = new ResourceQuota();
+        quota.setMsgRateIn(1234);
+        quota.setDynamic(false);
+        admin.resourceQuotas().setNamespaceBundleResourceQuota(namespace, bundleRange, quota);
+        assertEquals(admin.resourceQuotas().getNamespaceBundleResourceQuota(namespace, bundleRange), quota);
+
+        admin.namespaces().deleteNamespace(namespace);
+        assertTrue(pulsar.getPulsarResources().getLoadBalanceResources().getQuotaResources()
+                .getQuota(bundle.toString()).join().isEmpty());
+
+        admin.namespaces().createNamespace(namespace, 4);
+        ResourceQuota defaultQuota = admin.resourceQuotas().getDefaultResourceQuota();
+        assertEquals(admin.resourceQuotas().getNamespaceBundleResourceQuota(namespace, bundleRange),
+                defaultQuota);
     }
 
     /**

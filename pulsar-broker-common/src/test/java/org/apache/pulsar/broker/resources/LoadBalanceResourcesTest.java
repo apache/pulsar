@@ -20,6 +20,7 @@ package org.apache.pulsar.broker.resources;
 
 import static org.apache.pulsar.broker.resources.BaseResources.joinPath;
 import static org.apache.pulsar.broker.resources.LoadBalanceResources.BUNDLE_DATA_BASE_PATH;
+import static org.apache.pulsar.broker.resources.LoadBalanceResources.RESOURCE_QUOTA_BASE_PATH;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.testng.Assert.assertThrows;
@@ -58,5 +59,18 @@ public class LoadBalanceResourcesTest {
 
         assertThrows(()-> verify(configurationStore).deleteRecursive(namespaceBundlePath));
         assertThrows(()-> verify(configurationStore).deleteRecursive(tenantBundlePath));
+    }
+
+    /**
+     * Test that the namespace resource-quota node is deleted from the local store.
+     */
+    @Test
+    public void testDeleteNamespaceQuotaAsync() {
+        NamespaceName ns = NamespaceName.get("my-tenant/my-ns");
+        String namespaceQuotaPath = joinPath(RESOURCE_QUOTA_BASE_PATH, ns.toString());
+        loadBalanceResources.getQuotaResources().deleteNamespaceQuotaAsync(ns);
+
+        verify(localStore).deleteRecursive(namespaceQuotaPath);
+        assertThrows(() -> verify(configurationStore).deleteRecursive(namespaceQuotaPath));
     }
 }

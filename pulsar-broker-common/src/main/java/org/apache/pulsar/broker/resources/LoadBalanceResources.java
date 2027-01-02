@@ -122,6 +122,12 @@ public class LoadBalanceResources {
             return deleteAsync(getBundleQuotaPath(bundle));
         }
 
+        // clear resource of `/loadbalance/resource-quota/{tenant}/{namespace}/` in metadata-store
+        public CompletableFuture<Void> deleteNamespaceQuotaAsync(NamespaceName ns) {
+            final String namespaceQuotaPath = joinPath(RESOURCE_QUOTA_BASE_PATH, ns.toString());
+            return getStore().deleteRecursive(namespaceQuotaPath);
+        }
+
         private String getBundleQuotaPath(String bundle) {
             return String.format("%s/%s", RESOURCE_QUOTA_BASE_PATH, bundle);
         }
