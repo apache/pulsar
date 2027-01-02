@@ -178,12 +178,16 @@ public class AcknowledgementsGroupingTrackerTest {
     @Test(dataProvider = "isNeedReceipt")
     public void testReceiptOfCumulativeAckBelowLastOne(boolean accepted) {
         try (var tracker = newTrackerWithReceipts(true)) {
-            cumulativeAck(tracker, 2);
+            CompletableFuture<Void> last = cumulativeAck(tracker, 2);
+            assertThat(last).as("the cumulative ack is still queued").isNotDone();
+            assertThat(cumulativeAck(tracker, 2)).isSameAs(last);
             CompletableFuture<Void> queued = cumulativeAck(tracker, 1);
+            assertThat(queued).isSameAs(last);
             clearInvocations(cnx);
             tracker.flush();
             verify(cnx).newAckForReceiptWithFuture(any(), anyLong(), same((TimedCompletableFuture<Void>) queued));
             CompletableFuture<Void> inFlight = cumulativeAck(tracker, 1);
+            assertThat(cumulativeAck(tracker, 2)).isSameAs(last);
             assertThat(queued).isNotDone();
             assertThat(inFlight).isNotDone();
 
@@ -193,7 +197,7 @@ public class AcknowledgementsGroupingTrackerTest {
             } else {
                 queued.completeExceptionally(new RuntimeException("ack failed"));
             }
-            assertThat(List.of(inFlight, cumulativeAck(tracker, 1)))
+            assertThat(List.of(last, inFlight, cumulativeAck(tracker, 1), cumulativeAck(tracker, 2)))
                     .allMatch(receipt -> receipt.isDone() && receipt.isCompletedExceptionally() != accepted);
         }
     }
@@ -1326,6 +1330,7 @@ public class AcknowledgementsGroupingTrackerTest {
         @Override
         public void newAckForReceiptWithFuture(ByteBuf request, long requestId,
                                                TimedCompletableFuture<Void> future) {
+            request.release();
             if (failAckCommandSend.get()) {
                 future.completeExceptionally(new RuntimeException("ack send failed"));
             }

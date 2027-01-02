@@ -439,13 +439,10 @@ public class PersistentAcknowledgmentsGroupingTracker implements Acknowledgments
             Optional<Lock> readLock = acquireReadLock();
             try {
                 doCumulativeAckAsync(messageId, bitSet);
-                return readLock.map(__ -> {
-                    if (consumer.isAckReceiptEnabled() && lastCumulativeAck.compareTo(messageId) == 0) {
-                        return CompletableFuture.<Void>completedFuture(null);
-                    }
-                    // The last ack is this one, or includes it so that this one isn't sent
-                    return lastCumulativeAck.isFlushRequired() ? currentCumulativeAckFuture : sentCumulativeAckFuture;
-                }).orElse(CompletableFuture.completedFuture(null));
+                // The last cumulative ack covers this message, even if the position didn't advance.
+                return readLock.map(__ -> lastCumulativeAck.isFlushRequired()
+                        ? currentCumulativeAckFuture : sentCumulativeAckFuture)
+                        .orElse(CompletableFuture.completedFuture(null));
             } finally {
                 readLock.ifPresent(Lock::unlock);
                 if (acknowledgementGroupTimeMicros == 0) {
