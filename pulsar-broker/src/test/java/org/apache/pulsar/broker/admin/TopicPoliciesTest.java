@@ -31,6 +31,7 @@ import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.fail;
 import com.fasterxml.jackson.databind.ObjectReader;
 import jakarta.ws.rs.BadRequestException;
+import jakarta.ws.rs.client.Client;
 import jakarta.ws.rs.client.Entity;
 import jakarta.ws.rs.client.WebTarget;
 import jakarta.ws.rs.core.MediaType;
@@ -2347,6 +2348,54 @@ public class TopicPoliciesTest extends MockedPulsarServiceBaseTest {
             Awaitility.await().untilAsserted(() ->
                     assertEquals(applied.request().get(Integer.class), Integer.valueOf(7)));
         }
+    }
+
+    @Test
+    public void testGetMaxConsumersPerSubscriptionAppliedAcrossTopicLayers() throws Exception {
+        conf.setMaxConsumersPerSubscription(11);
+        String topic = BrokerTestUtil.newUniqueName("persistent://" + myNamespace + "/tp");
+        admin.topics().createNonPartitionedTopic(topic);
+        try (Client client = JerseyClientBuilder.createClient()) {
+            WebTarget target = client.target(pulsar.getWebServiceAddress())
+                    .path("/admin/v2/" + TopicName.get(topic).getRestPath() + "/maxConsumersPerSubscription");
+
+            admin.topicPolicies(true).setMaxConsumersPerSubscription(topic, 3);
+            assertAppliedConsumerLimit(target, 3, "only the global limit is set");
+            try (Response response = target.request().get()) {
+                Assertions.assertThat(response.getStatus())
+                        .as("raw local read with only a global limit (applied=false, isGlobal=false)")
+                        .isEqualTo(Response.Status.NO_CONTENT.getStatusCode());
+            }
+
+            admin.topicPolicies().setMaxConsumersPerSubscription(topic, 0);
+            assertAppliedConsumerLimit(target, 0, "local zero overrides the global limit");
+            Assertions.assertThat(target.request().get(Integer.class))
+                    .as("raw local limit (applied=false, isGlobal=false)")
+                    .isZero();
+            Assertions.assertThat(target.queryParam("isGlobal", true).request().get(Integer.class))
+                    .as("raw global limit (applied=false, isGlobal=true)")
+                    .isEqualTo(3);
+
+            admin.topicPolicies().removeMaxConsumersPerSubscription(topic);
+            assertAppliedConsumerLimit(target, 3, "local limit removed");
+
+            admin.namespaces().setMaxConsumersPerSubscription(myNamespace, 7);
+            admin.topicPolicies(true).removeMaxConsumersPerSubscription(topic);
+            assertAppliedConsumerLimit(target, 7, "fallback to the namespace limit");
+            admin.namespaces().removeMaxConsumersPerSubscription(myNamespace);
+            assertAppliedConsumerLimit(target, 11, "fallback to the broker default");
+        }
+    }
+
+    private static void assertAppliedConsumerLimit(WebTarget target, int expected, String scenario) {
+        WebTarget applied = target.queryParam("applied", true);
+        WebTarget globalApplied = applied.queryParam("isGlobal", true);
+        Awaitility.await().untilAsserted(() -> {
+            Assertions.assertThat(applied.request().get(Integer.class))
+                    .as("%s (applied=true, isGlobal=false)", scenario).isEqualTo(expected);
+            Assertions.assertThat(globalApplied.request().get(Integer.class))
+                    .as("%s (applied=true, isGlobal=true)", scenario).isEqualTo(expected);
+        });
     }
 
     @Test
