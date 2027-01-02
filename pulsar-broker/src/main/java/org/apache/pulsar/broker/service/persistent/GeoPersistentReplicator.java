@@ -82,8 +82,13 @@ public class GeoPersistentReplicator extends PersistentReplicator {
                 });
     }
 
+    private PulsarAdmin currentReplicationAdmin() {
+        // A retry can run after the broker replaced the admin client for a moved cluster.
+        return brokerService.getClusterAdmins().getOrDefault(remoteCluster, replicationAdmin);
+    }
+
     private CompletableFuture<Integer> getRemotePartitionMetadata(String topic) {
-        return replicationAdmin.topics().getPartitionedTopicMetadataAsync(topic)
+        return currentReplicationAdmin().topics().getPartitionedTopicMetadataAsync(topic)
                 .thenApply(metadata -> metadata.partitions)
                 .exceptionallyCompose(t -> {
                     Throwable actEx = FutureUtil.unwrapCompletionException(t);
@@ -108,9 +113,10 @@ public class GeoPersistentReplicator extends PersistentReplicator {
                 return CompletableFuture.failedFuture(failure);
             }
 
+            PulsarAdmin remoteAdmin = currentReplicationAdmin();
             CompletableFuture<Void> createFuture = localPartitions == 0
-                    ? replicationAdmin.topics().createNonPartitionedTopicAsync(topic)
-                    : replicationAdmin.topics().createPartitionedTopicAsync(topic, localPartitions);
+                    ? remoteAdmin.topics().createNonPartitionedTopicAsync(topic)
+                    : remoteAdmin.topics().createPartitionedTopicAsync(topic, localPartitions);
 
             return createFuture.whenComplete((__, t) -> {
                 if (t != null) {

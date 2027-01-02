@@ -136,7 +136,8 @@ public class ClusterResources extends BaseResources<ClusterData> {
     }
 
     public static boolean pathRepresentsClusterName(String path) {
-        return path.startsWith(BASE_CLUSTERS_PATH);
+        return path.startsWith(BASE_CLUSTERS_PATH + "/")
+                && path.indexOf('/', BASE_CLUSTERS_PATH.length() + 1) == -1;
     }
 
     public static String clusterNameFromPath(String path) {

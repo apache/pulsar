@@ -1305,7 +1305,7 @@ public class PulsarService implements AutoCloseable, ShutdownService {
                 config.getMetadataStoreOperationTimeoutSeconds(), getExecutor(), config.isScalableTopicsEnabled());
 
         metadataStoreListenerCleanups.add(pulsarResources.getClusterResources().getStore()
-                .registerCancellableListener(this::handleDeleteCluster));
+                .registerCancellableListener(this::handleClusterChange));
         return pulsarResources;
     }
 
@@ -1474,11 +1474,16 @@ public class PulsarService implements AutoCloseable, ShutdownService {
         }
     }
 
-    private void handleDeleteCluster(Notification notification) {
-        if (isRunning() && ClusterResources.pathRepresentsClusterName(notification.getPath())
-                && notification.getType() == NotificationType.Deleted) {
-            final String clusterName = ClusterResources.clusterNameFromPath(notification.getPath());
-            getBrokerService().closeAndRemoveReplicationClient(clusterName);
+    private void handleClusterChange(Notification notification) {
+        BrokerService broker = getBrokerService();
+        if (!isRunning() || broker == null || !ClusterResources.pathRepresentsClusterName(notification.getPath())) {
+            return;
+        }
+        String clusterName = ClusterResources.clusterNameFromPath(notification.getPath());
+        if (notification.getType() == NotificationType.Deleted) {
+            broker.closeAndRemoveReplicationClient(clusterName);
+        } else if (notification.getType() == NotificationType.Modified) {
+            broker.updateReplicationClients(clusterName);
         }
     }
 
