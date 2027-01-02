@@ -2990,6 +2990,7 @@ public class AdminApiTest extends MockedPulsarServiceBaseTest {
         Consumer<byte[]> consumer = pulsarClient.newConsumer().topic(topicName)
                 .subscriptionName("my-sub").startMessageIdInclusive()
                 .subscriptionType(SubscriptionType.Exclusive)
+                .isAckReceiptEnabled(true)
                 .acknowledgmentGroupTime(0, TimeUnit.SECONDS).subscribe();
 
         assertEquals(admin.topics().getSubscriptions(topicName), List.of("my-sub"));
@@ -3043,6 +3044,7 @@ public class AdminApiTest extends MockedPulsarServiceBaseTest {
         Consumer<byte[]> consumer = pulsarClient.newConsumer().topic(topicName)
                 .subscriptionName("my-sub").startMessageIdInclusive()
                 .subscriptionType(SubscriptionType.Exclusive)
+                .isAckReceiptEnabled(true)
                 .acknowledgmentGroupTime(0, TimeUnit.SECONDS).subscribe();
 
         assertEquals(admin.topics().getSubscriptions(topicName), List.of("my-sub"));
@@ -3123,6 +3125,7 @@ public class AdminApiTest extends MockedPulsarServiceBaseTest {
         Consumer<byte[]> consumerA = pulsarClient.newConsumer().topic(topicName)
                 .subscriptionName(subName).startMessageIdInclusive()
                 .consumerName("consumerA").subscriptionType(SubscriptionType.Failover)
+                .isAckReceiptEnabled(true)
                 .acknowledgmentGroupTime(0, TimeUnit.SECONDS).subscribe();
 
         publishMessagesOnPersistentTopic(topicName, 5, 0, false);
@@ -3202,6 +3205,7 @@ public class AdminApiTest extends MockedPulsarServiceBaseTest {
         Consumer<byte[]> consumer = pulsarClient.newConsumer().topic(topicName)
                 .subscriptionName("my-sub").startMessageIdInclusive()
                 .subscriptionType(SubscriptionType.Exclusive)
+                .isAckReceiptEnabled(true)
                 .acknowledgmentGroupTime(0, TimeUnit.SECONDS).subscribe();
 
         List<String> topics = admin.topics().getList("prop-xyz/ns1");
