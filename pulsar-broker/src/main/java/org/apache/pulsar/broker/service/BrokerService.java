@@ -2734,7 +2734,6 @@ public class BrokerService implements Closeable {
                             // so, avoid creating a new topic if migration is already started
                             if (ex != null && (ex.getCause() instanceof TopicMigratedException)) {
                                 failTopicFuture(topic, topicFuture, ex);
-                                return null;
                             }
                             createPendingLoadTopic();
                             return null;
@@ -2745,6 +2744,9 @@ public class BrokerService implements Closeable {
                         if (pendingTopicLoadsRejected) {
                             // the broker started shutting down concurrently, after the queue had been drained
                             failPendingTopicLoads();
+                        } else if (topicLoadSemaphore.availablePermits() > 0) {
+                            // a permit was released before this load was added to the queue
+                            createPendingLoadTopic();
                         }
                     }
                 }).exceptionally(ex -> {
