@@ -96,6 +96,18 @@ public interface ManagedLedgerInterceptor {
     CompletableFuture<Void> onManagedLedgerLastLedgerInitialize(String name, LastEntryHandle lastEntryHandle);
 
     /**
+     * Intercept when ManagedLedger is initialized without its last ledger, because that ledger no longer exists,
+     * or because it can't be recovered and managedLedgerForceRecovery is enabled.
+     * It's called instead of {@link #onManagedLedgerLastLedgerInitialize}, before the ManagedLedger info is updated.
+     * The properties can be older than the entries of the lost ledger.
+     *
+     * @param name name of ManagedLedger
+     */
+    default void onManagedLedgerLastLedgerLost(String name) {
+
+    }
+
+    /**
      * @param propertiesMap  map of properties.
      */
     void onUpdateManagedLedgerInfo(Map<String, String> propertiesMap);
