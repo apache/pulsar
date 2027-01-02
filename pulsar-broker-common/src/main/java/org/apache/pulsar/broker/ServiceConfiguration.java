@@ -3120,7 +3120,8 @@ public class ServiceConfiguration implements PulsarConfiguration {
             + " so its messages are lost; it is left in BookKeeper. Pending ack replay records a skip through the"
             + " recovery boundary for missing data or a ledger that stays unavailable after three retries."
             + " Later loads honor the skip. Messages covered by a skipped ack or a discarded pending cumulative ack"
-            + " may be redelivered."
+            + " may be redelivered. Entries that can't be read while a topic replays them for deduplication are"
+            + " skipped, so messages that were sent in them may be accepted again."
             + " Enable it only for disaster recovery."
     )
     private boolean managedLedgerForceRecovery = false;
