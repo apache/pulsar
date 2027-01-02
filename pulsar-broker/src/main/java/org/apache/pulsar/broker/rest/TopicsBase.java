@@ -747,14 +747,13 @@ public class TopicsBase extends PersistentTopicsBase {
                     return keyValue;
                 }).collect(Collectors.toList()));
             }
+            byte[] keyBytes = null;
             if (null != message.getKey()) {
                 // If has key schema, encode partition key, else use plain text.
                 if (schema.getSchemaInfo().getType() == SchemaType.KEY_VALUE) {
                     KeyValueSchemaImpl<?, ?> kvSchema = (KeyValueSchemaImpl<?, ?>) schema;
-                    messageMetadata.setPartitionKey(
-                            Base64.getEncoder()
-                                    .encodeToString(
-                                            encodeWithSchema("key", message.getKey(), kvSchema.getKeySchema())));
+                    keyBytes = encodeWithSchema("key", message.getKey(), kvSchema.getKeySchema());
+                    messageMetadata.setPartitionKey(Base64.getEncoder().encodeToString(keyBytes));
                     messageMetadata.setPartitionKeyB64Encoded(true);
                 } else {
                     messageMetadata.setPartitionKey(message.getKey());
@@ -784,9 +783,13 @@ public class TopicsBase extends PersistentTopicsBase {
             }
             if (schema.getSchemaInfo().getType() == SchemaType.KEY_VALUE) {
                 KeyValueSchemaImpl<?, ?> kvSchema = (KeyValueSchemaImpl<?, ?>) schema;
-                pulsarMessages.add(MessageImpl.create(messageMetadata,
-                        ByteBuffer.wrap(
-                                encodeWithSchema("payload", message.getPayload(), kvSchema.getValueSchema())),
+                byte[] payload = encodeWithSchema("payload", message.getPayload(), kvSchema.getValueSchema());
+                if (kvSchema.getKeyValueEncodingType() == KeyValueEncodingType.INLINE) {
+                    // The imported KeyValue is the protobuf type for message properties.
+                    payload = org.apache.pulsar.common.schema.KeyValue.encode(
+                            keyBytes, Schema.BYTES, payload, Schema.BYTES);
+                }
+                pulsarMessages.add(MessageImpl.create(messageMetadata, ByteBuffer.wrap(payload),
                         schema, topicName.toString()));
             } else {
                 pulsarMessages.add(MessageImpl.create(messageMetadata,

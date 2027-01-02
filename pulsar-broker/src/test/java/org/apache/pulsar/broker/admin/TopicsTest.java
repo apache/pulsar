@@ -18,6 +18,7 @@
  */
 package org.apache.pulsar.broker.admin;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
@@ -32,6 +33,7 @@ import jakarta.ws.rs.core.Response;
 import java.io.ByteArrayOutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
+import java.util.Base64;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -76,9 +78,11 @@ import org.apache.pulsar.client.impl.schema.generic.GenericJsonSchema;
 import org.apache.pulsar.client.impl.schema.generic.GenericSchemaImpl;
 import org.apache.pulsar.common.naming.NamespaceName;
 import org.apache.pulsar.common.naming.TopicDomain;
+import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.policies.data.BacklogQuota;
 import org.apache.pulsar.common.schema.KeyValue;
 import org.apache.pulsar.common.schema.KeyValueEncodingType;
+import org.apache.pulsar.common.schema.LongSchemaVersion;
 import org.apache.pulsar.common.schema.SchemaInfoWithVersion;
 import org.apache.pulsar.common.schema.SchemaType;
 import org.apache.pulsar.common.util.ObjectMapperFactory;
@@ -898,6 +902,46 @@ public class TopicsTest extends SharedPulsarBaseTest {
             Assert.assertEquals(((GenericRecord) avroRecord.getAvroRecord().get("seller")).get("zipCode"),
                     expected.get(i).seller.zipCode);
             Assert.assertEquals("my-key", msg.getKey());
+        }
+    }
+
+    @Test
+    public void testProduceWithInlineKeyValueSchemaVersion() throws Exception {
+        String topicName = newTopicName();
+        admin.topics().createNonPartitionedTopic(topicName);
+        var keyValueSchema = Schema.KeyValue(Schema.STRING, Schema.STRING, KeyValueEncodingType.INLINE);
+        pulsarClient.newProducer(keyValueSchema).topic(topicName).create().close();
+        long schemaVersion = admin.schemas().getSchemaInfoWithVersion(topicName).getVersion();
+
+        try (var consumer = pulsarClient.newConsumer(keyValueSchema)
+                .topic(topicName).subscriptionName("key-value-subscription").subscribe()) {
+            ProducerMessages producerMessages = new ProducerMessages();
+            producerMessages.setSchemaVersion(schemaVersion);
+            producerMessages.setMessages(createMessages("[{\"key\":\"k\",\"payload\":\"v\"}]"));
+            AsyncResponse asynchronousResponse = mock(AsyncResponse.class);
+            topics.produceOnPersistentTopic(asynchronousResponse, testTenant, testNamespace,
+                    TopicName.get(topicName).getEncodedLocalName(), false, producerMessages);
+
+            ArgumentCaptor<Response> responseCaptor = ArgumentCaptor.forClass(Response.class);
+            verify(asynchronousResponse, timeout(5000)).resume(responseCaptor.capture());
+            Response publishResponse = responseCaptor.getValue();
+            assertThat(publishResponse.getStatus()).as("INLINE REST publish")
+                    .isEqualTo(Response.Status.OK.getStatusCode());
+            assertThat(publishResponse.getEntity()).isInstanceOf(ProducerAcks.class);
+            ProducerAcks publishResults = (ProducerAcks) publishResponse.getEntity();
+            assertThat(publishResults.getSchemaVersion()).isEqualTo(schemaVersion);
+            assertThat(publishResults.getMessagePublishResults()).hasSize(1);
+            ProducerAck messagePublishResult = publishResults.getMessagePublishResults().get(0);
+            assertThat(messagePublishResult.getErrorCode()).as("publish result: %s", messagePublishResult).isZero();
+
+            var receivedMessage = consumer.receive(5, TimeUnit.SECONDS);
+            assertThat(receivedMessage).as("receive INLINE message on %s", topicName).isNotNull();
+            assertThat(receivedMessage.getMessageId().toString()).isEqualTo(messagePublishResult.getMessageId());
+            assertThat(receivedMessage.getSchemaVersion()).isEqualTo(new LongSchemaVersion(schemaVersion).bytes());
+            assertThat(receivedMessage.getValue()).isEqualTo(new KeyValue<>("k", "v"));
+            assertThat(receivedMessage.getKey()).as("INLINE partition key")
+                    .isEqualTo(Base64.getEncoder().encodeToString("k".getBytes(StandardCharsets.UTF_8)));
+            assertThat(receivedMessage.hasBase64EncodedKey()).as("INLINE partition key Base64 flag").isTrue();
         }
     }
 
