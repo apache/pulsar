@@ -39,6 +39,8 @@ import org.apache.bookkeeper.mledger.ManagedLedgerException.LedgerNotExistExcept
 import org.apache.bookkeeper.mledger.ManagedLedgerException.NonRecoverableLedgerException;
 import org.apache.bookkeeper.mledger.Position;
 import org.apache.bookkeeper.mledger.PositionFactory;
+import org.apache.bookkeeper.mledger.impl.ManagedCursorImpl;
+import org.apache.bookkeeper.mledger.impl.ManagedCursorImpl.MarkDeleteStats;
 import org.apache.bookkeeper.mledger.impl.ManagedLedgerImpl;
 import org.apache.bookkeeper.mledger.proto.ManagedLedgerInfo;
 import org.apache.pulsar.broker.PulsarService;
@@ -231,7 +233,8 @@ public class PersistentMessageExpiryMonitor implements FindEntryCallback, Messag
     private final MarkDeleteCallback markDeleteCallback = new MarkDeleteCallback() {
         @Override
         public void markDeleteComplete(Object ctx) {
-            long numMessagesExpired = (long) ctx - cursor.getNumberOfEntriesInBacklog(false);
+            long numMessagesExpired = ctx instanceof MarkDeleteStats stats
+                    ? stats.getEntries() : (long) ctx - cursor.getNumberOfEntriesInBacklog(false);
             msgExpired.recordMultipleEvents(numMessagesExpired, 0 /* no value stats */);
             totalMsgExpired.add(numMessagesExpired);
             notifyMarkDeletePositionMoveForward();
@@ -303,7 +306,11 @@ public class PersistentMessageExpiryMonitor implements FindEntryCallback, Messag
                     .attr("position", position)
                     .log("Expiring all messages until position");
             Position prevMarkDeletePos = cursor.getMarkDeletedPosition();
-            cursor.asyncMarkDelete(position, null, markDeleteCallback, cursor.getNumberOfEntriesInBacklog(false));
+            // Built-in cursors report the exact count. Other implementations, such as test doubles and
+            // decorators, use a backlog estimate that concurrent publishes or acknowledgments can skew.
+            Object context = cursor instanceof ManagedCursorImpl
+                    ? new MarkDeleteStats() : cursor.getNumberOfEntriesInBacklog(false);
+            cursor.asyncMarkDelete(position, null, markDeleteCallback, context);
             if (!Objects.equals(cursor.getMarkDeletedPosition(), prevMarkDeletePos) && subscription != null) {
                 subscription.updateLastMarkDeleteAdvancedTimestamp();
             }

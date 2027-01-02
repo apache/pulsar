@@ -24,7 +24,10 @@ import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.timeout;
+import static org.mockito.Mockito.verify;
 import static org.testng.AssertJUnit.assertEquals;
 import io.opentelemetry.sdk.metrics.data.HistogramPointData;
 import java.time.Clock;
@@ -101,6 +104,58 @@ public class PersistentMessageExpiryMonitorTest extends ProducerConsumerBase {
         super.customizeMainPulsarTestContextBuilder(pulsarTestContextBuilder);
         // testTopicExpiryCheckDoesNotReadWithoutBacklog reads the number of finds from the metrics
         pulsarTestContextBuilder.enableOpenTelemetry(true);
+    }
+
+    @DataProvider
+    public static Object[][] backlogChangesDuringExpiry() {
+        return new Object[][] {{true}, {false}};
+    }
+
+    @Test(dataProvider = "backlogChangesDuringExpiry")
+    void testExpiryCountsOnlyEntriesRemovedByMarkDelete(boolean publish) throws Exception {
+        String topicName = BrokerTestUtil.newUniqueName("persistent://public/default/expiry-count");
+        String subName = "s1";
+        admin.topics().createNonPartitionedTopic(topicName);
+        admin.topics().createSubscription(topicName, subName, MessageId.earliest);
+        try (Producer<String> producer = pulsarClient.newProducer(Schema.STRING).topic(topicName).create()) {
+            PersistentTopic topic = (PersistentTopic) pulsar.getBrokerService().getTopic(topicName, false)
+                    .join().orElseThrow();
+            ManagedCursorImpl cursor = (ManagedCursorImpl) topic.getSubscription(subName).getCursor();
+            cursor.setThrottleMarkDelete(0);
+            producer.send("first");
+            producer.send("already acknowledged");
+            cursor.delete(topic.getLastPosition());
+            producer.send("third");
+            Position expireThrough = topic.getLastPosition();
+            producer.send("fourth");
+            PersistentSubscription subscription = mock(PersistentSubscription.class);
+            PersistentMessageExpiryMonitor monitor =
+                    new PersistentMessageExpiryMonitor(topic, subName, cursor, subscription);
+
+            // Hold the write after the in-memory mark-delete has advanced, until the backlog changes again.
+            cursor.readOperationStarted();
+            try {
+                assertThat(monitor.expireMessages(expireThrough)).isTrue();
+                assertThat(cursor.getMarkDeletedPosition()).isEqualTo(expireThrough);
+                assertThat(monitor.getTotalMessageExpired()).isZero();
+                if (publish) {
+                    for (int i = 0; i < 3; i++) {
+                        producer.send("new-" + i);
+                    }
+                } else {
+                    cursor.asyncDelete(topic.getLastPosition(), mock(AsyncCallbacks.DeleteCallback.class), null);
+                    assertThat(cursor.getMarkDeletedPosition()).isEqualTo(topic.getLastPosition());
+                }
+            } finally {
+                cursor.readOperationCompleted();
+            }
+            verify(subscription, timeout(5000)).checkEndOfTopic();
+            assertThat(monitor.getTotalMessageExpired()).as("only the first and third entries expired").isEqualTo(2);
+            monitor.updateRates();
+            assertThat(monitor.getMessageExpiryCount()).as("entries expired in the interval").isEqualTo(2);
+        } finally {
+            admin.topics().delete(topicName);
+        }
     }
 
     /***

@@ -80,6 +80,7 @@ import org.apache.bookkeeper.client.BookKeeper;
 import org.apache.bookkeeper.client.LedgerEntry;
 import org.apache.bookkeeper.client.LedgerHandle;
 import org.apache.bookkeeper.client.api.BKException.Code;
+import org.apache.bookkeeper.common.annotation.InterfaceAudience;
 import org.apache.bookkeeper.mledger.AsyncCallbacks;
 import org.apache.bookkeeper.mledger.AsyncCallbacks.ClearBacklogCallback;
 import org.apache.bookkeeper.mledger.AsyncCallbacks.FindEntryCallback;
@@ -3074,6 +3075,10 @@ public class ManagedCursorImpl implements ManagedCursor {
      * @return the previous acknowledged position
      */
     Position setAcknowledgedPosition(Position newMarkDeletePosition) {
+        return setAcknowledgedPosition(newMarkDeletePosition, null);
+    }
+
+    private Position setAcknowledgedPosition(Position newMarkDeletePosition, @Nullable MarkDeleteStats stats) {
         if (newMarkDeletePosition.compareTo(markDeletePosition) < 0) {
             throw new MarkDeletingMarkedPosition(
                     "Mark deleting an already mark-deleted position. Current mark-delete: " + markDeletePosition
@@ -3118,6 +3123,9 @@ public class ManagedCursorImpl implements ManagedCursor {
                     .log("Moved ack position");
             lastMarkDeleteAdvancedAt = clock.millis();
             MSG_CONSUMED_COUNTER_UPDATER.addAndGet(this, skippedEntries);
+            if (stats != null) {
+                stats.entries = skippedEntries;
+            }
             // Keep the distinction on the immutable checkpoint itself, including queued and throttled writes.
             if (newMarkDeletePosition.getEntryId() == -1 && isDurable()
                     && (oldMarkDeletePosition.getEntryId() >= 0 || oldMarkDeletePosition.isAcknowledgedLedgerBoundary()
@@ -3222,6 +3230,16 @@ public class ManagedCursorImpl implements ManagedCursor {
             return true;
         });
         return ranges;
+    }
+
+    /**
+     * Pass a fresh instance as the mark-delete context to obtain the number of newly acknowledged entries in
+     * the success callback. The cursor records it under the write lock, before later ACKs can change the count.
+     */
+    @InterfaceAudience.Private
+    public static final class MarkDeleteStats {
+        @Getter
+        private long entries;
     }
 
     @Override
@@ -3338,7 +3356,8 @@ public class ManagedCursorImpl implements ManagedCursor {
                 if (properties == null && isDurable()) {
                     inherited = lastMarkDeleteEntry;
                 }
-                moveForwardPosition = setAcknowledgedPosition(moveForwardPosition);
+                moveForwardPosition = setAcknowledgedPosition(moveForwardPosition,
+                        ctx instanceof MarkDeleteStats stats ? stats : null);
             }
         } catch (IllegalArgumentException e) {
             // A concurrent mark-delete may have already advanced past the requested position. The skip/clear
