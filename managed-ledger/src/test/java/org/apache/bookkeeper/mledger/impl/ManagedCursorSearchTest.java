@@ -20,6 +20,12 @@ package org.apache.bookkeeper.mledger.impl;
 
 import static org.apache.bookkeeper.mledger.util.ManagedLedgerTestUtil.defaultConfig;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.anyMap;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.spy;
 import io.netty.buffer.ByteBuf;
 import java.util.ArrayList;
 import java.util.List;
@@ -29,6 +35,7 @@ import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 import lombok.Cleanup;
 import lombok.SneakyThrows;
 import org.apache.bookkeeper.client.BKException;
@@ -40,6 +47,7 @@ import org.apache.bookkeeper.mledger.ManagedLedger;
 import org.apache.bookkeeper.mledger.ManagedLedgerConfig;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
 import org.apache.bookkeeper.mledger.Position;
+import org.apache.bookkeeper.mledger.impl.OffloadPrefixReadTest.IndexedOffloader;
 import org.apache.bookkeeper.mledger.impl.OffloadPrefixReadTest.MockLedgerOffloader;
 import org.apache.bookkeeper.mledger.impl.OffloadPrefixReadTest.MockOffloadReadHandle;
 import org.apache.bookkeeper.test.MockedBookKeeperTestCase;
@@ -223,6 +231,64 @@ public class ManagedCursorSearchTest extends MockedBookKeeperTestCase {
         assertThat(match).as("probes %s", probes).isEqualTo(target);
         assertThat(probes).as("range [%s, %s], match %s", start, end, match)
                 .allMatch(p -> p.compareTo(start) >= 0 && p.compareTo(end) <= 0);
+    }
+
+    @DataProvider
+    public Object[][] upperIndexBounds() {
+        // After trimming the first ledger the next index is either beyond the end or exactly at the end.
+        return new Object[][] {{4, 4}, {3, 5}};
+    }
+
+    @Test(dataProvider = "upperIndexBounds", timeOut = 30000)
+    public void indexedProbeRespectsEndAfterTrim(int firstOffset, int lastOffset) throws Exception {
+        @Cleanup IndexedOffloader backing = new IndexedOffloader(5);
+        backing.getOffloadPolicies()
+                .setManagedLedgerOffloadedReadPriority(OffloadedReadPriority.TIERED_STORAGE_FIRST);
+        var opening = new CompletableFuture<Void>();
+        var resume = new CompletableFuture<Void>();
+        var delayedLedger = new AtomicLong(-1);
+        IndexedOffloader offloader = spy(backing);
+        // Retain the mock copies so close() can release all of their buffers after the trim.
+        doReturn(CompletableFuture.completedFuture(null))
+                .when(offloader).deleteOffloaded(anyLong(), any(UUID.class), anyMap());
+        doAnswer(invocation -> {
+            long id = invocation.getArgument(0);
+            UUID uuid = invocation.getArgument(1);
+            var handle = backing.readOffloaded(id, uuid, invocation.getArgument(2));
+            if (id != delayedLedger.get()) {
+                return handle;
+            }
+            opening.complete(null);
+            return resume.thenCompose(ignored -> handle);
+        }).when(offloader).readOffloaded(anyLong(), any(UUID.class), anyMap());
+        ManagedLedgerConfig config = searchConfig(8).setLedgerOffloader(offloader);
+        @Cleanup ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open("indexed-trim-" + firstOffset, config);
+        @Cleanup ManagedCursor cursor = ledger.openCursor("c", InitialPosition.Earliest);
+        cursor.setInactive();
+        List<Position> entries = append(ledger, 17);
+        ledger.offloadPrefix(entries.getLast());
+        cursor.markDelete(entries.get(7));
+        Position start = entries.get(firstOffset);
+        Position end = entries.get(8 + lastOffset);
+        Position target = entries.get(8 + lastOffset - 1);
+        delayedLedger.set(end.getLedgerId());
+        var probes = new ConcurrentLinkedQueue<Position>();
+        try {
+            var result = find(cursor, start, end, target, true, probes);
+            opening.get(5, TimeUnit.SECONDS);
+            config.setRetentionTime(0, TimeUnit.MILLISECONDS).setRetentionSizeInMB(0);
+            var trimmed = new CompletableFuture<Void>();
+            ledger.internalTrimConsumedLedgers(trimmed);
+            trimmed.get(5, TimeUnit.SECONDS);
+            assertThat(ledger.getLedgersInfo()).doesNotContainKey(start.getLedgerId());
+            resume.complete(null);
+            assertThat(result.get(5, TimeUnit.SECONDS)).as("probes %s", probes).isEqualTo(target);
+            assertThat(backing.indexLookups.get()).isPositive();
+            assertThat(probes).allMatch(position -> position.compareTo(end) <= 0);
+            assertThat(probes.stream().filter(end::equals).count()).isOne();
+        } finally {
+            resume.complete(null);
+        }
     }
 
     private ManagedLedgerConfig searchConfig(int entriesPerLedger) {
