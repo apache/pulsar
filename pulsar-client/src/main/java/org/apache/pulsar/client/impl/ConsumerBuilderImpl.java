@@ -578,9 +578,6 @@ public class ConsumerBuilderImpl<T> implements ConsumerBuilder<T> {
 
     @Override
     public ConsumerBuilder<T> deadLetterPolicy(DeadLetterPolicy deadLetterPolicy) {
-        if (deadLetterPolicy != null) {
-            checkArgument(deadLetterPolicy.getMaxRedeliverCount() > 0, "MaxRedeliverCount must be > 0.");
-        }
         conf.setDeadLetterPolicy(deadLetterPolicy);
         return this;
     }

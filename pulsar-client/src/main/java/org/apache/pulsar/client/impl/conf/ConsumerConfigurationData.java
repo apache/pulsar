@@ -442,6 +442,13 @@ public class ConsumerConfigurationData<T> implements Serializable, Cloneable {
         this.topicConfigurations = topicConfigurations;
     }
 
+    public void setDeadLetterPolicy(DeadLetterPolicy deadLetterPolicy) {
+        if (deadLetterPolicy != null) {
+            checkArgument(deadLetterPolicy.getMaxRedeliverCount() > 0, "MaxRedeliverCount must be > 0.");
+        }
+        this.deadLetterPolicy = deadLetterPolicy;
+    }
+
     public void setAutoUpdatePartitionsIntervalSeconds(int interval, TimeUnit timeUnit) {
         checkArgument(interval > 0, "interval needs to be > 0");
         this.autoUpdatePartitionsIntervalSeconds = timeUnit.toSeconds(interval);

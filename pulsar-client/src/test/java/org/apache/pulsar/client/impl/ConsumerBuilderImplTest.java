@@ -19,6 +19,7 @@
 package org.apache.pulsar.client.impl;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyString;
@@ -408,17 +409,39 @@ public class ConsumerBuilderImplTest {
 
     @Test(expectedExceptions = IllegalArgumentException.class)
     public void testRedeliverCountOfDeadLetterPolicy() {
-        consumerBuilderImpl.deadLetterPolicy(DeadLetterPolicy.builder()
+        new ConsumerBuilderImpl<>(null, Schema.BYTES).deadLetterPolicy(DeadLetterPolicy.builder()
                 .maxRedeliverCount(0)
                 .deadLetterTopic("test-dead-letter-topic")
                 .retryLetterTopic("test-retry-letter-topic")
                 .build());
     }
 
+    @DataProvider
+    public Object[][] invalidDeadLetterPolicies() {
+        return new Object[][] {
+                {Map.of("maxRedeliverCount", -1)},
+                {Map.of("maxRedeliverCount", 0)},
+                {Map.of("deadLetterTopic", "test-dead-letter-topic")}
+        };
+    }
+
+    @Test(dataProvider = "invalidDeadLetterPolicies")
+    public void testLoadConfRejectsInvalidDeadLetterPolicy(Map<String, Object> policy) {
+        ConsumerBuilderImpl<byte[]> builder = new ConsumerBuilderImpl<>(null, Schema.BYTES);
+        builder.loadConf(Map.of("deadLetterPolicy", Map.of("maxRedeliverCount", 1)));
+
+        assertThatThrownBy(() -> builder.loadConf(Map.of("deadLetterPolicy", policy)))
+                .hasRootCauseInstanceOf(IllegalArgumentException.class)
+                .hasRootCauseMessage("MaxRedeliverCount must be > 0.");
+        assertThat(builder.getConf().getDeadLetterPolicy().getMaxRedeliverCount()).isEqualTo(1);
+    }
+
     @Test
     public void testNullDeadLetterPolicy() {
-        consumerBuilderImpl.deadLetterPolicy(null);
-        verify(consumerBuilderImpl.getConf()).setDeadLetterPolicy(null);
+        ConsumerBuilderImpl<byte[]> builder = new ConsumerBuilderImpl<>(null, Schema.BYTES);
+        builder.deadLetterPolicy(DeadLetterPolicy.builder().maxRedeliverCount(1).build());
+        builder.deadLetterPolicy(null);
+        assertThat(builder.getConf().getDeadLetterPolicy()).isNull();
     }
 
     @Test
