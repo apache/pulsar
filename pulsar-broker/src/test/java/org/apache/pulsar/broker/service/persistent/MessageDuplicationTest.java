@@ -22,6 +22,7 @@ import static org.apache.pulsar.broker.BrokerTestUtil.spyWithClassAndConstructor
 import static org.apache.pulsar.common.protocol.Commands.serializeMetadataAndPayload;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
@@ -33,6 +34,7 @@ import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNotNull;
+import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertSame;
 import static org.testng.Assert.assertTrue;
 import com.google.common.collect.ForwardingConcurrentMap;
@@ -56,6 +58,7 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import lombok.CustomLog;
+import org.apache.bookkeeper.mledger.AsyncCallbacks.OpenCursorCallback;
 import org.apache.bookkeeper.mledger.ManagedCursor;
 import org.apache.bookkeeper.mledger.ManagedLedger;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
@@ -697,6 +700,65 @@ public class MessageDuplicationTest extends BrokerTestBase {
                 });
         messageDeduplication.purgeInactiveProducers();
         assertTrue(messageDeduplication.getInactiveProducers().isEmpty());
+    }
+
+    @Test(timeOut = 60_000)
+    public void testInactiveProducerPurgedAfterReload() throws Exception {
+        String topicName = "persistent://prop/ns-abc/" + UUID.randomUUID();
+        String producerName = "inactive-after-reload";
+        try (Producer<String> producer = pulsarClient.newProducer(Schema.STRING).topic(topicName)
+                .producerName(producerName).enableBatching(false).create()) {
+            producer.newMessage().sequenceId(0).value("message").send();
+        }
+        admin.topics().unload(topicName);
+        PersistentTopic topic = (PersistentTopic) pulsar.getBrokerService().getTopic(topicName, true).get()
+                .orElseThrow();
+        MessageDeduplication deduplication = topic.getMessageDeduplication();
+        assertEquals(deduplication.getLastPublishedSequenceId(producerName), 0L);
+
+        int inactivityTimeout = conf.getBrokerDeduplicationProducerInactivityTimeoutMinutes();
+        conf.setBrokerDeduplicationProducerInactivityTimeoutMinutes(0);
+        try {
+            Awaitility.await().atMost(5, TimeUnit.SECONDS).untilAsserted(() -> {
+                topic.checkMessageDeduplicationInfo();
+                assertEquals(deduplication.getLastPublishedSequenceId(producerName), -1L);
+            });
+            assertFalse(deduplication.getInactiveProducers().containsKey(producerName));
+            assertNull(deduplication.getHighestSequencedPersisted(producerName));
+        } finally {
+            conf.setBrokerDeduplicationProducerInactivityTimeoutMinutes(inactivityTimeout);
+        }
+    }
+
+    @Test
+    public void testReplayMarksOnlyInactiveProducers() throws Exception {
+        PulsarService pulsarService = mock(PulsarService.class);
+        ServiceConfiguration serviceConfiguration = new ServiceConfiguration();
+        serviceConfiguration.setBrokerDeduplicationEntriesInterval(BROKER_DEDUPLICATION_ENTRIES_INTERVAL);
+        serviceConfiguration.setBrokerDeduplicationMaxNumberOfProducers(BROKER_DEDUPLICATION_MAX_NUMBER_PRODUCERS);
+        serviceConfiguration.setReplicatorPrefix(REPLICATOR_PREFIX);
+        doReturn(serviceConfiguration).when(pulsarService).getConfiguration();
+        PersistentTopic topic = mock(PersistentTopic.class);
+        doReturn(true).when(topic).isDeduplicationEnabled();
+        doReturn(Map.of("active", mock(org.apache.pulsar.broker.service.Producer.class)))
+                .when(topic).getProducers();
+        ManagedLedger managedLedger = mock(ManagedLedger.class);
+        MessageDeduplication deduplication = spyWithClassAndConstructorArgs(MessageDeduplication.class,
+                pulsarService, topic, managedLedger);
+        ManagedCursor cursor = mock(ManagedCursor.class);
+        doReturn(Map.of("active", 5L, "inactive", 3L)).when(cursor).getProperties();
+        doAnswer(invocation -> {
+            OpenCursorCallback callback = invocation.getArgument(1);
+            callback.openCursorComplete(cursor, invocation.getArgument(2));
+            return null;
+        }).when(managedLedger).asyncOpenCursor(anyString(), any(OpenCursorCallback.class), any());
+
+        deduplication.checkStatus().get(10, TimeUnit.SECONDS);
+
+        assertEquals(deduplication.getLastPublishedSequenceId("active"), 5L);
+        assertEquals(deduplication.getLastPublishedSequenceId("inactive"), 3L);
+        assertFalse(deduplication.getInactiveProducers().containsKey("active"));
+        assertTrue(deduplication.getInactiveProducers().containsKey("inactive"));
     }
 
     @Test(dataProvider = "trueFalse", timeOut = 60000)
