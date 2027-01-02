@@ -1573,6 +1573,133 @@ public class ReplicatedSubscriptionTest extends ReplicatorTestBase {
         assertThat(reloaded.getReplicatedSubscriptionController()).isEmpty();
     }
 
+    @Test(timeOut = 120000)
+    public void testShadowTopicDoesNotForwardReplicatedSubscriptionMarkers() throws Exception {
+        String source = BrokerTestUtil.newUniqueName("persistent://pulsar/ns1/source");
+        String shadow = source + "-shadow";
+        String subName = "sub";
+        admin1.topics().createNonPartitionedTopic(source);
+        admin1.topics().createShadowTopic(shadow, source);
+        admin1.topics().setShadowTopics(source, List.of(shadow));
+
+        @Cleanup
+        PulsarClient client1 = PulsarClient.builder().serviceUrl(url1.toString()).build();
+        @Cleanup
+        Producer<byte[]> producer = client1.newProducer().topic(source).enableBatching(false).create();
+        for (int i = 0; i < 10; i++) {
+            producer.send(("a" + i).getBytes(StandardCharsets.UTF_8));
+        }
+
+        // Wait for both copies in r2 to receive a0..a9.
+        Awaitility.await().atMost(30, TimeUnit.SECONDS).untilAsserted(() -> {
+            PersistentTopic remoteSource = (PersistentTopic) ns2.getTopicReference(source).orElse(null);
+            PersistentTopic remoteShadow = (PersistentTopic) ns2.getTopicReference(shadow).orElse(null);
+            assertThat(remoteSource).isNotNull();
+            assertThat(remoteShadow).isNotNull();
+            assertThat(remoteSource.getNumberOfEntries()).isGreaterThanOrEqualTo(10);
+            assertThat(remoteShadow.getNumberOfEntries()).isGreaterThanOrEqualTo(10);
+        });
+
+        // A non-replicated subscription on the remote copy of the shadow topic.
+        admin2.topics().createSubscription(shadow, subName, MessageId.earliest);
+        PersistentTopic remoteShadow = (PersistentTopic) ns2.getTopicReference(shadow).orElseThrow();
+        Position initialMarkDelete = remoteShadow.getSubscription(subName).getCursor().getMarkDeletedPosition();
+        Position sourceLastBeforeUnload = ((PersistentTopic) ns2.getTopicReference(source).orElseThrow())
+                .getLastPosition();
+        Position shadowLastBeforeUnload = remoteShadow.getLastPosition();
+
+        // Force the remote copy of the source topic to use a ledger newer than the messages
+        // in the remote copy of the shadow topic.
+        admin2.topics().unload(source);
+        producer.send("b".getBytes(StandardCharsets.UTF_8));
+        Awaitility.await().atMost(30, TimeUnit.SECONDS).untilAsserted(() -> {
+            PersistentTopic remoteSource = (PersistentTopic) ns2.getTopicReference(source).orElse(null);
+            PersistentTopic shadowTopic = (PersistentTopic) ns2.getTopicReference(shadow).orElse(null);
+            assertThat(remoteSource).isNotNull();
+            assertThat(shadowTopic).isNotNull();
+            assertThat(remoteSource.getLastPosition().getLedgerId())
+                    .isGreaterThan(sourceLastBeforeUnload.getLedgerId());
+            assertThat(shadowTopic.getLastPosition()).isGreaterThan(shadowLastBeforeUnload);
+        });
+
+        Position sourceLastAfterB = ((PersistentTopic) ns2.getTopicReference(source).orElseThrow()).getLastPosition();
+        Position shadowLastAfterB = ((PersistentTopic) ns2.getTopicReference(shadow).orElseThrow()).getLastPosition();
+        admin2.topics().unload(shadow);
+        for (int i = 0; i < 5; i++) {
+            producer.send(("c" + i).getBytes(StandardCharsets.UTF_8));
+        }
+        Awaitility.await().atMost(30, TimeUnit.SECONDS).untilAsserted(() -> {
+            PersistentTopic remoteSource = (PersistentTopic) ns2.getTopicReference(source).orElse(null);
+            PersistentTopic shadowTopic = (PersistentTopic) ns2.getTopicReference(shadow).orElse(null);
+            assertThat(remoteSource).isNotNull();
+            assertThat(shadowTopic).isNotNull();
+            assertThat(remoteSource.getLastPosition().getLedgerId()).isEqualTo(sourceLastAfterB.getLedgerId());
+            assertThat(remoteSource.getLastPosition().getEntryId())
+                    .isGreaterThanOrEqualTo(sourceLastAfterB.getEntryId() + 5);
+            assertThat(shadowTopic.getLastPosition().getLedgerId())
+                    .isGreaterThan(shadowLastAfterB.getLedgerId());
+            assertThat(shadowTopic.getLastPosition().getEntryId()).isGreaterThanOrEqualTo(4);
+        });
+
+        // Drive a replicated subscription update on the source topic.
+        try (Consumer<byte[]> consumer = client1.newConsumer().topic(source).subscriptionName(subName)
+                .replicateSubscriptionState(true)
+                .subscriptionInitialPosition(SubscriptionInitialPosition.Earliest)
+                .subscribe()) {
+            for (int i = 0; i < 16; i++) {
+                Message<byte[]> message = consumer.receive(10, TimeUnit.SECONDS);
+                assertThat(message).isNotNull();
+                consumer.acknowledge(message);
+            }
+            Awaitility.await().atMost(30, TimeUnit.SECONDS).pollInterval(500, TimeUnit.MILLISECONDS)
+                    .untilAsserted(() -> {
+                        producer.send("d".getBytes(StandardCharsets.UTF_8));
+                        Message<byte[]> trigger = consumer.receive(2, TimeUnit.SECONDS);
+                        if (trigger != null) {
+                            consumer.acknowledge(trigger);
+                        }
+                        PersistentTopic remoteSource =
+                                (PersistentTopic) ns2.getTopicReference(source).orElse(null);
+                        assertThat(remoteSource).isNotNull();
+                        PersistentSubscription remoteSourceSub = remoteSource.getSubscription(subName);
+                        assertThat(remoteSourceSub).isNotNull();
+                        assertThat(remoteSourceSub.getCursor().getMarkDeletedPosition().getEntryId())
+                                .isGreaterThanOrEqualTo(0);
+                    });
+
+            // The remote subscription on the shadow topic must not be acknowledged by the source's markers.
+            Awaitility.await().pollInterval(100, TimeUnit.MILLISECONDS).during(3, TimeUnit.SECONDS)
+                    .untilAsserted(() -> {
+                        PersistentTopic shadowTopic =
+                                (PersistentTopic) ns2.getTopicReference(shadow).orElse(null);
+                        assertThat(shadowTopic).isNotNull();
+                        assertThat(shadowTopic.getSubscription(subName).getCursor().getMarkDeletedPosition())
+                                .isEqualTo(initialMarkDelete);
+                        assertThat(shadowTopic.getReplicatedSubscriptionController()).isEmpty();
+                    });
+        }
+
+        // The consumer must receive every message, including the ones present before the update.
+        @Cleanup
+        PulsarClient client2 = PulsarClient.builder().serviceUrl(url2.toString()).build();
+        try (Consumer<byte[]> remoteConsumer = client2.newConsumer().topic(shadow).subscriptionName(subName)
+                .subscribe()) {
+            for (int i = 0; i < 10; i++) {
+                Message<byte[]> message = remoteConsumer.receive(10, TimeUnit.SECONDS);
+                assertThat(message).isNotNull();
+                assertThat(new String(message.getValue(), StandardCharsets.UTF_8)).isEqualTo("a" + i);
+            }
+            Message<byte[]> b = remoteConsumer.receive(10, TimeUnit.SECONDS);
+            assertThat(b).isNotNull();
+            assertThat(new String(b.getValue(), StandardCharsets.UTF_8)).isEqualTo("b");
+            for (int i = 0; i < 5; i++) {
+                Message<byte[]> message = remoteConsumer.receive(10, TimeUnit.SECONDS);
+                assertThat(message).isNotNull();
+                assertThat(new String(message.getValue(), StandardCharsets.UTF_8)).isEqualTo("c" + i);
+            }
+        }
+    }
+
     @Test(timeOut = 60000)
     public void testReplicatedSubscriptionsControllerIsClosedWhenTopicIsDeleted() throws Exception {
         String namespace = BrokerTestUtil.newUniqueName("pulsar/replicatedsubscription");
