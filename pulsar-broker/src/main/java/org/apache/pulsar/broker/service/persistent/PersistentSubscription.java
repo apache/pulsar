@@ -286,6 +286,11 @@ public class PersistentSubscription extends AbstractSubscription {
         return false;
     }
 
+    private boolean isFenced() {
+        // The reset future is a separate fence so its completion cannot undo a concurrent close or delete.
+        return inProgressResetCursorFuture != null || IS_FENCED_UPDATER.get(this) == TRUE;
+    }
+
     @Override
     public CompletableFuture<Void> addConsumer(Consumer consumer) {
         CompletableFuture<Void> inProgressResetCursorFuture = this.inProgressResetCursorFuture;
@@ -314,7 +319,7 @@ public class PersistentSubscription extends AbstractSubscription {
                     cursor.setActive();
                 }
 
-                if (IS_FENCED_UPDATER.get(this) == TRUE) {
+                if (isFenced()) {
                     log.warn().attr("consumer", consumer).log("Attempting to add consumer on a fenced subscription");
                     return FutureUtil.failedFuture(new SubscriptionFencedException("Subscription is fenced"));
                 }
@@ -430,7 +435,7 @@ public class PersistentSubscription extends AbstractSubscription {
 
         if (dispatcher != null && dispatcher.getConsumers().isEmpty()) {
             // The consumers that a fenced subscription disconnects, when it is closed or reset, are expected back
-            if (IS_FENCED_UPDATER.get(this) == FALSE) {
+            if (!isFenced()) {
                 cursor.markIdle();
             }
             deactivateCursor();
@@ -1142,8 +1147,7 @@ public class PersistentSubscription extends AbstractSubscription {
         CompletableFuture<Void> future = new CompletableFuture<>();
         // Publish reset admission atomically with the terminal non-durable cleanup check.
         synchronized (this) {
-            if (nonDurableCursorCleanupStarted || inProgressResetCursorFuture != null
-                    || !IS_FENCED_UPDATER.compareAndSet(this, FALSE, TRUE)) {
+            if (nonDurableCursorCleanupStarted || isFenced()) {
                 return CompletableFuture.failedFuture(new SubscriptionBusyException("Failed to fence subscription"));
             }
             inProgressResetCursorFuture = future;
@@ -1157,10 +1161,6 @@ public class PersistentSubscription extends AbstractSubscription {
         reset.whenComplete((ignore, error) -> {
             synchronized (this) {
                 inProgressResetCursorFuture = null;
-                // A concurrent close owns its own fence.
-                if (fenceFuture == null) {
-                    IS_FENCED_UPDATER.set(this, FALSE);
-                }
             }
             if (error == null) {
                 future.complete(null);
@@ -1534,7 +1534,7 @@ public class PersistentSubscription extends AbstractSubscription {
         log.info().log("Unsubscribing");
 
         CompletableFuture<Void> closeSubscriptionFuture = new CompletableFuture<>();
-        // Without force, a failure must not open a fence that a cursor reset or a close holds
+        // A non-forced delete may only release the fence it acquired.
         AtomicBoolean unfenceOnFailure = new AtomicBoolean(closeIfConsumersConnected);
 
         if (closeIfConsumersConnected) {
