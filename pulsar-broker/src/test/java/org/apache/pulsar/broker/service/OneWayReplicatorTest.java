@@ -146,6 +146,7 @@ import org.apache.pulsar.common.schema.LongSchemaVersion;
 import org.apache.pulsar.common.schema.SchemaInfo;
 import org.apache.pulsar.common.schema.SchemaType;
 import org.apache.pulsar.common.util.FutureUtil;
+import org.apache.pulsar.common.util.ObjectMapperFactory;
 import org.apache.pulsar.metadata.impl.DualMetadataStore;
 import org.apache.pulsar.utils.TestLogAppender;
 import org.apache.pulsar.zookeeper.LocalBookkeeperEnsemble;
@@ -231,6 +232,53 @@ public class OneWayReplicatorTest extends OneWayReplicatorTestBase {
         cleanupTopics(() -> {
             admin1.topics().delete(topic);
             admin2.topics().delete(topic);
+        });
+    }
+
+    @Test(timeOut = 45 * 1000)
+    public void testNonPersistentReplicationBrokerStats() throws Exception {
+        if (usingGlobalZK) {
+            // Shared namespace policies enable replication in both directions.
+            return;
+        }
+        String topic = BrokerTestUtil.newUniqueName("non-persistent://" + replicatedNamespace + "/tp_");
+        @Cleanup
+        Consumer<String> consumer = client2.newConsumer(Schema.STRING).topic(topic).subscriptionName("sub").subscribe();
+        @Cleanup
+        Producer<String> producer = client1.newProducer(Schema.STRING).topic(topic).create();
+        Topic source = broker1.getTopicReference(topic).orElseThrow();
+        Awaitility.await().until(() -> {
+            Replicator replicator = source.getReplicators().get(cluster2);
+            return replicator != null && replicator.isConnected();
+        });
+        assertThat(source.getSubscriptions()).isEmpty();
+        assertThat(broker2.getTopicReference(topic).orElseThrow().getReplicators()).isEmpty();
+
+        var reader = ObjectMapperFactory.getMapper().reader();
+        // A periodic stats update can reset the rates, so send a fresh message on each attempt.
+        Awaitility.await().untilAsserted(() -> {
+            producer.send("message");
+            assertThat(consumer.receive(1, TimeUnit.SECONDS)).isNotNull();
+
+            broker1.updateRates();
+            broker2.updateRates();
+            JsonNode sender = reader.readTree(admin1.brokerStats().getTopics()).findPath(topic);
+            JsonNode outbound = sender.path("replication").path(cluster2);
+            JsonNode receiver = reader.readTree(admin2.brokerStats().getTopics()).findPath(topic);
+            JsonNode inbound = receiver.path("replication").path(cluster1);
+            assertThat(sender.path("msgRateOut").asDouble()).as("outbound message rate")
+                    .isPositive().isEqualTo(outbound.path("msgRateOut").asDouble());
+            assertThat(sender.path("msgThroughputOut").asDouble()).as("outbound throughput")
+                    .isPositive().isEqualTo(outbound.path("msgThroughputOut").asDouble());
+            assertThat(inbound.path("msgRateIn").asDouble()).as("inbound message rate")
+                    .isPositive().isEqualTo(receiver.path("msgRateIn").asDouble());
+            assertThat(inbound.path("msgThroughputIn").asDouble()).as("inbound throughput")
+                    .isPositive().isEqualTo(receiver.path("msgThroughputIn").asDouble());
+            assertThat(inbound.path("inboundConnection").asText()).isNotEmpty();
+            assertThat(inbound.path("inboundConnectedSince").asText()).isNotEmpty();
+            assertThat(inbound.path("connected").asBoolean(true)).isFalse();
+            assertThat(inbound.path("msgRateOut").asDouble(-1)).isZero();
+            assertThat(inbound.path("msgThroughputOut").asDouble(-1)).isZero();
         });
     }
 

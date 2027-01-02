@@ -22,6 +22,7 @@ import static org.apache.bookkeeper.mledger.impl.EntryImpl.create;
 import static org.apache.pulsar.common.policies.data.BacklogQuota.BacklogQuotaType;
 import static org.apache.pulsar.common.protocol.Commands.DEFAULT_CONSUMER_EPOCH;
 import com.carrotsearch.hppc.ObjectObjectHashMap;
+import com.carrotsearch.hppc.cursors.ObjectObjectCursor;
 import io.github.merlimat.slog.Logger;
 import io.netty.buffer.ByteBuf;
 import io.netty.util.concurrent.FastThreadLocal;
@@ -821,8 +822,6 @@ public class NonPersistentTopic extends AbstractTopic implements Topic, TopicPol
         TopicStats topicStats = threadLocalTopicStats.get();
         topicStats.reset();
 
-        replicators.forEach((region, replicator) -> replicator.updateRates());
-
         final MutableInt producerCount = new MutableInt();
         topicStatsStream.startObject(topic);
 
@@ -852,6 +851,17 @@ public class NonPersistentTopic extends AbstractTopic implements Topic, TopicPol
         // Start replicator stats
         topicStatsStream.startObject("replication");
         nsStats.replicatorCount += topicStats.remotePublishersStats.size();
+        replicators.forEach((cluster, replicator) -> {
+            replicator.updateRates();
+            NonPersistentReplicatorStatsImpl stats = replicator.computeStats();
+            topicStats.aggMsgRateOut += stats.msgRateOut;
+            topicStats.aggMsgThroughputOut += stats.msgThroughputOut;
+            writeReplicationStats(topicStatsStream, cluster, stats, topicStats.remotePublishersStats.remove(cluster));
+        });
+        // The remaining clusters only replicate into this topic.
+        for (ObjectObjectCursor<String, PublisherStats> inbound : topicStats.remotePublishersStats) {
+            writeReplicationStats(topicStatsStream, inbound.key, null, inbound.value);
+        }
 
         // Close replication
         topicStatsStream.endObject();
@@ -966,6 +976,24 @@ public class NonPersistentTopic extends AbstractTopic implements Topic, TopicPol
         this.addEntryLatencyStatsUsec.reset();
         // Close topic object
         topicStatsStream.endObject();
+    }
+
+    private static void writeReplicationStats(StatsOutputStream stream, String cluster,
+                                              NonPersistentReplicatorStatsImpl outbound, PublisherStats inbound) {
+        stream.startObject(cluster);
+        stream.writePair("connected", outbound != null && outbound.connected);
+        stream.writePair("msgRateExpired", outbound != null ? outbound.msgRateExpired : 0);
+        stream.writePair("msgRateIn", inbound != null ? inbound.getMsgRateIn() : 0);
+        stream.writePair("msgRateOut", outbound != null ? outbound.msgRateOut : 0);
+        stream.writePair("msgThroughputIn", inbound != null ? inbound.getMsgThroughputIn() : 0);
+        stream.writePair("msgThroughputOut", outbound != null ? outbound.msgThroughputOut : 0);
+        stream.writePair("replicationBacklog", outbound != null ? outbound.replicationBacklog : 0);
+        stream.writePair("replicationDelayInSeconds", outbound != null ? outbound.replicationDelayInSeconds : 0);
+        stream.writePair("inboundConnection", inbound != null ? inbound.getAddress() : null);
+        stream.writePair("inboundConnectedSince", inbound != null ? inbound.getConnectedSince() : null);
+        stream.writePair("outboundConnection", outbound != null ? outbound.outboundConnection : null);
+        stream.writePair("outboundConnectedSince", outbound != null ? outbound.outboundConnectedSince : null);
+        stream.endObject();
     }
 
     @Override
