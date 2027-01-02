@@ -50,6 +50,11 @@ import io.netty.util.Timeout;
 import io.netty.util.Timer;
 import io.netty.util.concurrent.EventExecutor;
 import io.netty.util.concurrent.ImmediateEventExecutor;
+import io.opentelemetry.sdk.OpenTelemetrySdk;
+import io.opentelemetry.sdk.metrics.SdkMeterProvider;
+import io.opentelemetry.sdk.metrics.data.LongPointData;
+import io.opentelemetry.sdk.metrics.data.MetricData;
+import io.opentelemetry.sdk.testing.exporter.InMemoryMetricReader;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -78,6 +83,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicIntegerArray;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Function;
 import java.util.function.Supplier;
 import java.util.regex.Pattern;
@@ -109,6 +115,7 @@ import org.apache.pulsar.client.api.transaction.TxnID;
 import org.apache.pulsar.client.impl.conf.ClientConfigurationData;
 import org.apache.pulsar.client.impl.conf.ConsumerConfigurationData;
 import org.apache.pulsar.client.impl.conf.TopicConsumerConfigurationData;
+import org.apache.pulsar.client.impl.metrics.InstrumentProvider;
 import org.apache.pulsar.client.impl.transaction.TransactionBuilderImpl;
 import org.apache.pulsar.client.impl.transaction.TransactionCoordinatorClientImpl;
 import org.apache.pulsar.client.impl.transaction.TransactionImpl;
@@ -5189,5 +5196,154 @@ public class ConsumerImplTest {
                 .extracting(BaseCommand::getType)
                 .containsExactly(BaseCommand.Type.ACK);
         assertWholeEntryIndividualAck(writtenCommands.get(0).getAck(), 32L, 221L);
+    }
+
+    @DataProvider
+    public Object[][] staleEnqueueDropModes() {
+        return new Object[][] {
+                {false, false},
+                {false, true},
+                {true, false},
+                {true, true}
+        };
+    }
+
+    @Test(dataProvider = "staleEnqueueDropModes", timeOut = 10000)
+    public void testCanEnqueueStaleEpochDropAfterReconnectAndPrefetchGauges(
+            boolean zeroQueue, boolean reconnect) throws Exception {
+        cleanup();
+        executorProvider = new ExecutorProvider(1, "ConsumerImplTest");
+        internalExecutor = Executors.newSingleThreadScheduledExecutor();
+
+        @Cleanup
+        InMemoryMetricReader metricReader = InMemoryMetricReader.create();
+        @Cleanup
+        SdkMeterProvider meterProvider = SdkMeterProvider.builder()
+                .registerMetricReader(metricReader)
+                .build();
+        @Cleanup
+        OpenTelemetrySdk otel = OpenTelemetrySdk.builder()
+                .setMeterProvider(meterProvider)
+                .build();
+
+        PulsarClientImpl client = ClientTestFixtures.createPulsarClientMock(executorProvider, internalExecutor);
+        when(client.instrumentProvider()).thenReturn(new InstrumentProvider(otel));
+        client.getConfiguration().setOperationTimeoutMs(100);
+        client.getConfiguration().setStatsIntervalSeconds(0);
+
+        ConsumerConfigurationData<byte[]> conf = new ConsumerConfigurationData<>();
+        conf.setSubscriptionName("test-sub");
+        conf.setSubscriptionType(SubscriptionType.Failover);
+        conf.setReceiverQueueSize(zeroQueue ? 0 : 2);
+        conf.setPoolMessages(true);
+        consumer = ConsumerImpl.newConsumerImpl(client, PERSISTENT_TOPIC, conf,
+                executorProvider, -1, false, new CompletableFuture<>(), null, Schema.BYTES, null, true);
+
+        ClientCnx cnx1 = ClientTestFixtures.mockClientCnx();
+        ChannelHandlerContext ctx1 = ClientTestFixtures.mockChannelHandlerContext();
+        when(ctx1.voidPromise()).thenReturn(mock(ChannelPromise.class));
+        when(cnx1.ctx()).thenReturn(ctx1);
+        doReturn(Commands.getCurrentProtocolVersion()).when(cnx1).getRemoteEndpointProtocolVersion();
+        AtomicInteger cnx1FlowPermits = new AtomicInteger();
+        doAnswer(invocation -> {
+            ByteBuf buf = invocation.getArgument(0);
+            try {
+                buf.skipBytes(Integer.BYTES);
+                int size = (int) buf.readUnsignedInt();
+                BaseCommand cmd = new BaseCommand();
+                cmd.parseFrom(buf, size);
+                if (cmd.getType() == BaseCommand.Type.FLOW) {
+                    cnx1FlowPermits.addAndGet(cmd.getFlow().getMessagePermits());
+                }
+            } finally {
+                buf.release();
+            }
+            return mock(ChannelFuture.class);
+        }).when(ctx1).writeAndFlush(any(ByteBuf.class), any(ChannelPromise.class));
+
+        consumer.setClientCnx(cnx1);
+        consumer.setState(HandlerState.State.Ready);
+        ConsumerBase.CONSUMER_EPOCH.set(consumer, 0L);
+
+        MessageMetadata metadata = new MessageMetadata()
+                .setProducerName("test-producer")
+                .setSequenceId(1L)
+                .setPublishTime(System.currentTimeMillis());
+        ByteBuf payload = Unpooled.copiedBuffer("hello", StandardCharsets.UTF_8);
+        ByteBuf frame;
+        try {
+            frame = Commands.serializeMetadataAndPayload(Commands.ChecksumType.Crc32c, metadata, payload);
+        } finally {
+            payload.release();
+        }
+        CommandMessage cmdMessage = new CommandMessage()
+                .setConsumerId(consumer.consumerId)
+                .setConsumerEpoch(0L);
+        cmdMessage.setMessageId().setLedgerId(1L).setEntryId(1L);
+
+        AtomicInteger cnx2FlowPermits = new AtomicInteger();
+        ReentrantLock lock = (ReentrantLock) consumer.incomingQueueLock;
+        lock.lock();
+        try {
+            try {
+                consumer.messageReceived(cmdMessage, frame, cnx1);
+            } finally {
+                frame.release();
+            }
+
+            Awaitility.await().atMost(5, TimeUnit.SECONDS).until(lock::hasQueuedThreads);
+            consumer.redeliverUnacknowledgedMessages();
+
+            if (reconnect) {
+                ClientCnx cnx2 = ClientTestFixtures.mockClientCnx();
+                ChannelHandlerContext ctx2 = ClientTestFixtures.mockChannelHandlerContext();
+                when(ctx2.voidPromise()).thenReturn(mock(ChannelPromise.class));
+                when(cnx2.ctx()).thenReturn(ctx2);
+                doReturn(Commands.getCurrentProtocolVersion()).when(cnx2).getRemoteEndpointProtocolVersion();
+                doAnswer(invocation -> {
+                    ByteBuf buf = invocation.getArgument(0);
+                    try {
+                        buf.skipBytes(Integer.BYTES);
+                        int size = (int) buf.readUnsignedInt();
+                        BaseCommand cmd = new BaseCommand();
+                        cmd.parseFrom(buf, size);
+                        if (cmd.getType() == BaseCommand.Type.FLOW) {
+                            cnx2FlowPermits.addAndGet(cmd.getFlow().getMessagePermits());
+                        }
+                    } finally {
+                        buf.release();
+                    }
+                    return mock(ChannelFuture.class);
+                }).when(ctx2).writeAndFlush(any(ByteBuf.class), any(ChannelPromise.class));
+                consumer.setClientCnx(cnx2);
+            }
+        } finally {
+            lock.unlock();
+        }
+
+        Awaitility.await().atMost(5, TimeUnit.SECONDS).untilAsserted(() -> {
+            assertThat(consumer.incomingMessages).isEmpty();
+            long countMetric = metricReader.collectAllMetrics().stream()
+                    .filter(md -> md.getName().equals("pulsar.client.consumer.receive_queue.count"))
+                    .findFirst()
+                    .map(MetricData::getLongSumData)
+                    .map(d -> d.getPoints().stream().mapToLong(LongPointData::getValue).sum())
+                    .orElse(0L);
+            long sizeMetric = metricReader.collectAllMetrics().stream()
+                    .filter(md -> md.getName().equals("pulsar.client.consumer.receive_queue.size"))
+                    .findFirst()
+                    .map(MetricData::getLongSumData)
+                    .map(d -> d.getPoints().stream().mapToLong(LongPointData::getValue).sum())
+                    .orElse(0L);
+            assertThat(countMetric).isZero();
+            assertThat(sizeMetric).isZero();
+
+            if (reconnect) {
+                assertThat(cnx2FlowPermits.get()).isZero();
+                assertThat(consumer.getAvailablePermits()).isZero();
+            } else {
+                assertThat(cnx1FlowPermits.get()).isEqualTo(1);
+            }
+        });
     }
 }

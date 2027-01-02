@@ -1841,6 +1841,31 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         return message;
     }
 
+    /**
+     * Called with incomingQueueLock held. redeliverUnacknowledgedMessages() increments the consumer epoch and
+     * clears the queue under the same lock, so a message that passed the epoch check in executeNotifyCallback()
+     * can have become stale before reaching this point.
+     */
+    @Override
+    protected boolean canEnqueueMessage(Message<T> message) {
+        if (message instanceof MessageImpl) {
+            MessageImpl<T> msg = (MessageImpl<T>) message;
+            MessageId messageId = msg.getMessageId();
+            ClientCnx msgCnx = msg.getCnx();
+            int msgSize = msg.size();
+            if (!isValidConsumerEpoch(msg)) {
+                removeChunkMapping(messageId);
+                messagesPrefetchedGauge.decrement();
+                bytesPrefetchedGauge.subtract(msgSize);
+                if (msgCnx == cnx()) {
+                    increaseAvailablePermits(msgCnx);
+                }
+                return false;
+            }
+        }
+        return super.canEnqueueMessage(message);
+    }
+
     private void executeNotifyCallback(final MessageImpl<T> message) {
         messagesPrefetchedGauge.increment();
         bytesPrefetchedGauge.add(message.size());
