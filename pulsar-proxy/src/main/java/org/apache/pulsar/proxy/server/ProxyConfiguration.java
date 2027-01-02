@@ -415,8 +415,16 @@ public class ProxyConfiguration implements PulsarConfiguration {
     @FieldContext(
         category = CATEGORY_AUTHORIZATION,
         doc = "Whether client authorization credentials are forwarded to the broker for re-authorization."
-            + "Authentication must be enabled via configuring `authenticationEnabled` to be true for this"
-            + "to take effect"
+            + " Authentication must be enabled via configuring `authenticationEnabled` to be true for this"
+            + " to take effect.\n\nThis also decides who checks whether a connected client's credentials have expired."
+            + " This applies to credentials that the broker can validate on its own, such as tokens, and not to TLS"
+            + " client certificates or SASL."
+            + "\n\nWhen true, the broker checks it. This requires that one of the broker's authentication providers"
+            + " accepts the client's credentials, for example a token provider configured with the key that verifies"
+            + " the client's token. Otherwise, when `authenticateOriginalAuthData=false` in the broker, the"
+            + " expiration isn't checked, and the broker logs a warning."
+            + "\n\nWhen false, the proxy checks it. Use this when the broker has no such provider, and also set"
+            + " `authenticateOriginalAuthData=false` in the broker."
     )
     private boolean forwardAuthorizationCredentials = true;
 

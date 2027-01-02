@@ -19,17 +19,21 @@
 package org.apache.pulsar.proxy.server;
 
 import static java.util.concurrent.TimeUnit.SECONDS;
+import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertTrue;
 import com.google.common.collect.Sets;
 import io.jsonwebtoken.SignatureAlgorithm;
 import java.util.Calendar;
 import java.util.Collections;
+import java.util.Date;
 import java.util.HashSet;
 import java.util.Optional;
 import java.util.Properties;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import javax.crypto.SecretKey;
+import lombok.Cleanup;
 import lombok.CustomLog;
 import org.apache.pulsar.broker.authentication.AuthenticationProviderToken;
 import org.apache.pulsar.broker.authentication.AuthenticationService;
@@ -37,6 +41,7 @@ import org.apache.pulsar.broker.authentication.utils.AuthTokenUtils;
 import org.apache.pulsar.client.admin.PulsarAdmin;
 import org.apache.pulsar.client.api.Authentication;
 import org.apache.pulsar.client.api.AuthenticationFactory;
+import org.apache.pulsar.client.api.Producer;
 import org.apache.pulsar.client.api.ProducerConsumerBase;
 import org.apache.pulsar.client.api.PulsarClient;
 import org.apache.pulsar.client.impl.ClientCnx;
@@ -138,6 +143,7 @@ public class ProxyRefreshAuthTest extends ProducerConsumerBase {
         proxyService = Mockito.spy(new ProxyService(proxyConfig,
                 new AuthenticationService(
                         PulsarConfigurationLoader.convertFrom(proxyConfig)), proxyClientAuthentication));
+        proxyService.start();
     }
 
     @AfterClass(alwaysRun = true)
@@ -150,25 +156,25 @@ public class ProxyRefreshAuthTest extends ProducerConsumerBase {
         }
     }
 
-    private void startProxy(boolean forwardAuthData) throws Exception {
-        pulsar.getConfiguration().setAuthenticateOriginalAuthData(forwardAuthData);
+    private void configureAuthDataForwarding(boolean forwardAuthData, boolean authenticateOriginalAuthData) {
+        pulsar.getConfiguration().setAuthenticateOriginalAuthData(authenticateOriginalAuthData);
         proxyConfig.setForwardAuthorizationCredentials(forwardAuthData);
-        proxyService.start();
     }
 
     @DataProvider
-    Object[] forwardAuthDataProvider() {
-        return new Object[]{true, false};
+    Object[][] forwardAuthDataProvider() {
+        // forwardAuthorizationCredentials in the proxy, authenticateOriginalAuthData in the broker
+        return new Object[][]{{true, true}, {true, false}, {false, false}};
     }
 
     @SuppressWarnings("deprecation")
     @Test(dataProvider = "forwardAuthDataProvider")
-    public void testAuthDataRefresh(boolean forwardAuthData) throws Exception {
+    public void testAuthDataRefresh(boolean forwardAuthData, boolean authenticateOriginalAuthData) throws Exception {
         log.info()
                 .attr("methodName", methodName)
                 .log("-- Starting test --");
 
-        startProxy(forwardAuthData);
+        configureAuthDataForwarding(forwardAuthData, authenticateOriginalAuthData);
 
         AuthenticationToken authenticationToken = new AuthenticationToken(() -> {
             Calendar calendar = Calendar.getInstance();
@@ -204,5 +210,43 @@ public class ProxyRefreshAuthTest extends ProducerConsumerBase {
                         }
                     }
                 });
+    }
+
+    @Test(dataProvider = "forwardAuthDataProvider")
+    public void testConnectionIsClosedWhenExpiredAuthDataIsNotRefreshed(boolean forwardAuthData,
+                                                                        boolean authenticateOriginalAuthData)
+            throws Exception {
+        configureAuthDataForwarding(forwardAuthData, authenticateOriginalAuthData);
+
+        // The expiration of a token has a precision of one second
+        long expiration = SECONDS.toMillis(System.currentTimeMillis() / 1000 + 7);
+        String token = AuthTokenUtils.createToken(SECRET_KEY, "client", Optional.of(new Date(expiration)));
+        replacePulsarClient(PulsarClient.builder().serviceUrl(proxyService.getServiceUrl())
+                .authentication(new AuthenticationToken(token)));
+
+        @Cleanup
+        Producer<byte[]> producer =
+                pulsarClient.newProducer().topic("persistent://my-tenant/my-ns/my-topic2").create();
+        assertTrue(producer.isConnected());
+
+        Awaitility.await().atMost(20, SECONDS).untilAsserted(() -> assertFalse(producer.isConnected()));
+        assertTrue(producer.getLastDisconnectedTimestamp() >= expiration);
+    }
+
+    @Test
+    public void testProducerStaysConnectedWhenForwardedAuthDataIsRefreshed() throws Exception {
+        configureAuthDataForwarding(true, false);
+
+        replacePulsarClient(PulsarClient.builder().serviceUrl(proxyService.getServiceUrl())
+                .authentication(new AuthenticationToken(() -> AuthTokenUtils.createToken(SECRET_KEY, "client",
+                        Optional.of(new Date(System.currentTimeMillis() + SECONDS.toMillis(3)))))));
+
+        @Cleanup
+        Producer<byte[]> producer =
+                pulsarClient.newProducer().topic("persistent://my-tenant/my-ns/my-topic3").create();
+
+        Awaitility.await().during(8, SECONDS).atMost(12, SECONDS)
+                .untilAsserted(() -> assertEquals(producer.getLastDisconnectedTimestamp(), 0));
+        producer.send("message".getBytes());
     }
 }
