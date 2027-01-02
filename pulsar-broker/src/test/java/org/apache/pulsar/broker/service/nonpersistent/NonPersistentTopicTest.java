@@ -108,6 +108,22 @@ public class NonPersistentTopicTest extends BrokerTestBase {
     }
 
     @Test
+    public void testSubscriptionDropRateBeforeDispatcherCreation() throws Exception {
+        NonPersistentTopic topic = new NonPersistentTopic("non-persistent://" + newTopicName(),
+                pulsar.getBrokerService());
+        String subscriptionName = "pending-subscription";
+        // A concurrent stats request may see the subscription after internalSubscribe adds it to the map
+        // but before addConsumer creates its dispatcher.
+        topic.getSubscriptions().put(subscriptionName,
+                new NonPersistentSubscription(topic, subscriptionName, Collections.emptyMap()));
+
+        var topicStats = topic.asyncGetStats(false, false, false).get(10, TimeUnit.SECONDS);
+        var subscriptionStats = topicStats.getSubscriptions().get(subscriptionName);
+        assertThat(subscriptionStats).isNotNull();
+        assertThat(subscriptionStats.getMsgDropRate()).isZero();
+    }
+
+    @Test
     public void testAccumulativeStats() throws Exception {
         final String topicName = "non-persistent://prop/ns-abc/aTopic";
         final String sharedSubName = "shared";

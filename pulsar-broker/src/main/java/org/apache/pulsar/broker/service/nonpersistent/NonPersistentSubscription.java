@@ -548,10 +548,10 @@ public class NonPersistentSubscription extends AbstractSubscription {
                     dispatcher.getDispatchThrottledMsgEventsByTopicLimit();
             subStats.dispatchThrottledBytesEventsByTopicLimit =
                     dispatcher.getDispatchThrottledBytesEventsByTopicLimit();
+            subStats.msgDropRate = dispatcher.getMessageDropRate().getValueRate();
         }
 
         subStats.type = getTypeString();
-        subStats.msgDropRate = dispatcher.getMessageDropRate().getValueRate();
 
         KeySharedMode keySharedMode = this.keySharedMode;
         if (getType() == SubType.Key_Shared && keySharedMode != null) {
