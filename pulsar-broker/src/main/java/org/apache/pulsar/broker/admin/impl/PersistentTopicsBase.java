@@ -618,8 +618,11 @@ public class PersistentTopicsBase extends AdminResource {
                 .thenCompose(stats -> {
                     Map<TopicName, Map<String, Throwable>> conflicts = new ConcurrentHashMap<>();
                     List<CompletableFuture<Void>> futures = stats.getSubscriptions().entrySet()
-                            // We must not re-create non-durable subscriptions on the new partitions
-                            .stream().filter(entry -> entry.getValue().isDurable())
+                            // We must not re-create non-durable subscriptions on the new partitions.
+                            // The compaction cursor is owned by compaction and is created at earliest when needed;
+                            // copying it can create it at the end of an existing partition's data.
+                            .stream().filter(entry -> entry.getValue().isDurable()
+                                    && !Compactor.COMPACTION_SUBSCRIPTION.equals(entry.getKey()))
                             .map(entry -> {
                                 Map<String, String> subscriptionProperties =
                                         filterSubscriptionPropertiesForPartitionExpansion(
