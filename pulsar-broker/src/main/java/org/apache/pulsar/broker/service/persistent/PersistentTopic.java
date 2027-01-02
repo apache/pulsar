@@ -1135,7 +1135,7 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
             // the compaction, which in turn blocks forced topic/namespace deletion waiting on the in-flight
             // compaction. System topics are exempt as well, consistent with the publish/dispatch rate limiters,
             // since throttling broker-internal readers (e.g. on __change_events) can stall topic policy updates.
-            SubscribeRateLimiter currentSubscribeRateLimiter = subscribeRateLimiter.orElse(null);
+            SubscribeRateLimiter currentSubscribeRateLimiter = getSubscribeRateLimiter().orElse(null);
             if (currentSubscribeRateLimiter != null
                     && !isSystemTopic()
                     && !isCompactionSubscription(subscriptionName)
