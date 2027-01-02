@@ -766,9 +766,9 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             if (hasEnoughMessagesForBatchReceive()) {
                 notifyPendingBatchReceivedCallBack(result);
             } else {
-                expectMoreIncomingMessages();
                 OpBatchReceive<T> opBatchReceive = OpBatchReceive.of(result);
                 pendingBatchReceives.add(opBatchReceive);
+                expectMoreIncomingMessages();
                 flushBatchReceivePermits();
                 triggerBatchReceiveTimeoutTask();
                 cancellationHandler.setCancelAction(() -> pendingBatchReceives.remove(opBatchReceive));
@@ -2882,6 +2882,19 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             // replaces the old available permits after flushing pending ACKs under this same lock.
             if (isConnected()) {
                 flushAvailablePermitsToBroker(cnx());
+                // A shrink while paused can fill the queue and use up all held permits. No new message
+                // will arrive to refresh the growth hint or wake a pending batch receive.
+                if (conf.isAutoScaledReceiverQueueSizeEnabled()
+                        && incomingMessages.size() >= getCurrentReceiverQueueSize()) {
+                    scaleReceiverQueueHint.set(true);
+                    if (hasPendingBatchReceive()) {
+                        internalPinnedExecutor.execute(() -> {
+                            if (!paused && isConnected() && hasPendingBatchReceive()) {
+                                expectMoreIncomingMessages();
+                            }
+                        });
+                    }
+                }
             }
         }
     }
@@ -3488,13 +3501,18 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
 
     @Override
     protected void updateAutoScaleReceiverQueueHint() {
+        int permits = getAvailablePermits();
+        // While paused, each resize retains its new permits locally. Counting them would keep triggering
+        // growth up to the limit. Still account for any permit debt from a queue shrink.
+        if (paused && permits > 0) {
+            permits = 0;
+        }
         // Called from the enqueue path right after offer(): the message we just added may
         // already have been drained by a concurrent take() (which doesn't hold
         // incomingQueueLock), so clamp incomingMessages.size() to at least 1 to reflect the
         // post-enqueue state and avoid spuriously clearing the hint in that race.
         boolean prev = scaleReceiverQueueHint.getAndSet(
-                getAvailablePermits() + Math.max(1, incomingMessages.size())
-                        >= getCurrentReceiverQueueSize());
+                permits + Math.max(1, incomingMessages.size()) >= getCurrentReceiverQueueSize());
         log.debug().attr("updateautoscalereceiverqueuehint", prev)
                 .attr("get", scaleReceiverQueueHint.get())
                 .log("updateAutoScaleReceiverQueueHint ->");
