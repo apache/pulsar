@@ -26,6 +26,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
 import org.apache.commons.lang3.StringUtils;
@@ -139,6 +140,68 @@ public class PerformanceProducerTransactionEndTest {
         }
     }
 
+    @Test(timeOut = 30000)
+    public void interruptsBlockedSendAfterTestDuration() throws Exception {
+        AtomicBoolean interrupted = new AtomicBoolean();
+        FakeTransactionalProducer producer = new FakeTransactionalProducer(false, () -> {
+            try {
+                // Stand in for sendAsync waiting for a queue permit. Bound the wait even on a broken run.
+                new CountDownLatch(1).await(5, TimeUnit.SECONDS);
+                return CompletableFuture.completedFuture(null);
+            } catch (InterruptedException e) {
+                interrupted.set(true);
+                return CompletableFuture.failedFuture(e);
+            }
+        }, () -> Thread.currentThread().isInterrupted()
+                ? CompletableFuture.failedFuture(new InterruptedException()) : CompletableFuture.completedFuture(null));
+        producer.arguments.testTime = 1;
+
+        producer.run();
+
+        assertThat(interrupted).as("send interrupted at the duration limit").isTrue();
+        assertThat(producer.ended).containsExactly(1);
+        assertThat(producer.endsCountedWhenClientClosed).isEqualTo(1);
+    }
+
+    @Test(timeOut = 30000)
+    public void stopsRetryingTransactionOpenAfterTestDuration() {
+        AtomicInteger attempts = new AtomicInteger();
+        FakeTransactionalProducer producer = new FakeTransactionalProducer(false,
+                () -> CompletableFuture.completedFuture(null), () -> CompletableFuture.completedFuture(null)) {
+            @Override
+            protected Integer newTransaction(Object client) {
+                if (attempts.incrementAndGet() == 2) {
+                    // The first rollover fails after the deadline. A retry would open an unused transaction.
+                    later(1200).join();
+                    throw new IllegalStateException("Transaction coordinator unavailable");
+                }
+                return super.newTransaction(client);
+            }
+        };
+        producer.arguments.testTime = 1;
+        producer.arguments.numMessagesPerTransaction = 1;
+
+        producer.produce(0);
+
+        assertThat(attempts).as("initial open and one failed rollover").hasValue(2);
+        assertThat(producer.ended).containsExactly(1);
+    }
+
+    @Test(timeOut = 30000)
+    public void stopsWaitingForTransactionSendsAfterTestDuration() {
+        CompletableFuture<Void> send = later(5000);
+        FakeTransactionalProducer producer = new FakeTransactionalProducer(true, () -> send,
+                () -> CompletableFuture.completedFuture(null));
+        producer.arguments.testTime = 1;
+        producer.arguments.numMessagesPerTransaction = 1;
+
+        producer.produce(0);
+
+        assertThat(send).as("send still pending when the run ended").isNotDone();
+        assertThat(producer.opened).containsExactly(1);
+        assertThat(producer.ended).containsExactly(1);
+    }
+
     /** An end that never completes holds the run up for {@code --txn-timeout}, not forever. */
     @Test(timeOut = 30000)
     public void givesUpOnTransactionEndsAfterTheTransactionTimeout() {
@@ -188,7 +251,7 @@ public class PerformanceProducerTransactionEndTest {
      * Runs one test thread of {@code produce -txn} on a fake client. Transactions are numbered from 1,
      * and each send and each transaction end gets the future its supplier returns.
      */
-    private static final class FakeTransactionalProducer extends PerformanceProducerBase<Object, Object, Integer> {
+    private static class FakeTransactionalProducer extends PerformanceProducerBase<Object, Object, Integer> {
         private final boolean awaitSends;
         private final Supplier<CompletableFuture<?>> sends;
         private final Supplier<CompletableFuture<Void>> ends;
