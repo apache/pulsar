@@ -635,6 +635,121 @@ public class ConsumerImplTest {
         return new Object[][]{{true}, {false}};
     }
 
+    private ClientCnx setupListenerConsumer(Queue<Runnable> callbacks, List<Long> received) {
+        consumerConf.setReceiverQueueSize(10);
+        consumerConf.setPoolMessages(true);
+        consumerConf.setMessageListenerExecutor((msg, task) -> callbacks.add(task));
+        consumerConf.setMessageListener((c, msg) -> {
+            received.add(msg.getSequenceId());
+            msg.release();
+        });
+        setupDirectSharedConsumer(PERSISTENT_TOPIC, consumerConf);
+        return consumer.getClientCnx();
+    }
+
+    private CompletableFuture<ProducerResponse> holdUnsubscribeResponse(ClientCnx cnx) {
+        CompletableFuture<ProducerResponse> response = new CompletableFuture<>();
+        doAnswer(invocation -> {
+            ByteBuf cmd = invocation.getArgument(0);
+            BaseCommand.Type type = commandType(cmd);
+            cmd.release();
+            return type == BaseCommand.Type.UNSUBSCRIBE ? response : CompletableFuture.completedFuture(null);
+        }).when(cnx).sendRequestWithId(any(), anyLong());
+        return response;
+    }
+
+    @DataProvider
+    public static Object[][] callbacksDuringUnsubscribe() {
+        return new Object[][]{{10, false}, {3, false}, {3, true}};
+    }
+
+    @Test(dataProvider = "callbacksDuringUnsubscribe", timeOut = 30000)
+    public void testListenerAfterRejectedUnsubscribe(int pending, boolean retry) {
+        Queue<Runnable> callbacks = new ArrayDeque<>();
+        List<Long> received = new ArrayList<>();
+        ClientCnx cnx = setupListenerConsumer(callbacks, received);
+        List<BaseCommand> written = captureWrittenCommands();
+        for (int i = 0; i < 10; i++) {
+            deliverSingleMessage(cnx, i);
+        }
+        assertThat(callbacks).hasSize(10);
+        // Some callbacks may still be queued ahead of the resumed ones, including on an immediate retry.
+        for (int attempt = 0; attempt < (retry ? 2 : 1); attempt++) {
+            CompletableFuture<ProducerResponse> response = holdUnsubscribeResponse(cnx);
+            CompletableFuture<Void> unsubscribe = consumer.unsubscribeAsync(false);
+            int count = attempt == 0 ? pending : callbacks.size();
+            for (int i = 0; i < count; i++) {
+                callbacks.remove().run();
+            }
+            assertThat(received).isEmpty();
+            assertThat(written).isEmpty();
+            response.completeExceptionally(new PulsarClientException.BrokerMetadataException("Unsubscribe rejected"));
+            assertThatThrownBy(unsubscribe::join)
+                    .hasCauseInstanceOf(PulsarClientException.BrokerMetadataException.class);
+            assertThat(consumer.isConnected()).isTrue();
+        }
+        while (!callbacks.isEmpty()) {
+            callbacks.remove().run();
+        }
+        int sent = written.stream().mapToInt(cmd -> cmd.getFlow().getMessagePermits()).sum();
+        assertThat(received).as("sent %d permits, %d held locally", sent, consumer.getAvailablePermits())
+                .containsExactly(0L, 1L, 2L, 3L, 4L, 5L, 6L, 7L, 8L, 9L);
+        assertThat(sent + consumer.getAvailablePermits()).isEqualTo(10);
+        assertThat(consumer.messageListenerQueueSize).isZero();
+    }
+
+    @Test(timeOut = 30000)
+    public void testListenerReconnectAfterRejectedUnsubscribe() {
+        Queue<Runnable> callbacks = new ArrayDeque<>();
+        List<Long> received = new ArrayList<>();
+        ClientCnx cnx = setupListenerConsumer(callbacks, received);
+        CompletableFuture<ProducerResponse> response = holdUnsubscribeResponse(cnx);
+        deliverSingleMessage(cnx, 1);
+        CompletableFuture<Void> unsubscribe = consumer.unsubscribeAsync(false);
+        callbacks.remove().run();
+        response.completeExceptionally(new PulsarClientException.BrokerMetadataException("Unsubscribe rejected"));
+        assertThat(unsubscribe).isCompletedExceptionally();
+
+        ClientCnx replacement = ClientTestFixtures.mockClientCnx();
+        consumer.connectionClosed(cnx, Optional.of(0L), Optional.empty());
+        consumer.connectionOpened(replacement).join();
+        List<BaseCommand> written = captureWrittenCommands();
+        deliverSingleMessage(replacement, 2);
+        while (!callbacks.isEmpty()) {
+            callbacks.remove().run();
+        }
+        assertThat(received).containsExactly(1L, 2L);
+        assertThat(written).isEmpty();
+        assertThat(consumer.getAvailablePermits()).as("only the message on the new connection").isOne();
+    }
+
+    @Test(dataProvider = "unsubscribeAccepted", timeOut = 30000)
+    public void testListenerSkippedAfterUnsubscribeOrClose(boolean accepted) {
+        Queue<Runnable> callbacks = new ArrayDeque<>();
+        List<Long> received = new ArrayList<>();
+        ClientCnx cnx = setupListenerConsumer(callbacks, received);
+        CompletableFuture<ProducerResponse> response = holdUnsubscribeResponse(cnx);
+        deliverSingleMessage(cnx, 1);
+        deliverSingleMessage(cnx, 2);
+        CompletableFuture<Void> unsubscribe = consumer.unsubscribeAsync(false);
+        callbacks.remove().run();
+        if (accepted) {
+            response.complete(null);
+            unsubscribe.join();
+        } else {
+            CompletableFuture<Void> close = consumer.closeAsync();
+            response.completeExceptionally(new PulsarClientException.BrokerMetadataException("Unsubscribe rejected"));
+            assertThat(unsubscribe).isCompletedExceptionally();
+            close.join();
+        }
+        callbacks.remove().run();
+        assertThat(callbacks).isEmpty();
+        assertThat(received).isEmpty();
+        assertThat(consumer.messageListenerQueueSize).isZero();
+        assertThat(consumer.getAvailablePermits()).isZero();
+        verify(cnx.ctx(), never()).writeAndFlush(any(), any());
+    }
+
     @Test(dataProvider = "unsubscribeAccepted", timeOut = 30000)
     public void testCloseWaitsForUnsubscribeInFlight(boolean accepted) throws Exception {
         ClientCnx cnx = ClientTestFixtures.mockClientCnx();
