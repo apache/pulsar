@@ -1622,7 +1622,7 @@ public class BrokerService implements Closeable {
                             // 2. Uses the base topic name and then rely on auto-creation the partitioned topic if
                             // enabled.
                             return FutureUtil.failedFuture(
-                                    new BrokerServiceException.NotAllowedException(
+                                    new BrokerServiceException.PartitionMetadataNotFoundException(
                                             "Partition metadata not found for the partitioned topic: " + topicName));
                         }
                         if (topicName.getPartitionIndex() >= metadata.partitions) {

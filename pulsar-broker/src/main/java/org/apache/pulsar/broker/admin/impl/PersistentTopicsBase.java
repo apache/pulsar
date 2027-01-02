@@ -2229,7 +2229,7 @@ public class PersistentTopicsBase extends AdminResource {
                                 .exception(cause)
                                 .log("Failed to update subscription");
                     }
-                    asyncResponse.resume(new RestException(cause));
+                    resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
     }
@@ -2261,7 +2261,7 @@ public class PersistentTopicsBase extends AdminResource {
                                 .exception(cause)
                                 .log("Failed to update subscription");
                     }
-                    asyncResponse.resume(new RestException(cause));
+                    resumeAsyncResponseExceptionally(asyncResponse, ex);
                     return null;
                 });
     }
