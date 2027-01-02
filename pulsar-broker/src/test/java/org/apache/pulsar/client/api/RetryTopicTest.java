@@ -266,6 +266,21 @@ public class RetryTopicTest extends SharedPulsarBaseTest {
     }
 
     @Test(timeOut = 30000)
+    public void testReadCompactedWithRetryEnabled() throws Exception {
+        for (SubscriptionType subscriptionType : List.of(SubscriptionType.Exclusive, SubscriptionType.Failover)) {
+            String topic = newTopicName();
+            @Cleanup
+            Consumer<byte[]> consumer = pulsarClient.newConsumer(Schema.BYTES)
+                    .topic(topic)
+                    .subscriptionName("sub-" + subscriptionType)
+                    .subscriptionType(subscriptionType)
+                    .readCompacted(true)
+                    .enableRetry(true)
+                    .subscribe();
+        }
+    }
+
+    @Test(timeOut = 30000)
     public void testRetryTopicCumulativeKeepsCustomProperties() throws Exception {
         final String topic = newTopicName();
 

@@ -435,7 +435,9 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         this.hasParentConsumer = hasParentConsumer;
         this.parentConsumerHasListener = parentConsumerHasListener;
         this.priorityLevel = conf.getMatchingTopicConfiguration(topic).getPriorityLevel();
-        this.readCompacted = conf.isReadCompacted();
+        SubType subType = getSubType();
+        this.readCompacted = conf.isReadCompacted()
+                && (subType == SubType.Exclusive || subType == SubType.Failover);
         this.subscriptionInitialPosition = conf.getSubscriptionInitialPosition();
         this.negativeAcksTracker = new NegativeAcksTracker(this, conf);
         this.resetIncludeHead = conf.isResetIncludeHead();
