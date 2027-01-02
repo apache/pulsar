@@ -48,6 +48,7 @@ import io.netty.channel.ChannelPromise;
 import io.netty.util.ReferenceCountUtil;
 import io.netty.util.Timeout;
 import io.netty.util.Timer;
+import io.netty.util.TimerTask;
 import io.netty.util.concurrent.EventExecutor;
 import io.netty.util.concurrent.ImmediateEventExecutor;
 import java.nio.charset.StandardCharsets;
@@ -1940,6 +1941,88 @@ public class ConsumerImplTest {
         CompletableFuture<Void> seek = consumer.seekAsync(1L);
         consumer.connectionClosed(cnx, Optional.of(0L), Optional.empty());
         return seek;
+    }
+
+    @DataProvider
+    public static Object[][] seekOrRedeliver() {
+        return new Object[][] {{true}, {false}};
+    }
+
+    @Test(dataProvider = "seekOrRedeliver")
+    public void testPendingNegativeAckAfterReplay(boolean seek) throws Exception {
+        consumerConf.setNegativeAckRedeliveryBackoff(count -> 0);
+        setupDirectConsumer(PERSISTENT_TOPIC, consumerConf, SubscriptionType.Exclusive);
+        ArgumentCaptor<TimerTask> task = ArgumentCaptor.forClass(TimerTask.class);
+        Timeout oldTimeout = mock(Timeout.class);
+        Timeout newTimeout = mock(Timeout.class);
+        when(consumer.getClient().timer().newTimeout(task.capture(), anyLong(), any()))
+                .thenReturn(oldTimeout, newTimeout);
+        MessageId id = new MessageIdImpl(1, 0, -1);
+        consumer.negativeAcknowledge(id);
+        if (seek) {
+            consumer.seek(MessageId.earliest);
+        } else {
+            consumer.redeliverUnacknowledgedMessages();
+        }
+
+        // Run the old task even if it was already dispatched when the timeout was cancelled.
+        List<BaseCommand> commands = captureWrittenCommands();
+        task.getValue().run(oldTimeout);
+        assertThat(commands).extracting(BaseCommand::getType)
+                .as("the old negative ack must not request another replay").isEmpty();
+        verify(oldTimeout).cancel();
+        assertThat(consumer.getNegativeAcksTracker().getNackedMessagesCount()).isZero();
+
+        consumer.negativeAcknowledge(id);
+        task.getValue().run(newTimeout);
+        assertThat(commands).extracting(BaseCommand::getType)
+                .containsExactly(BaseCommand.Type.REDELIVER_UNACKNOWLEDGED_MESSAGES);
+    }
+
+    @Test
+    public void testPendingAckTimeoutAfterSeek() throws Exception {
+        consumerConf.setAckTimeoutMillis(1000);
+        consumerConf.setTickDurationMillis(1000);
+        setupDirectConsumer(PERSISTENT_TOPIC, consumerConf, SubscriptionType.Exclusive);
+        ArgumentCaptor<TimerTask> tick = ArgumentCaptor.forClass(TimerTask.class);
+        verify(consumer.getClient().timer()).newTimeout(tick.capture(), anyLong(), any());
+        Timeout timeout = mock(Timeout.class);
+        deliverSingleMessage(consumer.getClientCnx(), 0);
+        @Cleanup("release")
+        Message<byte[]> original = consumer.receive(5, TimeUnit.SECONDS);
+        assertThat(original).isNotNull();
+        tick.getValue().run(timeout);
+
+        consumer.seek(MessageId.earliest);
+        deliverSingleMessage(consumer.getClientCnx(), 0);
+        @Cleanup("release")
+        Message<byte[]> replayed = consumer.receive(5, TimeUnit.SECONDS);
+        assertThat(replayed).isNotNull();
+        assertThat(replayed.getMessageId()).isEqualTo(original.getMessageId());
+
+        // Each delivery times out on its second tick. Only the first delivery would expire on this tick.
+        List<BaseCommand> commands = captureWrittenCommands();
+        tick.getValue().run(timeout);
+        assertThat(commands).extracting(BaseCommand::getType)
+                .as("the replay must get its own ack timeout").isEmpty();
+        tick.getValue().run(timeout);
+        assertThat(commands).extracting(BaseCommand::getType)
+                .containsExactly(BaseCommand.Type.REDELIVER_UNACKNOWLEDGED_MESSAGES);
+    }
+
+    @Test
+    public void testFailedSeekKeepsPendingRedeliveries() {
+        consumerConf.setAckTimeoutMillis(1000);
+        createConsumer(consumerConf, PERSISTENT_TOPIC);
+        consumer.setClientCnx(mockSeekConnection(new ArrayList<>(),
+                CompletableFuture.failedFuture(new PulsarClientException("seek failed"))));
+        MessageId id = new MessageIdImpl(1, 0, -1);
+        consumer.trackMessage(id);
+        consumer.negativeAcknowledge(new MessageIdImpl(1, 1, -1));
+
+        assertThat(consumer.seekAsync(MessageId.earliest)).isCompletedExceptionally();
+        assertThat(consumer.getUnAckedMessageTracker().contains(id)).isTrue();
+        assertThat(consumer.getNegativeAcksTracker().getNackedMessagesCount()).isOne();
     }
 
     @Test

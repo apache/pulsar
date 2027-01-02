@@ -75,7 +75,7 @@ class NegativeAcksTracker implements Closeable {
         Set<MessageId> messagesToRedeliver = new UnAckedMessageTracker.RedeliverySet();
         synchronized (this) {
             if (t != this.timeout) {
-                // The timeout was replaced by an earlier one or the tracker was closed
+                // The timeout was replaced by an earlier one or the tracker was cleared.
                 return;
             }
             if (nackedMessages.isEmpty()) {
@@ -228,19 +228,17 @@ class NegativeAcksTracker implements Closeable {
                         Roaring64Bitmap::getLongCardinality).sum()).sum();
     }
 
-    @Override
-    public synchronized void close() {
-        if (timeout != null && !timeout.isCancelled()) {
+    synchronized void clear() {
+        if (timeout != null) {
             timeout.cancel();
             timeout = null;
         }
+        nackedMessages = null;
+        nackedMessageIds.clear();
+    }
 
-        if (nackedMessages != null) {
-            nackedMessages.clear();
-            nackedMessages = null;
-        }
-        if (nackedMessageIds != null) {
-            nackedMessageIds.clear();
-        }
+    @Override
+    public void close() {
+        clear();
     }
 }

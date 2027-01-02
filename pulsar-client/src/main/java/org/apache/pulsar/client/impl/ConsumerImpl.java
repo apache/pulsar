@@ -3367,6 +3367,11 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         return incomingMessages.size();
     }
 
+    private void clearPendingRedeliveries() {
+        negativeAcksTracker.clear();
+        unAckedMessageTracker.clear();
+    }
+
     @Override
     public void redeliverUnacknowledgedMessages() {
         // First : synchronized in order to handle consumer reconnect produce race condition, when broker receive
@@ -3385,6 +3390,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                                     + " messages");
                 } else {
                     log.warn("Reconnecting the client to redeliver the messages.");
+                    clearPendingRedeliveries();
                     cnx.ctx().close();
                 }
 
@@ -3404,7 +3410,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
 
                 // clear local message
                 currentSize = clearIncomingMessages();
-                unAckedMessageTracker.clear();
+                clearPendingRedeliveries();
             } finally {
                 incomingQueueLock.unlock();
             }
@@ -3994,6 +4000,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         cnx.sendRequestWithId(seek, requestId).thenRun(() -> {
             log.info().attr("seekBy", seekBy)
                     .log("Successfully reset subscription to");
+            clearPendingRedeliveries();
             acknowledgmentsGroupingTracker.flushAndClean();
 
             lastDequeuedMessageId = MessageId.earliest;
