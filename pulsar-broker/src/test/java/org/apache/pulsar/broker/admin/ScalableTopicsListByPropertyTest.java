@@ -178,6 +178,26 @@ public class ScalableTopicsListByPropertyTest extends SharedPulsarBaseTest {
     }
 
     @Test
+    public void testListScalableTopicsRejectsMissingNamespace() throws Exception {
+        String missingNamespace = getNamespace() + "-missing";
+        PulsarAdminException.NotFoundException e = expectThrows(
+                PulsarAdminException.NotFoundException.class,
+                () -> admin.scalableTopics().listScalableTopics(missingNamespace));
+        assertTrue(e.getMessage().contains("Namespace does not exist"));
+        expectThrows(PulsarAdminException.NotFoundException.class,
+                () -> admin.scalableTopics().listScalableTopicsByProperties(
+                        missingNamespace, Map.of("owner", "alice")));
+    }
+
+    @Test
+    public void testListScalableTopicsRejectsMissingTenant() throws Exception {
+        PulsarAdminException.NotFoundException e = expectThrows(
+                PulsarAdminException.NotFoundException.class,
+                () -> admin.scalableTopics().listScalableTopics("missing-" + getNamespace()));
+        assertTrue(e.getMessage().contains("Namespace does not exist"));
+    }
+
+    @Test
     public void listScalableTopicsFilteredByProperty() throws Exception {
         String aliceTopic = topicName("alice");
         String bobTopic = topicName("bob");
