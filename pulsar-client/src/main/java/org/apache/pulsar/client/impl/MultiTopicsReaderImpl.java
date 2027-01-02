@@ -148,11 +148,11 @@ public class MultiTopicsReaderImpl<T> implements Reader<T> {
             consumerConfiguration.setMessageCrypto(readerConfiguration.getMessageCrypto());
         }
         if (readerConfiguration.getKeyHashRanges() != null) {
-            consumerConfiguration.setKeySharedPolicy(
-                    KeySharedPolicy
-                            .stickyHashRange()
-                            .ranges(readerConfiguration.getKeyHashRanges())
-            );
+            KeySharedPolicy keySharedPolicy = KeySharedPolicy
+                    .stickyHashRange()
+                    .ranges(readerConfiguration.getKeyHashRanges());
+            keySharedPolicy.validate();
+            consumerConfiguration.setKeySharedPolicy(keySharedPolicy);
         }
         consumerConfiguration.setAutoUpdatePartitions(readerConfiguration.isAutoUpdatePartitions());
         if (readerConfiguration.isAutoUpdatePartitions()) {
