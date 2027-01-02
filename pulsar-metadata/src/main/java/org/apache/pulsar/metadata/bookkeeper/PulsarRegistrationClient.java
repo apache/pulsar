@@ -75,6 +75,7 @@ public class PulsarRegistrationClient implements RegistrationClient {
     private final Set<BookieId> pendingBookieInfoReloads = ConcurrentHashMap.newKeySet();
     // Accessed only by operations on the notification sequencer.
     private final Map<String, Backoff> bookieRefreshBackoffs = new HashMap<>();
+    private final Set<String> pathsNeedingFullRefresh = new HashSet<>();
     private final MetadataCache<BookieServiceInfo> bookieServiceInfoMetadataCache;
     private final ScheduledExecutorService executor;
     private final Map<BookieId, Versioned<BookieServiceInfo>> writableBookieInfo;
@@ -126,6 +127,10 @@ public class PulsarRegistrationClient implements RegistrationClient {
         sequencer.sequential(() -> {
             store.invalidateCaches(bookieRegistrationPath, bookieAllRegistrationPath, bookieReadonlyRegistrationPath);
             bookieServiceInfoMetadataCache.invalidateAll();
+            // A bookie may have disappeared or restarted with the same ID while notifications were lost.
+            // Keep each path marked until its refresh succeeds, including retries after a failed read.
+            pathsNeedingFullRefresh.add(bookieReadonlyRegistrationPath);
+            pathsNeedingFullRefresh.add(bookieRegistrationPath);
             return refreshBookiesAndNotifyWatchers(bookieReadonlyRegistrationPath);
         });
         sequencer.sequential(() -> refreshBookiesAndNotifyWatchers(bookieRegistrationPath));
@@ -133,25 +138,25 @@ public class PulsarRegistrationClient implements RegistrationClient {
 
     @Override
     public CompletableFuture<Versioned<Set<BookieId>>> getWritableBookies() {
-        return getBookiesThenFreshCache(bookieRegistrationPath);
+        return getBookiesThenFreshCache(bookieRegistrationPath, false);
     }
 
     @Override
     public CompletableFuture<Versioned<Set<BookieId>>> getAllBookies() {
         // this method is meant to return all the known bookies, even the bookies
         // that are not in a running state
-        return getBookiesThenFreshCache(bookieAllRegistrationPath);
+        return getBookiesThenFreshCache(bookieAllRegistrationPath, false);
     }
 
     @Override
     public CompletableFuture<Versioned<Set<BookieId>>> getReadOnlyBookies() {
-        return getBookiesThenFreshCache(bookieReadonlyRegistrationPath);
+        return getBookiesThenFreshCache(bookieReadonlyRegistrationPath, false);
     }
 
     /**
      * @throws IllegalArgumentException if parameter path is null or empty.
      */
-    private CompletableFuture<Versioned<Set<BookieId>>> getBookiesThenFreshCache(String path) {
+    private CompletableFuture<Versioned<Set<BookieId>>> getBookiesThenFreshCache(String path, boolean refreshAll) {
         if (path == null || path.isEmpty()) {
             return failedFuture(
                     new IllegalArgumentException("parameter [path] can not be null or empty."));
@@ -163,14 +168,19 @@ public class PulsarRegistrationClient implements RegistrationClient {
         return store.getChildren(path)
                 .thenCompose(children -> {
                     final Set<BookieId> bookieIds = PulsarRegistrationClient.convertToBookieAddresses(children);
+                    boolean readOnly = path.equals(bookieReadonlyRegistrationPath);
+                    if (refreshAll) {
+                        // Keep live addresses available to synchronous lookups while reading their replacements.
+                        (readOnly ? readOnlyBookieInfo : writableBookieInfo).keySet().retainAll(bookieIds);
+                    }
                     final List<CompletableFuture<?>> bookieInfoUpdated = new ArrayList<>(bookieIds.size());
                     for (BookieId id : bookieIds) {
-                        // update the cache for new bookies
-                        if (path.equals(bookieReadonlyRegistrationPath) && readOnlyBookieInfo.get(id) == null) {
+                        if (readOnly && (refreshAll || readOnlyBookieInfo.get(id) == null)) {
                             bookieInfoUpdated.add(readBookieInfoAsReadonlyBookie(id));
                             continue;
                         }
-                        if (path.equals(bookieRegistrationPath) && writableBookieInfo.get(id) == null) {
+                        if (path.equals(bookieRegistrationPath)
+                                && (refreshAll || writableBookieInfo.get(id) == null)) {
                             bookieInfoUpdated.add(readBookieInfoAsWritableBookie(id));
                             continue;
                         }
@@ -240,13 +250,14 @@ public class PulsarRegistrationClient implements RegistrationClient {
         boolean readOnly = path.equals(bookieReadonlyRegistrationPath);
         Set<RegistrationListener> watchers = readOnly ? readOnlyBookiesWatchers : writableBookiesWatchers;
         CompletableFuture<Versioned<Set<BookieId>>> bookiesFuture =
-                readOnly ? getReadOnlyBookies() : getWritableBookies();
+                getBookiesThenFreshCache(path, pathsNeedingFullRefresh.contains(path));
         return bookiesFuture.whenComplete((bookies, ex) -> {
             if (ex != null) {
                 log.debug().attr("path", path).exceptionMessage(ex).log("Failed to refresh bookies; retrying");
                 scheduleBookieRefresh(path);
             } else {
                 bookieRefreshBackoffs.remove(path);
+                pathsNeedingFullRefresh.remove(path);
             }
         }).thenAccept(bookies -> watchers.forEach(w -> executor.execute(() -> w.onBookiesChanged(bookies))));
     }

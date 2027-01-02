@@ -38,11 +38,13 @@ import java.util.Optional;
 import java.util.Queue;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
@@ -70,6 +72,7 @@ import org.apache.pulsar.metadata.api.CacheGetResult;
 import org.apache.pulsar.metadata.api.GetResult;
 import org.apache.pulsar.metadata.api.MetadataStoreConfig;
 import org.apache.pulsar.metadata.api.MetadataStoreException;
+import org.apache.pulsar.metadata.api.Notification;
 import org.apache.pulsar.metadata.api.NotificationType;
 import org.apache.pulsar.metadata.api.Option;
 import org.apache.pulsar.metadata.api.extended.MetadataStoreExtended;
@@ -502,18 +505,77 @@ public class PulsarRegistrationClientTest extends BaseMetadataStoreTest {
     }
 
     @Test(dataProvider = "reconnect")
+    public void testBookieAddressChangedDuringDisconnection(boolean readOnly, SessionEvent event) throws Exception {
+        @Cleanup
+        FailingReadsMetadataStore store = new FailingReadsMetadataStore("memory:local");
+        String ledgersRoot = "/ledgers";
+        @Cleanup
+        RegistrationManager rm = new PulsarRegistrationManager(store, ledgersRoot, new ServerConfiguration());
+        @Cleanup
+        RegistrationClient rc = new PulsarRegistrationClient(store, ledgersRoot);
+        BlockingQueue<Set<BookieId>> updates = new LinkedBlockingQueue<>();
+        RegistrationClient.RegistrationListener listener = bookies -> updates.add(bookies.getValue());
+        (readOnly ? rc.watchReadOnlyBookies(listener) : rc.watchWritableBookies(listener))
+                .get(10, TimeUnit.SECONDS);
+        assertThat(updates.remove()).isEmpty();
+
+        BookieId restarted = BookieId.parse("bookie-1");
+        BookieId offline = BookieId.parse("bookie-2");
+        rm.registerBookie(restarted, readOnly, serviceInfo("host-a"));
+        assertThat(updates.poll(10, TimeUnit.SECONDS)).containsExactly(restarted);
+        rm.registerBookie(offline, readOnly, serviceInfo("host-b"));
+        assertThat(updates.poll(10, TimeUnit.SECONDS)).containsExactlyInAnyOrder(restarted, offline);
+        assertThat(endpointHost(rc, restarted)).isEqualTo("host-a");
+        assertThat(endpointHost(rc, offline)).isEqualTo("host-b");
+
+        store.sendSessionEvent(SessionEvent.ConnectionLost);
+        rm.unregisterBookie(restarted, readOnly);
+        rm.unregisterBookie(offline, readOnly);
+        rm.registerBookie(restarted, readOnly, serviceInfo("host-c"));
+        store.sendSessionEvent(event);
+
+        // The addresses must reflect the refreshed membership by the time the watcher is notified.
+        assertThat(updates.poll(10, TimeUnit.SECONDS)).containsExactly(restarted);
+        assertThat(endpointHost(rc, restarted)).isEqualTo("host-c");
+        assertThat(rc.getBookieServiceInfo(offline)).isCompletedExceptionally();
+
+        rm.registerBookie(offline, readOnly, serviceInfo("host-d"));
+        assertThat(updates.poll(10, TimeUnit.SECONDS)).containsExactlyInAnyOrder(restarted, offline);
+        assertThat(endpointHost(rc, offline)).isEqualTo("host-d");
+    }
+
+    private static BookieServiceInfo serviceInfo(String host) {
+        BookieServiceInfo.Endpoint endpoint =
+                new BookieServiceInfo.Endpoint("id", 3181, host, "bookie-rpc", List.of(), List.of());
+        return new BookieServiceInfo(Map.of(), List.of(endpoint));
+    }
+
+    private static String endpointHost(RegistrationClient rc, BookieId bookie) throws Exception {
+        return rc.getBookieServiceInfo(bookie).get(10, TimeUnit.SECONDS).getValue().getEndpoints().get(0).getHost();
+    }
+
+    @Test(dataProvider = "reconnect")
     public void testWatchBookiesRecoversAfterReconnectReadFailure(boolean readOnly, SessionEvent event)
             throws Exception {
         @Cleanup
         FailingReadsMetadataStore store = new FailingReadsMetadataStore("memory:" + UUID.randomUUID());
         String ledgersRoot = "/ledgers";
         @Cleanup
+        RegistrationManager rm = new PulsarRegistrationManager(store, ledgersRoot, new ServerConfiguration());
+        @Cleanup
         RegistrationClient rc = new PulsarRegistrationClient(store, ledgersRoot);
         AtomicInteger updates = new AtomicInteger();
         RegistrationClient.RegistrationListener listener = bookies -> updates.incrementAndGet();
         (readOnly ? rc.watchReadOnlyBookies(listener) : rc.watchWritableBookies(listener))
                 .get(10, TimeUnit.SECONDS);
+        BookieId bookie = BookieId.parse("bookie-1");
+        rm.registerBookie(bookie, readOnly, serviceInfo("host-a"));
+        Awaitility.await().atMost(10, TimeUnit.SECONDS).untilAsserted(() -> assertThat(updates.get()).isEqualTo(2));
+        assertThat(endpointHost(rc, bookie)).isEqualTo("host-a");
         int initialUpdates = updates.get();
+        store.sendSessionEvent(SessionEvent.ConnectionLost);
+        rm.unregisterBookie(bookie, readOnly);
+        rm.registerBookie(bookie, readOnly, serviceInfo("host-b"));
         String path = ledgersRoot + "/" + AVAILABLE_NODE + (readOnly ? "/" + READONLY : "");
         CompletableFuture<Void> failedRead = store.failNextChildrenReads(path, 1);
 
@@ -522,6 +584,7 @@ public class PulsarRegistrationClientTest extends BaseMetadataStoreTest {
         failedRead.get(10, TimeUnit.SECONDS);
         Awaitility.await().atMost(10, TimeUnit.SECONDS).untilAsserted(() ->
                 assertThat(updates.get()).isGreaterThan(initialUpdates));
+        assertThat(endpointHost(rc, bookie)).isEqualTo("host-b");
     }
 
     @Test
@@ -727,6 +790,12 @@ public class PulsarRegistrationClientTest extends BaseMetadataStoreTest {
 
         void sendSessionEvent(SessionEvent event) {
             receivedSessionEvent(event);
+        }
+
+        @Override
+        protected CompletableFuture<Void> receivedNotification(Notification notification) {
+            // ZooKeeper does not replay changes missed during a disconnection.
+            return isConnected() ? super.receivedNotification(notification) : CompletableFuture.completedFuture(null);
         }
 
         CompletableFuture<Void> failNextChildrenReads(String path, int count) {
