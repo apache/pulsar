@@ -18,6 +18,7 @@
  */
 package org.apache.pulsar.broker.admin.v3;
 
+import static org.assertj.core.api.SoftAssertions.assertSoftly;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyString;
@@ -367,6 +368,28 @@ public class AdminApiTransactionTest extends MockedPulsarServiceBaseTest {
                         + batchMessageId.getEntryId()
                         + ':'
                         + batchMessageId.getBatchIndex());
+    }
+
+    @Test(timeOut = 20000)
+    public void testPendingAckStatsAfterSubscriptionDeletion() throws Exception {
+        String topic = BrokerTestUtil.newUniqueName("persistent://public/default/pending-ack-stats");
+        String subName = "deleted-sub";
+        TxnID txnId = new TxnID(0, 1);
+        var transactions = admin.transactions();
+        admin.topics().createNonPartitionedTopic(topic);
+        admin.topics().createSubscription(topic, subName, MessageId.earliest);
+        assertNotNull(transactions.getTransactionInPendingAckStats(txnId, topic, subName));
+
+        admin.topics().deleteSubscription(topic, subName);
+
+        assertSoftly(softly -> {
+            softly.assertThatThrownBy(() -> transactions.getTransactionInPendingAckStats(txnId, topic, subName))
+                    .isInstanceOf(PulsarAdminException.NotFoundException.class).hasMessageContaining(subName);
+            softly.assertThatThrownBy(() -> transactions.getPendingAckStats(topic, subName))
+                    .isInstanceOf(PulsarAdminException.NotFoundException.class).hasMessageContaining(subName);
+            softly.assertThatThrownBy(() -> transactions.getPositionStatsInPendingAck(topic, subName, 0L, 0L, null))
+                    .isInstanceOf(PulsarAdminException.NotFoundException.class).hasMessageContaining(subName);
+        });
     }
 
     @Test(timeOut = 20000)

@@ -6103,7 +6103,7 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
     }
 
     public TransactionPendingAckStats getTransactionPendingAckStats(String subName, boolean lowWaterMarks) {
-        return this.subscriptions.get(subName).getTransactionPendingAckStats(lowWaterMarks);
+        return getSubscriptionForPendingAckStats(subName).getTransactionPendingAckStats(lowWaterMarks);
     }
 
     public Position getMaxReadPosition() {
@@ -6137,7 +6137,16 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
     }
 
     public TransactionInPendingAckStats getTransactionInPendingAckStats(TxnID txnID, String subName) {
-        return this.subscriptions.get(subName).getTransactionInPendingAckStats(txnID);
+        return getSubscriptionForPendingAckStats(subName).getTransactionInPendingAckStats(txnID);
+    }
+
+    public PersistentSubscription getSubscriptionForPendingAckStats(String subName) {
+        PersistentSubscription subscription = getSubscription(subName);
+        if (subscription == null) {
+            throw FutureUtil.wrapToCompletionException(
+                    new SubscriptionNotFoundException("Subscription not found: " + subName));
+        }
+        return subscription;
     }
 
     public CompletableFuture<ManagedLedger> getPendingAckManagedLedger(String subName) {

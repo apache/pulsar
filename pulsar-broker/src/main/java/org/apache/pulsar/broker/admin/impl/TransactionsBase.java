@@ -566,17 +566,9 @@ public abstract class TransactionsBase extends AdminResource {
 
     protected CompletableFuture<PositionInPendingAckStats> internalGetPositionStatsPendingAckStats(
             boolean authoritative, String subName, Position position, Integer batchIndex) {
-        CompletableFuture<PositionInPendingAckStats> completableFuture = new CompletableFuture<>();
-        getExistingPersistentTopicAsync(authoritative)
-                .thenAccept(topic -> {
-                    PositionInPendingAckStats result = topic.getSubscription(subName)
-                    .checkPositionInPendingAckState(position, batchIndex);
-                    completableFuture.complete(result);
-                }).exceptionally(ex -> {
-                    completableFuture.completeExceptionally(ex);
-                    return null;
-        });
-        return completableFuture;
+        return getExistingPersistentTopicAsync(authoritative)
+                .thenApply(topic -> topic.getSubscriptionForPendingAckStats(subName)
+                        .checkPositionInPendingAckState(position, batchIndex));
     }
 
     protected CompletableFuture<Void> internalAbortTransaction(boolean authoritative, long mostSigBits,
