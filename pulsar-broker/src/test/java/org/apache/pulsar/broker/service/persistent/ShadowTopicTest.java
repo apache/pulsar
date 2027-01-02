@@ -32,6 +32,7 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
@@ -67,6 +68,8 @@ import org.apache.pulsar.client.api.Schema;
 import org.apache.pulsar.client.api.SubscriptionInitialPosition;
 import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.policies.data.AutoTopicCreationOverride;
+import org.apache.pulsar.common.policies.data.InactiveTopicDeleteMode;
+import org.apache.pulsar.common.policies.data.InactiveTopicPolicies;
 import org.apache.pulsar.metadata.api.Stat;
 import org.awaitility.Awaitility;
 import org.testng.Assert;
@@ -116,6 +119,65 @@ public class ShadowTopicTest extends BrokerTestBase {
         brokerShadowTopic = (PersistentTopic) pulsar.getBrokerService().getTopicIfExists(shadowTopic).get().get();
         Assert.assertTrue(brokerShadowTopic.getManagedLedger() instanceof ShadowManagedLedgerImpl);
         Assert.assertEquals(brokerShadowTopic.getShadowSourceTopic().get().toString(), sourceTopic);
+    }
+
+    @DataProvider
+    public Object[][] shadowTopicGcCases() {
+        return new Object[][] {
+                {false, false, InactiveTopicDeleteMode.delete_when_no_subscriptions},
+                {true, true, InactiveTopicDeleteMode.delete_when_subscriptions_caught_up}
+        };
+    }
+
+    @Test(dataProvider = "shadowTopicGcCases", timeOut = 60000)
+    public void testInactiveTopicGcKeepsConfiguredShadowTopic(boolean partitioned, boolean shortShadowName,
+                                                             InactiveTopicDeleteMode mode) throws Exception {
+        String source = newTopicName();
+        String shadow = source + "-shadow";
+        if (partitioned) {
+            admin.topics().createPartitionedTopic(source, 1);
+        } else {
+            admin.topics().createNonPartitionedTopic(source);
+        }
+        var policy = new InactiveTopicPolicies(mode, 0, true);
+        admin.topics().createShadowTopic(shadow, source);
+        admin.topicPolicies().setInactiveTopicPolicies(shadow, policy);
+        String configuredShadow = shortShadowName ? shadow.substring("persistent://".length()) : shadow;
+        admin.topics().setShadowTopics(source, List.of(configuredShadow));
+        String loadedSource = partitioned ? TopicName.get(source).getPartition(0).toString() : source;
+        String loadedShadow = partitioned ? TopicName.get(shadow).getPartition(0).toString() : shadow;
+        awaitUntilShadowReplicatorReady(loadedSource, configuredShadow);
+        var broker = pulsar.getBrokerService();
+        var shadowTopic = (PersistentTopic) broker.getTopicReference(loadedShadow).orElseThrow();
+
+        // Unloading the source disconnects the only producer on the configured shadow topic.
+        admin.topics().unload(loadedSource);
+        Awaitility.await().untilAsserted(() -> {
+            assertThat(shadowTopic.getInactiveTopicPolicies()).isEqualTo(policy);
+            assertThat(shadowTopic.currentUsageCount()).isZero();
+        });
+        shadowTopic.checkGC();
+        shadowTopic.getCloseFuture().get(10, TimeUnit.SECONDS);
+        assertThat(broker.getTopicReference(loadedShadow)).contains(shadowTopic);
+        assertThat(admin.topics().getShadowSource(shadow)).isEqualTo(source);
+
+        // Reloading the source must resume replication to the same shadow.
+        try (Producer<byte[]> producer = pulsarClient.newProducer().topic(loadedSource).create();
+             Consumer<byte[]> consumer = pulsarClient.newConsumer().topic(loadedShadow).subscriptionName("sub")
+                     .subscribe()) {
+            awaitUntilShadowReplicatorReady(loadedSource, configuredShadow);
+            byte[] data = {1};
+            producer.send(data);
+            Message<byte[]> message = consumer.receive(5, TimeUnit.SECONDS);
+            assertThat(message).isNotNull();
+            assertThat(message.getValue()).isEqualTo(data);
+            consumer.unsubscribe();
+        }
+
+        admin.topics().removeShadowTopics(source);
+        Awaitility.await().until(() -> shadowTopic.currentUsageCount() == 0);
+        shadowTopic.checkGC();
+        Awaitility.await().until(() -> broker.getTopicReference(loadedShadow).isEmpty());
     }
 
     @Test
