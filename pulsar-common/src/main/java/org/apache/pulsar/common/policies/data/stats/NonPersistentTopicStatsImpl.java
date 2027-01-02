@@ -70,6 +70,12 @@ public class NonPersistentTopicStatsImpl extends TopicStatsImpl implements NonPe
                 .collect(Collectors.toList());
     }
 
+    @JsonProperty("publishers")
+    private void setNonPersistentPublishers(List<NonPersistentPublisherStats> publishers) {
+        // Rebuild the by-name map so only non-partial publishers occupy list positions during aggregation.
+        setPublishers(publishers);
+    }
+
     @JsonProperty("subscriptions")
     @SuppressWarnings("unchecked") // wildcard type is always NonPersistentSubscriptionStats
     public Map<String, NonPersistentSubscriptionStats> getNonPersistentSubscriptions() {

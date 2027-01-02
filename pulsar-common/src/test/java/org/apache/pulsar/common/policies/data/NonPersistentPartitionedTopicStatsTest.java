@@ -18,6 +18,8 @@
  */
 package org.apache.pulsar.common.policies.data;
 
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.tuple;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import org.apache.pulsar.common.policies.data.stats.NonPersistentPartitionedTopicStatsImpl;
@@ -25,6 +27,7 @@ import org.apache.pulsar.common.policies.data.stats.NonPersistentPublisherStatsI
 import org.apache.pulsar.common.policies.data.stats.NonPersistentReplicatorStatsImpl;
 import org.apache.pulsar.common.policies.data.stats.NonPersistentSubscriptionStatsImpl;
 import org.apache.pulsar.common.policies.data.stats.NonPersistentTopicStatsImpl;
+import org.apache.pulsar.common.util.ObjectMapperFactory;
 import org.testng.annotations.Test;
 
 public class NonPersistentPartitionedTopicStatsTest {
@@ -56,6 +59,34 @@ public class NonPersistentPartitionedTopicStatsTest {
         assertEquals(nonPersistentPartitionedTopicStats.getReplication().size(), 0);
         assertEquals(nonPersistentPartitionedTopicStats.metadata.partitions, 0);
         assertEquals(nonPersistentPartitionedTopicStats.partitions.size(), 0);
+    }
+
+    @Test
+    public void testAggregateMixedPublishersAfterSerialization() throws Exception {
+        NonPersistentTopicStatsImpl partition = new NonPersistentTopicStatsImpl();
+        NonPersistentPublisherStatsImpl partial = new NonPersistentPublisherStatsImpl();
+        partial.setProducerName("a-partial");
+        partial.setSupportsPartialProducer(true);
+        partial.setMsgRateIn(1);
+        partial.msgDropRate = 2;
+        partition.addPublisher(partial);
+        NonPersistentPublisherStatsImpl plain = new NonPersistentPublisherStatsImpl();
+        plain.setProducerName("b-plain");
+        plain.setMsgRateIn(3);
+        plain.msgDropRate = 4;
+        partition.addPublisher(plain);
+
+        byte[] json = ObjectMapperFactory.getMapper().writer().writeValueAsBytes(partition);
+        NonPersistentTopicStats decoded = ObjectMapperFactory.getMapper().reader()
+                .readValue(json, NonPersistentTopicStats.class);
+        NonPersistentPartitionedTopicStatsImpl aggregate = new NonPersistentPartitionedTopicStatsImpl();
+        aggregate.add(decoded);
+        aggregate.add(partition);
+
+        assertThat(aggregate.getPublishers())
+                .extracting(PublisherStats::isSupportsPartialProducer, PublisherStats::getProducerName,
+                        PublisherStats::getMsgRateIn, NonPersistentPublisherStats::getMsgDropRate)
+                .containsExactly(tuple(false, null, 6.0, 8.0), tuple(true, "a-partial", 2.0, 4.0));
     }
 
     @Test
