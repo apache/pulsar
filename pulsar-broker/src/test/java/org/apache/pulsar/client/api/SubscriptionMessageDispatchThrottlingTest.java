@@ -28,7 +28,6 @@ import static org.mockito.Mockito.when;
 import com.google.common.collect.Sets;
 import java.time.Duration;
 import java.util.Optional;
-import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -44,7 +43,6 @@ import org.apache.pulsar.broker.service.persistent.PersistentSubscription;
 import org.apache.pulsar.broker.service.persistent.PersistentTopic;
 import org.apache.pulsar.client.admin.PulsarAdminException;
 import org.apache.pulsar.common.naming.TopicName;
-import org.apache.pulsar.common.policies.data.AuthAction;
 import org.apache.pulsar.common.policies.data.DispatchRate;
 import org.apache.zookeeper.KeeperException;
 import org.apache.zookeeper.MockZooKeeper;
@@ -957,10 +955,11 @@ public class SubscriptionMessageDispatchThrottlingTest extends AbstractMessageDi
     @Test(dataProvider = "subscriptions", timeOut = 30000)
     public void testRateLimitingAfterFailedTopicDeletion(SubscriptionType subscription) throws Exception {
         verifyRateLimitingAfterTopicResumes(subscription, topic -> {
-            // The deletion closes the subscriptions first and then removes the permissions of the topic.
-            String policiesPath = "/admin/policies/" + TopicName.get(topic.getName()).getNamespace();
-            mockZooKeeperGlobal.failConditional(KeeperException.Code.SESSIONEXPIRED,
-                    (op, path) -> op == MockZooKeeper.Op.SET && path.equals(policiesPath));
+            // The deletion closes the subscriptions first and then deletes their cursors.
+            String cursorPath = "/managed-ledgers/" + TopicName.get(topic.getName()).getPersistenceNamingEncoding()
+                    + "/my-subscription";
+            mockZooKeeper.failConditional(KeeperException.Code.SESSIONEXPIRED,
+                    (op, path) -> op == MockZooKeeper.Op.DELETE && path.equals(cursorPath));
             assertThatThrownBy(() -> topic.deleteForcefully().get(10, TimeUnit.SECONDS))
                     .hasStackTraceContaining("SessionExpired");
         });
@@ -983,8 +982,6 @@ public class SubscriptionMessageDispatchThrottlingTest extends AbstractMessageDi
                 .build());
         conf.setDispatchThrottlingOnNonBacklogConsumerEnabled(true);
         admin.topics().createNonPartitionedTopic(topicName);
-        // Grant this before there is a dispatcher: a change of the namespace policies also updates its rate limiter.
-        admin.topics().grantPermission(topicName, "test-role", Set.of(AuthAction.consume));
 
         @Cleanup
         Consumer<byte[]> consumer = pulsarClient.newConsumer().topic(topicName).subscriptionName(subName)
