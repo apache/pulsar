@@ -453,8 +453,8 @@ public class PulsarSink<T> implements Sink<T> {
         if (!StringUtils.isEmpty(pulsarSinkConfig.getSchemaType())) {
             if (GenericRecord.class.isAssignableFrom(typeArg)) {
                 consumerConfig.setSchemaType(SchemaType.AUTO_CONSUME.toString());
-                SchemaType configuredSchemaType = SchemaType.valueOf(pulsarSinkConfig.getSchemaType());
-                if (SchemaType.AUTO_CONSUME != configuredSchemaType) {
+                String configuredSchemaType = pulsarSinkConfig.getSchemaType();
+                if (!SchemaType.AUTO_CONSUME.name().equalsIgnoreCase(configuredSchemaType)) {
                     log.info()
                             .attr("configuredSchemaType", configuredSchemaType)
                             .attr("overwrittenSchemaType", SchemaType.AUTO_CONSUME)
