@@ -522,42 +522,37 @@ public abstract class NamespacesBase extends AdminResource {
                                     "Cannot delete the global namespace " + nsName + ". There are still more than "
                                     + "one replication clusters configured or replication clusters is empty.");
                             }
-                            if (!cluster.equals(config().getClusterName())) {
-                                // the only replication cluster is other cluster, redirect
-                                return clusterResources().getClusterAsync(cluster)
-                                        .thenCompose(replClusterDataOpt -> {
-                                            ClusterData replClusterData = replClusterDataOpt
-                                                    .orElseThrow(() -> new RestException(Status.NOT_FOUND,
-                                                            "Cluster " + cluster + " does not exist"));
-                                            URL replClusterUrl;
-                                            try {
-                                                if (!replClusterData.isBrokerClientTlsEnabled()) {
-                                                    replClusterUrl = parseUrl(replClusterData.getServiceUrl());
-                                                } else if (StringUtils.isNotBlank(replClusterData.getServiceUrlTls())) {
-                                                    replClusterUrl = parseUrl(replClusterData.getServiceUrlTls());
-                                                } else {
-                                                    throw new RestException(Status.PRECONDITION_FAILED,
-                                                    "The replication cluster does not provide TLS encrypted service");
-                                                }
-                                            } catch (MalformedURLException checkedEx) {
-                                                throw new RestException(checkedEx);
-                                            }
-                                            URI redirect = UriBuilder.fromUri(uri.getRequestUri())
-                                                    .host(replClusterUrl.getHost())
-                                                    .port(replClusterUrl.getPort())
-                                                    .replaceQueryParam("authoritative", false).build();
-                                                log.debug()
-                                                        .attr("redirect", redirect)
-                                                        .attr("cluster", cluster)
-                                                        .log("Redirecting the rest call");
-                                                        throw new WebApplicationException(
-                                                                Response.temporaryRedirect(redirect)
-                                                                        .build());
-                                        });
-                            }
-                            return CompletableFuture.completedFuture(policies);
+                            return redirectDeleteIfNeeded(cluster).thenApply(__ -> policies);
                         });
         return preconditionCheck;
+    }
+
+    private CompletableFuture<Void> redirectDeleteIfNeeded(String cluster) {
+        if (cluster.equals(config().getClusterName())) {
+            return CompletableFuture.completedFuture(null);
+        }
+        return clusterResources().getClusterAsync(cluster).thenAccept(clusterData -> {
+            ClusterData remote = clusterData.orElseThrow(() ->
+                    new RestException(Status.NOT_FOUND, "Cluster " + cluster + " does not exist"));
+            boolean https = isRequestHttps();
+            String serviceUrl = https ? remote.getServiceUrlTls() : remote.getServiceUrl();
+            if (StringUtils.isBlank(serviceUrl)) {
+                throw new RestException(Status.PRECONDITION_FAILED, "Replication cluster " + cluster
+                        + " has no " + (https ? "HTTPS" : "HTTP") + " service URL");
+            }
+            URL target;
+            try {
+                target = parseUrl(serviceUrl);
+            } catch (MalformedURLException e) {
+                throw new RestException(e);
+            }
+            URI redirect = UriBuilder.fromUri(uri.getRequestUri())
+                    .host(target.getHost())
+                    .port(target.getPort())
+                    .replaceQueryParam("authoritative", false).build();
+            log.debug().attr("redirect", redirect).attr("cluster", cluster).log("Redirecting the rest call");
+            throw new WebApplicationException(Response.temporaryRedirect(redirect).build());
+        });
     }
 
     // clear zk-node resources for deleting namespace
@@ -592,7 +587,6 @@ public abstract class NamespacesBase extends AdminResource {
 
     }
 
-    @SuppressWarnings("deprecation")
     protected CompletableFuture<Void> internalDeleteNamespaceBundleAsync(String bundleRange, boolean authoritative,
                                                                          boolean force) {
         log.info()
@@ -605,7 +599,6 @@ public abstract class NamespacesBase extends AdminResource {
                 .thenCompose(__ -> validatePoliciesReadOnlyAccessAsync())
                 .thenCompose(__ -> getNamespacePoliciesAsync(namespaceName))
                 .thenCompose(policies -> {
-                    CompletableFuture<Void> future = CompletableFuture.completedFuture(null);
                     String cluster = policies.getClusterThatCanDeleteNamespace();
                     if (cluster == null) {
                         // There are still more than one clusters configured for the global namespace
@@ -613,43 +606,7 @@ public abstract class NamespacesBase extends AdminResource {
                                 + namespaceName
                                 + ". There are still more than one replication clusters configured.");
                     }
-                    if (!cluster.equals(config().getClusterName())) {
-                        // the only replication cluster is other cluster, redirect
-                        future = clusterResources().getClusterAsync(cluster)
-                                .thenCompose(clusterData -> {
-                                    if (clusterData.isEmpty()) {
-                                        throw new RestException(Status.NOT_FOUND,
-                                                "Cluster " + cluster + " does not exist");
-                                    }
-                                    ClusterData replClusterData = clusterData.get();
-                                    URL replClusterUrl;
-                                    try {
-                                        if (!config().isTlsEnabled() || !isRequestHttps()) {
-                                            replClusterUrl = new URL(replClusterData.getServiceUrl());
-                                        } else if (StringUtils.isNotBlank(replClusterData.getServiceUrlTls())) {
-                                            replClusterUrl = new URL(replClusterData.getServiceUrlTls());
-                                        } else {
-                                            throw new RestException(Status.PRECONDITION_FAILED,
-                                                    "The replication cluster does not provide TLS encrypted "
-                                                            + "service");
-                                        }
-                                    } catch (MalformedURLException malformedURLException) {
-                                        throw new RestException(malformedURLException);
-                                    }
-
-                                    URI redirect =
-                                            UriBuilder.fromUri(uri.getRequestUri()).host(replClusterUrl.getHost())
-                                                    .port(replClusterUrl.getPort())
-                                                    .replaceQueryParam("authoritative", false).build();
-                                        log.debug()
-                                                .attr("redirect", redirect)
-                                                .attr("cluster", cluster)
-                                                .log("Redirecting the rest call");
-                                                                        throw new WebApplicationException(
-                                            Response.temporaryRedirect(redirect).build());
-                                });
-                    }
-                    return future
+                    return redirectDeleteIfNeeded(cluster)
                             .thenCompose(__ ->
                                     validateNamespaceBundleOwnershipAsync(namespaceName, bundleRange,
                                             authoritative, true))
