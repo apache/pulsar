@@ -163,7 +163,7 @@ final class PendingAcksLedgerMap {
     // block, so that a window that moves through the map doesn't allocate, or the lone block of the smallest capacity
     // that an empty map had, so that a map that empties between entries, which PendingAcksMap reuses, doesn't allocate
     private Block spareBlock;
-    // changed when an entry is added or removed, so that a traversal notices when its callback changed the map
+    // Tracks insertions, removals and sticky hash changes made by traversal callbacks.
     private int modCount;
     // the most blocks since the list's capacity was last trimmed, to release the capacity after the map shrinks
     private int peakBlocks;
@@ -173,6 +173,17 @@ final class PendingAcksLedgerMap {
 
     int size() {
         return size;
+    }
+
+    int modificationCount() {
+        return modCount;
+    }
+
+    void clear() {
+        blocks.clear();
+        spareBlock = null;
+        size = 0;
+        modCount++;
     }
 
     boolean isEmpty() {
@@ -299,6 +310,9 @@ final class PendingAcksLedgerMap {
         if (index >= 0) {
             long previous = block.values[index];
             block.values[index] = value;
+            if (PendingAckValues.stickyKeyHash(previous) != PendingAckValues.stickyKeyHash(value)) {
+                modCount++;
+            }
             return previous;
         }
         if (block.size() == BLOCK_CAPACITY) {
