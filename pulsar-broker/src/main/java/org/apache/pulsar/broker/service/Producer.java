@@ -928,6 +928,8 @@ public class Producer {
             cleanupStarted = true;
             // The first close request decides: close(false) keeps the producer on the topic for its replacement
             removeProducer = isClosed ? removeFromTopicOnClose : removeFromTopic;
+            // Reject publishes from this connection until the producer is removed from it.
+            isClosed = true;
         }
         if (removeProducer) {
             topic.removeProducer(this);

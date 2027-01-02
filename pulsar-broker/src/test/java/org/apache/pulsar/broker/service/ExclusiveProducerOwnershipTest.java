@@ -277,6 +277,7 @@ public class ExclusiveProducerOwnershipTest extends SharedPulsarBaseTest {
 
         producer.closeNow(true);
 
+        assertTrue(producer.isClosed());
         assertNull(topic.getProducers().get(producer.getProducerName()));
         assertTrue(producer.close(true).isDone());
         publish.completed(null, 1L, 1L);
