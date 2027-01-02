@@ -325,10 +325,13 @@ public interface PulsarAdminBuilder {
     PulsarAdminBuilder tlsFactoryConfig(String tlsFactoryConfig);
 
     /**
-     * This sets the connection time out for the pulsar admin client.
+     * Sets the connection timeout for the admin client. Zero disables the timeout.
+     * Positive durations below one millisecond are rounded up to one millisecond.
      *
-     * @param connectionTimeout
-     * @param connectionTimeoutUnit
+     * @param connectionTimeout the duration to wait for a connection
+     * @param connectionTimeoutUnit the time unit of the duration
+     * @return the admin builder instance
+     * @throws IllegalArgumentException if the duration is negative or exceeds {@link Integer#MAX_VALUE} milliseconds
      */
     PulsarAdminBuilder connectionTimeout(int connectionTimeout, TimeUnit connectionTimeoutUnit);
 

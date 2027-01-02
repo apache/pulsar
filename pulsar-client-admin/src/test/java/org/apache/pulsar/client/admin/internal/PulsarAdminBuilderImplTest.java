@@ -49,6 +49,7 @@ import org.asynchttpclient.proxy.ProxyServerSelector;
 import org.asynchttpclient.proxy.ProxyType;
 import org.asynchttpclient.uri.Uri;
 import org.testng.Assert;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 /**
@@ -116,6 +117,36 @@ public class PulsarAdminBuilderImplTest {
 
         builder.connectionTimeout(0, TimeUnit.MICROSECONDS);
         assertThat(builder.getConf().getConnectionTimeoutMs()).as("explicitly disabled").isZero();
+    }
+
+    @DataProvider
+    public static Object[][] invalidConnectionTimeouts() {
+        return new Object[][]{
+                {-1, TimeUnit.SECONDS},
+                {-1, TimeUnit.MICROSECONDS},
+                {30, TimeUnit.DAYS}, // wraps to a negative int
+                {50, TimeUnit.DAYS}  // wraps to a positive int
+        };
+    }
+
+    @Test(dataProvider = "invalidConnectionTimeouts")
+    public void testRejectsInvalidConnectionTimeout(int timeout, TimeUnit unit) {
+        PulsarAdminBuilderImpl builder = new PulsarAdminBuilderImpl();
+        builder.connectionTimeout(Integer.MAX_VALUE, TimeUnit.MILLISECONDS);
+
+        assertThatIllegalArgumentException().isThrownBy(() -> builder.connectionTimeout(timeout, unit))
+                .withMessageContaining("connectionTimeout");
+        assertThat(builder.getConf().getConnectionTimeoutMs()).isEqualTo(Integer.MAX_VALUE);
+    }
+
+    @Test
+    public void testLoadConfRejectsNegativeConnectionTimeout() {
+        PulsarAdminBuilderImpl builder = new PulsarAdminBuilderImpl();
+        builder.loadConf(Map.of("connectionTimeoutMs", 0));
+
+        assertThatIllegalArgumentException().isThrownBy(() -> builder.loadConf(Map.of("connectionTimeoutMs", -1)))
+                .withMessageContaining("connectionTimeout");
+        assertThat(builder.getConf().getConnectionTimeoutMs()).isZero();
     }
 
     @Test
