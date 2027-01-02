@@ -29,6 +29,7 @@ import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertTrue;
+import io.netty.channel.embedded.EmbeddedChannel;
 import java.util.Collections;
 import java.util.Map;
 import java.util.Optional;
@@ -55,6 +56,7 @@ import org.apache.pulsar.broker.resources.TenantResources;
 import org.apache.pulsar.common.naming.NamespaceName;
 import org.apache.pulsar.common.policies.data.Policies;
 import org.apache.pulsar.metadata.api.MetadataStore;
+import org.apache.pulsar.metadata.api.MetadataStoreException;
 import org.apache.pulsar.metadata.api.Notification;
 import org.apache.pulsar.metadata.api.NotificationType;
 import org.awaitility.Awaitility;
@@ -186,6 +188,107 @@ public class ResourceGroupConcurrencyTest {
                     .untilAsserted(() -> verify(rgService, times(2)).getNamespaceResourceGroup(ns));
         } finally {
             executor.shutdownNow();
+        }
+    }
+
+    @Test
+    public void testRetryNamespacePolicyReadWithoutAnotherNotification() throws Exception {
+        try (var context = new NamespacePolicyTestContext()) {
+            Policies policies = new Policies();
+            policies.resource_group_name = "rg-new";
+            when(context.namespaces.getPoliciesAsync(context.ns))
+                    .thenReturn(CompletableFuture.failedFuture(new MetadataStoreException("read failed")))
+                    .thenReturn(CompletableFuture.completedFuture(Optional.of(policies)));
+
+            context.notifyListener(NotificationType.Modified);
+            verify(context.namespaces).getPoliciesAsync(context.ns);
+
+            // Let the retry run without sending a second policy change.
+            context.runRetry();
+            verify(context.rgService).registerNameSpace("rg-new", context.ns);
+        }
+    }
+
+    @Test
+    public void testRetryNamespacePolicyReadDuringReload() throws Exception {
+        try (var context = new NamespacePolicyTestContext()) {
+            NamespaceName ns = context.ns;
+            ResourceGroup oldGroup = new ResourceGroup(context.rgService, "rg-old",
+                    new org.apache.pulsar.common.policies.data.ResourceGroup());
+            when(context.rgService.getNamespaceResourceGroup(ns)).thenReturn(oldGroup);
+            when(context.resources.getTenantResources().listTenantsAsync())
+                    .thenReturn(CompletableFuture.completedFuture(Collections.singletonList(ns.getTenant())));
+            when(context.namespaces.listNamespacesAsync(ns.getTenant()))
+                    .thenReturn(CompletableFuture.completedFuture(Collections.singletonList(ns.getLocalName())));
+            when(context.namespaces.namespaceExistsAsync(ns)).thenReturn(CompletableFuture.completedFuture(true));
+            when(context.namespaces.getPoliciesAsync(ns))
+                    .thenReturn(CompletableFuture.failedFuture(new MetadataStoreException("first read failed")))
+                    .thenReturn(CompletableFuture.failedFuture(new MetadataStoreException("retry failed")))
+                    .thenReturn(CompletableFuture.completedFuture(Optional.of(new Policies())));
+
+            context.listener.reloadAllNamespaceResourceGroups();
+            context.channel.runPendingTasks();
+            context.runRetry();
+            verify(context.namespaces, times(2)).getPoliciesAsync(ns);
+            context.runRetry();
+            verify(context.rgService).unRegisterNameSpace("rg-old", ns);
+        }
+    }
+
+    @Test
+    public void testCancelNamespacePolicyRetriesOnDeleteAndClose() {
+        try (var context = new NamespacePolicyTestContext()) {
+            when(context.namespaces.getPoliciesAsync(context.ns))
+                    .thenReturn(CompletableFuture.failedFuture(new MetadataStoreException("read failed")));
+
+            context.notifyListener(NotificationType.Modified);
+            context.notifyListener(NotificationType.Deleted);
+            context.runRetry();
+            verify(context.namespaces).getPoliciesAsync(context.ns);
+
+            context.notifyListener(NotificationType.Modified);
+            context.listener.close();
+            context.runRetry();
+            verify(context.namespaces, times(2)).getPoliciesAsync(context.ns);
+        }
+    }
+
+    private static final class NamespacePolicyTestContext implements AutoCloseable {
+        private final NamespaceName ns = NamespaceName.get("test-tenant/retry-namespace");
+        private final EmbeddedChannel channel = new EmbeddedChannel();
+        private final ResourceGroupService rgService = mock(ResourceGroupService.class);
+        private final PulsarResources resources;
+        private final NamespaceResources namespaces;
+        private final ResourceGroupNamespaceConfigListener listener;
+
+        private NamespacePolicyTestContext() {
+            // Use the embedded event loop as the broker executor to control the retry clock.
+            channel.freezeTime();
+            MetadataStore metadataStore = mock(MetadataStore.class);
+            when(metadataStore.registerCancellableListener(any())).thenReturn(() -> { });
+            resources = mockPulsarResources(metadataStore);
+            namespaces = resources.getNamespaceResources();
+            PulsarService pulsar = mockPulsarService(channel.eventLoop(), resources);
+            when(rgService.getPulsar()).thenReturn(pulsar);
+            listener = new ResourceGroupNamespaceConfigListener(rgService, pulsar,
+                    mock(ResourceGroupConfigListener.class));
+        }
+
+        private void notifyListener(NotificationType type) {
+            listener.accept(new Notification(type, "/admin/policies/" + ns));
+            channel.runPendingTasks();
+        }
+
+        private void runRetry() {
+            channel.advanceTimeBy(1, TimeUnit.MINUTES);
+            channel.runScheduledPendingTasks();
+            channel.runPendingTasks();
+        }
+
+        @Override
+        public void close() {
+            listener.close();
+            channel.finishAndReleaseAll();
         }
     }
 

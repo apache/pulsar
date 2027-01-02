@@ -34,6 +34,7 @@ import org.apache.pulsar.client.admin.PulsarAdminException;
 import org.apache.pulsar.common.naming.NamespaceName;
 import org.apache.pulsar.common.policies.data.Policies;
 import org.apache.pulsar.common.util.Backoff;
+import org.apache.pulsar.common.util.FutureUtil;
 import org.apache.pulsar.metadata.api.Notification;
 import org.apache.pulsar.metadata.api.NotificationType;
 
@@ -56,9 +57,16 @@ public class ResourceGroupNamespaceConfigListener implements Consumer<Notificati
     private final Runnable cancelListener;
     private final ConcurrentHashMap<NamespaceName, CompletableFuture<Void>> pendingNamespaceUpdates =
             new ConcurrentHashMap<>();
-    // The scheduled retry of each namespace, so that repeated reloads don't add more retries for the same namespace
+    // Repeated reloads share one scheduled retry of the existence check per namespace.
     private final Map<NamespaceName, ScheduledFuture<?>> pendingRetries = new ConcurrentHashMap<>();
+    // Policy changes can supersede a pending policy read independently of an existence check.
+    private final Map<NamespaceName, PolicyRetry> pendingPolicyRetries = new ConcurrentHashMap<>();
     private volatile boolean closed;
+
+    private static final class PolicyRetry {
+        private final Backoff backoff = Backoff.create();
+        private ScheduledFuture<?> task;
+    }
 
     public ResourceGroupNamespaceConfigListener(ResourceGroupService rgService, PulsarService pulsarService,
             ResourceGroupConfigListener rgConfigListener) {
@@ -84,6 +92,7 @@ public class ResourceGroupNamespaceConfigListener implements Consumer<Notificati
     // The executor still runs delayed tasks after its shutdown, so a pending retry would delay the broker shutdown
     private void cancelPendingRetries() {
         pendingRetries.values().forEach(retry -> retry.cancel(false));
+        pendingPolicyRetries.keySet().forEach(this::cancelPolicyRetry);
     }
 
     private void enqueueNamespaceUpdate(NamespaceName nsName, Supplier<CompletableFuture<Void>> update) {
@@ -110,15 +119,62 @@ public class ResourceGroupNamespaceConfigListener implements Consumer<Notificati
     }
 
     private void updateNamespaceResourceGroup(NamespaceName nsName) {
-        enqueueNamespaceUpdate(nsName, () -> namespaceResources.getPoliciesAsync(nsName)
-                .thenAcceptAsync(optionalPolicies -> {
-                    Policies policy = optionalPolicies.get();
-                    reconcileNamespaceResourceGroup(nsName, policy);
-                }, pulsarService.getExecutor()));
+        enqueueNamespaceUpdate(nsName, () -> {
+            cancelPolicyRetry(nsName);
+            return readNamespacePolicies(nsName, null);
+        });
+    }
+
+    private CompletableFuture<Void> readNamespacePolicies(NamespaceName nsName, PolicyRetry retry) {
+        if (closed) {
+            return CompletableFuture.completedFuture(null);
+        }
+        return FutureUtil.supplySafely(() -> namespaceResources.getPoliciesAsync(nsName))
+                .handleAsync((policies, error) -> {
+                    if (closed) {
+                        return null;
+                    }
+                    if (error == null) {
+                        reconcileNamespaceResourceGroup(nsName, policies.orElse(null));
+                    } else if (FutureUtil.unwrapCompletionException(error) instanceof Error) {
+                        throw FutureUtil.wrapToCompletionException(error);
+                    } else {
+                        schedulePolicyRetry(nsName, retry, error);
+                    }
+                    return null;
+                }, pulsarService.getExecutor());
+    }
+
+    private void schedulePolicyRetry(NamespaceName nsName, PolicyRetry previous, Throwable error) {
+        PolicyRetry retry = previous == null ? new PolicyRetry() : previous;
+        long delayMs = retry.backoff.next().toMillis();
+        var event = log.warn().attr("namespace", nsName).attr("afterMs", delayMs);
+        (previous == null ? event.exception(error) : event.exceptionMessage(error))
+                .log("Failed to read namespace policies for resource group, retrying");
+        // Release the queue during backoff. A newer update or deletion can supersede even an enqueued retry.
+        retry.task = pulsarService.getExecutor().schedule(() -> enqueueNamespaceUpdate(nsName, () -> {
+            if (!pendingPolicyRetries.remove(nsName, retry)) {
+                return CompletableFuture.completedFuture(null);
+            }
+            return readNamespacePolicies(nsName, retry);
+        }), delayMs, TimeUnit.MILLISECONDS);
+        pendingPolicyRetries.put(nsName, retry);
+        if (closed) {
+            // The listener may have closed while the retry was being scheduled.
+            cancelPolicyRetry(nsName);
+        }
+    }
+
+    private void cancelPolicyRetry(NamespaceName nsName) {
+        PolicyRetry retry = pendingPolicyRetries.remove(nsName);
+        if (retry != null) {
+            retry.task.cancel(false);
+        }
     }
 
     private void unregisterNamespaceResourceGroup(NamespaceName nsName) {
         enqueueNamespaceUpdate(nsName, () -> {
+            cancelPolicyRetry(nsName);
             ResourceGroup rg = rgService.getNamespaceResourceGroup(nsName);
             if (rg != null) {
                 try {
