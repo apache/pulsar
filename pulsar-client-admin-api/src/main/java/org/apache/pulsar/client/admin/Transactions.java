@@ -137,6 +137,37 @@ public interface Transactions {
     TransactionMetadata getTransactionMetadata(TxnID txnID) throws PulsarAdminException;
 
     /**
+     * Get the scalable coordinator's transaction header, including application properties.
+     * Scalable and legacy transaction IDs can overlap. This never queries the legacy coordinator.
+     * Finalized transactions are available until header garbage collection.
+     */
+    default TransactionMetadata getScalableTransactionMetadata(TxnID txnID) throws PulsarAdminException {
+        throw new PulsarAdminException("Scalable transaction queries are not supported");
+    }
+
+    /** Asynchronous counterpart of {@link #getScalableTransactionMetadata(TxnID)}. */
+    default CompletableFuture<TransactionMetadata> getScalableTransactionMetadataAsync(TxnID txnID) {
+        return CompletableFuture.failedFuture(
+                new PulsarAdminException("Scalable transaction queries are not supported"));
+    }
+
+    /**
+     * Get open scalable transaction headers whose configured timeout exceeds the given duration.
+     * Pass a null coordinator ID to include all scalable coordinators.
+     */
+    default Map<String, TransactionMetadata> getSlowScalableTransactions(
+            Integer coordinatorId, long timeout, TimeUnit timeUnit) throws PulsarAdminException {
+        throw new PulsarAdminException("Scalable transaction queries are not supported");
+    }
+
+    /** Asynchronous counterpart of {@link #getSlowScalableTransactions(Integer, long, TimeUnit)}. */
+    default CompletableFuture<Map<String, TransactionMetadata>> getSlowScalableTransactionsAsync(
+            Integer coordinatorId, long timeout, TimeUnit timeUnit) {
+        return CompletableFuture.failedFuture(
+                new PulsarAdminException("Scalable transaction queries are not supported"));
+    }
+
+    /**
      * Get transaction buffer stats.
      *
      * @param topic the topic of getting transaction buffer stats

@@ -18,6 +18,7 @@
  */
 package org.apache.pulsar.client.impl.transaction;
 
+import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import lombok.CustomLog;
@@ -37,6 +38,7 @@ public class TransactionBuilderImpl implements TransactionBuilder {
     private final TransactionCoordinatorClientImpl transactionCoordinatorClient;
     private long txnTimeout = 60000; // 1 minute
     private TimeUnit timeUnit = TimeUnit.MILLISECONDS;
+    private Map<String, String> properties = Map.of();
 
     public TransactionBuilderImpl(PulsarClientImpl client, TransactionCoordinatorClientImpl tcClient) {
         this.client = client;
@@ -47,6 +49,12 @@ public class TransactionBuilderImpl implements TransactionBuilder {
     public TransactionBuilder withTransactionTimeout(long txnTimeout, TimeUnit timeoutUnit) {
         this.txnTimeout = txnTimeout;
         this.timeUnit = timeoutUnit;
+        return this;
+    }
+
+    @Override
+    public TransactionBuilder withProperties(Map<String, String> properties) {
+        this.properties = Map.copyOf(properties);
         return this;
     }
 
@@ -62,8 +70,8 @@ public class TransactionBuilderImpl implements TransactionBuilder {
         //       After getting the transaction id, all the operations are handled by the
         //       `TransactionImpl`
         CompletableFuture<Transaction> future = new CompletableFuture<>();
-        transactionCoordinatorClient
-                .newTransactionAsync(txnTimeout, timeUnit)
+        (properties.isEmpty() ? transactionCoordinatorClient.newTransactionAsync(txnTimeout, timeUnit)
+                : transactionCoordinatorClient.newTransactionAsync(txnTimeout, timeUnit, properties))
                 .whenComplete((txnID, throwable) -> {
                     if (throwable != null) {
                         log.error().exception(throwable).log("New transaction error.");

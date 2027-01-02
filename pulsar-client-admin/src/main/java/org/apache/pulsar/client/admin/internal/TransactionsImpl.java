@@ -120,7 +120,24 @@ public class TransactionsImpl extends BaseResource implements Transactions {
 
     @Override
     public CompletableFuture<TransactionMetadata> getTransactionMetadataAsync(TxnID txnID) {
-        WebTarget path = adminV3Transactions.path("transactionMetadata");
+        return getTransactionMetadataAsync(adminV3Transactions, txnID);
+    }
+
+    @Override
+    public CompletableFuture<TransactionMetadata> getScalableTransactionMetadataAsync(TxnID txnID) {
+        if (txnID == null) {
+            return CompletableFuture.failedFuture(new IllegalArgumentException("Transaction ID is required"));
+        }
+        return getTransactionMetadataAsync(adminV3Transactions.path("scalable"), txnID);
+    }
+
+    @Override
+    public TransactionMetadata getScalableTransactionMetadata(TxnID txnID) throws PulsarAdminException {
+        return sync(() -> getScalableTransactionMetadataAsync(txnID));
+    }
+
+    private CompletableFuture<TransactionMetadata> getTransactionMetadataAsync(WebTarget target, TxnID txnID) {
+        WebTarget path = target.path("transactionMetadata");
         path = path.path(txnID.getMostSigBits() + "");
         path = path.path(txnID.getLeastSigBits() + "");
         return asyncGetRequest(path, new FutureCallback<TransactionMetadata>(){});
@@ -168,7 +185,27 @@ public class TransactionsImpl extends BaseResource implements Transactions {
     @Override
     public CompletableFuture<Map<String, TransactionMetadata>> getSlowTransactionsByCoordinatorIdAsync(
             Integer coordinatorId, long timeout, TimeUnit timeUnit) {
-        WebTarget path = adminV3Transactions.path("slowTransactions");
+        return getSlowTransactionsAsync(adminV3Transactions, coordinatorId, timeout, timeUnit);
+    }
+
+    @Override
+    public CompletableFuture<Map<String, TransactionMetadata>> getSlowScalableTransactionsAsync(
+            Integer coordinatorId, long timeout, TimeUnit timeUnit) {
+        if (timeUnit == null) {
+            return CompletableFuture.failedFuture(new IllegalArgumentException("Time unit is required"));
+        }
+        return getSlowTransactionsAsync(adminV3Transactions.path("scalable"), coordinatorId, timeout, timeUnit);
+    }
+
+    @Override
+    public Map<String, TransactionMetadata> getSlowScalableTransactions(
+            Integer coordinatorId, long timeout, TimeUnit timeUnit) throws PulsarAdminException {
+        return sync(() -> getSlowScalableTransactionsAsync(coordinatorId, timeout, timeUnit));
+    }
+
+    private CompletableFuture<Map<String, TransactionMetadata>> getSlowTransactionsAsync(
+            WebTarget target, Integer coordinatorId, long timeout, TimeUnit timeUnit) {
+        WebTarget path = target.path("slowTransactions");
         path = path.path(timeUnit.toMillis(timeout) + "");
         if (coordinatorId != null) {
             path = path.queryParam("coordinatorId", coordinatorId);

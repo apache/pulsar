@@ -41,6 +41,15 @@ public final class CommandUtils {
         return toMap(commandSubscribe.getMetadatasList());
     }
 
+    /** Snapshot the properties before the command or transaction log entry is reused. */
+    public static Map<String, String> txnProperties(List<KeyValue> properties) {
+        if (properties.isEmpty()) {
+            return Map.of();
+        }
+        return properties.stream()
+                .collect(Collectors.toUnmodifiableMap(KeyValue::getKey, KeyValue::getValue, (first, last) -> last));
+    }
+
     private static Map<String, String> toMap(List<KeyValue> keyValues) {
         if (keyValues == null || keyValues.isEmpty()) {
             return Collections.emptyMap();

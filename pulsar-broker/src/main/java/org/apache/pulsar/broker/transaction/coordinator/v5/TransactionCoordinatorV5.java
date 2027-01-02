@@ -25,6 +25,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.concurrent.CompletableFuture;
@@ -51,6 +52,7 @@ import org.apache.pulsar.broker.transaction.metadata.TxnState;
 import org.apache.pulsar.broker.transaction.metadata.Versioned;
 import org.apache.pulsar.client.api.transaction.TxnID;
 import org.apache.pulsar.common.api.proto.TxnAction;
+import org.apache.pulsar.common.policies.data.TransactionMetadata;
 import org.apache.pulsar.common.util.FutureUtil;
 import org.apache.pulsar.metadata.api.GetResult;
 import org.apache.pulsar.metadata.api.MetadataCache;
@@ -454,10 +456,23 @@ public class TransactionCoordinatorV5 {
      */
     public CompletableFuture<TxnID> newTransaction(TransactionCoordinatorID tcId, long timeoutInMillis,
                                                    String owner) {
+        return newTransaction(tcId, timeoutInMillis, owner, Map.of());
+    }
+
+    /** Persist the supplied identifiers in the same write as the opening principal and timeout. */
+    public CompletableFuture<TxnID> newTransaction(TransactionCoordinatorID tcId, long timeoutInMillis,
+                                                   String owner, Map<String, String> properties) {
+        final Map<String, String> snapshot;
+        try {
+            snapshot = Map.copyOf(properties);
+        } catch (RuntimeException e) {
+            return CompletableFuture.failedFuture(e);
+        }
         return txnStore.nextTxnSequence(tcId.getId()).thenCompose(seq -> {
             TxnID txnId = new TxnID(tcId.getId(), seq);
             TxnHeader header = new TxnHeader(TxnState.OPEN,
                     Duration.ofMillis(timeoutInMillis), Instant.now(), null, owner);
+            header.setProperties(snapshot);
             return txnStore.createHeader(TxnIds.toKey(txnId), header).thenApply(stat -> txnId);
         });
     }
@@ -476,6 +491,58 @@ public class TransactionCoordinatorV5 {
                     return owner == null || owner.equals(principal);
                 })
                 .orElse(false));
+    }
+
+    /** Any broker can read the shared headers, including finalized transactions awaiting GC. */
+    public CompletableFuture<Optional<TransactionMetadata>> getTransactionMetadata(TxnID id) {
+        return txnStore.getHeader(TxnIds.toKey(id))
+                .thenApply(header -> header.map(v -> toMetadata(id, v.value())));
+    }
+
+    /**
+     * The deadline index covers all open transactions. Like the legacy admin API, compare the
+     * configured timeout duration (not the absolute deadline) strictly against the threshold.
+     */
+    public CompletableFuture<Map<String, TransactionMetadata>> getSlowTransactions(
+            Integer coordinatorId, long timeoutMillis) {
+        Map<String, TransactionMetadata> matches = new ConcurrentHashMap<>();
+        return txnStore.listOpenByDeadlineRange(null, null, new ScanConsumer() {
+            @Override
+            public void onNext(GetResult result) {
+                String key = TxnPaths.txnIdFromHeaderPath(result.getStat().getPath());
+                if (key == null) {
+                    return;
+                }
+                TxnID id = TxnIds.fromKey(key);
+                if (coordinatorId != null && id.getMostSigBits() != coordinatorId) {
+                    return;
+                }
+                TxnHeader header = TxnMetadataStore.fromJson(result.getValue(), TxnHeader.class);
+                if (header.getState() == TxnState.OPEN && header.getTimeout().toMillis() > timeoutMillis) {
+                    matches.put(id.toString(), toMetadata(id, header));
+                }
+            }
+
+            @Override
+            public void onError(Throwable error) {
+                // The scan future propagates the failure to the admin request.
+            }
+
+            @Override
+            public void onCompleted() {
+            }
+        }).thenApply(__ -> matches);
+    }
+
+    private static TransactionMetadata toMetadata(TxnID id, TxnHeader header) {
+        TransactionMetadata metadata = new TransactionMetadata();
+        metadata.txnId = id.toString();
+        metadata.status = header.getState().name();
+        metadata.openTimestamp = header.getCreatedAt().toEpochMilli();
+        metadata.timeoutAt = header.getTimeout().toMillis();
+        metadata.owner = header.getOwner();
+        metadata.properties = header.getProperties();
+        return metadata;
     }
 
     // ---- addPartition / addSubscription (no-op in v5) ---------------------
@@ -533,9 +600,10 @@ public class TransactionCoordinatorV5 {
                                 "Transaction " + txnId + " is " + current.getState()
                                         + ", cannot transition to " + newState));
             }
-            TxnHeader updated = new TxnHeader(newState, current.getTimeout(),
-                    current.getCreatedAt(), Instant.now(), current.getOwner());
-            return txnStore.updateHeader(txnIdKey, updated, v.version())
+            // getHeader deserializes a private copy. Keep all creation metadata across the CAS.
+            current.setState(newState);
+            current.setFinalizedAt(Instant.now());
+            return txnStore.updateHeader(txnIdKey, current, v.version())
                     .thenCompose(stat -> fanOutEvents(txnId, txnIdKey, newState));
         });
     }

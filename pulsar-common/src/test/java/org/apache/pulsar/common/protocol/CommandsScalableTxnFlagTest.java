@@ -18,10 +18,12 @@
  */
 package org.apache.pulsar.common.protocol;
 
+import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertTrue;
 import io.netty.buffer.ByteBuf;
 import java.util.List;
+import java.util.Map;
 import org.apache.pulsar.common.api.proto.BaseCommand;
 import org.apache.pulsar.common.api.proto.CommandNewTxn;
 import org.apache.pulsar.common.api.proto.TxnAction;
@@ -59,6 +61,19 @@ public class CommandsScalableTxnFlagTest {
     public void newTxnCarriesScalable() {
         assertTrue(parseFrame(Commands.newTxn(0L, 1L, 60_000L, true)).getNewTxn().isScalable());
         assertFalse(parseFrame(Commands.newTxn(0L, 1L, 60_000L)).getNewTxn().isScalable());
+    }
+
+    @Test
+    public void newTxnPropertiesDoNotLeakAcrossCommands() {
+        Map<String, String> properties = Map.of("job", "stream", "attempt", "2");
+        CommandNewTxn txn = parseFrame(Commands.newTxn(3L, 42L, 5000L, true, properties)).getNewTxn();
+        assertTrue(txn.isScalable());
+        assertEquals(txn.getTcId(), 3L);
+        assertEquals(txn.getRequestId(), 42L);
+        assertEquals(txn.getTxnTtlMillis(), 5000L);
+        assertEquals(CommandUtils.txnProperties(txn.getPropertiesList()), properties);
+        assertEquals(parseFrame(Commands.newTxn(3L, 43L, 5000L)).getNewTxn().getPropertiesCount(), 0);
+        assertEquals(parseFrame(Commands.newTxn(3L, 44L, 5000L, false, Map.of())).getNewTxn().getPropertiesCount(), 0);
     }
 
     @Test

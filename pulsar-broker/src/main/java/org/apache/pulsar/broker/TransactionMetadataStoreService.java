@@ -272,11 +272,16 @@ public class TransactionMetadataStoreService {
 
     public CompletableFuture<TxnID> newTransaction(TransactionCoordinatorID tcId, long timeoutInMills,
                                                    String owner) {
+        return newTransaction(tcId, timeoutInMills, owner, Map.of());
+    }
+
+    public CompletableFuture<TxnID> newTransaction(TransactionCoordinatorID tcId, long timeoutInMills,
+                                                   String owner, Map<String, String> properties) {
         TransactionMetadataStore store = stores.get(tcId);
         if (store == null) {
             return FutureUtil.failedFuture(new CoordinatorNotFoundException(tcId));
         }
-        return store.newTransaction(timeoutInMills, owner);
+        return store.newTransaction(timeoutInMills, owner, properties);
     }
 
     public CompletableFuture<Void> addProducedPartitionToTxn(TxnID txnId, List<String> partitions) {

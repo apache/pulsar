@@ -2565,6 +2565,18 @@ public class PulsarAdminToolTest {
         verify(transactions).getSlowTransactions(3600000, TimeUnit.MILLISECONDS);
 
         cmdTransactions = new CmdTransactions(() -> admin);
+        cmdTransactions.run(split("transaction-metadata --scalable -m 1 -l 2"));
+        verify(transactions).getScalableTransactionMetadata(new TxnID(1, 2));
+
+        cmdTransactions = new CmdTransactions(() -> admin);
+        cmdTransactions.run(split("slow-transactions --scalable -c 1 -t 1h"));
+        verify(transactions).getSlowScalableTransactions(1, 3600000, TimeUnit.MILLISECONDS);
+
+        cmdTransactions = new CmdTransactions(() -> admin);
+        cmdTransactions.run(split("slow-transactions --scalable -t 1h"));
+        verify(transactions).getSlowScalableTransactions(null, 3600000, TimeUnit.MILLISECONDS);
+
+        cmdTransactions = new CmdTransactions(() -> admin);
         cmdTransactions.run(split("transaction-buffer-stats -t test -l"));
         verify(transactions).getTransactionBufferStats("test", true, false);
 

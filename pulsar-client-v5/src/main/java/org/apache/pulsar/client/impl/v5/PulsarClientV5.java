@@ -19,6 +19,7 @@
 package org.apache.pulsar.client.impl.v5;
 
 import java.time.Duration;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
@@ -33,6 +34,7 @@ import org.apache.pulsar.client.api.v5.StreamConsumerBuilder;
 import org.apache.pulsar.client.api.v5.Transaction;
 import org.apache.pulsar.client.api.v5.schema.Schema;
 import org.apache.pulsar.client.impl.PulsarClientImpl;
+import org.apache.pulsar.common.util.FutureUtil;
 
 /**
  * V5 PulsarClient implementation that wraps the v4 PulsarClientImpl for
@@ -102,8 +104,13 @@ final class PulsarClientV5 implements PulsarClient {
 
     @Override
     public Transaction newTransaction() throws PulsarClientException {
+        return newTransaction(Map.of());
+    }
+
+    @Override
+    public Transaction newTransaction(Map<String, String> properties) throws PulsarClientException {
         try {
-            return newTransactionAsync().get();
+            return newTransactionAsync(properties).get();
         } catch (ExecutionException e) {
             throw V5ExceptionMappings.toV5Exception(e);
         } catch (InterruptedException e) {
@@ -114,11 +121,21 @@ final class PulsarClientV5 implements PulsarClient {
 
     @Override
     public CompletableFuture<Transaction> newTransactionAsync() {
-        var builder = v4Client.newTransaction();
-        if (transactionTimeout != null) {
-            builder.withTransactionTimeout(transactionTimeout.toMillis(), TimeUnit.MILLISECONDS);
-        }
-        return builder.build().thenApply(v4Txn -> (Transaction) new TransactionV5(v4Txn))
+        return newTransactionAsync(Map.of());
+    }
+
+    @Override
+    public CompletableFuture<Transaction> newTransactionAsync(Map<String, String> properties) {
+        return FutureUtil.supplySafely(() -> {
+            var builder = v4Client.newTransaction();
+            if (!properties.isEmpty()) {
+                builder.withProperties(properties);
+            }
+            if (transactionTimeout != null) {
+                builder.withTransactionTimeout(transactionTimeout.toMillis(), TimeUnit.MILLISECONDS);
+            }
+            return builder.build();
+        }).thenApply(v4Txn -> (Transaction) new TransactionV5(v4Txn))
                 .exceptionallyCompose(V5ExceptionMappings::failWithV5Exception);
     }
 

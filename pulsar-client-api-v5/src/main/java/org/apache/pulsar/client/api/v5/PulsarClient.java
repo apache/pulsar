@@ -18,6 +18,7 @@
  */
 package org.apache.pulsar.client.api.v5;
 
+import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import org.apache.pulsar.client.api.v5.internal.PulsarClientProvider;
 import org.apache.pulsar.client.api.v5.schema.Schema;
@@ -102,6 +103,31 @@ public interface PulsarClient extends AutoCloseable {
      *         {@link PulsarClientException} on failure
      */
     CompletableFuture<Transaction> newTransactionAsync();
+
+    /**
+     * Create a transaction with a snapshot of application identifiers visible to administrators.
+     * Properties do not affect ownership, authorization, or timeout. Do not include secrets.
+     * An empty map is equivalent to {@link #newTransaction()}.
+     *
+     * @param properties transaction properties with non-null keys and values
+     * @throws PulsarClientException if creation fails, including when the coordinator does not
+     *         support non-empty properties
+     */
+    default Transaction newTransaction(Map<String, String> properties) throws PulsarClientException {
+        if (properties != null && properties.isEmpty()) {
+            return newTransaction();
+        }
+        throw new PulsarClientException("Transaction properties are not supported by this client");
+    }
+
+    /** Asynchronous counterpart of {@link #newTransaction(Map)}. */
+    default CompletableFuture<Transaction> newTransactionAsync(Map<String, String> properties) {
+        if (properties != null && properties.isEmpty()) {
+            return newTransactionAsync();
+        }
+        return CompletableFuture.failedFuture(
+                new PulsarClientException("Transaction properties are not supported by this client"));
+    }
 
     // --- Lifecycle ---
 

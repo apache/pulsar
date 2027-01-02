@@ -20,6 +20,7 @@ package org.apache.pulsar.transaction.coordinator;
 
 import com.google.common.annotations.Beta;
 import java.util.List;
+import java.util.Map;
 import org.apache.pulsar.client.api.transaction.TxnID;
 import org.apache.pulsar.transaction.coordinator.exceptions.CoordinatorException.InvalidTxnStatusException;
 import org.apache.pulsar.transaction.coordinator.proto.TxnStatus;
@@ -114,4 +115,9 @@ public interface TxnMeta {
      * @return transaction's owner.
      */
     String getOwner();
+
+    /** Client-supplied identifiers. Only the authenticated principal determines ownership. */
+    default Map<String, String> getProperties() {
+        return Map.of();
+    }
 }

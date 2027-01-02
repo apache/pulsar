@@ -22,6 +22,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import org.apache.pulsar.client.api.transaction.TxnID;
 import org.apache.pulsar.transaction.coordinator.TransactionSubscription;
@@ -43,12 +44,14 @@ class TxnMetaImpl implements TxnMeta {
     private final long openTimestamp;
     private final long timeoutAt;
     private final String owner;
+    private final Map<String, String> properties;
 
-    TxnMetaImpl(TxnID txnID, long openTimestamp, long timeoutAt, String owner) {
+    TxnMetaImpl(TxnID txnID, long openTimestamp, long timeoutAt, String owner, Map<String, String> properties) {
         this.txnID = txnID;
         this.openTimestamp = openTimestamp;
         this.timeoutAt = timeoutAt;
         this.owner = owner;
+        this.properties = Map.copyOf(properties);
     }
 
     @Override
@@ -166,5 +169,10 @@ class TxnMetaImpl implements TxnMeta {
     @Override
     public String getOwner() {
         return this.owner;
+    }
+
+    @Override
+    public Map<String, String> getProperties() {
+        return properties;
     }
 }

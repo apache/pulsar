@@ -443,11 +443,14 @@ public class ClientCnxTest {
                 connected.setFeatureFlags().setSupportsTopicWatchers(true);
             } else if (mode >= 2) {
                 connected.setFeatureFlags().setSupportsScalableTopics(mode == 3);
+                connected.getFeatureFlags().setSupportsTxnProperties(mode == 2);
             }
             boolean expectedSupport = mode == 3;
+            boolean expectedTxnProperties = mode == 2;
             withConnection("testScalableTopicSupportRequiresExplicitFeatureFlag", cnx -> {
                 cnx.handleConnected(connected);
                 assertThat(cnx.isSupportsScalableTopics()).isEqualTo(expectedSupport);
+                assertThat(cnx.isSupportsTxnProperties()).isEqualTo(expectedTxnProperties);
             });
         }
     }

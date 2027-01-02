@@ -394,6 +394,15 @@ public class Commands {
                 supportsScalableTopics, supportsTcMetadataDiscovery, supportsAutoProduceBytesWithoutSchema));
     }
 
+    public static ByteBuf newConnected(int clientProtocolVersion, int maxMessageSize, boolean supportsTopicWatchers,
+                                       boolean supportsScalableTopics, boolean supportsTcMetadataDiscovery,
+                                       boolean supportsAutoProduceBytesWithoutSchema, boolean supportsTxnProperties) {
+        BaseCommand cmd = newConnectedCommand(clientProtocolVersion, maxMessageSize, supportsTopicWatchers,
+                supportsScalableTopics, supportsTcMetadataDiscovery, supportsAutoProduceBytesWithoutSchema);
+        cmd.getConnected().getFeatureFlags().setSupportsTxnProperties(supportsTxnProperties);
+        return serializeWithSize(cmd);
+    }
+
     public static ByteBuf newAuthChallenge(String authMethod, AuthData brokerData, int clientProtocolVersion) {
         BaseCommand cmd = localCmd(Type.AUTH_CHALLENGE);
         CommandAuthChallenge challenge = cmd.setAuthChallenge();
@@ -1555,12 +1564,18 @@ public class Commands {
     }
 
     public static ByteBuf newTxn(long tcId, long requestId, long ttlMillis, boolean scalable) {
+        return newTxn(tcId, requestId, ttlMillis, scalable, Map.of());
+    }
+
+    public static ByteBuf newTxn(long tcId, long requestId, long ttlMillis, boolean scalable,
+                                 Map<String, String> properties) {
         BaseCommand cmd = localCmd(Type.NEW_TXN);
         cmd.setNewTxn()
                 .setTcId(tcId)
                 .setRequestId(requestId)
                 .setTxnTtlMillis(ttlMillis)
                 .setScalable(scalable);
+        properties.forEach((key, value) -> cmd.getNewTxn().addProperty().setKey(key).setValue(value));
         return serializeWithSize(cmd);
     }
 

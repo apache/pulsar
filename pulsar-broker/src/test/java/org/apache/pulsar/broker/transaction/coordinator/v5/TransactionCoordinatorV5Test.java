@@ -28,7 +28,9 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.when;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
@@ -135,6 +137,37 @@ public class TransactionCoordinatorV5Test {
         var header = txnStore.getHeader(TxnIds.toKey(t1)).get().orElseThrow();
         assertThat(header.value().getState()).isEqualTo(TxnState.OPEN);
         assertThat(header.value().getOwner()).isEqualTo("owner-a");
+    }
+
+    @Test
+    public void propertiesSurviveCoordinatorReplacementAndCommit() throws Exception {
+        var properties = Map.of("job", "作业-1", "owner", "bob", "empty", "");
+        var mutable = new HashMap<>(properties);
+        var creation = tc.newTransaction(TC_ID, 60_000L, "alice", mutable);
+        mutable.clear();
+        TxnID id = creation.get();
+        tc.close();
+        tc = new TransactionCoordinatorV5(pulsar);
+        assertThat(tc.verifyTxnOwnership(id, "alice").get()).isTrue();
+        assertThat(tc.verifyTxnOwnership(id, "bob").get()).isFalse();
+        var open = txnStore.getHeader(TxnIds.toKey(id)).get().orElseThrow().value();
+        assertThat(open.getProperties()).isEqualTo(properties);
+        tc.endTransaction(id, TxnAction.COMMIT_VALUE).get();
+        tc.endTransaction(id, TxnAction.COMMIT_VALUE).get();
+        var committed = txnStore.getHeader(TxnIds.toKey(id)).get().orElseThrow().value();
+        assertThat(committed.getState()).isEqualTo(TxnState.COMMITTED);
+        assertThat(committed.getProperties()).isEqualTo(properties);
+        assertThat(committed.getOwner()).isEqualTo("alice");
+        assertThat(committed.getCreatedAt()).isEqualTo(open.getCreatedAt());
+        assertThat(committed.getTimeout()).isEqualTo(open.getTimeout());
+    }
+
+    @Test
+    public void emptyPropertiesKeepTheOldHeaderFormat() throws Exception {
+        TxnID id = tc.newTransaction(TC_ID, 60_000L, null).get();
+        var raw = store.get(TxnPaths.header(TxnIds.toKey(id))).get().orElseThrow().getValue();
+        assertThat(TxnMetadataStore.fromJson(raw, Map.class)).doesNotContainKey("properties");
+        assertThat(TxnMetadataStore.fromJson(raw, TxnHeader.class).getProperties()).isEmpty();
     }
 
     @Test
@@ -283,7 +316,8 @@ public class TransactionCoordinatorV5Test {
     @Test
     public void sweepTimeouts_abortsExpiredOpenTxnAndFansOut() throws Exception {
         // Wait until the positive timeout has actually expired before running the sweep.
-        TxnID txnId = tc.newTransaction(TC_ID, 1L, "owner").get();
+        var properties = Map.of("job", "expired");
+        TxnID txnId = tc.newTransaction(TC_ID, 1L, "owner", properties).get();
         String txnIdKey = TxnIds.toKey(txnId);
         TxnHeader openHeader = txnStore.getHeader(txnIdKey).get().orElseThrow().value();
         long deadlineMs = openHeader.getCreatedAt().toEpochMilli() + openHeader.getTimeout().toMillis();
@@ -302,6 +336,7 @@ public class TransactionCoordinatorV5Test {
                 tc.sweepTimeouts().get();
                 var header = txnStore.getHeader(txnIdKey).get().orElseThrow();
                 assertThat(header.value().getState()).isEqualTo(TxnState.ABORTED);
+                assertThat(header.value().getProperties()).isEqualTo(properties);
             });
             // Fan-out fires for the participant.
             Awaitility.await().untilAsserted(() -> assertThat(received).isNotEmpty());
@@ -320,13 +355,16 @@ public class TransactionCoordinatorV5Test {
     public void sweepGc_deletesHeaderWhenNoOpsRemain() throws Exception {
         // No participants → fan-out wrote no events → no /txn/op records to clean up → GC may
         // delete the header straight away.
-        TxnID txnId = tc.newTransaction(TC_ID, 60_000L, "owner").get();
+        var properties = Map.of("job", "finished");
+        TxnID txnId = tc.newTransaction(TC_ID, 60_000L, "owner", properties).get();
         String txnIdKey = TxnIds.toKey(txnId);
         tc.endTransaction(txnId, TxnAction.COMMIT_VALUE).get();
+        assertThat(tc.getTransactionMetadata(txnId).get().orElseThrow().properties).isEqualTo(properties);
 
         tc.sweepGc().get();
 
         assertThat(txnStore.getHeader(txnIdKey).get()).isEmpty();
+        assertThat(tc.getTransactionMetadata(txnId).get()).isEmpty();
     }
 
     @Test

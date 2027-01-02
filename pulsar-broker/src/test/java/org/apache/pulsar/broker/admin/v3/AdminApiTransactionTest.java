@@ -38,6 +38,7 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -67,6 +68,7 @@ import org.apache.pulsar.client.api.Schema;
 import org.apache.pulsar.client.api.SubscriptionType;
 import org.apache.pulsar.client.api.TransactionIsolationLevel;
 import org.apache.pulsar.client.api.transaction.Transaction;
+import org.apache.pulsar.client.api.transaction.TransactionBuilder;
 import org.apache.pulsar.client.api.transaction.TxnID;
 import org.apache.pulsar.client.impl.BatchMessageIdImpl;
 import org.apache.pulsar.client.impl.MessageIdImpl;
@@ -588,6 +590,35 @@ public class AdminApiTransactionTest extends MockedPulsarServiceBaseTest {
         assertEquals(transactionPendingAckStats.ongoingTxnSize, 1);
         assertNotNull(transactionPendingAckStats.lowWaterMarks);
         assertEquals(admin.transactions().getCoordinatorStatsById(0).ongoingTxnSize, 1);
+    }
+
+    @Test(timeOut = 60000)
+    public void testTransactionPropertiesSurviveBrokerRestart() throws Exception {
+        initTransaction(1);
+        Map<String, String> expected = Map.of("job", "stream", "attempt", "2");
+        Map<String, String> properties = new HashMap<>(expected);
+        TransactionBuilder builder = pulsarClient.newTransaction().withTransactionTimeout(5, TimeUnit.MINUTES)
+                .withProperties(properties);
+        properties.clear();
+        TxnID tagged = builder.build().get().getTxnID();
+        TxnID cleared = builder.withProperties(Map.of()).build().get().getTxnID();
+        TxnID plain = pulsarClient.newTransaction().build().get().getTxnID();
+        assertTransactionProperties(tagged, expected);
+        assertTransactionProperties(cleared, Map.of());
+        assertTransactionProperties(plain, Map.of());
+
+        pulsarClient.close();
+        restartBroker();
+        replacePulsarClient(PulsarClient.builder().serviceUrl(lookupUrl.toString()).enableTransaction(true));
+        assertTransactionProperties(tagged, expected);
+        assertTransactionProperties(cleared, Map.of());
+        assertTransactionProperties(plain, Map.of());
+    }
+
+    private void assertTransactionProperties(TxnID id, Map<String, String> expected) throws Exception {
+        assertEquals(admin.transactions().getTransactionMetadata(id).properties, expected);
+        assertEquals(admin.transactions().getSlowTransactions(1, TimeUnit.SECONDS).get(id.toString()).properties,
+                expected);
     }
 
     @Test(timeOut = 20000)

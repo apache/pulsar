@@ -54,6 +54,8 @@ import org.apache.pulsar.broker.namespace.NamespaceService;
 import org.apache.pulsar.broker.service.scalable.ScalableTopicService;
 import org.apache.pulsar.broker.service.utils.ClientChannelHelper;
 import org.apache.pulsar.broker.testcontext.PulsarTestContext;
+import org.apache.pulsar.broker.transaction.coordinator.v5.TransactionCoordinatorV5;
+import org.apache.pulsar.client.api.transaction.TxnID;
 import org.apache.pulsar.common.api.proto.BaseCommand;
 import org.apache.pulsar.common.api.proto.CommandConnected;
 import org.apache.pulsar.common.api.proto.CommandScalableTopicSubscribeResponse;
@@ -65,6 +67,7 @@ import org.apache.pulsar.common.api.proto.TxnAction;
 import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.policies.data.TopicOperation;
 import org.apache.pulsar.common.protocol.Commands;
+import org.apache.pulsar.transaction.coordinator.TransactionCoordinatorID;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.Test;
@@ -281,6 +284,25 @@ public class ScalableTopicBinaryAuthZTest {
     }
 
     @Test
+    public void testScalableTransactionPropertiesPreserveAuthenticatedOwner() throws Exception {
+        svcConfig.setScalableTopicsEnabled(true);
+        svcConfig.setTransactionCoordinatorEnabled(true);
+        svcConfig.setTransactionCoordinatorScalableTopicsEnabled(true);
+        TransactionCoordinatorV5 coordinator = mock(TransactionCoordinatorV5.class);
+        when(pulsar.getTransactionCoordinatorV5()).thenReturn(coordinator);
+        configureAuthAndConnect(AUTHORIZED_ROLE);
+        var properties = Map.of("job", "one", "owner", UNAUTHORIZED_ROLE);
+        var tcId = TransactionCoordinatorID.get(0);
+        when(coordinator.newTransaction(tcId, 10000L, AUTHORIZED_ROLE, properties))
+                .thenReturn(CompletableFuture.completedFuture(new TxnID(0, 42)));
+        channel.writeInbound(Commands.newTxn(0, 1, 10000, true, properties));
+        var response = readProtocolResponse().getNewTxnResponse();
+        assertThat(response.hasError()).isFalse();
+        assertThat(response.getTxnidLeastBits()).isEqualTo(42L);
+        verify(coordinator).newTransaction(tcId, 10000L, AUTHORIZED_ROLE, properties);
+    }
+
+    @Test
     public void testDisabledCommandsReturnErrors() throws Exception {
         svcConfig.setScalableTopicsEnabled(false);
         svcConfig.setTransactionCoordinatorEnabled(true);
@@ -299,6 +321,7 @@ public class ScalableTopicBinaryAuthZTest {
                 () -> Commands.newWatchTcAssignmentsClose(1),
                 () -> Commands.newTcClientConnectRequest(0, 1, true),
                 () -> Commands.newTxn(0, 1, 10000, true),
+                () -> Commands.newTxn(0, 1, 10000, true, Map.of("job", "one")),
                 () -> Commands.newAddPartitionToTxn(1, 0, 0, List.of(TOPIC), true),
                 () -> Commands.newAddSubscriptionToTxn(1, 0, 0, List.of(), true),
                 () -> Commands.serializeWithSize(Commands.newEndTxn(1, 0, 0, TxnAction.COMMIT, true)));
@@ -382,6 +405,7 @@ public class ScalableTopicBinaryAuthZTest {
         assertTrue(response instanceof CommandConnected, "Expected CommandConnected, got " + response);
         var flags = ((CommandConnected) response).getFeatureFlags();
         assertThat(flags.isSupportsScalableTopics()).isEqualTo(svcConfig.isScalableTopicsEnabled());
+        assertThat(flags.isSupportsTxnProperties()).isEqualTo(svcConfig.isTransactionCoordinatorEnabled());
         if (!svcConfig.isScalableTopicsEnabled()) {
             assertThat(flags.isSupportsTcMetadataDiscovery()).isFalse();
         }
