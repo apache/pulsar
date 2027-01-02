@@ -1440,6 +1440,9 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
                 // Topic has been terminated and there are no more entries to read
                 // Notify the consumer only if all the messages were already acknowledged
                 checkAndApplyReachedEndOfTopicOrTopicMigration(consumerList);
+                if (canStopReadingAtEndOfTopic(topic, cursor)) {
+                    waitTimeMillis = -1;
+                }
             }
         } else if (exception.getCause() instanceof TransactionBufferException.TransactionNotSealedException
                 || exception instanceof ManagedLedgerException.OffloadReadHandleClosedException) {

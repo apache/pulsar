@@ -416,6 +416,8 @@ public abstract class AbstractDispatcherSingleActiveConsumer extends AbstractBas
             originalLedgerReadPosition = null;
         }
 
+        // Reset before exposing a reattached consumer to termination broadcasts.
+        consumer.resetEndOfTopicNotification();
         consumers.add(consumer);
 
         if (!pickAndScheduleActiveConsumer()) {
@@ -425,10 +427,17 @@ public abstract class AbstractDispatcherSingleActiveConsumer extends AbstractBas
                 log.debug().attr("consumer", consumer).log("Current active consumer disappears while adding consumer");
             } else {
                 consumer.notifyActiveConsumerChange(currentActiveConsumer);
+                if (subscriptionType == SubType.Failover) {
+                    onConsumerAddedToStandby(consumer);
+                }
             }
         }
 
         return CompletableFuture.completedFuture(null);
+    }
+
+    /** Called under the dispatcher monitor when a new Failover consumer leaves the active consumer unchanged. */
+    protected void onConsumerAddedToStandby(Consumer consumer) {
     }
 
     public synchronized void removeConsumer(Consumer consumer) throws BrokerServiceException {

@@ -1256,6 +1256,11 @@ public class Consumer {
             AtomicIntegerFieldUpdater.newUpdater(Consumer.class, "endNotified");
     private volatile int endNotified;
 
+    /** Allow another end-of-topic notification after a cursor reset or consumer reattachment. */
+    public void resetEndOfTopicNotification() {
+        END_NOTIFIED.set(this, 0);
+    }
+
     public void reachedEndOfTopic() {
         if (END_NOTIFIED.compareAndSet(this, 0, 1)) {
             try {

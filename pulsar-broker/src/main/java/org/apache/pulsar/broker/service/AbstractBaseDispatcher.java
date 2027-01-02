@@ -669,6 +669,11 @@ public abstract class AbstractBaseDispatcher extends EntryFilterSupport implemen
         return subscription == null ? null : subscription.getName();
     }
 
+    protected static boolean canStopReadingAtEndOfTopic(PersistentTopic topic, ManagedCursor cursor) {
+        // Keep migration retries and confirm the backlog is empty before stopping.
+        return !topic.isMigrated() && !cursor.hasBacklog(true);
+    }
+
     protected void checkAndApplyReachedEndOfTopicOrTopicMigration(List<Consumer> consumers) {
         PersistentTopic topic = (PersistentTopic) subscription.getTopic();
         checkAndApplyReachedEndOfTopicOrTopicMigration(topic, consumers);

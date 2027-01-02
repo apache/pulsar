@@ -109,6 +109,13 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
         this.initializeDispatchRateLimiterIfNeeded();
     }
 
+    @Override
+    protected synchronized void onConsumerAddedToStandby(Consumer consumer) {
+        if (topic.getManagedLedger().isTerminated() && canStopReadingAtEndOfTopic(topic, cursor)) {
+            checkAndApplyReachedEndOfTopicOrTopicMigration(List.of(consumer));
+        }
+    }
+
     boolean isFirstRead() {
         return isFirstRead;
     }
@@ -184,6 +191,8 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
 
     @Override
     public synchronized void cursorIsReset(Position position) {
+        // Failover resets disconnect only the active consumer; connected standbys must be notified again after replay.
+        consumers.forEach(Consumer::resetEndOfTopicNotification);
         // Adding the next consumer initializes the read state when the dispatcher is empty.
         cursorResetPosition = consumers.isEmpty() ? null : position;
     }
@@ -678,6 +687,9 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
                 // Topic has been terminated and there are no more entries to read
                 // Notify the consumer only if all the messages were already acknowledged
                 checkAndApplyReachedEndOfTopicOrTopicMigration(consumers);
+                if (canStopReadingAtEndOfTopic(topic, cursor)) {
+                    return;
+                }
             }
         } else if (exception.getCause() instanceof TransactionBufferException.TransactionNotSealedException
                 || exception instanceof ManagedLedgerException.OffloadReadHandleClosedException) {
