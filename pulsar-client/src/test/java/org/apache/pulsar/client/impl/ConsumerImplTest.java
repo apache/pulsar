@@ -3288,18 +3288,20 @@ public class ConsumerImplTest {
 
     @DataProvider
     public static Object[][] nonDurableSubscriptions() {
-        // subscription type, read compacted, acknowledgments sent for the skipped start entry
+        // subscription type, read compacted, transactions enabled, acknowledgments sent for the skipped start entry
         return new Object[][] {
-                {SubscriptionType.Exclusive, false, 1},
-                {SubscriptionType.Exclusive, true, 0},
-                {SubscriptionType.Failover, false, 0},
-                {SubscriptionType.Shared, false, 0},
+                {SubscriptionType.Exclusive, false, false, 1},
+                {SubscriptionType.Exclusive, true, false, 0},
+                {SubscriptionType.Exclusive, false, true, 0},
+                {SubscriptionType.Failover, false, false, 0},
+                {SubscriptionType.Shared, false, false, 0},
         };
     }
 
     @Test(dataProvider = "nonDurableSubscriptions")
     public void testAcknowledgmentOfSkippedNonDurableStart(SubscriptionType type, boolean readCompacted,
-                                                           int expectedAcks) {
+                                                           boolean transactionsEnabled, int expectedAcks) {
+        consumer.client.getConfiguration().setEnableTransaction(transactionsEnabled);
         var conf = new ConsumerConfigurationData<byte[]>();
         conf.setSubscriptionMode(SubscriptionMode.NonDurable);
         conf.setSubscriptionType(type);
@@ -3315,7 +3317,7 @@ public class ConsumerImplTest {
 
         assertThat(consumer.getAvailablePermits()).as("the skipped message returns its permit").isOne();
         assertThat(commands).filteredOn(BaseCommand::hasAck).as("only an exclusive consumer is sure to have received "
-                + "the start entry before").hasSize(expectedAcks);
+                + "the start entry before, and a transaction may still acknowledge it").hasSize(expectedAcks);
     }
 
     @DataProvider
@@ -4709,14 +4711,14 @@ public class ConsumerImplTest {
         conf.setPayloadProcessor(payloadProcessor);
         conf.setBatchIndexAckEnabled(false);
         conf.setAcknowledgementsGroupTimeMicros(0);
-        conf.setSubscriptionMode(SubscriptionMode.NonDurable);
         TransactionCoordinatorClientImpl coordinator = setupDirectConsumer(PERSISTENT_TOPIC, conf,
                 SubscriptionType.Exclusive, new BatchMessageIdImpl(24L, 142L, -1, 1));
         ClientCnx cnx = consumer.getClientCnx();
         List<CommandAck> txnAcks = captureTransactionAcks(() -> CompletableFuture.completedFuture(null));
 
-        // Indexes 0-1 are dropped for being before the start, 2 is delivered and 3 fails: nothing else acknowledges
-        // 0-1, so the transactional ACK of 2 has to clear them along with the truncated 3-4 (whole-entry ACK).
+        // Indexes 0-1 are dropped for being before the start, as after a seek, 2 is delivered and 3 fails: nothing else
+        // acknowledges 0-1, so the transactional ACK of 2 has to clear them along with the truncated 3-4 (whole-entry
+        // ACK).
         byte[] payload = concatByteArrays(
                 serializeSingleBatchEntry("m0"),
                 serializeSingleBatchEntry("m1"),

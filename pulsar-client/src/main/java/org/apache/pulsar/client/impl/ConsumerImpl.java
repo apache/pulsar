@@ -3281,11 +3281,14 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
     /**
      * Whether to acknowledge the start entry that the broker sends again when it recreates a non-durable subscription.
      * Otherwise the entry stays in the backlog. Only an exclusive consumer is sure to have received it before. A
-     * compacted read is left alone.
+     * compacted read is left alone, and so is a client with transactions enabled: the application may still be about
+     * to acknowledge the message in a transaction, and the broker rejects that for an entry that is already
+     * acknowledged.
      */
     private boolean shouldAcknowledgeNonDurableStart() {
         return subscriptionMode == SubscriptionMode.NonDurable
-                && conf.getSubscriptionType() == SubscriptionType.Exclusive && !readCompacted;
+                && conf.getSubscriptionType() == SubscriptionType.Exclusive && !readCompacted
+                && !client.getConfiguration().isEnableTransaction();
     }
 
     /**
