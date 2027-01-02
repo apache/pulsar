@@ -204,8 +204,9 @@ public class LookupProxyHandler {
                                     .attr("topic", topic)
                                     .exceptionMessage(error)
                                     .log("Failed to lookup topic");
-                            writeAndFlush(Commands.newLookupErrorResponse(
-                                    getServerError(error), error.getMessage(), clientRequestId));
+                            Throwable cause = FutureUtil.unwrapCompletionException(error);
+                            ServerError code = getLookupErrorCode(cause, ServerError.ServiceNotReady);
+                            writeAndFlush(Commands.newLookupErrorResponse(code, cause.getMessage(), clientRequestId));
                             return CompletableFuture.completedFuture(null);
                         }
                         return handleLookupResult(clientRequestId, topic, addr, result, numberOfRetries);
@@ -321,23 +322,24 @@ public class LookupProxyHandler {
 
     private void writePartitionMetadataError(Throwable error, long clientRequestId, ServerError fallbackError) {
         Throwable cause = FutureUtil.unwrapCompletionException(error);
-        ServerError serverError;
+        ServerError code = getLookupErrorCode(cause, fallbackError);
+        writeAndFlush(Commands.newPartitionMetadataResponse(code, cause.getMessage(), clientRequestId));
+    }
+
+    private static ServerError getLookupErrorCode(Throwable cause, ServerError fallbackError) {
         if (cause instanceof PulsarClientException.TimeoutException
                 || cause instanceof PulsarClientException.ConnectException
                 || cause instanceof PulsarClientException.NotConnectedException
                 || cause instanceof PulsarClientException.AlreadyClosedException
                 || cause instanceof TimeoutException
                 || (cause instanceof IOException && !(cause instanceof PulsarClientException))) {
-            serverError = ServerError.ServiceNotReady;
-        } else if (cause instanceof PulsarClientException clientException) {
-            serverError = ClientCnx.revertClientExToErrorCode(clientException);
-            if (serverError == ServerError.UnknownError) {
-                serverError = fallbackError;
-            }
-        } else {
-            serverError = fallbackError;
+            return ServerError.ServiceNotReady;
         }
-        writeAndFlush(Commands.newPartitionMetadataResponse(serverError, cause.getMessage(), clientRequestId));
+        if (cause instanceof PulsarClientException clientException) {
+            ServerError code = ClientCnx.revertClientExToErrorCode(clientException);
+            return code == ServerError.UnknownError ? fallbackError : code;
+        }
+        return fallbackError;
     }
 
     public void handleGetTopicsOfNamespace(CommandGetTopicsOfNamespace commandGetTopicsOfNamespace) {

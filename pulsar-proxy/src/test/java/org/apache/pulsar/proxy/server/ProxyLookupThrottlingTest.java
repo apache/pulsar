@@ -150,6 +150,31 @@ public class ProxyLookupThrottlingTest extends MockedPulsarServiceBaseTest {
     }
 
     @Test
+    public void testBrokerLookupThrottlingKeepsProxyConnectionOpen() throws Exception {
+        String topic = BrokerTestUtil.newUniqueName("persistent://public/default/lookup");
+        @Cleanup
+        PulsarClientImpl client = (PulsarClientImpl) PulsarClient.builder()
+                .serviceUrl(proxyService.getServiceUrl()).build();
+        ClientCnx connection = client.getCnxPool().getConnection(client.getLookup().resolveHost())
+                .get(10, TimeUnit.SECONDS);
+        // Let the proxy forward the lookup so the rejection comes from the broker.
+        Semaphore brokerPermits = pulsar.getBrokerService().getLookupRequestSemaphore();
+        int permits = brokerPermits.drainPermits();
+        try {
+            long requestId = client.newRequestId();
+            assertThatThrownBy(() -> connection.newLookup(Commands.newLookup(topic, false, requestId), requestId)
+                    .get(10, TimeUnit.SECONDS)).hasCauseInstanceOf(TooManyRequestsException.class);
+        } finally {
+            brokerPermits.release(permits);
+        }
+
+        long requestId = client.newRequestId();
+        assertThat(connection.newLookup(Commands.newLookup(topic, false, requestId), requestId)
+                .get(10, TimeUnit.SECONDS).brokerUrl)
+                .as("Broker returned on the original proxy connection").isNotBlank();
+    }
+
+    @Test
     public void testPartitionMetadataThrottlingKeepsConnectionOpen() throws Exception {
         String topic = BrokerTestUtil.newUniqueName("persistent://public/default/partitioned");
         admin.topics().createPartitionedTopic(topic, 2);
