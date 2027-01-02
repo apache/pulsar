@@ -65,6 +65,9 @@ import org.apache.pulsar.client.impl.TypedMessageBuilderImpl;
 import org.apache.pulsar.client.impl.conf.ProducerConfigurationData;
 import org.apache.pulsar.client.impl.schema.AutoProduceBytesSchema;
 import org.apache.pulsar.client.impl.v5.SegmentRouter.ActiveSegment;
+import org.apache.pulsar.common.api.EncryptionContext;
+import org.apache.pulsar.common.api.proto.MessageMetadata;
+import org.apache.pulsar.common.compression.CompressionCodecProvider;
 import org.apache.pulsar.common.scalable.HashRange;
 import org.apache.pulsar.common.scalable.ScalableTopicConstants;
 import org.apache.pulsar.common.util.FutureUtil;
@@ -449,6 +452,8 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
         final Instant deliverAt;
         final List<String> replicationClusters;
         final Transaction txn;
+        /** Present only for ciphertext forwarded to a dead-letter topic. Kept across segment retries. */
+        final EncryptionContext encryptionContext;
         /** Caller-visible for async sends; tracked by flush for both forms. */
         final CompletableFuture<MessageId> userFuture;
         /**
@@ -491,7 +496,8 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
         PendingSend(String key, V value, EncodeData encoded, int payloadSize,
                     Map<String, String> properties, Instant eventTime, Long sequenceId,
                     Duration deliverAfter, Instant deliverAt, List<String> replicationClusters,
-                    Transaction txn, CompletableFuture<MessageId> userFuture, boolean synchronous) {
+                    Transaction txn, EncryptionContext encryptionContext,
+                    CompletableFuture<MessageId> userFuture, boolean synchronous) {
             this.key = key;
             this.value = value;
             this.encoded = encoded;
@@ -503,6 +509,7 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
             this.deliverAt = deliverAt;
             this.replicationClusters = replicationClusters;
             this.txn = txn;
+            this.encryptionContext = encryptionContext;
             this.userFuture = userFuture;
             this.synchronousResult = synchronous ? new CompletableFuture<>() : null;
             this.settled = sequenceId != null && !synchronous ? new CompletableFuture<>() : null;
@@ -614,8 +621,8 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
     private PendingSend<T> newPendingSend(String key, T value, Map<String, String> properties,
                                           Instant eventTime, Long sequenceId, Duration deliverAfter,
                                           Instant deliverAt, List<String> replicationClusters,
-                                          Transaction txn, CompletableFuture<MessageId> userFuture,
-                                          boolean synchronous) {
+                                          Transaction txn, EncryptionContext encryptionContext,
+                                          CompletableFuture<MessageId> userFuture, boolean synchronous) {
         EncodeData encoded = null;
         int payloadSize = 0;
         if (value != null) {
@@ -627,7 +634,7 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
             }
         }
         return new PendingSend<>(key, value, encoded, payloadSize, properties, eventTime, sequenceId,
-                deliverAfter, deliverAt, replicationClusters, txn, userFuture, synchronous);
+                deliverAfter, deliverAt, replicationClusters, txn, encryptionContext, userFuture, synchronous);
     }
 
     /**
@@ -715,7 +722,7 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
         }
         CompletableFuture<MessageId> trackedResult = new CompletableFuture<>();
         PendingSend<T> send = newPendingSend(key, value, properties, eventTime, sequenceId,
-                deliverAfter, deliverAt, replicationClusters, txn, trackedResult, true);
+                deliverAfter, deliverAt, replicationClusters, txn, null, trackedResult, true);
         admit(send);
         MessageIdV5 messageId = null;
         PulsarClientException failure = null;
@@ -793,12 +800,22 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
             Duration deliverAfter, Instant deliverAt,
             List<String> replicationClusters,
             Transaction txn) {
+        return sendInternalAsync(key, value, properties, eventTime, sequenceId,
+                deliverAfter, deliverAt, replicationClusters, txn, null);
+    }
+
+    CompletableFuture<MessageId> sendInternalAsync(
+            String key, T value, Map<String, String> properties,
+            Instant eventTime, Long sequenceId,
+            Duration deliverAfter, Instant deliverAt,
+            List<String> replicationClusters,
+            Transaction txn, EncryptionContext encryptionContext) {
 
         CompletableFuture<MessageId> userFuture = new CompletableFuture<>();
         PendingSend<T> send;
         try {
             send = newPendingSend(key, value, properties, eventTime, sequenceId,
-                    deliverAfter, deliverAt, replicationClusters, txn, userFuture, false);
+                    deliverAfter, deliverAt, replicationClusters, txn, encryptionContext, userFuture, false);
             admit(send);
         } catch (Exception e) {
             // Nothing was charged or queued: fail right here, on the caller's thread.
@@ -1784,8 +1801,26 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
         if (send.replicationClusters != null) {
             msgBuilder.replicationClusters(send.replicationClusters);
         }
+        if (send.encryptionContext != null) {
+            copyEncryptionContext(send.encryptionContext,
+                    ((TypedMessageBuilderImpl<T>) msgBuilder).getMetadataBuilder());
+        }
 
         return msgBuilder;
+    }
+
+    private static void copyEncryptionContext(EncryptionContext context, MessageMetadata metadata) {
+        context.getKeys().forEach((name, key) -> {
+            var entry = metadata.addEncryptionKey().setKey(name).setValue(key.getKeyValue());
+            key.getMetadata().forEach((k, v) -> entry.addMetadata().setKey(k).setValue(v));
+        });
+        metadata.setEncryptionParam(context.getParam());
+        if (context.getAlgorithm() != null) {
+            metadata.setEncryptionAlgo(context.getAlgorithm());
+        }
+        metadata.setCompression(CompressionCodecProvider.convertToWireProtocol(context.getCompressionType()));
+        metadata.setUncompressedSize(context.getUncompressedMessageSize());
+        context.getBatchSize().ifPresent(metadata::setNumMessagesInBatch);
     }
 
     /**

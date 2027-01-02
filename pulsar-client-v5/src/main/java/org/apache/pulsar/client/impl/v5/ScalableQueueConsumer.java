@@ -33,6 +33,7 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import org.apache.pulsar.client.api.Consumer;
+import org.apache.pulsar.client.api.ConsumerCryptoFailureAction;
 import org.apache.pulsar.client.api.PulsarClientException.AlreadyClosedException;
 import org.apache.pulsar.client.api.PulsarClientException.TopicTerminatedException;
 import org.apache.pulsar.client.api.SubscriptionType;
@@ -43,12 +44,14 @@ import org.apache.pulsar.client.api.v5.PulsarClientException;
 import org.apache.pulsar.client.api.v5.QueueConsumer;
 import org.apache.pulsar.client.api.v5.Transaction;
 import org.apache.pulsar.client.api.v5.async.AsyncQueueConsumer;
+import org.apache.pulsar.client.api.v5.config.BatchingPolicy;
 import org.apache.pulsar.client.api.v5.config.DeadLetterPolicy;
 import org.apache.pulsar.client.api.v5.schema.Schema;
 import org.apache.pulsar.client.impl.PulsarClientImpl;
 import org.apache.pulsar.client.impl.conf.ConsumerConfigurationData;
 import org.apache.pulsar.client.impl.v5.SegmentRouter.ActiveSegment;
 import org.apache.pulsar.client.util.RetryMessageUtil;
+import org.apache.pulsar.common.api.EncryptionContext;
 import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.scalable.ScalableTopicConstants;
 import org.apache.pulsar.common.util.Backoff;
@@ -614,6 +617,11 @@ final class ScalableQueueConsumer<T> implements QueueConsumerImpl<T>, DagWatchCl
             props.put(RetryMessageUtil.SYSTEM_PROPERTY_REAL_SUBSCRIPTION, subscriptionName);
             props.put(RetryMessageUtil.PROPERTY_ORIGIN_MESSAGE_ID, v4Msg.getMessageId().toString());
             msgBuilder.properties(props);
+            // A successfully decrypted message also has a context, but its payload is already plaintext.
+            var encrypted = v4Msg.getEncryptionCtx().filter(EncryptionContext::isEncrypted);
+            if (encrypted.isPresent()) {
+                return ((AsyncMessageBuilderV5<byte[]>) msgBuilder).sendEncrypted(encrypted.get());
+            }
             return msgBuilder.send();
         }).whenComplete((msgId, ex) -> {
             if (ex != null) {
@@ -641,12 +649,16 @@ final class ScalableQueueConsumer<T> implements QueueConsumerImpl<T>, DagWatchCl
                 }
                 // A failed creation is not cached: the next forward (the redelivery of the message
                 // whose forward failed) creates the producer again.
-                dlqProducerFuture = client.newProducer(Schema.bytes())
+                var builder = client.newProducer(Schema.bytes())
                         .topic(dlqTopic)
                         // Forwarding runs on the client's own threads, which must not block on the
                         // memory limit: a rejected send is retried on the next redelivery instead.
-                        .blockIfQueueFull(false)
-                        .createAsync();
+                        .blockIfQueueFull(false);
+                if (consumerConf.getCryptoFailureAction() == ConsumerCryptoFailureAction.CONSUME) {
+                    // Ciphertext must occupy a whole entry, even if the first DLQ message was plaintext.
+                    builder.batchingPolicy(BatchingPolicy.ofDisabled());
+                }
+                dlqProducerFuture = builder.createAsync();
             }
             return dlqProducerFuture;
         }

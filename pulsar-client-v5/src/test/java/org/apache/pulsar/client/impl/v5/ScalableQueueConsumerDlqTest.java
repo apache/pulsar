@@ -18,12 +18,15 @@
  */
 package org.apache.pulsar.client.impl.v5;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -32,16 +35,21 @@ import static org.testng.Assert.assertTrue;
 import com.google.common.util.concurrent.MoreExecutors;
 import io.netty.util.Timer;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Deque;
 import java.util.List;
+import java.util.Map;
+import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.ScheduledExecutorService;
+import org.apache.pulsar.client.api.CompressionType;
 import org.apache.pulsar.client.api.Consumer;
+import org.apache.pulsar.client.api.ConsumerCryptoFailureAction;
 import org.apache.pulsar.client.api.Message;
 import org.apache.pulsar.client.api.MessageId;
 import org.apache.pulsar.client.api.v5.Producer;
@@ -51,19 +59,23 @@ import org.apache.pulsar.client.api.v5.async.AsyncMessageBuilder;
 import org.apache.pulsar.client.api.v5.async.AsyncProducer;
 import org.apache.pulsar.client.api.v5.config.DeadLetterPolicy;
 import org.apache.pulsar.client.api.v5.schema.Schema;
+import org.apache.pulsar.client.impl.MemoryLimitController;
 import org.apache.pulsar.client.impl.PulsarClientImpl;
+import org.apache.pulsar.client.impl.TypedMessageBuilderImpl;
 import org.apache.pulsar.client.impl.conf.ConsumerConfigurationData;
 import org.apache.pulsar.client.util.ExecutorProvider;
 import org.apache.pulsar.client.util.ScheduledExecutorProvider;
+import org.apache.pulsar.common.api.EncryptionContext;
 import org.apache.pulsar.common.api.proto.ScalableTopicDAG;
 import org.apache.pulsar.common.api.proto.SegmentState;
 import org.apache.pulsar.common.naming.TopicName;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 /**
- * Tests that {@code ScalableQueueConsumer} retries dead-letter forwarding after creation and send failures.
+ * Tests dead-letter forwarding by {@code ScalableQueueConsumer}.
  */
 public class ScalableQueueConsumerDlqTest {
 
@@ -147,28 +159,7 @@ public class ScalableQueueConsumerDlqTest {
 
         @SuppressWarnings("unchecked")
         Consumer<byte[]> segmentConsumer = mock(Consumer.class);
-        when(segmentConsumer.receiveAsync()).thenAnswer(invocation -> {
-            CompletableFuture<Message<byte[]>> next = receiveFutures.poll();
-            return next != null ? next : new CompletableFuture<>();
-        });
-        when(segmentConsumer.acknowledgeAsync(any(MessageId.class))).thenAnswer(invocation -> {
-            ackedMessageIds.add(invocation.getArgument(0));
-            return CompletableFuture.completedFuture(null);
-        });
-        when(segmentConsumer.closeAsync()).thenReturn(CompletableFuture.completedFuture(null));
-        doReturn(CompletableFuture.completedFuture(segmentConsumer)).when(v4).subscribeSegmentAsync(any(), any());
-
-        DagWatchClient watch = mock(DagWatchClient.class);
-        when(watch.topicName()).thenReturn(TOPIC);
-        ConsumerConfigurationData<byte[]> conf = new ConsumerConfigurationData<>();
-        conf.setSubscriptionName("test");
-        DeadLetterPolicy dlqPolicy = DeadLetterPolicy.builder()
-                .maxRedeliverCount(0)
-                .deadLetterTopic("topic://public/default/dlq-test-DLQ")
-                .build();
-
-        ScalableQueueConsumer<byte[]> consumer = ScalableQueueConsumer.createAsyncImpl(
-                client, Schema.bytes(), conf, watch, layout(0), null, dlqPolicy).join();
+        ScalableQueueConsumer<byte[]> consumer = newConsumer(segmentConsumer, ConsumerCryptoFailureAction.FAIL);
         try {
             // Producer creation fails. Without a processing timeout, only a nack requests redelivery.
             firstReceive.complete(first);
@@ -188,6 +179,100 @@ public class ScalableQueueConsumerDlqTest {
         } finally {
             consumer.close();
         }
+    }
+
+    @DataProvider
+    public static Object[][] encryptedDeliveries() {
+        return new Object[][] {{true, 2}, {true, null}, {false, 2}};
+    }
+
+    @Test(dataProvider = "encryptedDeliveries")
+    @SuppressWarnings("unchecked")
+    public void forwardsEncryptionMetadataOnlyForCiphertext(boolean encrypted, Integer batchSize) throws Exception {
+        var context = new EncryptionContext();
+        context.setEncrypted(encrypted);
+        context.setKeys(Map.of("key", new EncryptionContext.EncryptionKey(new byte[]{1, 2}, Map.of("version", "3"))));
+        context.setParam(new byte[]{4, 5});
+        context.setAlgorithm("algorithm");
+        context.setCompressionType(CompressionType.LZ4);
+        context.setUncompressedMessageSize(123);
+        context.setBatchSize(Optional.ofNullable(batchSize));
+        var message = redeliveredMessage("payload", 1, MessageId.earliest);
+        when(message.getEncryptionCtx()).thenReturn(Optional.of(context));
+
+        // Use the real V5 producer and inspect the message handed to its v4 segment producer.
+        when(v4.getInternalExecutorService()).thenReturn(externalExecutor);
+        when(v4.getMemoryLimitController()).thenReturn(new MemoryLimitController(0));
+        var builder = spy(new ProducerBuilderV5<>(client, Schema.bytes()).sendTimeout(Duration.ZERO));
+        doReturn(builder).when(client).newProducer(any(Schema.class));
+        DagWatchClient watch = mock(DagWatchClient.class);
+        when(watch.topicName()).thenReturn(TopicName.get("topic://public/default/dlq-test-DLQ"));
+        doAnswer(__ -> CompletableFuture.completedFuture(new ScalableTopicProducer<>(
+                client, Schema.bytes(), builder.getConfForTesting(), watch, layout(0)))).when(builder).createAsync();
+        org.apache.pulsar.client.api.Producer<byte[]> segment = mock(org.apache.pulsar.client.api.Producer.class);
+        var outgoing = spy(new TypedMessageBuilderImpl<>(null, SchemaAdapter.toV4(Schema.bytes())));
+        doReturn(CompletableFuture.completedFuture(MessageId.latest)).when(outgoing).sendAsync();
+        when(segment.newMessage()).thenReturn(outgoing);
+        when(segment.closeAsync()).thenReturn(CompletableFuture.completedFuture(null));
+        doReturn(CompletableFuture.completedFuture(segment)).when(v4).createSegmentProducerAsync(any(), any());
+
+        var receive = new CompletableFuture<Message<byte[]>>();
+        receiveFutures.add(receive);
+        try (var consumer = newConsumer(mock(Consumer.class), ConsumerCryptoFailureAction.CONSUME)) {
+            receive.complete(message);
+            verify(outgoing).sendAsync();
+            assertThat(ackedMessageIds).containsExactly(message.getMessageId());
+            assertThat(outgoing.getMessage().getData()).isEqualTo(message.getData());
+            var metadata = outgoing.getMetadataBuilder();
+            if (!encrypted) {
+                assertThat(metadata.getEncryptionKeysCount()).isZero();
+                assertThat(metadata.hasCompression()).isFalse();
+                assertThat(metadata.hasNumMessagesInBatch()).isFalse();
+                return;
+            }
+            assertThat(metadata.getEncryptionKeysCount()).as("encrypted data keys on the DLQ entry").isOne();
+            var key = metadata.getEncryptionKeyAt(0);
+            assertThat(key.getKey()).isEqualTo("key");
+            assertThat(key.getValue()).containsExactly(1, 2);
+            assertThat(key.getMetadataAt(0).getKey()).isEqualTo("version");
+            assertThat(key.getMetadataAt(0).getValue()).isEqualTo("3");
+            assertThat(metadata.getEncryptionParam()).isEqualTo(context.getParam());
+            assertThat(metadata.getEncryptionAlgo()).isEqualTo(context.getAlgorithm());
+            assertThat(metadata.getCompression().name()).isEqualTo(context.getCompressionType().name());
+            assertThat(metadata.getUncompressedSize()).isEqualTo(context.getUncompressedMessageSize());
+            assertThat(metadata.hasNumMessagesInBatch()).isEqualTo(batchSize != null);
+            if (batchSize != null) {
+                assertThat(metadata.getNumMessagesInBatch()).isEqualTo(batchSize);
+            }
+            assertThat(builder.getConfForTesting().isBatchingEnabled()).as("must not re-batch ciphertext").isFalse();
+        }
+    }
+
+    private ScalableQueueConsumer<byte[]> newConsumer(Consumer<byte[]> segmentConsumer,
+                                                      ConsumerCryptoFailureAction cryptoFailureAction) {
+        when(segmentConsumer.receiveAsync()).thenAnswer(invocation -> {
+            CompletableFuture<Message<byte[]>> next = receiveFutures.poll();
+            return next != null ? next : new CompletableFuture<>();
+        });
+        when(segmentConsumer.acknowledgeAsync(any(MessageId.class))).thenAnswer(invocation -> {
+            ackedMessageIds.add(invocation.getArgument(0));
+            return CompletableFuture.completedFuture(null);
+        });
+        when(segmentConsumer.closeAsync()).thenReturn(CompletableFuture.completedFuture(null));
+        doReturn(CompletableFuture.completedFuture(segmentConsumer)).when(v4).subscribeSegmentAsync(any(), any());
+
+        DagWatchClient watch = mock(DagWatchClient.class);
+        when(watch.topicName()).thenReturn(TOPIC);
+        ConsumerConfigurationData<byte[]> conf = new ConsumerConfigurationData<>();
+        conf.setSubscriptionName("test");
+        conf.setCryptoFailureAction(cryptoFailureAction);
+        DeadLetterPolicy dlqPolicy = DeadLetterPolicy.builder()
+                .maxRedeliverCount(0)
+                .deadLetterTopic("topic://public/default/dlq-test-DLQ")
+                .build();
+
+        return ScalableQueueConsumer.createAsyncImpl(
+                client, Schema.bytes(), conf, watch, layout(0), null, dlqPolicy).join();
     }
 
     /** A v4 message that has already been redelivered {@code redeliveryCount} times. */
