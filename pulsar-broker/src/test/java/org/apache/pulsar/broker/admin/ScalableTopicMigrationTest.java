@@ -18,11 +18,16 @@
  */
 package org.apache.pulsar.broker.admin;
 
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.spy;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.expectThrows;
+import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import lombok.Cleanup;
 import org.apache.pulsar.broker.service.SharedPulsarBaseTest;
 import org.apache.pulsar.client.admin.PulsarAdminException;
@@ -65,6 +70,30 @@ public class ScalableTopicMigrationTest extends SharedPulsarBaseTest {
             assertTrue(child.isActive(), "child " + id + " must be active");
             assertFalse(child.isLegacy(), "child " + id + " must be a regular segment");
         }
+    }
+
+    @Test
+    public void testMigrateFailsWhenPartitionStatsFail() throws Exception {
+        String topic = baseName("stats");
+        admin.topics().createPartitionedTopic(topic, 2);
+        String partition = "persistent://" + topic + "-partition-1";
+        @Cleanup
+        Producer<byte[]> producer = pulsarClient.newProducer().topic(partition).create();
+        var topics = getPulsar().getBrokerService().getTopics();
+        var failing = spy(getTopicReference(partition).orElseThrow());
+        doReturn(CompletableFuture.failedFuture(new IllegalStateException("stats unavailable")))
+                .when(failing).asyncGetStats(any());
+        var original = topics.put(partition, CompletableFuture.completedFuture(Optional.of(failing)));
+        try {
+            assertEquals(admin.topics().getPartitionedStats(topic, true).getPartitions().size(), 1);
+            PulsarAdminException ex = expectThrows(PulsarAdminException.class,
+                    () -> admin.scalableTopics().migrateToScalable(topic, false));
+            assertEquals(ex.getStatusCode(), 503);
+            assertTrue(ex.getMessage().contains(partition));
+        } finally {
+            topics.put(partition, original);
+        }
+        producer.send(new byte[]{1});
     }
 
     @Test
