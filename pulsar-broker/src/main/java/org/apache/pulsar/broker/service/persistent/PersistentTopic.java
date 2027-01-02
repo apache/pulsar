@@ -4190,6 +4190,9 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                             }).thenCompose(p -> {
                                 List<CompletableFuture<Void>> subResults = new ArrayList<>();
                                 subscriptions.forEach((subName, sub) -> {
+                                    if (!sub.getCursor().isDurable()) {
+                                        return;
+                                    }
                                     CompletableFuture<Void> subResult = admin.topics()
                                             .createSubscriptionAsync(topic, subName, MessageId.earliest)
                                             .handle((__, ex) -> {
