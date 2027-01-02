@@ -1156,6 +1156,13 @@ public abstract class AbstractTopic implements Topic, TopicPolicyListener {
     }
 
 
+    /**
+     * @return true if the topic is fenced because it is being closed or deleted
+     */
+    protected boolean isFencedToClose() {
+        return isFenced;
+    }
+
     protected void checkTopicFenced() throws BrokerServiceException {
         if (isFenced) {
             log.warn("Attempting to add producer to a fenced topic");
@@ -1366,6 +1373,14 @@ public abstract class AbstractTopic implements Topic, TopicPolicyListener {
             return;
         }
         Pair<Producer, CompletableFuture<Optional<Long>>> nextWaitingProducer = waitingExclusiveProducers.poll();
+        // A closing topic can't add a producer, so it must not move the topic epoch for one
+        boolean closing = isFencedToClose();
+        while (nextWaitingProducer != null && (closing || hasStaleTopicEpoch(nextWaitingProducer.getKey()))) {
+            nextWaitingProducer.getValue().completeExceptionally(closing
+                    ? new BrokerServiceException.TopicFencedException("Topic is temporarily unavailable")
+                    : staleTopicEpochException(nextWaitingProducer.getKey()));
+            nextWaitingProducer = waitingExclusiveProducers.poll();
+        }
         if (nextWaitingProducer != null) {
             Producer nextProducer = nextWaitingProducer.getKey();
             CompletableFuture<Optional<Long>> producerFuture = nextWaitingProducer.getValue();

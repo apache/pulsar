@@ -29,7 +29,9 @@ import static org.testng.Assert.fail;
 import io.netty.buffer.Unpooled;
 import io.netty.util.HashedWheelTimer;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
@@ -41,6 +43,7 @@ import java.util.concurrent.TimeUnit;
 import lombok.Cleanup;
 import org.apache.pulsar.client.api.Consumer;
 import org.apache.pulsar.client.api.Message;
+import org.apache.pulsar.client.api.MessageId;
 import org.apache.pulsar.client.api.Producer;
 import org.apache.pulsar.client.api.ProducerAccessMode;
 import org.apache.pulsar.client.api.ProducerBuilder;
@@ -48,6 +51,7 @@ import org.apache.pulsar.client.api.PulsarClient;
 import org.apache.pulsar.client.api.PulsarClientException.ProducerBusyException;
 import org.apache.pulsar.client.api.PulsarClientException.ProducerFencedException;
 import org.apache.pulsar.client.api.PulsarClientException.TimeoutException;
+import org.apache.pulsar.client.api.Reader;
 import org.apache.pulsar.client.api.Schema;
 import org.apache.pulsar.client.impl.ClientCnx;
 import org.apache.pulsar.client.impl.ConsumerImpl;
@@ -655,6 +659,50 @@ public class ExclusiveProducerTest extends SharedPulsarBaseTest {
         assertThat(cnx.ctx().channel().isActive()).as("connection of the fenced producer is active").isTrue();
         assertThat(otherProducer.getClientCnx()).as("connection of the producer on the other topic").isSameAs(cnx);
         assertThat(otherConsumer.getClientCnx()).as("connection of the consumer on the other topic").isSameAs(cnx);
+    }
+
+    @Test
+    public void testWaitForExclusiveProducerThatLostTheTopicIsNotPromotedAgain() throws Exception {
+        String topic = newTopic("persistent", false);
+        @Cleanup
+        PulsarClient p1Client = newPulsarClient();
+        ProducerImpl<String> p1 = (ProducerImpl<String>) p1Client.newProducer(Schema.STRING).topic(topic)
+                .producerName("p1").accessMode(ProducerAccessMode.WaitForExclusive).enableBatching(false).create();
+        p1.send("p1-1");
+        @Cleanup
+        PulsarClient p2Client = newPulsarClient();
+        CompletableFuture<Producer<String>> fp2 = p2Client.newProducer(Schema.STRING).topic(topic)
+                .producerName("p2").accessMode(ProducerAccessMode.WaitForExclusive).enableBatching(false)
+                .createAsync();
+        waitForQueuedProducers(topic, 1);
+
+        // p1 loses its connection and the topic, and reconnects on its own
+        p1.getClientCnx().ctx().channel().close();
+        CompletableFuture<MessageId> p1Send = p1.sendAsync("p1-2");
+        Producer<String> p2 = fp2.get(10, TimeUnit.SECONDS);
+        p2.send("p2-1");
+        waitForQueuedProducers(topic, 1);
+        CompletableFuture<Producer<String>> fp3 = p2Client.newProducer(Schema.STRING).topic(topic)
+                .producerName("p3").accessMode(ProducerAccessMode.WaitForExclusive).enableBatching(false)
+                .createAsync();
+        waitForQueuedProducers(topic, 2);
+
+        p2.close();
+
+        assertThat(p1Send).as("send of p1 after p2 owned the topic")
+                .failsWithin(10, TimeUnit.SECONDS).withThrowableOfType(ExecutionException.class)
+                .withCauseInstanceOf(ProducerFencedException.class);
+        assertThat(fp3).as("create of p3, which waited behind p1").succeedsWithin(10, TimeUnit.SECONDS);
+        assertThat(admin.topics().getStats(topic).getTopicEpoch())
+                .as("topic epoch after p1, p2 and p3 got the topic").isEqualTo(2L);
+        @Cleanup
+        Reader<String> reader = p2Client.newReader(Schema.STRING).topic(topic)
+                .startMessageId(MessageId.earliest).create();
+        List<String> messages = new ArrayList<>();
+        while (reader.hasMessageAvailable()) {
+            messages.add(reader.readNext().getValue());
+        }
+        assertThat(messages).as("messages on the topic").containsExactly("p1-1", "p2-1");
     }
 
     private String newTopic(String type, boolean isPartitioned) throws Exception {

@@ -459,6 +459,53 @@ public class ExclusiveProducerOwnershipTest extends SharedPulsarBaseTest {
     }
 
     @Test
+    public void testClosingTopicDoesNotMoveTheTopicEpochForWaitingProducer() throws Exception {
+        AbstractTopic topic = spyTopic();
+        Producer owner = mockProducer(topic, "owner", ProducerAccessMode.WaitForExclusive);
+        Optional<Long> ownerEpoch = add(topic, owner).get(10, TimeUnit.SECONDS);
+        CompletableFuture<Optional<Long>> standbyAdded =
+                add(topic, mockProducer(topic, "standby", ProducerAccessMode.WaitForExclusive));
+        awaitWaitingProducers(topic, 1);
+        when(owner.disconnect(any())).thenAnswer(__ -> {
+            topic.removeProducer(owner);
+            return CompletableFuture.completedFuture(null);
+        });
+
+        topic.close(false).get(10, TimeUnit.SECONDS);
+
+        assertThat(standbyAdded)
+                .as("add of the producer that waited when the topic closed")
+                .failsWithin(10, TimeUnit.SECONDS)
+                .withThrowableOfType(ExecutionException.class)
+                .withCauseInstanceOf(BrokerServiceException.TopicFencedException.class);
+        assertThat(topic.topicEpoch).as("topic epoch after the topic closed").isEqualTo(ownerEpoch);
+    }
+
+    @Test
+    public void testWaitingProducerIsPromotedWhenTheTopicIsFencedOnlyForAFailedWrite() throws Exception {
+        AbstractTopic topic = spyTopic();
+        Producer owner = mockProducer(topic, "owner", ProducerAccessMode.WaitForExclusive);
+        long ownerEpoch = add(topic, owner).get(10, TimeUnit.SECONDS).orElseThrow();
+        Producer standby = mockProducer(topic, "standby", ProducerAccessMode.WaitForExclusive);
+        CompletableFuture<Optional<Long>> standbyAdded = add(topic, standby);
+        awaitWaitingProducers(topic, 1);
+        CompletableFuture<Long> epochIncrement = new CompletableFuture<>();
+        doReturn(epochIncrement).when(topic).incrementTopicEpoch(any());
+
+        // A failed write fences the topic, disconnects the producers and then unfences the topic
+        topic.isFenced = true;
+        topic.removeProducer(owner);
+        topic.isFenced = false;
+        epochIncrement.complete(ownerEpoch + 1);
+
+        assertThat(standbyAdded)
+                .as("add of the producer that waited when the write failed")
+                .succeedsWithin(10, TimeUnit.SECONDS)
+                .isEqualTo(Optional.of(ownerEpoch + 1));
+        topic.removeProducer(standby);
+    }
+
+    @Test
     public void testFenceSendsCloseCommandAfterReceiptOfPendingPublish() throws Exception {
         AbstractTopic topic = spyTopic();
         Producer producer = realProducer(topic);
