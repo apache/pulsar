@@ -36,10 +36,12 @@ import org.apache.bookkeeper.stats.OpStatsLogger;
 import org.apache.bookkeeper.stats.StatsLogger;
 import org.apache.bookkeeper.zookeeper.RetryPolicy;
 import org.apache.pulsar.metadata.BaseMetadataStoreTest;
+import org.apache.zookeeper.CreateMode;
 import org.apache.zookeeper.WatchedEvent;
 import org.apache.zookeeper.Watcher;
 import org.apache.zookeeper.Watcher.Event.EventType;
 import org.apache.zookeeper.Watcher.Event.KeeperState;
+import org.apache.zookeeper.ZooDefs;
 import org.apache.zookeeper.ZooKeeper;
 import org.apache.zookeeper.ZooKeeper.States;
 import org.awaitility.Awaitility;
@@ -141,6 +143,29 @@ public class PulsarZooKeeperClientTest extends BaseMetadataStoreTest {
                 .until(() -> zkClient.getZooKeeperHandle() != firstReplacement
                         && zkClient.getZooKeeperHandle().getState() == States.CONNECTED
                         && !zkClient.isReconnectInProgress());
+    }
+
+    @Test
+    public void testLastZxidIsKeptWhenHandleIsReplaced() throws Exception {
+        @Cleanup
+        PulsarZooKeeperClient zkClient = newClient();
+        long zxid = 0;
+        for (int i = 0; i < 3; i++) {
+            String path = "/last-zxid-" + i;
+            zkClient.create(path, new byte[0], ZooDefs.Ids.OPEN_ACL_UNSAFE, CreateMode.PERSISTENT);
+            long czxid = zkClient.exists(path, false).getCzxid();
+            assertThat(czxid).isGreaterThan(zxid);
+            zxid = czxid;
+            assertThat(zkClient.getLastZxid()).isGreaterThanOrEqualTo(zxid);
+
+            ZooKeeper previousZooKeeper = zkClient.getZooKeeperHandle();
+            zkClient.process(sessionEvent(KeeperState.Expired));
+            Awaitility.await().atMost(5, TimeUnit.SECONDS)
+                    .until(() -> zkClient.getZooKeeperHandle() != previousZooKeeper
+                            && !zkClient.isReconnectInProgress());
+            // No operation was sent on the new handle, so this is what the earlier handles have seen
+            assertThat(zkClient.getLastZxid()).isGreaterThanOrEqualTo(zxid);
+        }
     }
 
     @Test
