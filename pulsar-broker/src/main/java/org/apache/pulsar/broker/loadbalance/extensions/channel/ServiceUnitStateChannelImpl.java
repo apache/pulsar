@@ -1520,13 +1520,16 @@ public class ServiceUnitStateChannelImpl implements ServiceUnitStateChannel {
             } catch (IllegalStateException e) {
                 return CompletableFuture.failedFuture(e);
             }
-            if (childData != null) {
+            if (isActiveState(state(childData))) {
                 if (debug) {
                     log.info().attr("bundle", childBundleStr).log("Already owned child bundle");
                 }
             } else {
-                childData = new ServiceUnitStateData(Owned, parentData.sourceBroker(),
-                        VERSION_ID_INIT);
+                // An earlier bundle with the same range, e.g. of a deleted namespace with the same name, can leave a
+                // Free or Deleted entry. Neither state has a transition to Owned, so the update has to be forced.
+                var force = childData != null;
+                childData = new ServiceUnitStateData(Owned, parentData.sourceBroker(), force,
+                        getNextVersionId(childData));
                 futures.add(pubAsync(childBundleStr, childData).thenApply(__ -> null));
             }
         }
