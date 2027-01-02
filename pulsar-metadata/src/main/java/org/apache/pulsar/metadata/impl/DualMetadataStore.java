@@ -417,6 +417,8 @@ public class DualMetadataStore implements MetadataStoreExtended {
                         .batchingMaxDelayMillis(config.getBatchingMaxDelayMillis())
                         .batchingMaxOperations(config.getBatchingMaxOperations())
                         .batchingMaxSizeKb(config.getBatchingMaxSizeKb())
+                        .openTelemetry(config.getOpenTelemetry())
+                        .numSerDesThreads(config.getNumSerDesThreads())
                         .build()
         );
         this.targetStoreUrl = targetUrl;
