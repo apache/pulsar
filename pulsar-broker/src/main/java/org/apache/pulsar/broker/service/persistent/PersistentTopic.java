@@ -248,6 +248,7 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
 
     // Managed ledger associated with the topic
     protected final ManagedLedger ledger;
+    private final FutureUtil.Sequencer<Void> persistencePolicyUpdates = FutureUtil.Sequencer.create();
 
     // Subscriptions to this topic
     private final Map<String, PersistentSubscription> subscriptions = new ConcurrentHashMap<>();
@@ -2453,20 +2454,14 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
 
     @VisibleForTesting
     CompletableFuture<Void> checkPersistencePolicies() {
-        TopicName topicName = TopicName.get(topic);
-        CompletableFuture<Void> future = new CompletableFuture<>();
-        brokerService.getManagedLedgerConfig(topicName).thenAccept(config -> {
-            // update managed-ledger config and managed-cursor.markDeleteRate
-            this.ledger.setConfig(config);
-            future.complete(null);
-        }).exceptionally(ex -> {
-            log.warn()
-                    .exceptionMessage(ex)
-                    .log("Failed to update persistence-policies");
-            future.completeExceptionally(ex);
-            return null;
-        });
-        return future;
+        // Sequence the read and the update together so a slow read cannot overwrite newer policies.
+        return persistencePolicyUpdates.sequential(() ->
+                brokerService.getManagedLedgerConfig(TopicName.get(topic)).thenAccept(ledger::setConfig))
+                .whenComplete((__, ex) -> {
+                    if (ex != null) {
+                        log.warn().exceptionMessage(ex).log("Failed to update persistence-policies");
+                    }
+                });
     }
 
     /**
