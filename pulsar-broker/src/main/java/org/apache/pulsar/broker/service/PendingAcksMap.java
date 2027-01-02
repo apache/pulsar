@@ -21,7 +21,6 @@ package org.apache.pulsar.broker.service;
 import it.unimi.dsi.fastutil.longs.Long2ObjectMap;
 import it.unimi.dsi.fastutil.longs.Long2ObjectRBTreeMap;
 import it.unimi.dsi.fastutil.longs.Long2ObjectSortedMap;
-import it.unimi.dsi.fastutil.objects.ObjectBidirectionalIterator;
 import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReadWriteLock;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
@@ -121,6 +120,9 @@ public class PendingAcksMap {
     // The number of traversals whose callbacks may change the map. While one runs, a ledger map that a callback empties
     // isn't reused: the traversal may still be iterating it. Guarded by the write lock
     private int mutableTraversals;
+    // Counts structural changes to the outer map under the write lock. A callback can replace a ledger
+    // without changing the number of ledgers or pending acks.
+    private int ledgerModCount;
 
     PendingAcksMap(Consumer consumer, Supplier<PendingAcksAddHandler> pendingAcksAddHandlerSupplier,
                    Supplier<PendingAcksRemoveHandler> pendingAcksRemoveHandlerSupplier) {
@@ -176,7 +178,7 @@ public class PendingAcksMap {
                 return PENDING_ACK_ADD_NOT_ALLOWED;
             }
             PendingAcksLedgerMap ledgerPendingAcks =
-                    pendingAcks.computeIfAbsent(ledgerId, k -> takeEmptyLedgerMap());
+                    pendingAcks.computeIfAbsent(ledgerId, k -> newLedgerMap());
             long packedValue = PendingAckValues.pack(remainingUnacked, stickyKeyHash);
             long previous = ledgerPendingAcks.put(entryId, packedValue);
             if (PendingAckValues.isNotFound(previous)) {
@@ -263,6 +265,7 @@ public class PendingAcksMap {
                 processPendingAcks(processor);
             }
             pendingAcks.clear();
+            ledgerModCount++;
             size = 0;
         } finally {
             mutableTraversals--;
@@ -335,7 +338,7 @@ public class PendingAcksMap {
             handleRemovePendingAck(ledgerId, entryId, stickyKeyHash);
             if (ledgerMap.isEmpty()) {
                 pendingAcks.remove(ledgerId);
-                recycleEmptyLedgerMap(ledgerMap);
+                onLedgerRemoved(ledgerMap);
             }
             return true;
         } finally {
@@ -396,7 +399,7 @@ public class PendingAcksMap {
             handleRemovePendingAck(ledgerId, entryId, PendingAckValues.stickyKeyHash(removedEntry));
             if (ledgerMap.isEmpty()) {
                 pendingAcks.remove(ledgerId);
-                recycleEmptyLedgerMap(ledgerMap);
+                onLedgerRemoved(ledgerMap);
             }
             return true;
         } finally {
@@ -424,7 +427,7 @@ public class PendingAcksMap {
             handleRemovePendingAck(ledgerId, entryId, PendingAckValues.stickyKeyHash(removedEntry));
             if (ledgerMap.isEmpty()) {
                 pendingAcks.remove(ledgerId);
-                recycleEmptyLedgerMap(ledgerMap);
+                onLedgerRemoved(ledgerMap);
             }
             return PendingAckValues.remainingUnacked(removedEntry);
         } finally {
@@ -474,8 +477,8 @@ public class PendingAcksMap {
             } else {
                 readLock.lock();
             }
-            ObjectBidirectionalIterator<Long2ObjectMap.Entry<PendingAcksLedgerMap>> ledgerMapIterator =
-                    pendingAcks.headMap(markDeleteLedgerId + 1).long2ObjectEntrySet().iterator();
+            var ledgers = pendingAcks.headMap(markDeleteLedgerId + 1).long2ObjectEntrySet();
+            var ledgerMapIterator = ledgers.iterator();
             while (ledgerMapIterator.hasNext()) {
                 Long2ObjectMap.Entry<PendingAcksLedgerMap> entry = ledgerMapIterator.next();
                 long ledgerId = entry.getLongKey();
@@ -493,6 +496,8 @@ public class PendingAcksMap {
                 // it isn't removed, as with the tree map's iterator before, and the removal ends
                 long entryId = ledgerMap.hasEntriesUpTo(maxEntryId) ? ledgerMap.firstEntryId()
                         : PendingAcksLedgerMap.NO_ENTRY;
+                int iteratorModCount = ledgerModCount;
+                int expectedModCount = iteratorModCount;
                 while (entryId != PendingAcksLedgerMap.NO_ENTRY && entryId <= maxEntryId) {
                     long packedValue = ledgerMap.get(entryId);
                     int batchSize = PendingAckValues.remainingUnacked(packedValue);
@@ -507,14 +512,36 @@ public class PendingAcksMap {
                     if (removedEntryCallback != null) {
                         removedEntryCallback.accept(ledgerId, entryId, batchSize, stickyKeyHash);
                     }
+                    if (ledgerModCount != expectedModCount) {
+                        expectedModCount = ledgerModCount;
+                        PendingAcksLedgerMap current = pendingAcks.get(ledgerId);
+                        if (current != ledgerMap) {
+                            // The callback already accounted for the old map, even if it cleared the entire tree.
+                            ledgerMap = current;
+                            if (ledgerMap == null) {
+                                break;
+                            }
+                            entryId = ledgerMap.higherEntryId(entryId);
+                            continue;
+                        }
+                    }
                     if (!PendingAckValues.isNotFound(ledgerMap.remove(entryId))) {
                         size--;
                     }
                     entryId = ledgerMap.higherEntryId(entryId);
                 }
-                if (ledgerMap.isEmpty()) {
-                    ledgerMapIterator.remove();
-                    recycleEmptyLedgerMap(ledgerMap);
+                boolean iteratorInvalidated = ledgerModCount != iteratorModCount;
+                if (ledgerMap != null && ledgerMap.isEmpty()) {
+                    if (iteratorInvalidated) {
+                        pendingAcks.remove(ledgerId);
+                    } else {
+                        ledgerMapIterator.remove();
+                    }
+                    onLedgerRemoved(ledgerMap);
+                }
+                if (iteratorInvalidated) {
+                    // The iterator prefetches its successor. Resume strictly after the current ledger key.
+                    ledgerMapIterator = ledgers.iterator(entry);
                 }
             }
         } finally {
@@ -533,13 +560,15 @@ public class PendingAcksMap {
         }
     }
 
-    private void recycleEmptyLedgerMap(PendingAcksLedgerMap ledgerMap) {
+    private void onLedgerRemoved(PendingAcksLedgerMap ledgerMap) {
+        ledgerModCount++;
         if (mutableTraversals == 0) {
             emptyLedgerMap = ledgerMap;
         }
     }
 
-    private PendingAcksLedgerMap takeEmptyLedgerMap() {
+    private PendingAcksLedgerMap newLedgerMap() {
+        ledgerModCount++;
         PendingAcksLedgerMap ledgerMap = emptyLedgerMap;
         if (ledgerMap == null) {
             return new PendingAcksLedgerMap();
