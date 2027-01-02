@@ -192,24 +192,7 @@ public class SystemTopicBasedTopicPoliciesService implements TopicPoliciesServic
             return CompletableFuture.completedFuture(null);
         }
         TopicName changeEvents = NamespaceEventsSystemTopicFactory.getEventsTopicName(topicName.getNamespaceObject());
-        CompletableFuture<Boolean> changeEventTopicExists = pulsarService.getPulsarResources().getTopicResources()
-                .persistentTopicExists(changeEvents).thenCompose(nonPartitionedExists -> {
-            if (!nonPartitionedExists) {
-                // To check whether partitioned __change_events exists.
-                // Instead of checking partitioned metadata, we check the first partition, because there is a case
-                // does not work if we choose checking partitioned metadata.
-                // The case's details:
-                // 1. Start 2 clusters: c1 and c2.
-                // 2. Enable replication between c1 and c2 with a global ZK.
-                // 3. The partitioned metadata was shared using by c1 and c2.
-                // 4. Pulsar only delete partitions when the topic is deleting from c1, because c2 is still using
-                //    partitioned metadata.
-                return pulsarService.getPulsarResources().getTopicResources()
-                        .persistentTopicExists(changeEvents.getPartition(0));
-            }
-            return CompletableFuture.completedFuture(true);
-        });
-        return changeEventTopicExists.thenCompose(exists -> {
+        return changeEventsTopicExists(pulsarService, topicName.getNamespaceObject()).thenCompose(exists -> {
             // If the system topic named "__change_events" has been deleted, it means all the data in the topic have
             // been deleted, so we do not need to delete the message that we want to delete again.
             if (!exists) {
@@ -227,6 +210,27 @@ public class SystemTopicBasedTopicPoliciesService implements TopicPoliciesServic
                 // delete global policy
                 return updateTopicPoliciesAsync(topicName, null, true, ActionType.DELETE, true);
             });
+        });
+    }
+
+    static CompletableFuture<Boolean> changeEventsTopicExists(PulsarService pulsarService, NamespaceName namespace) {
+        TopicName changeEvents = NamespaceEventsSystemTopicFactory.getEventsTopicName(namespace);
+        return pulsarService.getPulsarResources().getTopicResources()
+                .persistentTopicExists(changeEvents).thenCompose(nonPartitionedExists -> {
+            if (!nonPartitionedExists) {
+                // To check whether partitioned __change_events exists.
+                // Instead of checking partitioned metadata, we check the first partition, because there is a case
+                // does not work if we choose checking partitioned metadata.
+                // The case's details:
+                // 1. Start 2 clusters: c1 and c2.
+                // 2. Enable replication between c1 and c2 with a global ZK.
+                // 3. The partitioned metadata was shared using by c1 and c2.
+                // 4. Pulsar only delete partitions when the topic is deleting from c1, because c2 is still using
+                //    partitioned metadata.
+                return pulsarService.getPulsarResources().getTopicResources()
+                        .persistentTopicExists(changeEvents.getPartition(0));
+            }
+            return CompletableFuture.completedFuture(true);
         });
     }
 
@@ -624,7 +628,7 @@ public class SystemTopicBasedTopicPoliciesService implements TopicPoliciesServic
                                                                       boolean isGlobalPolicy) {
         return writerCaches.get(topicName.getNamespaceObject())
                 .thenCompose(writer -> {
-                    PulsarEvent event = getPulsarEvent(topicName, actionType, policies, isGlobalPolicy);
+                    PulsarEvent event = getPulsarEvent(topicName, actionType, policies, isGlobalPolicy, localCluster);
                     String eventKey = getEventKey(event, isGlobalPolicy);
 
                     if (actionType == ActionType.DELETE) {
@@ -650,8 +654,8 @@ public class SystemTopicBasedTopicPoliciesService implements TopicPoliciesServic
                 });
     }
 
-    private PulsarEvent getPulsarEvent(TopicName topicName, ActionType actionType, @Nullable TopicPolicies policies,
-                                       boolean isGlobalPolicy) {
+    static PulsarEvent getPulsarEvent(TopicName topicName, ActionType actionType, @Nullable TopicPolicies policies,
+                                      boolean isGlobalPolicy, HashSet<String> localCluster) {
         PulsarEvent.PulsarEventBuilder builder = PulsarEvent.builder();
         if (!isGlobalPolicy) {
             // we don't need to replicate local policies to remote cluster, so set `replicateTo` to localCluster.
@@ -1792,7 +1796,7 @@ public class SystemTopicBasedTopicPoliciesService implements TopicPoliciesServic
         }
     }
 
-    private static boolean isSelf(TopicName topicName) {
+    static boolean isSelf(TopicName topicName) {
         final var localName = topicName.getLocalName();
         if (!topicName.isPartitioned()) {
             return localName.equals(SystemTopicNames.NAMESPACE_EVENTS_LOCAL_NAME);

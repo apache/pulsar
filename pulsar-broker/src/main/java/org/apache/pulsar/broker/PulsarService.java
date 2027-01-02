@@ -2688,7 +2688,7 @@ public class PulsarService implements AutoCloseable, ShutdownService {
 
     private TopicPoliciesService initTopicPoliciesService() throws Exception {
         if (!config.isTopicLevelPoliciesEnabled()) {
-            return TopicPoliciesService.DISABLED;
+            return new TopicPoliciesService.TopicPoliciesServiceDisabled(this);
         }
         final var className = Optional.ofNullable(config.getTopicPoliciesServiceClassName())
                 .orElse(SystemTopicBasedTopicPoliciesService.class.getName());
@@ -2699,7 +2699,7 @@ public class PulsarService implements AutoCloseable, ShutdownService {
                 log.warn()
                         .attr("className", className)
                         .log("System topic is disabled while the topic policies service is set, disabling it");
-                return TopicPoliciesService.DISABLED;
+                return new TopicPoliciesService.TopicPoliciesServiceDisabled(this);
             }
         }
         final var configuredService = (TopicPoliciesService) Reflections.createInstance(className,
