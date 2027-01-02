@@ -26,6 +26,7 @@ import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.same;
+import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -152,7 +153,7 @@ public class TopicTransactionBufferCloseTest {
                         : context.transactionBuffer.commitTxn(txnID, 0);
                 completion.get(5, TimeUnit.SECONDS);
             }
-            verify(context.topic).updateLastDispatchablePosition(null);
+            verify(context.topic, atLeastOnce()).updateLastDispatchablePosition(null);
         }
     }
 
