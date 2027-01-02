@@ -24,6 +24,7 @@ import static com.github.tomakehurst.wiremock.client.WireMock.get;
 import static com.github.tomakehurst.wiremock.client.WireMock.stubFor;
 import static com.github.tomakehurst.wiremock.client.WireMock.urlPathEqualTo;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
@@ -74,6 +75,19 @@ public class FunctionCommonTest {
         assertThat(file.length()).isZero();
         FunctionCommon.downloadFromHttpUrl(jarHttpUrl, file);
         assertThat(file.length()).isGreaterThan(0);
+    }
+
+    @Test
+    public void testExtractFileFromPkgUrlRejectsSchemePrefixedTenantPath() {
+        assertThatThrownBy(() -> FunctionCommon.extractFileFromPkgURL("files/namespace/function/package.nar"))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Unsupported url protocol");
+        assertThatThrownBy(() -> FunctionCommon.extractFileFromPkgURL("httpbin/namespace/function/package.nar"))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Unsupported url protocol");
+        assertThatThrownBy(() -> FunctionCommon.extractFileFromPkgURL("httpsbin/namespace/function/package.nar"))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Unsupported url protocol");
     }
 
     @Test

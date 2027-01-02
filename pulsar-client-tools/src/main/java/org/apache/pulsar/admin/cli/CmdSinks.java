@@ -639,7 +639,7 @@ public class CmdSinks extends CmdBase {
             org.apache.pulsar.common.functions.Utils.inferMissingArguments(sinkConfig);
 
             if (!Utils.isFunctionPackageUrlSupported(sinkConfig.getArchive())
-                    && !sinkConfig.getArchive().startsWith(Utils.BUILTIN)) {
+                    && !Utils.isBuiltinUrl(sinkConfig.getArchive())) {
                 if (!new File(sinkConfig.getArchive()).exists()) {
                     throw new IllegalArgumentException(String.format("Sink Archive file %s does not exist",
                             sinkConfig.getArchive()));
