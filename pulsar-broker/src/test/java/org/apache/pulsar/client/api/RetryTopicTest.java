@@ -786,6 +786,39 @@ public class RetryTopicTest extends SharedPulsarBaseTest {
         assertNull(checkMessage);
     }
 
+    @Test(timeOut = 30000L)
+    public void testDefaultRetryTopicAlreadyListedByShortName() throws Exception {
+        String topic = getNamespace() + "/orders";
+        ConsumerBuilder<byte[]> builder = pulsarClient.newConsumer()
+                .topic(topic, topic + "-sub-RETRY")
+                .subscriptionName("sub")
+                .subscriptionType(SubscriptionType.Shared)
+                .enableRetry(true);
+
+        try (Consumer<byte[]> first = builder.subscribeAsync().get();
+             Consumer<byte[]> second = builder.subscribeAsync().get()) {
+            assertThat(first.isConnected()).isTrue();
+            assertThat(second.isConnected()).isTrue();
+        }
+    }
+
+    @Test(timeOut = 30000L)
+    public void testCustomRetryTopicAlreadyListedByFullName() throws Exception {
+        String retryTopic = getNamespace() + "/orders-retry";
+        try (Consumer<byte[]> consumer = pulsarClient.newConsumer()
+                .topic("persistent://" + retryTopic)
+                .subscriptionName("sub")
+                .subscriptionType(SubscriptionType.Shared)
+                .enableRetry(true)
+                .deadLetterPolicy(DeadLetterPolicy.builder()
+                        .maxRedeliverCount(3)
+                        .retryLetterTopic(retryTopic)
+                        .build())
+                .subscribeAsync().get()) {
+            assertThat(consumer.getTopic()).isEqualTo("persistent://" + retryTopic);
+        }
+    }
+
     @Test
     public void testRetryTopicByCustomTopicName() throws Exception {
         final String topic = newTopicName();

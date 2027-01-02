@@ -289,9 +289,26 @@ public class ConsumerBuilderImpl<T> implements ConsumerBuilder<T> {
 
     private void addRetryTopic(ConsumerConfigurationData<T> consumerConf, String retryTopicOfBuilder) {
         synchronized (topicNamesLock) {
-            conf.getTopicNames().add(retryTopicOfBuilder);
+            addRetryTopicIfAbsent(conf.getTopicNames(), retryTopicOfBuilder);
         }
-        consumerConf.getTopicNames().add(consumerConf.getDeadLetterPolicy().getRetryLetterTopic());
+        addRetryTopicIfAbsent(consumerConf.getTopicNames(), consumerConf.getDeadLetterPolicy().getRetryLetterTopic());
+    }
+
+    private static void addRetryTopicIfAbsent(Set<String> topics, String retryTopic) {
+        if (topics.contains(retryTopic)) {
+            return;
+        }
+        // Match short and fully qualified names as MultiTopicsConsumerImpl does. Leave invalid names for
+        // PulsarClientImpl.subscribeAsync to report through the returned future.
+        if (TopicName.isValid(retryTopic)) {
+            TopicName retryName = TopicName.get(retryTopic);
+            for (String topic : topics) {
+                if (TopicName.isValid(topic) && retryName.equals(TopicName.get(topic))) {
+                    return;
+                }
+            }
+        }
+        topics.add(retryTopic);
     }
 
     @Override
