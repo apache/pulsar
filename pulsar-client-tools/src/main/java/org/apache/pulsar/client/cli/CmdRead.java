@@ -228,8 +228,8 @@ public class CmdRead extends AbstractCmdConsume {
         String wsTopic = String.format("%s/%s/%s/%s", topicName.getDomain(), topicName.getTenant(),
                 topicName.getNamespacePortion(), topicName.getLocalName());
 
-        return String.format("%s/ws/v2/reader/%s?messageId=%s", serviceURLWithoutTrailingSlash, wsTopic,
-                webSocketStartMessageId());
+        return String.format("%s/ws/v2/reader/%s?messageId=%s&receiverQueueSize=1",
+                serviceURLWithoutTrailingSlash, wsTopic, webSocketStartMessageId());
     }
 
     @SuppressWarnings("deprecation")
@@ -298,6 +298,7 @@ public class CmdRead extends AbstractCmdConsume {
                         } catch (Exception e) {
                             System.out.println(msg);
                         }
+                        readerSocket.acknowledge(msg);
                         numMessagesRead += 1;
                     }
                 }

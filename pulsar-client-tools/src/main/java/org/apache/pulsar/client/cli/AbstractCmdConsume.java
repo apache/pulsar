@@ -112,12 +112,32 @@ public abstract class AbstractCmdConsume extends AbstractCmd {
         @OnWebSocketMessage
         public synchronized void onMessage(String msg) throws Exception {
             JsonObject message = new Gson().fromJson(msg, JsonObject.class);
+            // Keep the message id check so a message that cannot be acknowledged later is rejected here.
+            message.get(X_PULSAR_MESSAGE_ID).getAsString();
+            this.incomingMessages.put(msg);
+        }
+
+        /** Acknowledge the proxy once the message has been printed. */
+        public void acknowledge(String msg) {
+            JsonObject message = new Gson().fromJson(msg, JsonObject.class);
             JsonObject ack = new JsonObject();
             String messageId = message.get(X_PULSAR_MESSAGE_ID).getAsString();
-            ack.add("messageId", new JsonPrimitive(messageId));
-            // Acking the proxy
-            this.getSession().sendText(ack.toString(), Callback.NOOP);
-            this.incomingMessages.put(msg);
+            ack.add(X_PULSAR_MESSAGE_ID, new JsonPrimitive(messageId));
+            Session currentSession = this.session;
+            if (currentSession != null) {
+                currentSession.sendText(ack.toString(), Callback.NOOP);
+            }
+        }
+
+        /** Ask a pull-mode proxy for more messages. */
+        public void requestPermits(int permits) {
+            JsonObject permit = new JsonObject();
+            permit.add("type", new JsonPrimitive("permit"));
+            permit.add("permitMessages", new JsonPrimitive(permits));
+            Session currentSession = this.session;
+            if (currentSession != null) {
+                currentSession.sendText(permit.toString(), Callback.NOOP);
+            }
         }
 
         public String receive(long timeout, TimeUnit unit) throws Exception {

@@ -351,13 +351,13 @@ public class CmdClientApiRoutingTest {
                 .encodeToString(new MessageIdImpl(12, 34, -1).toByteArray());
         assertThat(cmd.getWebSocketReadUri("persistent://public/default/t"))
                 .isEqualTo("ws://localhost:8080/ws/v2/reader/persistent/public/default/t"
-                        + "?messageId=" + expectedId);
+                        + "?messageId=" + expectedId + "&receiverQueueSize=1");
 
         CmdRead earliest = new CmdRead();
         new CommandLine(earliest).parseArgs("-m", "earliest", "persistent://public/default/t");
         earliest.updateConfig(null, null, "ws://localhost:8080/");
         assertThat(earliest.getWebSocketReadUri("persistent://public/default/t"))
-                .endsWith("?messageId=earliest");
+                .endsWith("?messageId=earliest&receiverQueueSize=1");
     }
 
     @Test
