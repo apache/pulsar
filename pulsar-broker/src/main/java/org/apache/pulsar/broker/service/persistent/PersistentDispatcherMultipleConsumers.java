@@ -1597,13 +1597,28 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
         }
 
         int unAckedMessages = TOTAL_UNACKED_MESSAGES_UPDATER.addAndGet(this, numberOfMessages);
-        if (unAckedMessages >= maxUnackedMessages && maxUnackedMessages > 0
+        boolean reachedUnackedLimit = unAckedMessages >= maxUnackedMessages && maxUnackedMessages > 0;
+        if (reachedUnackedLimit) {
+            beforeBlockingDispatcherOnUnackedMsgs();
+        }
+        if (reachedUnackedLimit
                 && BLOCKED_DISPATCHER_ON_UNACKMSG_UPDATER.compareAndSet(this, FALSE, TRUE)) {
             // block dispatcher if it reaches maxUnAckMsg limit
             log.debug()
                     .attr("unAckedMessages", unAckedMessages)
                     .attr("maxUnackedMessages", maxUnackedMessages)
                     .log("Dispatcher is blocked due to unackMessages reached to max");
+            // The counter update and the flag change are not atomic. Acks can drain the counter between
+            // them, so undo a block set from the stale count and resume reading.
+            int currentUnAckedMessages = totalUnackedMessages;
+            if (isUnackedCountBelowResumeThreshold(currentUnAckedMessages, maxUnackedMessages)
+                    && BLOCKED_DISPATCHER_ON_UNACKMSG_UPDATER.compareAndSet(this, TRUE, FALSE)) {
+                log.debug()
+                        .attr("unAckedMessages", currentUnAckedMessages)
+                        .attr("maxUnackedMessages", maxUnackedMessages)
+                        .log("Dispatcher is unblocked because unacked messages drained while blocking");
+                readMoreEntriesAsync();
+            }
         } else if (topic.getBrokerService().isBrokerDispatchingBlocked()
                 && blockedDispatcherOnUnackedMsgs == TRUE) {
             // unblock dispatcher: if dispatcher is blocked due to broker-unackMsg limit and if it ack back enough
@@ -1615,8 +1630,7 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
                 }
             }
         } else if (blockedDispatcherOnUnackedMsgs == TRUE
-                && (unAckedMessages < maxUnackedMessages / 2 || (maxUnackedMessages == 1 && unAckedMessages == 0))) {
-            // For a limit of one, half the limit rounds down to zero, so resume once drained.
+                && isUnackedCountBelowResumeThreshold(unAckedMessages, maxUnackedMessages)) {
             if (BLOCKED_DISPATCHER_ON_UNACKMSG_UPDATER.compareAndSet(this, TRUE, FALSE)) {
                 log.debug("Dispatcher is unblocked");
                 readMoreEntriesAsync();
@@ -1624,6 +1638,17 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
         }
         // increment broker-level count
         topic.getBrokerService().addUnAckedMessages(this, numberOfMessages);
+    }
+
+    private static boolean isUnackedCountBelowResumeThreshold(int unAckedMessages, int maxUnackedMessages) {
+        // For a limit of one, half the limit rounds down to zero, so resume once drained.
+        return unAckedMessages < maxUnackedMessages / 2
+                || (maxUnackedMessages == 1 && unAckedMessages == 0);
+    }
+
+    @VisibleForTesting
+    void beforeBlockingDispatcherOnUnackedMsgs() {
+        // Test hook for deterministically ordering a block attempt against an acknowledgment drain.
     }
 
     @Override

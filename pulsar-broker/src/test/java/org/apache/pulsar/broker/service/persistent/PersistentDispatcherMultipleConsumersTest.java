@@ -33,6 +33,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import lombok.Cleanup;
@@ -233,6 +234,95 @@ public class PersistentDispatcherMultipleConsumersTest extends SharedPulsarBaseT
         } finally {
             ownedMocks.forEach(mock -> Mockito.framework().clearInlineMock(mock));
             ownedMocks.clear();
+        }
+    }
+
+    @DataProvider
+    public Object[][] staleAckUnackedLimits() {
+        return new Object[][] {{1}, {2}, {4}};
+    }
+
+    @Test(dataProvider = "staleAckUnackedLimits", timeOut = 30_000)
+    public void testStaleAckDoesNotBlockDispatcherAfterUnackedMessagesDrained(int limit) throws Exception {
+        String topicName = newTopicName();
+        String subscriptionName = "sub";
+        admin.topics().createNonPartitionedTopic(topicName);
+        admin.topics().createSubscription(topicName, subscriptionName, MessageId.earliest);
+        PersistentTopic topic = (PersistentTopic) getTopic(topicName, false).join().orElseThrow();
+        PersistentSubscription subscription = topic.getSubscription(subscriptionName);
+        admin.topicPolicies().setMaxUnackedMessagesOnSubscription(topicName, limit);
+        Awaitility.await().untilAsserted(
+                () -> assertThat(topic.getMaxUnackedMessagesOnSubscription()).isEqualTo(limit));
+
+        int initialUnackedMessages = limit + 2;
+        AtomicInteger readRequests = new AtomicInteger();
+        PausingDispatcher dispatcher = new PausingDispatcher(topic, subscription.getCursor(), subscription,
+                readRequests);
+        dispatcher.addUnAckedMessages(initialUnackedMessages);
+        assertThat(dispatcher.isBlockedDispatcherOnUnackedMsgs()).isTrue();
+        assertThat(dispatcher.getTotalUnackedMessages()).isEqualTo(initialUnackedMessages);
+
+        dispatcher.pauseNextBlockAttempt();
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        Future<?> staleAck = null;
+        try {
+            staleAck = executor.submit(() -> dispatcher.addUnAckedMessages(-1));
+            assertThat(dispatcher.awaitPaused()).isTrue();
+            // Drain the remaining messages while the stale ack is paused before its compare-and-set.
+            dispatcher.addUnAckedMessages(-(initialUnackedMessages - 1));
+            assertThat(dispatcher.getTotalUnackedMessages()).isZero();
+            assertThat(dispatcher.isBlockedDispatcherOnUnackedMsgs()).isFalse();
+            int readsAfterDrain = readRequests.get();
+
+            dispatcher.release();
+            staleAck.get(10, TimeUnit.SECONDS);
+            assertThat(dispatcher.isBlockedDispatcherOnUnackedMsgs()).isFalse();
+            assertThat(readRequests.get()).as("the stale block is reverted with a new read")
+                    .isGreaterThan(readsAfterDrain);
+        } finally {
+            dispatcher.release();
+            if (staleAck != null) {
+                staleAck.cancel(true);
+            }
+            executor.shutdownNow();
+        }
+    }
+
+    private static final class PausingDispatcher extends PersistentDispatcherMultipleConsumers {
+        private final AtomicInteger readRequests;
+        private final AtomicBoolean pauseArmed = new AtomicBoolean();
+        private final CountDownLatch paused = new CountDownLatch(1);
+        private final CountDownLatch release = new CountDownLatch(1);
+
+        private PausingDispatcher(PersistentTopic topic, ManagedCursor cursor, PersistentSubscription subscription,
+                                  AtomicInteger readRequests) {
+            super(topic, cursor, subscription);
+            this.readRequests = readRequests;
+        }
+
+        void pauseNextBlockAttempt() {
+            pauseArmed.set(true);
+        }
+
+        boolean awaitPaused() throws InterruptedException {
+            return paused.await(10, TimeUnit.SECONDS);
+        }
+
+        void release() {
+            release.countDown();
+        }
+
+        @Override
+        void beforeBlockingDispatcherOnUnackedMsgs() {
+            if (pauseArmed.compareAndSet(true, false)) {
+                paused.countDown();
+                Awaitility.await().atMost(10, TimeUnit.SECONDS).until(() -> release.getCount() == 0);
+            }
+        }
+
+        @Override
+        public void readMoreEntriesAsync() {
+            readRequests.incrementAndGet();
         }
     }
 
