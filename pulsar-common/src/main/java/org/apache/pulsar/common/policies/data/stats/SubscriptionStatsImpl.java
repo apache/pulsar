@@ -226,6 +226,7 @@ public class SubscriptionStatsImpl implements SubscriptionStats {
         unackedMessages = 0;
         blockedSubscriptionOnUnackedMsgs = false;
         type = null;
+        keySharedMode = null;
         msgRateExpired = 0;
         msgExpired = 0;
         totalMsgExpired = 0;
@@ -273,7 +274,13 @@ public class SubscriptionStatsImpl implements SubscriptionStats {
         this.msgInReplay += stats.msgInReplay;
         this.unackedMessages += stats.unackedMessages;
         this.blockedSubscriptionOnUnackedMsgs |= stats.blockedSubscriptionOnUnackedMsgs;
-        this.type = stats.type;
+        // A partition without a dispatcher reports "None". Use it only if no type has been reported yet.
+        if (stats.type != null && (this.type == null || !"None".equals(stats.type))) {
+            if (stats.keySharedMode != null || !stats.type.equals(this.type)) {
+                this.keySharedMode = stats.keySharedMode;
+            }
+            this.type = stats.type;
+        }
         this.msgRateExpired += stats.msgRateExpired;
         this.msgExpired += stats.msgExpired;
         this.totalMsgExpired += stats.totalMsgExpired;
