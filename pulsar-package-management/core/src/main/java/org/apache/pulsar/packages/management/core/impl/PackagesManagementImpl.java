@@ -275,8 +275,8 @@ public class PackagesManagementImpl implements PackagesManagement {
                 if (!exist) {
                     future.complete(null);
                 } else {
-                    future.completeExceptionally(
-                        new NotFoundException(String.format("Package '%s' already exists", packageName.toString())));
+                    future.completeExceptionally(new FileAlreadyExistsException(
+                            String.format("Package '%s' already exists", packageName)));
                 }
             });
         return future;
