@@ -549,27 +549,35 @@ public class TransactionBufferClientTest extends TransactionTestBase {
 
     @Test
     public void testEndTopicNotExist() throws Exception {
-        String topic = "persistent://" + namespace + "/testEndTopicNotExist";
+        String topic = BrokerTestUtil.newUniqueName("persistent://" + namespace + "/missing-topic");
         String sub = "test";
+        assertThat(admin.topics().getList(namespace)).doesNotContain(topic);
 
-        tbClient.abortTxnOnTopic(topic + "_abort_topic", 1L, 1L, -1L).get();
-        tbClient.commitTxnOnTopic(topic + "_commit_topic", 1L, 1L, -1L).get();
+        assertThat(tbClient.abortTxnOnTopic(topic, 1L, 2L, -1L).get(10, TimeUnit.SECONDS))
+                .isEqualTo(new TxnID(1L, 2L));
+        assertThat(tbClient.commitTxnOnTopic(topic, 1L, 3L, -1L).get(10, TimeUnit.SECONDS))
+                .isEqualTo(new TxnID(1L, 3L));
+        assertThat(tbClient.abortTxnOnSubscription(topic, sub, 1L, 2L, -1L).get(10, TimeUnit.SECONDS))
+                .isEqualTo(new TxnID(1L, 2L));
+        assertThat(tbClient.commitTxnOnSubscription(topic, sub, 1L, 3L, -1L).get(10, TimeUnit.SECONDS))
+                .isEqualTo(new TxnID(1L, 3L));
 
-        tbClient.abortTxnOnSubscription(topic + "_abort_topic", sub, 1L, 1L, -1L).get();
-        tbClient.abortTxnOnSubscription(topic + "_commit_topic", sub, 1L, 1L, -1L).get();
+        assertThat(admin.topics().getList(namespace)).doesNotContain(topic);
     }
 
     @Test
     public void testEndSubNotExist() throws Exception {
-
-        String topic = "persistent://" + namespace + "/testEndTopicNotExist";
+        String topic = BrokerTestUtil.newUniqueName("persistent://" + namespace + "/missing-subscription");
         String sub = "test";
-        admin.topics().createNonPartitionedTopic(topic + "_abort_sub");
+        admin.topics().createNonPartitionedTopic(topic);
+        assertThat(admin.topics().getSubscriptions(topic)).doesNotContain(sub);
 
-        admin.topics().createNonPartitionedTopic(topic + "_commit_sub");
+        assertThat(tbClient.abortTxnOnSubscription(topic, sub, 1L, 2L, -1L).get(10, TimeUnit.SECONDS))
+                .isEqualTo(new TxnID(1L, 2L));
+        assertThat(tbClient.commitTxnOnSubscription(topic, sub, 1L, 3L, -1L).get(10, TimeUnit.SECONDS))
+                .isEqualTo(new TxnID(1L, 3L));
 
-        tbClient.abortTxnOnSubscription(topic + "_abort_topic", sub, 1L, 1L, -1L).get();
-        tbClient.abortTxnOnSubscription(topic + "_commit_topic", sub, 1L, 1L, -1L).get();
+        assertThat(admin.topics().getSubscriptions(topic)).doesNotContain(sub);
     }
 
     /**
