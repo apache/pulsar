@@ -399,7 +399,7 @@ public class FunctionRuntimeManager implements AutoCloseable {
             return;
         } else {
             // query other worker
-            List<WorkerInfo> workerInfoList = this.membershipManager.getCurrentMembership();
+            List<WorkerInfo> workerInfoList = this.membershipManager.getCurrentMembership(uri);
             WorkerInfo workerInfo = null;
             for (WorkerInfo entry : workerInfoList) {
                 if (assignment.getWorkerId().equals(entry.getWorkerId())) {
@@ -617,7 +617,7 @@ public class FunctionRuntimeManager implements AutoCloseable {
         } else {
             // query other worker
 
-            List<WorkerInfo> workerInfoList = this.membershipManager.getCurrentMembership();
+            List<WorkerInfo> workerInfoList = this.membershipManager.getCurrentMembership(uri);
             WorkerInfo workerInfo = null;
             for (WorkerInfo entry : workerInfoList) {
                 if (assignment.getWorkerId().equals(entry.getWorkerId())) {
@@ -680,7 +680,7 @@ public class FunctionRuntimeManager implements AutoCloseable {
             } else {
                 // find the hostname/port of the worker who is the owner
 
-                List<WorkerInfo> workerInfoList = this.membershipManager.getCurrentMembership();
+                List<WorkerInfo> workerInfoList = this.membershipManager.getCurrentMembership(uri);
                 WorkerInfo workerInfo = null;
                 for (WorkerInfo entry : workerInfoList) {
                     if (assignment.getWorkerId().equals(entry.getWorkerId())) {

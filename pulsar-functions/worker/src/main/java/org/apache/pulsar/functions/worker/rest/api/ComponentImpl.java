@@ -228,7 +228,7 @@ public abstract class ComponentImpl implements Component<PulsarWorkerService> {
             } else {
                 // query other worker
 
-                List<WorkerInfo> workerInfoList = worker().getMembershipManager().getCurrentMembership();
+                List<WorkerInfo> workerInfoList = worker().getMembershipManager().getCurrentMembership(uri);
                 WorkerInfo workerInfo = null;
                 for (WorkerInfo entry : workerInfoList) {
                     if (assignment.getWorkerId().equals(entry.getWorkerId())) {
@@ -286,7 +286,7 @@ public abstract class ComponentImpl implements Component<PulsarWorkerService> {
 
                     // find the hostname/port of the worker who is the owner
 
-                    List<WorkerInfo> workerInfoList = worker().getMembershipManager().getCurrentMembership();
+                    List<WorkerInfo> workerInfoList = worker().getMembershipManager().getCurrentMembership(uri);
                     WorkerInfo workerInfo = null;
                     for (WorkerInfo entry : workerInfoList) {
                         if (assignment.getWorkerId().equals(entry.getWorkerId())) {
