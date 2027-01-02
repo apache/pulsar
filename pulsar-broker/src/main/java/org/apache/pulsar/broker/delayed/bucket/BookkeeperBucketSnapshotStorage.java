@@ -326,7 +326,10 @@ public class BookkeeperBucketSnapshotStorage implements BucketSnapshotStorage {
         final CompletableFuture<Enumeration<LedgerEntry>> future = new CompletableFuture<>();
         ledger.asyncReadEntries(firstEntryId, lastEntryId,
                 (rc, handle, entries, ctx) -> {
-                    if (rc != BKException.Code.OK) {
+                    // Only a missing metadata entry makes recovery discard the bucket. Segments can be rebuilt.
+                    if (firstEntryId == 0 && lastEntryId == 0 && rc == BKException.Code.NoSuchEntryException) {
+                        future.completeExceptionally(noSuchEntryException("Read entry", ledger.getId()));
+                    } else if (rc != BKException.Code.OK) {
                         BucketSnapshotPersistenceException failure = bkException("Read entry", rc, ledger.getId());
                         failure.initCause(BKException.create(rc));
                         future.completeExceptionally(failure);
@@ -369,5 +372,13 @@ public class BookkeeperBucketSnapshotStorage implements BucketSnapshotStorage {
         String message = BKException.getMessage(BKException.Code.NoSuchLedgerExistsException)
                 + " - ledger=" + ledgerId + " - operation=" + operation;
         return new BucketNotExistException(message);
+    }
+
+    private static BucketNotExistException noSuchEntryException(String operation, long ledgerId) {
+        String message = BKException.getMessage(BKException.Code.NoSuchEntryException)
+                + " - ledger=" + ledgerId + " - operation=" + operation;
+        BucketNotExistException exception = new BucketNotExistException(message);
+        exception.initCause(BKException.create(BKException.Code.NoSuchEntryException));
+        return exception;
     }
 }
