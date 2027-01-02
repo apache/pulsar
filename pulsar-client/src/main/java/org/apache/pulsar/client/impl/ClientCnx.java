@@ -1542,6 +1542,25 @@ public class ClientCnx extends PulsarHandler {
         return sendRequestAndHandleTimeout(cmd, requestId, RequestType.Command, true);
     }
 
+    CompletableFuture<ProducerResponse> closePendingProducer(long producerId, long createRequestId,
+                                                             long closeRequestId) {
+        var create = pendingRequests.get(createRequestId);
+        CompletableFuture<ProducerResponse> close;
+        if (create != null && !create.hasGotResponse() && ctx.executor().inEventLoop()) {
+            // An off-loop create may still be in the event loop's queue. Don't let an inline close overtake it.
+            close = FutureUtil.composeAsync(() -> sendRequestWithId(
+                    Commands.newCloseProducer(producerId, closeRequestId), closeRequestId), ctx.executor());
+        } else {
+            close = sendRequestWithId(Commands.newCloseProducer(producerId, closeRequestId), closeRequestId);
+        }
+        return close.whenComplete((__, error) -> {
+            // A queued create no longer times out and the broker may only answer the close.
+            if (create != null && removePendingRequest(createRequestId, create)) {
+                create.cancel(false);
+            }
+        });
+    }
+
     /**
      * Send a scalable-topic session request (PIP-468/486) with the standard request
      * bookkeeping — pending-request registration, request-timeout tracking, and
