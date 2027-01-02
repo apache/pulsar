@@ -125,7 +125,6 @@ import org.apache.pulsar.common.api.proto.KeyValue;
 import org.apache.pulsar.common.api.proto.MessageMetadata;
 import org.apache.pulsar.common.compression.CompressionCodec;
 import org.apache.pulsar.common.compression.CompressionCodecProvider;
-import org.apache.pulsar.common.naming.NamespaceBundle;
 import org.apache.pulsar.common.naming.PartitionedManagedLedgerInfo;
 import org.apache.pulsar.common.naming.SystemTopicNames;
 import org.apache.pulsar.common.naming.TopicDomain;
@@ -230,21 +229,21 @@ public class PersistentTopicsBase extends AdminResource {
                                 CommandGetTopicsOfNamespace.Mode.PERSISTENT),
                         properties, topicsSupplier);
             })
-            .thenApply(topics ->
-                topics.stream()
-                    .filter(topic -> {
-                        if (isTransactionInternalName(TopicName.get(topic))) {
-                            return false;
-                        }
-                        if (bundle.isPresent()) {
-                            NamespaceBundle b = pulsar().getNamespaceService().getNamespaceBundleFactory()
-                                .getBundle(TopicName.get(topic));
-                            return b != null && bundle.get().equals(b.getBundleRange());
-                        }
-                        return true;
-                    })
-                    .collect(Collectors.toList())
-            );
+            .thenCompose(topics -> {
+                List<String> userTopics = topics.stream()
+                        .filter(topic -> !isTransactionInternalName(TopicName.get(topic)))
+                        .collect(Collectors.toList());
+                if (bundle.isEmpty() || userTopics.isEmpty()) {
+                    return CompletableFuture.completedFuture(userTopics);
+                }
+                // This can run on the metadata store callback thread, which is needed to load the bundles when they
+                // aren't cached, so the bundles must be loaded without blocking.
+                return pulsar().getNamespaceService().getNamespaceBundleFactory().getBundlesAsync(namespaceName)
+                        .thenApply(bundles -> userTopics.stream()
+                                .filter(topic -> bundle.get().equals(
+                                        bundles.findBundle(TopicName.get(topic)).getBundleRange()))
+                                .collect(Collectors.toList()));
+            });
     }
 
     protected CompletableFuture<List<String>> internalGetPartitionedTopicListAsync() {
