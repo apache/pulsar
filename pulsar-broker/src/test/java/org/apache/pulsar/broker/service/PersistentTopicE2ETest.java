@@ -70,6 +70,7 @@ import org.apache.pulsar.client.api.PulsarClient;
 import org.apache.pulsar.client.api.PulsarClientException;
 import org.apache.pulsar.client.api.PulsarClientException.ProducerBusyException;
 import org.apache.pulsar.client.api.Schema;
+import org.apache.pulsar.client.api.SubscriptionInitialPosition;
 import org.apache.pulsar.client.api.SubscriptionType;
 import org.apache.pulsar.client.api.TypedMessageBuilder;
 import org.apache.pulsar.client.api.schema.SchemaDefinition;
@@ -810,91 +811,53 @@ public class PersistentTopicE2ETest extends BrokerTestBase {
         }
     }
 
-    /**
-     * A topic that has retention policy set to non-0, should not be GCed until it has been inactive for at least the
-     * retention time.
-     */
     @Test
     public void testGcAndRetentionPolicy() throws Exception {
-
-        // Retain data for at-least 10min
-        admin.namespaces().setRetention("prop/ns-abc", new RetentionPolicies(10, 10));
-
-        // 1. Simple successful GC
-        String topicName = "persistent://prop/ns-abc/topic-10";
-        Producer<byte[]> producer = pulsarClient.newProducer().topic(topicName).create();
-        producer.close();
-
-        assertNotNull(pulsar.getBrokerService().getTopicReference(topicName));
-        runGC();
-        // Should not have been deleted, since we have retention
-        assertNotNull(pulsar.getBrokerService().getTopicReference(topicName));
-
-        // Remove retention
-        admin.namespaces().setRetention("prop/ns-abc", new RetentionPolicies());
-        Thread.sleep(300);
-
-        // 2. Topic is not GCed with live connection
-        String subName = "sub1";
-        Consumer<byte[]> consumer = pulsarClient.newConsumer().topic(topicName).subscriptionName(subName).subscribe();
-
-        runGC();
-        assertNotNull(pulsar.getBrokerService().getTopicReference(topicName));
-
-        // 3. Topic with subscription is not GCed even with no connections
-        consumer.close();
-
-        runGC();
-        assertNotNull(pulsar.getBrokerService().getTopicReference(topicName));
-
-        // 4. Topic can be GCed after unsubscribe
-        admin.topics().deleteSubscription(topicName, subName);
-
-        runGC();
-        assertFalse(pulsar.getBrokerService().getTopicReference(topicName).isPresent());
+        verifyGcWithRetention(new RetentionPolicies(10, 10));
     }
 
-    /**
-     * A topic that has retention policy set to -1, should not be GCed until it has been inactive for at least the
-     * retention time and the data should never be deleted.
-     */
     @Test
     public void testInfiniteRetentionPolicy() throws Exception {
-        // Retain data forever
-        admin.namespaces().setRetention("prop/ns-abc", new RetentionPolicies(-1, -1));
+        verifyGcWithRetention(new RetentionPolicies(-1, -1));
+    }
 
-        // 1. Simple successful GC
+    private void verifyGcWithRetention(RetentionPolicies retention) throws Exception {
         String topicName = "persistent://prop/ns-abc/topic-10";
-        Producer<byte[]> producer = pulsarClient.newProducer().topic(topicName).create();
-        producer.close();
-
-        assertNotNull(pulsar.getBrokerService().getTopicReference(topicName));
+        admin.namespaces().setRetention("prop/ns-abc", retention);
+        // Empty topics can always be deleted, even with infinite retention.
+        try (Producer<String> producer = pulsarClient.newProducer(Schema.STRING).topic(topicName).create()) {
+            producer.send("retained");
+        }
+        BrokerService broker = pulsar.getBrokerService();
+        PersistentTopic topic = (PersistentTopic) broker.getTopicReference(topicName).orElseThrow();
+        Awaitility.await().untilAsserted(() ->
+                assertEquals(topic.getHierarchyTopicPolicies().getRetentionPolicies().get(), retention));
         runGC();
-        // Should not have been deleted, since we have retention
-        assertNotNull(pulsar.getBrokerService().getTopicReference(topicName));
+        Assert.assertSame(broker.getTopicReference(topicName).orElseThrow(), topic);
 
-        // Remove retention
-        admin.namespaces().setRetention("prop/ns-abc", new RetentionPolicies());
-        Thread.sleep(300);
-
-        // 2. Topic is not GCed with live connection
         String subName = "sub1";
-        Consumer<byte[]> consumer = pulsarClient.newConsumer().topic(topicName).subscriptionName(subName).subscribe();
+        try (Consumer<String> consumer = pulsarClient.newConsumer(Schema.STRING)
+                .topic(topicName).subscriptionName(subName)
+                .subscriptionInitialPosition(SubscriptionInitialPosition.Earliest).subscribe()) {
+            Message<String> message = consumer.receive(5, TimeUnit.SECONDS);
+            assertNotNull(message);
+            assertEquals(message.getValue(), "retained");
+            consumer.acknowledge(message);
 
+            RetentionPolicies disabled = new RetentionPolicies();
+            admin.namespaces().setRetention("prop/ns-abc", disabled);
+            Awaitility.await().untilAsserted(() ->
+                    assertEquals(topic.getHierarchyTopicPolicies().getRetentionPolicies().get(), disabled));
+            runGC();
+            Assert.assertSame(broker.getTopicReference(topicName).orElseThrow(), topic);
+        }
+
+        // The durable subscription still protects the topic after the consumer closes.
         runGC();
-        assertNotNull(pulsar.getBrokerService().getTopicReference(topicName));
-
-        // 3. Topic with subscription is not GCed even with no connections
-        consumer.close();
-
-        runGC();
-        assertNotNull(pulsar.getBrokerService().getTopicReference(topicName));
-
-        // 4. Topic can be GCed after unsubscribe
+        Assert.assertSame(broker.getTopicReference(topicName).orElseThrow(), topic);
         admin.topics().deleteSubscription(topicName, subName);
-
         runGC();
-        assertFalse(pulsar.getBrokerService().getTopicReference(topicName).isPresent());
+        Awaitility.await().until(() -> broker.getTopicReference(topicName).isEmpty());
     }
 
     /**
