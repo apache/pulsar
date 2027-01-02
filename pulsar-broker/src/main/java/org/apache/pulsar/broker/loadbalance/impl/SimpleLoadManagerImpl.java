@@ -586,7 +586,7 @@ public class SimpleLoadManagerImpl implements LoadManager, Consumer<Notification
         if (!oldQuota.getDynamic() || (Math
                 .abs(newQuota.getMsgRateIn() - oldQuota.getMsgRateIn()) < RESOURCE_QUOTA_MIN_MSGRATE_IN
                 && Math.abs(newQuota.getMsgRateOut() - oldQuota.getMsgRateOut()) < RESOURCE_QUOTA_MIN_MSGRATE_OUT
-                && Math.abs(newQuota.getBandwidthIn() - oldQuota.getBandwidthOut()) < RESOURCE_QUOTA_MIN_BANDWIDTH_IN
+                && Math.abs(newQuota.getBandwidthIn() - oldQuota.getBandwidthIn()) < RESOURCE_QUOTA_MIN_BANDWIDTH_IN
                 && Math.abs(newQuota.getBandwidthOut() - oldQuota.getBandwidthOut()) < RESOURCE_QUOTA_MIN_BANDWIDTH_OUT
                 && Math.abs(newQuota.getMemory() - oldQuota.getMemory()) < RESOURCE_QUOTA_MIN_MEMORY)) {
             needUpdate = false;

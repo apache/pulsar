@@ -18,6 +18,7 @@
  */
 package org.apache.pulsar.broker.loadbalance;
 
+import static org.assertj.core.api.SoftAssertions.assertSoftly;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
@@ -497,6 +498,36 @@ public class LoadBalancerTest {
         assertTrue(Math.abs(quota.getBandwidthIn() - expBandwidthIn) < 1);
         assertTrue(Math.abs(quota.getBandwidthOut() - expBandwidthOut) < 1);
         assertTrue(Math.abs(quota.getMemory() - expMemory) < 1);
+    }
+
+    @Test
+    public void testQuotaWritesCompareInboundBandwidth() throws Exception {
+        PulsarService pulsar = pulsarServices[0];
+        LoadManager loadManager = pulsar.getLoadManager().get();
+        var quotas = pulsar.getBrokerService().getBundlesQuotas();
+        var bundle = pulsar.getNamespaceService().getNamespaceBundleFactory()
+                .getFullBundle(NamespaceName.get("pulsar/primary-ns-quota"));
+
+        // Preallocation caches the quota the load manager will compare with the stored quota.
+        ResourceQuota cached = new ResourceQuota();
+        cached.setBandwidthIn(30_000);
+        cached.setBandwidthOut(30_000);
+        quotas.setResourceQuota(bundle, cached).join();
+        assertTrue(loadManager.getLeastLoaded(bundle).isPresent());
+
+        ResourceQuota stored = new ResourceQuota();
+        stored.setBandwidthIn(20_000);
+        stored.setBandwidthOut(30_000);
+        quotas.setResourceQuota(bundle, stored).join();
+        loadManager.writeResourceQuotasToZooKeeper();
+
+        var resources = pulsar.getPulsarResources().getLoadBalanceResources().getQuotaResources();
+        assertSoftly(softly -> {
+            softly.assertThat(resources.getDefaultQuota().join())
+                    .as("The unchanged default quota has different inbound and outbound bandwidth").isEmpty();
+            softly.assertThat(quotas.getResourceQuota(bundle).join())
+                    .as("Inbound bandwidth changed by exactly 10,000 bytes/s").isEqualTo(cached);
+        });
     }
 
     /*
