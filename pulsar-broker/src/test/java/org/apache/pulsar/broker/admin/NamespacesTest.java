@@ -121,6 +121,7 @@ import org.apache.pulsar.common.policies.data.RetentionPolicies;
 import org.apache.pulsar.common.policies.data.SubscribeRate;
 import org.apache.pulsar.common.policies.data.TenantInfo;
 import org.apache.pulsar.common.policies.data.TenantInfoImpl;
+import org.apache.pulsar.common.policies.data.TenantOperation;
 import org.apache.pulsar.common.policies.data.TopicType;
 import org.apache.pulsar.common.policies.data.impl.DispatchRateImpl;
 import org.apache.pulsar.common.util.FutureUtil;
@@ -1164,7 +1165,7 @@ public class NamespacesTest extends MockedPulsarServiceBaseTest {
             pulsar.getPulsarResources().getTenantResources().createTenant(tenant,
                     new TenantInfoImpl(Set.of(namespaces.clientAppId()), Set.of("use")));
 
-            namespaces.validateTenantOperation(tenant, null);
+            namespaces.validateTenantOperation(tenant, TenantOperation.LIST_NAMESPACES);
         } finally {
             pulsar.getConfiguration().setAuthenticationEnabled(false);
             pulsar.getConfiguration().setAuthorizationEnabled(false);

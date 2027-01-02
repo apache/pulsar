@@ -644,7 +644,16 @@ public class PulsarAuthorizationProvider implements AuthorizationProvider {
                                                                 String role,
                                                                 TenantOperation operation,
                                                                 AuthenticationDataSource authData) {
-        return validateTenantAdminAccess(tenantName, role, authData);
+        switch (operation) {
+            case CREATE_NAMESPACE:
+            case DELETE_NAMESPACE:
+            case LIST_NAMESPACES:
+            case GET_TENANT:
+                return validateTenantAdminAccess(tenantName, role, authData);
+            default:
+                // Tenants themselves are managed by super users, like clusters and brokers.
+                return isSuperUser(role, authData, conf);
+        }
     }
 
     @Override
