@@ -516,6 +516,7 @@ public class NonPersistentSubscription extends AbstractSubscription {
         NonPersistentSubscriptionStatsImpl subStats = new NonPersistentSubscriptionStatsImpl();
         subStats.bytesOutCounter = bytesOutFromRemovedConsumers.longValue();
         subStats.msgOutCounter = msgOutFromRemovedConsumer.longValue();
+        subStats.subscriptionProperties.putAll(getSubscriptionProperties());
 
         NonPersistentDispatcher dispatcher = this.dispatcher;
         if (dispatcher != null) {
@@ -530,7 +531,16 @@ public class NonPersistentSubscription extends AbstractSubscription {
                 subStats.bytesOutCounter += consumerStats.bytesOutCounter;
                 subStats.msgOutCounter += consumerStats.msgOutCounter;
                 subStats.msgRateRedeliver += consumerStats.msgRateRedeliver;
+                subStats.lastConsumedTimestamp =
+                        Math.max(subStats.lastConsumedTimestamp, consumerStats.lastConsumedTimestamp);
             });
+
+            if (dispatcher instanceof NonPersistentDispatcherSingleActiveConsumer singleActiveDispatcher) {
+                Consumer activeConsumer = singleActiveDispatcher.getActiveConsumer();
+                if (activeConsumer != null) {
+                    subStats.activeConsumerName = activeConsumer.consumerName();
+                }
+            }
 
             subStats.filterProcessedMsgCount = dispatcher.getFilterProcessedMsgCount();
             subStats.filterAcceptedMsgCount = dispatcher.getFilterAcceptedMsgCount();
