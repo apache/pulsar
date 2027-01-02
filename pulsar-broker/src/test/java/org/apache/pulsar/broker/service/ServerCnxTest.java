@@ -68,6 +68,7 @@ import java.io.Closeable;
 import java.io.IOException;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -510,6 +511,38 @@ public class ServerCnxTest {
             }
         }
         return updates;
+    }
+
+    @DataProvider
+    public Object[][] connectionLimits() {
+        return new Object[][]{{1, 0}, {0, 1}};
+    }
+
+    @Test(dataProvider = "connectionLimits")
+    public void testRejectedConnectionDoesNotAffectMetrics(int maxConnections, int maxConnectionsPerIp) {
+        svcConfig.setBrokerMaxConnections(maxConnections);
+        svcConfig.setBrokerMaxConnectionsPerIp(maxConnectionsPerIp);
+        @Cleanup("finishAndReleaseAll") EmbeddedChannel accepted = newConnectionFromSameIp(12345);
+        @Cleanup("finishAndReleaseAll") EmbeddedChannel rejected = newConnectionFromSameIp(12346);
+        rejected.runPendingTasks();
+        assertThat(accepted.isActive()).isTrue();
+        assertThat(rejected.isActive()).isFalse();
+
+        accepted.close();
+        var metrics = brokerService.getPulsarStats().getBrokerOperabilityMetrics().generateConnectionMetrics();
+        assertThat(metrics.getMetrics())
+                .containsEntry("brk_active_connections", 0L)
+                .containsEntry("brk_connection_created_total_count", 1L)
+                .containsEntry("brk_connection_closed_total_count", 1L);
+    }
+
+    private EmbeddedChannel newConnectionFromSameIp(int port) {
+        return new EmbeddedChannel(new ServerCnx(pulsar)) {
+            @Override
+            protected InetSocketAddress remoteAddress0() {
+                return new InetSocketAddress("192.0.2.1", port);
+            }
+        };
     }
 
     @Test(timeOut = 30000)
