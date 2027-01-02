@@ -19,6 +19,7 @@
 package org.apache.pulsar.client.impl.schema;
 
 import io.netty.buffer.ByteBuf;
+import java.nio.ByteBuffer;
 import org.apache.pulsar.common.schema.SchemaInfo;
 import org.apache.pulsar.common.schema.SchemaType;
 
@@ -50,6 +51,12 @@ public class BytesSchema extends AbstractSchema<byte[]> {
     @Override
     public byte[] decode(byte[] bytes) {
         return bytes;
+    }
+
+    @Override
+    public byte[] decode(String topic, ByteBuffer data, byte[] schemaId) {
+        // A raw bytes reader needs the original payload even when the producer used an external schema.
+        return decode(data);
     }
 
     @Override
