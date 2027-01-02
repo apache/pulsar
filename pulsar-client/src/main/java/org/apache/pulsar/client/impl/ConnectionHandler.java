@@ -265,6 +265,22 @@ public class ConnectionHandler {
         }
     }
 
+    /**
+     * Reconnects a handler that is ready again after {@link #connectionClosed} ignored a disconnection because of the
+     * state at that time. Does nothing if the handler has a connection or is already reconnecting.
+     */
+    void reconnectIfDisconnected() {
+        // connectionClosed clears the connection before it checks the state, and the caller has set the state to Ready
+        // before this check. If both run at the same time, at least one of them schedules the reconnection.
+        if (cnx() == null && state.compareAndSetState(State.Ready, State.Connecting)) {
+            long delayMs = backoff.next().toMillis();
+            log.info().attr("delaySec", delayMs / 1000.0)
+                    .log("Connection was closed while the handler was closing - Will try again");
+            state.client.timer().newTimeout(timeout -> grabCnx(Optional.ofNullable(explicitHostURI)),
+                    delayMs, TimeUnit.MILLISECONDS);
+        }
+    }
+
     protected void resetBackoff() {
         backoff.reset();
     }

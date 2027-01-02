@@ -636,6 +636,10 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                         }
                         // Also return credits deferred by listener completion or resume().
                         flushAvailablePermitsToBroker(cnx);
+                    } else if (!incomingMessages.isTerminated()) {
+                        // The consumer was disconnected while its state was Closing, which does not reconnect it.
+                        // If it was closed in the meantime, its receiver queue is terminated: don't reconnect it.
+                        connectionHandler.reconnectIfDisconnected();
                     }
                 }
             }
