@@ -160,6 +160,41 @@ public class FunctionConfigUtilsTest {
         assertThat(stored.getInputSpecs().get(pattern).getReceiverQueueSize()).isEqualTo(10);
     }
 
+    @DataProvider
+    public Object[][] patternInputRuntimes() {
+        return new Object[][] {{FunctionConfig.Runtime.JAVA}, {PYTHON}};
+    }
+
+    @Test(dataProvider = "patternInputRuntimes")
+    public void testUpdatePatternInputSpecsWithCustomEncodings(FunctionConfig.Runtime runtime) {
+        String serdePattern = "persistent://public/default/serde-.*";
+        String schemaPattern = "persistent://public/default/schema-.*";
+        ConsumerConfig spec = ConsumerConfig.builder().isRegexPattern(true).receiverQueueSize(10).build();
+        FunctionConfig config = FunctionConfig.builder().name("test-function").runtime(runtime)
+                .className(IdentityFunction.class.getName())
+                .inputSpecs(Map.of(serdePattern, spec, schemaPattern, spec))
+                .customSerdeInputs(Map.of(serdePattern, "org.apache.pulsar.functions.api.utils.DefaultSerDe"))
+                .customSchemaInputs(Map.of(schemaPattern, "{\"schemaType\":\"STRING\"}")).build();
+        FunctionConfigUtils.inferMissingArguments(config, false);
+        FunctionConfig stored = FunctionConfigUtils.convertFromDetails(FunctionConfigUtils.convert(config));
+
+        assertThat(stored.getInputSpecs().get(serdePattern).isRegexPattern()).isTrue();
+        assertThat(stored.getInputSpecs().get(schemaPattern).isRegexPattern()).isTrue();
+        assertThat(FunctionConfigUtils.validateUpdate(stored, config.toBuilder().build()).getInputSpecs())
+                .isEqualTo(stored.getInputSpecs());
+        FunctionConfig scaled = FunctionConfigUtils.validateUpdate(stored, config.toBuilder().parallelism(2).build());
+        assertThat(scaled.getParallelism()).isEqualTo(2);
+        assertThat(scaled.getInputSpecs()).isEqualTo(stored.getInputSpecs());
+
+        FunctionConfig update = config.toBuilder()
+                .customSerdeInputs(Map.of(serdePattern, "new-serde"))
+                .customSchemaInputs(Map.of(schemaPattern, "{\"schemaType\":\"JSON\"}")).build();
+        var inputs = FunctionConfigUtils.validateUpdate(stored, update).getInputSpecs();
+        assertThat(inputs.get(serdePattern).getSerdeClassName()).isEqualTo("new-serde");
+        assertThat(inputs.get(schemaPattern).getSchemaType()).isEqualTo("JSON");
+        assertThat(inputs.values()).allMatch(ConsumerConfig::isRegexPattern);
+    }
+
     @Test
     public void testUpdateTopicsPatternWithCustomSerdeAndInputSpec() {
         String pattern = "persistent://public/default/in-.*";

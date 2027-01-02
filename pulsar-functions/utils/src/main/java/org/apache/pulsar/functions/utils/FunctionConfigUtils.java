@@ -1085,16 +1085,13 @@ public class FunctionConfigUtils {
         }
         if (newConfig.getCustomSerdeInputs() != null) {
             newConfig.getCustomSerdeInputs().forEach((topicName, serdeClassName) ->
-                    inputSpecs.merge(topicName, ConsumerConfig.builder().serdeClassName(serdeClassName)
-                                    .isRegexPattern(preservesTopicsPattern(newConfig, topicName)).build(),
+                    inputSpecs.merge(topicName, ConsumerConfig.builder().serdeClassName(serdeClassName).build(),
                             FunctionConfigUtils::mergeInputEncoding));
         }
         if (newConfig.getCustomSchemaInputs() != null) {
-            newConfig.getCustomSchemaInputs().forEach((topicName, conf) -> {
-                ConsumerConfig customSchema = parseCustomSchemaInput(topicName, conf);
-                customSchema.setRegexPattern(preservesTopicsPattern(newConfig, topicName));
-                inputSpecs.merge(topicName, customSchema, FunctionConfigUtils::mergeInputEncoding);
-            });
+            newConfig.getCustomSchemaInputs().forEach((topicName, conf) ->
+                    inputSpecs.merge(topicName, parseCustomSchemaInput(topicName, conf),
+                            FunctionConfigUtils::mergeInputEncoding));
         }
         if (!inputSpecs.isEmpty()) {
             // toBuilder() shares the map with the existing config used to detect changes.
@@ -1218,10 +1215,6 @@ public class FunctionConfigUtils {
         return mergedConfig;
     }
 
-    private static boolean preservesTopicsPattern(FunctionConfig config, String topicName) {
-        return topicName.equals(config.getTopicsPattern());
-    }
-
     /**
      * Get the batch builder that a function or source config resolves to. The top-level value takes precedence, but
      * convertFromDetails only restores the one in the producer config.
@@ -1267,8 +1260,10 @@ public class FunctionConfigUtils {
     }
 
     private static ConsumerConfig mergeInputEncoding(ConsumerConfig spec, ConsumerConfig encoding) {
-        // Custom mappings define a literal topic and take precedence over the spec's encoding.
-        return mergeInputSpec(encoding, spec, encoding);
+        // The custom map supplies the encoding, while inputSpecs or topicsPattern defines the regex flag.
+        ConsumerConfig merged = mergeInputSpec(encoding, spec, encoding);
+        merged.setRegexPattern(spec.isRegexPattern());
+        return merged;
     }
 
     private static ConsumerConfig mergeInputSpec(ConsumerConfig existing, ConsumerConfig update) {

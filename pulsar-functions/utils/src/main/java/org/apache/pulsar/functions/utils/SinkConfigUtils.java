@@ -652,7 +652,7 @@ public class SinkConfigUtils {
 
         if (newConfig.getInputs() != null) {
             newConfig.getInputs().forEach(topic -> newConfig.getInputSpecs().computeIfAbsent(topic,
-                    key -> literalInputSpec(null, mergedConfig, key)));
+                    key -> inputSpecForUpdate(null, mergedConfig, key)));
         }
         String pattern = newConfig.getTopicsPattern();
         if (!isEmpty(pattern)) {
@@ -670,19 +670,19 @@ public class SinkConfigUtils {
         }
         if (newConfig.getTopicToSerdeClassName() != null) {
             newConfig.getTopicToSerdeClassName().forEach((topicName, serdeClassName) -> {
-                ConsumerConfig spec = literalInputSpec(explicitSpecs.get(topicName), mergedConfig, topicName);
+                ConsumerConfig spec = inputSpecForUpdate(newConfig.getInputSpecs().get(topicName),
+                        mergedConfig, topicName);
                 spec.setSerdeClassName(serdeClassName);
                 spec.setSchemaType(null);
-                spec.setRegexPattern(preservesTopicsPattern(pattern, topicName));
                 newConfig.getInputSpecs().put(topicName, spec);
             });
         }
         if (newConfig.getTopicToSchemaType() != null) {
             newConfig.getTopicToSchemaType().forEach((topicName, schemaType) -> {
-                ConsumerConfig spec = literalInputSpec(explicitSpecs.get(topicName), mergedConfig, topicName);
+                ConsumerConfig spec = inputSpecForUpdate(newConfig.getInputSpecs().get(topicName),
+                        mergedConfig, topicName);
                 spec.setSchemaType(schemaType);
                 spec.setSerdeClassName(null);
-                spec.setRegexPattern(preservesTopicsPattern(pattern, topicName));
                 newConfig.getInputSpecs().put(topicName, spec);
             });
         }
@@ -772,15 +772,13 @@ public class SinkConfigUtils {
         return mergedConfig;
     }
 
-    private static boolean preservesTopicsPattern(String pattern, String topicName) {
-        return topicName.equals(pattern);
-    }
-
-    private static ConsumerConfig literalInputSpec(ConsumerConfig spec, SinkConfig merged, String topic) {
-        // The stored spec is already cloned. An explicit spec may be shared by several topics.
-        ConsumerConfig input = spec == null
-                ? merged.getInputSpecs().getOrDefault(topic, new ConsumerConfig())
-                : ObjectMapperFactory.getMapper().getObjectMapper().convertValue(spec, ConsumerConfig.class);
+    private static ConsumerConfig inputSpecForUpdate(ConsumerConfig spec, SinkConfig merged, String topic) {
+        if (spec != null) {
+            // Keep the flag from inputSpecs or topicsPattern. Several topics may share the same spec.
+            return ObjectMapperFactory.getMapper().getObjectMapper().convertValue(spec, ConsumerConfig.class);
+        }
+        // An input declared only by name or encoding is literal, even if the stored input was a pattern.
+        ConsumerConfig input = merged.getInputSpecs().getOrDefault(topic, new ConsumerConfig());
         input.setRegexPattern(false);
         return input;
     }

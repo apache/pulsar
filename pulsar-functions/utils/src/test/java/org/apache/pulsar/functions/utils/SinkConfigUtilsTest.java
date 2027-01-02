@@ -208,6 +208,37 @@ public class SinkConfigUtilsTest {
     }
 
     @Test
+    public void testUpdatePatternInputSpecsWithCustomEncodings() throws IOException {
+        String serdePattern = "persistent://public/default/serde-.*";
+        String schemaPattern = "persistent://public/default/schema-.*";
+        ConsumerConfig spec = ConsumerConfig.builder().isRegexPattern(true).receiverQueueSize(10).build();
+        SinkConfig config = SinkConfig.builder().name("test-sink").className(NopSink.class.getName())
+                .inputSpecs(Map.of(serdePattern, spec, schemaPattern, spec))
+                .topicToSerdeClassName(Map.of(serdePattern, "org.apache.pulsar.functions.api.utils.DefaultSerDe"))
+                .topicToSchemaType(Map.of(schemaPattern, "STRING")).build();
+        Utils.inferMissingArguments(config);
+        var details = SinkConfigUtils.validateAndExtractDetails(config,
+                new LoadedFunctionPackage(getClass().getClassLoader(), ConnectorDefinition.class), null, true);
+        SinkConfig stored = SinkConfigUtils.convertFromDetails(SinkConfigUtils.convert(config, details));
+
+        assertThat(stored.getInputSpecs().get(serdePattern).isRegexPattern()).isTrue();
+        assertThat(stored.getInputSpecs().get(schemaPattern).isRegexPattern()).isTrue();
+        assertThat(SinkConfigUtils.validateUpdate(stored, config.toBuilder().build()).getInputSpecs())
+                .isEqualTo(stored.getInputSpecs());
+        SinkConfig scaled = SinkConfigUtils.validateUpdate(stored, config.toBuilder().parallelism(2).build());
+        assertThat(scaled.getParallelism()).isEqualTo(2);
+        assertThat(scaled.getInputSpecs()).isEqualTo(stored.getInputSpecs());
+
+        SinkConfig update = config.toBuilder()
+                .topicToSerdeClassName(Map.of(serdePattern, "new-serde"))
+                .topicToSchemaType(Map.of(schemaPattern, "JSON")).build();
+        var inputs = SinkConfigUtils.validateUpdate(stored, update).getInputSpecs();
+        assertThat(inputs.get(serdePattern).getSerdeClassName()).isEqualTo("new-serde");
+        assertThat(inputs.get(schemaPattern).getSchemaType()).isEqualTo("JSON");
+        assertThat(inputs.values()).allMatch(ConsumerConfig::isRegexPattern);
+    }
+
+    @Test
     public void testUpdateTopicsPatternWithCustomSerdeAndInputSpec() throws IOException {
         String pattern = "persistent://public/default/in-.*";
         String serde = "org.apache.pulsar.functions.api.utils.DefaultSerDe";
@@ -577,6 +608,7 @@ public class SinkConfigUtilsTest {
     public void testTopicEncodingCannotTurnRegexIntoLiteralInput() {
         SinkConfig existing = createSinkConfig();
         SinkConfig update = createSinkConfig();
+        update.setInputSpecs(null);
         update.setTopicToSerdeClassName(Map.of("test-input", "test-serde"));
 
         assertThatThrownBy(() -> SinkConfigUtils.validateUpdate(existing, update))
