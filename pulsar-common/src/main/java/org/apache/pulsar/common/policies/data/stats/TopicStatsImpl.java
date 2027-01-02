@@ -104,7 +104,7 @@ public class TopicStatsImpl implements TopicStats {
      * seen in the last check.
      * </p>
      */
-    public long oldestBacklogMessageAgeSeconds;
+    public long oldestBacklogMessageAgeSeconds = -1;
 
     /**
      * The subscription name containing oldest unacknowledged message as recorded in last backlog quota check.
