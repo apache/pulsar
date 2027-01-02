@@ -119,6 +119,62 @@ public class PulsarAdminBuilderImplTest {
     }
 
     @Test
+    public void testReadTimeoutRejectsNonPositiveAndTooLargeValues() {
+        PulsarAdminBuilderImpl builder = new PulsarAdminBuilderImpl();
+
+        assertThatIllegalArgumentException().isThrownBy(() -> builder.readTimeout(0, TimeUnit.MILLISECONDS))
+                .withMessageContaining("readTimeout");
+        assertThatIllegalArgumentException().isThrownBy(() -> builder.readTimeout(-1, TimeUnit.MILLISECONDS))
+                .withMessageContaining("readTimeout");
+        assertThatIllegalArgumentException().isThrownBy(() -> builder.readTimeout(-1, TimeUnit.MICROSECONDS))
+                .withMessageContaining("readTimeout");
+        assertThatIllegalArgumentException().isThrownBy(() -> builder.readTimeout(30, TimeUnit.DAYS))
+                .withMessageContaining("readTimeout");
+        assertThat(builder.getConf().getReadTimeoutMs()).isEqualTo(60_000);
+    }
+
+    @Test
+    public void testReadTimeoutAcceptsPositiveValuesUpToMaxIntMillis() {
+        PulsarAdminBuilderImpl builder = new PulsarAdminBuilderImpl();
+
+        builder.readTimeout(3, TimeUnit.SECONDS);
+        assertThat(builder.getConf().getReadTimeoutMs()).isEqualTo(3000);
+
+        builder.readTimeout(500, TimeUnit.MICROSECONDS);
+        assertThat(builder.getConf().getReadTimeoutMs()).isEqualTo(1);
+
+        builder.readTimeout(Integer.MAX_VALUE, TimeUnit.MILLISECONDS);
+        assertThat(builder.getConf().getReadTimeoutMs()).isEqualTo(Integer.MAX_VALUE);
+    }
+
+    @Test
+    public void testRequestTimeoutRejectsNegativeAndTooLargeValues() {
+        PulsarAdminBuilderImpl builder = new PulsarAdminBuilderImpl();
+
+        assertThatIllegalArgumentException().isThrownBy(() -> builder.requestTimeout(-1, TimeUnit.MILLISECONDS))
+                .withMessageContaining("requestTimeout");
+        assertThatIllegalArgumentException().isThrownBy(() -> builder.requestTimeout(-1, TimeUnit.MICROSECONDS))
+                .withMessageContaining("requestTimeout");
+        assertThatIllegalArgumentException().isThrownBy(() -> builder.requestTimeout(30, TimeUnit.DAYS))
+                .withMessageContaining("requestTimeout");
+        assertThat(builder.getConf().getRequestTimeoutMs()).isEqualTo(60_000);
+    }
+
+    @Test
+    public void testRequestTimeoutAcceptsZeroAndPositiveValuesUpToMaxIntMillis() {
+        PulsarAdminBuilderImpl builder = new PulsarAdminBuilderImpl();
+
+        builder.requestTimeout(0, TimeUnit.MILLISECONDS);
+        assertThat(builder.getConf().getRequestTimeoutMs()).isZero();
+
+        builder.requestTimeout(3, TimeUnit.SECONDS);
+        assertThat(builder.getConf().getRequestTimeoutMs()).isEqualTo(3000);
+
+        builder.requestTimeout(Integer.MAX_VALUE, TimeUnit.MILLISECONDS);
+        assertThat(builder.getConf().getRequestTimeoutMs()).isEqualTo(Integer.MAX_VALUE);
+    }
+
+    @Test
     public void testLoadConfSetsAuthUsingAuthParamsProp() {
         Map<String, Object> confProps = new HashMap<>();
         confProps.put(AUTH_PLUGIN_CLASS_PROP, MOCK_AUTH_SECRET_PLUGIN_CLASS);
