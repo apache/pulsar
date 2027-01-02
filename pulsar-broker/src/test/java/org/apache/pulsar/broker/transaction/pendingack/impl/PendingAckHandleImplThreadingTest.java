@@ -277,6 +277,63 @@ public class PendingAckHandleImplThreadingTest {
         assertThat(handle.getTransactionInPendingAckStats(cumulative).cumulativeAckPosition).isEqualTo("5:2");
     }
 
+    @Test(dataProvider = "individualAckOutcomes")
+    public void testMixedAckSecondMarkFailure(PendingAckOp op) throws Exception {
+        TxnID txn = new TxnID(1, 1);
+        when(subscription.getCursor().getMarkDeletedPosition()).thenReturn(PositionFactory.create(5, -1));
+        when(store.appendCumulativeAck(any(), any())).thenReturn(CompletableFuture.completedFuture(null));
+        when(store.appendIndividualAck(any(), anyList())).thenReturn(CompletableFuture.completedFuture(null));
+        handle.cumulativeAcknowledgeMessage(txn, List.of(PositionFactory.create(5, 2))).get(10, TimeUnit.SECONDS);
+        handle.individualAcknowledgeMessage(txn, positions(5, 5)).get(10, TimeUnit.SECONDS);
+
+        var failure = new ManagedLedgerException("second mark failed");
+        if (op == PendingAckOp.COMMIT) {
+            when(subscription.acknowledgeMessageAsync(anyList(), any(), any()))
+                    .thenReturn(CompletableFuture.completedFuture(null));
+            when(store.appendCommitMark(txn, AckType.Individual)).thenReturn(CompletableFuture.failedFuture(failure));
+            assertThat(handle.commitTxn(txn, Map.of(), 0)).failsWithin(10, TimeUnit.SECONDS)
+                    .withThrowableThat().withCause(failure);
+            var order = inOrder(store);
+            order.verify(store).appendCommitMark(txn, AckType.Cumulative);
+            order.verify(store).appendCommitMark(txn, AckType.Individual);
+        } else {
+            when(store.appendAbortMark(txn, AckType.Individual)).thenReturn(CompletableFuture.completedFuture(null));
+            when(store.appendAbortMark(txn, AckType.Cumulative)).thenReturn(CompletableFuture.failedFuture(failure));
+            assertThat(handle.abortTxn(txn, null, 0)).failsWithin(10, TimeUnit.SECONDS)
+                    .withThrowableThat().withCause(failure);
+            var order = inOrder(store);
+            order.verify(store).appendAbortMark(txn, AckType.Individual);
+            order.verify(store).appendAbortMark(txn, AckType.Cumulative);
+        }
+        verify(subscription, never()).acknowledgeMessageAsync(anyList(), any(), any());
+        assertThat(handle.getTransactionInPendingAckStats(txn).cumulativeAckPosition).isEqualTo("5:2");
+        assertThat(handle.getStats(false).ongoingTxnSize).isOne();
+    }
+
+    @Test
+    public void testMixedAckReplayWithOnlyCumulativeCommitMark() throws Exception {
+        TxnID txn = new TxnID(1, 1);
+        Position cumulative = PositionFactory.create(5, 2);
+        var cursorAck = new CompletableFuture<Void>();
+        // The cumulative position is already persisted, so only the individual ack is recovered.
+        when(subscription.getCursor().getMarkDeletedPosition()).thenReturn(cumulative);
+        when(subscription.acknowledgeMessageAsync(anyList(), eq(AckType.Individual), any())).thenReturn(cursorAck);
+        pinnedExecutor.submit(() -> {
+            handle.handleCumulativeAckRecover(txn, cumulative);
+            handle.handleIndividualAckRecover(txn, positions(5, 5));
+            // Older brokers only wrote this mark for a transaction with both kinds of ack.
+            handle.handleCommit(txn, AckType.Cumulative, Map.of());
+        }).get(10, TimeUnit.SECONDS);
+        verify(subscription).acknowledgeMessageAsync(List.of(PositionFactory.create(5, 5)), AckType.Individual, null);
+
+        // A second mark must not resubmit the cursor operation while its callback is pending.
+        pinnedExecutor.submit(() -> handle.handleCommit(txn, AckType.Individual, Map.of())).get(10, TimeUnit.SECONDS);
+        cursorAck.complete(null);
+        pinnedExecutor.submit(() -> { }).get(10, TimeUnit.SECONDS);
+        verify(subscription).acknowledgeMessageAsync(anyList(), any(), any());
+        assertThat(handle.getStats(false).ongoingTxnSize).isZero();
+    }
+
     @Test
     public void testReplayCumulativeAbortForAnotherTransaction() throws Exception {
         TxnID cumulative = new TxnID(1, 1);

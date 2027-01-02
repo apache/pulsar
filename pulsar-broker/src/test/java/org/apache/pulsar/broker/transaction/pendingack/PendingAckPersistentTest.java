@@ -1436,6 +1436,54 @@ public class PendingAckPersistentTest extends TransactionTestBase {
                 .orElse(null);
     }
 
+    @DataProvider
+    public Object[][] mixedAckOutcomes() {
+        return new Object[][] {{true}, {false}};
+    }
+
+    @Test(timeOut = 60_000, dataProvider = "mixedAckOutcomes")
+    public void testCumulativeAndIndividualAcksInSameTransaction(boolean commit) throws Exception {
+        String topic = BrokerTestUtil.newUniqueName("persistent://" + NAMESPACE1 + "/mixed-acks");
+        String sub = "sub";
+        try (Consumer<Integer> consumer = subscribeWithBatchIndexAck(topic, sub);
+             Producer<Integer> producer = pulsarClient.newProducer(Schema.INT32).topic(topic)
+                     .enableBatching(false).create()) {
+            List<MessageId> ids = new ArrayList<>();
+            for (int i = 0; i < 10; i++) {
+                producer.send(i);
+                Message<Integer> message = consumer.receive(10, TimeUnit.SECONDS);
+                assertThat(message).as("message %s", i).isNotNull();
+                ids.add(message.getMessageId());
+            }
+            Transaction txn = pulsarClient.newTransaction().build().get();
+            consumer.acknowledgeCumulativeAsync(ids.get(2), txn).get();
+            consumer.acknowledgeAsync(ids.get(5), txn).get();
+            consumer.acknowledgeAsync(ids.get(6), txn).get();
+            if (commit) {
+                txn.commit().get();
+            } else {
+                txn.abort().get();
+            }
+        }
+
+        List<Integer> expected = commit ? List.of(3, 4, 7, 8, 9) : List.of(0, 1, 2, 3, 4, 5, 6, 7, 8, 9);
+        for (boolean reload : List.of(false, true)) {
+            if (reload) {
+                admin.topics().unload(topic);
+            }
+            try (Consumer<Integer> consumer = subscribeWithBatchIndexAck(topic, sub)) {
+                PersistentSubscription subscription = getLoadedTopic(topic).getSubscription(sub);
+                assertThat(subscription.getNumberOfEntriesInBacklog(true)).isEqualTo(expected.size());
+                for (int value : expected) {
+                    Message<Integer> message = consumer.receive(10, TimeUnit.SECONDS);
+                    assertThat(message).as("redelivery of %s", value).isNotNull();
+                    assertThat(message.getValue()).isEqualTo(value);
+                }
+                assertThat(subscription.getTransactionPendingAckStats(false).ongoingTxnSize).isZero();
+            }
+        }
+    }
+
     @DataProvider(name = "unloadBeforeCommit")
     public Object[][] unloadBeforeCommit() {
         return new Object[][] {{true}, {false}};
