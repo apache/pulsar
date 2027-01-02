@@ -203,7 +203,7 @@ class OpFindNewest implements ReadEntryCallback {
 
     private Position findPreviousValidPosition(Position searchPosition, ManagedLedgerException exception) {
         Position prevPosition;
-        if (exception instanceof ManagedLedgerException.LedgerNotExistException) {
+        if (ManagedLedgerImpl.isMissingLedger(exception)) {
             prevPosition =
                 ledger.getPreviousPosition(PositionFactory.create(searchPosition.getLedgerId(), -1L));
         } else {
@@ -214,7 +214,7 @@ class OpFindNewest implements ReadEntryCallback {
 
     private Position findNextValidPosition(Position searchPosition, Exception exception) {
         Position nextPosition = null;
-        if (exception instanceof ManagedLedgerException.LedgerNotExistException) {
+        if (ManagedLedgerImpl.isMissingLedger(exception)) {
             Long nextLedgerId = ledger.getNextValidLedger(searchPosition.getLedgerId());
             if (nextLedgerId != null) {
                 // The open ledger's confirmed entries are not reflected in its stored LedgerInfo yet.

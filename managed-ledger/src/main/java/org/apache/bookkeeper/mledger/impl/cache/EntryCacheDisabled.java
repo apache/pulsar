@@ -18,7 +18,7 @@
  */
 package org.apache.bookkeeper.mledger.impl.cache;
 
-import static org.apache.bookkeeper.mledger.impl.ManagedLedgerImpl.createManagedLedgerException;
+import static org.apache.bookkeeper.mledger.impl.ManagedLedgerImpl.createReadException;
 import static org.apache.bookkeeper.mledger.util.ManagedLedgerUtils.NO_MAX_SIZE_LIMIT;
 import io.github.merlimat.slog.Logger;
 import java.util.ArrayList;
@@ -207,7 +207,7 @@ public class EntryCacheDisabled implements EntryCache {
                         }
                     } else {
                         try {
-                            callback.readEntriesFailed(createManagedLedgerException(exception), ctx);
+                            callback.readEntriesFailed(createReadException(exception), ctx);
                         } catch (Throwable t) {
                             log.warn().attr("managedLedger", getName())
                                     .attr("ledgerId", lh.getId())

@@ -147,6 +147,29 @@ public class ManagedCursorSearchTest extends MockedBookKeeperTestCase {
     }
 
     @Test(timeOut = 20000)
+    public void testSearchPastMissingEntryInPartlyLostLedger() throws Exception {
+        ManagedLedgerConfig config = searchConfig(10);
+        config.setAutoSkipNonRecoverableData(true);
+        @Cleanup ManagedLedger ledger = factory.open("search-partly-lost-ledger", config);
+        @Cleanup ManagedCursor cursor = ledger.openCursor("c", InitialPosition.Earliest);
+        cursor.setInactive();
+        List<Position> entries = append(ledger, 12);
+        Position lost = entries.get(5);
+        bkc.setReadHandleInterceptor((id, first, last, data) -> {
+            if (id == lost.getLedgerId() && first <= lost.getEntryId() && last >= lost.getEntryId()) {
+                data.close();
+                return CompletableFuture.failedFuture(new BKException.BKNoSuchLedgerExistsException());
+            }
+            return CompletableFuture.completedFuture(data);
+        });
+
+        // The first probe fails, but the newest match is still in the same ledger.
+        Position target = entries.get(8);
+        var result = find(cursor, lost, entries.getLast(), target, true, new ConcurrentLinkedQueue<>());
+        assertThat(result.get(5, TimeUnit.SECONDS)).isEqualTo(target);
+    }
+
+    @Test(timeOut = 20000)
     public void testSkipMissingLedgerOnlyWithinRange() throws Exception {
         ManagedLedgerConfig config = searchConfig(3);
         config.setAutoSkipNonRecoverableData(true);

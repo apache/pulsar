@@ -20,7 +20,7 @@ package org.apache.bookkeeper.mledger.impl.cache;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static java.util.Objects.requireNonNull;
-import static org.apache.bookkeeper.mledger.impl.ManagedLedgerImpl.createManagedLedgerException;
+import static org.apache.bookkeeper.mledger.impl.ManagedLedgerImpl.createReadException;
 import static org.apache.bookkeeper.mledger.util.ManagedLedgerUtils.NO_MAX_SIZE_LIMIT;
 import static org.apache.pulsar.common.allocator.PulsarByteBufAllocator.ML_CACHE_ALLOCATOR_NAME;
 import com.google.common.annotations.VisibleForTesting;
@@ -348,7 +348,7 @@ public class RangeEntryCacheImpl implements EntryCache {
             // (entry.data is already deallocate due to any race-condition) so, invalidate cache and next time read from
             // the bookie)
             invalidateAllEntries(lh.getId());
-            callback.readEntryFailed(createManagedLedgerException(t), ctx);
+            callback.readEntryFailed(createReadException(t), ctx);
         }
     }
 
@@ -367,7 +367,7 @@ public class RangeEntryCacheImpl implements EntryCache {
             // (entry.data is already deallocate due to any race-condition) so, invalidate cache and next time read from
             // the bookie)
             invalidateAllEntries(lh.getId());
-            callback.readEntriesFailed(createManagedLedgerException(t), ctx);
+            callback.readEntriesFailed(createReadException(t), ctx);
         }
     }
 
