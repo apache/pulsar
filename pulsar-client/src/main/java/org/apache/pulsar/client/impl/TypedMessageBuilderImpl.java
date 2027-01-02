@@ -58,6 +58,7 @@ public class TypedMessageBuilderImpl<T> implements TypedMessageBuilder<T> {
     private final transient TransactionImpl txn;
     private transient T value;
     private transient EncodeData encodedValue;
+    private transient byte[] snapshotPayload;
     private transient boolean hasSeparatedKeyMetadata;
 
     public TypedMessageBuilderImpl(ProducerBase<?> producer, Schema<T> schema) {
@@ -75,53 +76,23 @@ public class TypedMessageBuilderImpl<T> implements TypedMessageBuilder<T> {
 
     /** Encode before deferring a send. A schema may return the caller's mutable byte array. */
     public void snapshotValue() {
-        beforeSend();
-        // beforeSend already stored key/value and schema ID metadata on this builder.
+        if (snapshotPayload != null) {
+            return;
+        }
+        buildPayloadAndMetadata();
         byte[] payload = new byte[content.remaining()];
         content.duplicate().get(payload);
-        encodedValue = new EncodeData(payload);
+        snapshotPayload = payload;
+        encodedValue = null;
         value = null;
     }
 
     private long beforeSend() {
-        content = EMPTY_CONTENT;
-        if (msgMetadata != null) {
-            msgMetadata.clearNullValue();
-            msgMetadata.clearSchemaId();
-            if (hasSeparatedKeyMetadata) {
-                msgMetadata.clearPartitionKey();
-                msgMetadata.clearPartitionKeyB64Encoded();
-                msgMetadata.clearNullPartitionKey();
-                hasSeparatedKeyMetadata = false;
-            }
-        }
-
-        if (encodedValue != null) {
-            content = ByteBuffer.wrap(encodedValue.data());
-            if (encodedValue.hasSchemaId()) {
-                getOrCreateMetadata().setSchemaId(SchemaIdUtil.addMagicHeader(encodedValue.schemaId(), false));
-            }
-        } else if (value == null) {
-            getOrCreateMetadata().setNullValue(true);
+        if (snapshotPayload != null) {
+            // snapshotValue() already set the metadata for this payload.
+            content = ByteBuffer.wrap(snapshotPayload);
         } else {
-            AtomicBoolean isKeyValueSchema = new AtomicBoolean(false);
-            getKeyValueSchema().map(keyValueSchema -> {
-                isKeyValueSchema.set(true);
-                if (keyValueSchema.getKeyValueEncodingType() == KeyValueEncodingType.SEPARATED) {
-                    setSeparateKeyValue(value, keyValueSchema);
-                    return this;
-                } else {
-                    return null;
-                }
-            }).orElseGet(() -> {
-                EncodeData encodeData = schema.encode(getTopic(), value);
-                content = ByteBuffer.wrap(encodeData.data());
-                if (encodeData.hasSchemaId()) {
-                    getOrCreateMetadata().setSchemaId(
-                            SchemaIdUtil.addMagicHeader(encodeData.schemaId(), isKeyValueSchema.get()));
-                }
-                return this;
-            });
+            buildPayloadAndMetadata();
         }
 
         if (txn == null) {
@@ -203,6 +174,7 @@ public class TypedMessageBuilderImpl<T> implements TypedMessageBuilder<T> {
 
     @Override
     public TypedMessageBuilder<T> value(T value) {
+        snapshotPayload = null;
         this.value = value;
         return this;
     }
@@ -216,6 +188,7 @@ public class TypedMessageBuilderImpl<T> implements TypedMessageBuilder<T> {
      */
     public TypedMessageBuilderImpl<T> encodedValue(EncodeData encodedValue) {
         checkArgument(getKeyValueSchema().isEmpty(), "encodedValue is not supported for key/value schemas");
+        snapshotPayload = null;
         this.encodedValue = encodedValue;
         return this;
     }
@@ -400,6 +373,48 @@ public class TypedMessageBuilderImpl<T> implements TypedMessageBuilder<T> {
 
     private String getTopic() {
         return producer != null ? producer.getTopic() : null;
+    }
+
+    private void buildPayloadAndMetadata() {
+        content = EMPTY_CONTENT;
+        if (msgMetadata != null) {
+            msgMetadata.clearNullValue();
+            msgMetadata.clearSchemaId();
+            if (hasSeparatedKeyMetadata) {
+                msgMetadata.clearPartitionKey();
+                msgMetadata.clearPartitionKeyB64Encoded();
+                msgMetadata.clearNullPartitionKey();
+                hasSeparatedKeyMetadata = false;
+            }
+        }
+
+        if (encodedValue != null) {
+            content = ByteBuffer.wrap(encodedValue.data());
+            if (encodedValue.hasSchemaId()) {
+                getOrCreateMetadata().setSchemaId(SchemaIdUtil.addMagicHeader(encodedValue.schemaId(), false));
+            }
+        } else if (value == null) {
+            getOrCreateMetadata().setNullValue(true);
+        } else {
+            AtomicBoolean isKeyValueSchema = new AtomicBoolean(false);
+            getKeyValueSchema().map(keyValueSchema -> {
+                isKeyValueSchema.set(true);
+                if (keyValueSchema.getKeyValueEncodingType() == KeyValueEncodingType.SEPARATED) {
+                    setSeparateKeyValue(value, keyValueSchema);
+                    return this;
+                } else {
+                    return null;
+                }
+            }).orElseGet(() -> {
+                EncodeData encodeData = schema.encode(getTopic(), value);
+                content = ByteBuffer.wrap(encodeData.data());
+                if (encodeData.hasSchemaId()) {
+                    getOrCreateMetadata().setSchemaId(
+                            SchemaIdUtil.addMagicHeader(encodeData.schemaId(), isKeyValueSchema.get()));
+                }
+                return this;
+            });
+        }
     }
 
 }

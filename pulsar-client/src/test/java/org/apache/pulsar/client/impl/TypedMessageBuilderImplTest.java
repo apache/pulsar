@@ -477,6 +477,75 @@ public class TypedMessageBuilderImplTest {
     }
 
     @Test
+    public void testSnapshotPreservesSeparatedKeyValue() {
+        var schema = Schema.KeyValue(Schema.STRING, Schema.STRING, KeyValueEncodingType.SEPARATED);
+        var builder = new TypedMessageBuilderImpl<>(null, schema);
+        var value = new KeyValue<>("order-001", "paid");
+        builder.value(value);
+        builder.snapshotValue();
+
+        var message = (MessageImpl<KeyValue<String, String>>) builder.getMessage();
+        try {
+            assertThat(message.getValue()).isEqualTo(value);
+        } finally {
+            message.getDataBuffer().release();
+            message.recycle();
+        }
+    }
+
+    @Test
+    public void testReplaceKeyValueAfterSnapshot() {
+        var schema = Schema.KeyValue(Schema.STRING, Schema.STRING, KeyValueEncodingType.SEPARATED);
+        var builder = new TypedMessageBuilderImpl<>(null, schema);
+        builder.value(new KeyValue<>("first-key", "first-value"));
+        builder.snapshotValue();
+        var firstMessage = (MessageImpl<?>) builder.getMessage();
+        firstMessage.getDataBuffer().release();
+        firstMessage.recycle();
+
+        var replacement = new KeyValue<String, String>(null, "second-value");
+        builder.value(replacement);
+        var message = (MessageImpl<KeyValue<String, String>>) builder.getMessage();
+        try {
+            assertThat(message.getValue()).isEqualTo(replacement);
+            assertThat(message.hasKey()).isFalse();
+            assertThat(message.hasBase64EncodedKey()).isFalse();
+            assertThat(message.getMessageBuilder().isNullPartitionKey()).isTrue();
+        } finally {
+            message.getDataBuffer().release();
+            message.recycle();
+        }
+    }
+
+    @DataProvider
+    public Object[][] snapshotReplacementModes() {
+        return new Object[][] {{false}, {true}};
+    }
+
+    @Test(dataProvider = "snapshotReplacementModes")
+    public void testReplaceEncodedValueAfterSnapshot(boolean useEncodedReplacement) {
+        var builder = new TypedMessageBuilderImpl<>(null, Schema.BYTES);
+        builder.encodedValue(new EncodeData(new byte[] {1}, new byte[] {2}));
+        builder.snapshotValue();
+        assertThat(builder.getMetadataBuilder().hasSchemaId()).isTrue();
+
+        byte[] replacement = {3};
+        if (useEncodedReplacement) {
+            builder.encodedValue(new EncodeData(replacement));
+        } else {
+            builder.value(replacement);
+        }
+        var message = (MessageImpl<byte[]>) builder.getMessage();
+        try {
+            assertThat(message.getData()).containsExactly(3);
+            assertThat(message.getSchemaId()).isEmpty();
+        } finally {
+            message.getDataBuffer().release();
+            message.recycle();
+        }
+    }
+
+    @Test
     public void testReuseBuilderWithAndWithoutSchemaId() {
         var builder = new TypedMessageBuilderImpl<>(null, Schema.BYTES);
         builder.encodedValue(new EncodeData(new byte[] {1}, new byte[] {2}));
