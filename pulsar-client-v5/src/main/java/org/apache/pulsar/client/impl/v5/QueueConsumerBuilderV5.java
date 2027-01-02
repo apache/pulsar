@@ -22,7 +22,6 @@ import java.time.Duration;
 import java.util.LinkedHashSet;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.TimeUnit;
 import org.apache.pulsar.client.api.v5.PulsarClientException;
 import org.apache.pulsar.client.api.v5.QueueConsumer;
 import org.apache.pulsar.client.api.v5.QueueConsumerBuilder;
@@ -191,12 +190,18 @@ final class QueueConsumerBuilderV5<T> implements QueueConsumerBuilder<T> {
 
     @Override
     public QueueConsumerBuilderV5<T> receiverQueueSize(int receiverQueueSize) {
+        if (receiverQueueSize < 0) {
+            throw new IllegalArgumentException("receiverQueueSize must not be negative");
+        }
         conf.setReceiverQueueSize(receiverQueueSize);
         return this;
     }
 
     @Override
     public QueueConsumerBuilderV5<T> priorityLevel(int priorityLevel) {
+        if (priorityLevel < 0) {
+            throw new IllegalArgumentException("priorityLevel must not be negative");
+        }
         conf.setPriorityLevel(priorityLevel);
         return this;
     }
@@ -220,12 +225,15 @@ final class QueueConsumerBuilderV5<T> implements QueueConsumerBuilder<T> {
 
     @Override
     public QueueConsumerBuilderV5<T> acknowledgmentGroupTime(Duration delay) {
-        conf.setAcknowledgementsGroupTimeMicros(TimeUnit.MICROSECONDS.convert(delay));
+        conf.setAcknowledgementsGroupTimeMicros(V5Utils.acknowledgmentGroupTimeMicros(delay));
         return this;
     }
 
     @Override
     public QueueConsumerBuilderV5<T> maxAcknowledgmentGroupSize(int size) {
+        if (size <= 0) {
+            throw new IllegalArgumentException("maxAcknowledgmentGroupSize must be positive");
+        }
         conf.setMaxAcknowledgmentGroupSize(size);
         return this;
     }
