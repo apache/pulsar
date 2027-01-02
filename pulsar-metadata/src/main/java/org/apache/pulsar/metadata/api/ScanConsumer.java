@@ -18,6 +18,9 @@
  */
 package org.apache.pulsar.metadata.api;
 
+import java.util.concurrent.CompletionException;
+import org.apache.pulsar.common.util.FutureUtil;
+
 /**
  * Streaming consumer for {@link MetadataStore#scanChildren} and {@link MetadataStore#scanByIndex}
  * results.
@@ -40,7 +43,8 @@ public interface ScanConsumer {
     /**
      * Called at most once when the scan fails. After this call no further callbacks are made.
      *
-     * @param throwable the cause of the failure
+     * @param throwable the scan failure, which may be wrapped in a {@link CompletionException}.
+     *                  Use {@link FutureUtil#unwrapCompletionException(Throwable)} before checking its type.
      */
     void onError(Throwable throwable);
 

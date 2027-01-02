@@ -18,6 +18,7 @@
  */
 package org.apache.pulsar.metadata;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.expectThrows;
@@ -39,6 +40,10 @@ import org.apache.pulsar.metadata.api.MetadataStoreException;
 import org.apache.pulsar.metadata.api.Option;
 import org.apache.pulsar.metadata.api.ScanConsumer;
 import org.apache.pulsar.metadata.api.extended.MetadataStoreExtended;
+import org.apache.pulsar.metadata.impl.ZKMetadataStore;
+import org.apache.zookeeper.KeeperException;
+import org.apache.zookeeper.MockZooKeeper;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 public class MetadataStoreScanChildrenTest extends BaseMetadataStoreTest {
@@ -161,6 +166,34 @@ public class MetadataStoreScanChildrenTest extends BaseMetadataStoreTest {
         for (GetResult r : consumer.records) {
             assertTrue(!r.getStat().getPath().endsWith("__seq_counter__"),
                     "counter sidecar leaked through scanChildren: " + r.getStat().getPath());
+        }
+    }
+
+    @DataProvider
+    public Object[][] scanModes() {
+        return new Object[][] {{false}, {true}};
+    }
+
+    @Test(dataProvider = "scanModes")
+    public void scanPreservesWrappedChildReadFailure(boolean useIndexScan) throws Exception {
+        try (var zooKeeper = MockZooKeeper.newInstance();
+             var metadataStore = new ZKMetadataStore(zooKeeper)) {
+            String parentPath = newKey();
+            String childPath = parentPath + "/child";
+            metadataStore.put(childPath, new byte[0], Optional.of(-1L)).get(5, TimeUnit.SECONDS);
+            // Both default scans must list the parent successfully before the child read fails.
+            zooKeeper.failConditional(KeeperException.Code.NOAUTH,
+                    (operation, path) -> operation == MockZooKeeper.Op.GET && childPath.equals(path));
+
+            var scanConsumer = new CollectingConsumer();
+            var scanFuture = useIndexScan
+                    ? metadataStore.scanByIndex(parentPath, "idx", null, null, metadataEntry -> true, scanConsumer)
+                    : metadataStore.scanChildren(parentPath, scanConsumer);
+            // Observe the same wrapper as onError before get() unwraps it.
+            Throwable scanFailure = scanFuture.handle((ignored, error) -> error).get(5, TimeUnit.SECONDS);
+            assertThat(scanFailure).isSameAs(scanConsumer.error.get()).isInstanceOf(CompletionException.class)
+                    .cause().isInstanceOf(MetadataStoreException.class)
+                    .hasCauseInstanceOf(KeeperException.NoAuthException.class);
         }
     }
 

@@ -31,13 +31,17 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 import lombok.Cleanup;
 import org.apache.pulsar.metadata.api.GetResult;
@@ -45,8 +49,10 @@ import org.apache.pulsar.metadata.api.MetadataEvent;
 import org.apache.pulsar.metadata.api.MetadataEventSynchronizer;
 import org.apache.pulsar.metadata.api.MetadataStore;
 import org.apache.pulsar.metadata.api.MetadataStoreConfig;
+import org.apache.pulsar.metadata.api.MetadataStoreException;
 import org.apache.pulsar.metadata.api.MetadataStoreFactory;
 import org.apache.pulsar.metadata.api.NotificationType;
+import org.apache.pulsar.metadata.api.Option;
 import org.apache.pulsar.metadata.api.Stat;
 import org.apache.pulsar.metadata.api.extended.CreateOption;
 import org.apache.pulsar.metadata.api.extended.SessionEvent;
@@ -281,6 +287,63 @@ public class LocalMemoryMetadataStoreTest {
         MetadataEvent event = sync.notifiedEvents.get(path);
         assertThat(event.getType()).isEqualTo(NotificationType.Deleted);
         assertThat(sync.listener.apply(event)).succeedsWithin(5, TimeUnit.SECONDS);
+    }
+
+    @Test
+    public void testSyncListenerIgnoresWrappedVersionConflict() throws Exception {
+        var synchronizer = new TestMetadataEventSynchronizer();
+        var capturedWriteFailure = new AtomicReference<Throwable>();
+        @Cleanup
+        MetadataStore metadataStore = new LocalMemoryMetadataStore("memory:local",
+                MetadataStoreConfig.builder().synchronizer(synchronizer).build()) {
+            @Override
+            public CompletableFuture<Stat> storePut(String nodePath, byte[] nodeValue, Optional<Long> expectedVersion,
+                                                    Set<Option> options) {
+                // The extra wrapper puts BadVersionException two levels deep in handleMetadataEvent.
+                return super.storePut(nodePath, nodeValue, expectedVersion, options)
+                        .exceptionallyCompose(writeFailure -> {
+                            capturedWriteFailure.set(writeFailure);
+                            return CompletableFuture.failedFuture(new ExecutionException(writeFailure));
+                        });
+            }
+        };
+
+        String path = "/test";
+        byte[] originalValue = "original".getBytes(StandardCharsets.UTF_8);
+        byte[] currentValue = "current".getBytes(StandardCharsets.UTF_8);
+        Stat originalEntry = metadataStore.put(path, originalValue, Optional.empty()).get(5, TimeUnit.SECONDS);
+        Stat currentEntry = metadataStore.put(path, currentValue, Optional.empty()).get(5, TimeUnit.SECONDS);
+
+        // A later timestamp keeps the listener from filtering out the event before the write.
+        MetadataEvent staleEvent = new MetadataEvent(path, originalValue, emptySet, originalEntry.getVersion(),
+                currentEntry.getModificationTimestamp() + 1, "remote-cluster", NotificationType.Modified);
+        synchronizer.listener.apply(staleEvent).get(5, TimeUnit.SECONDS);
+        assertThat(capturedWriteFailure.get()).isInstanceOf(MetadataStoreException.BadVersionException.class);
+        assertThat(metadataStore.get(path).get(5, TimeUnit.SECONDS).orElseThrow().getValue()).isEqualTo(currentValue);
+    }
+
+    @Test
+    public void putWithSequenceKeysPreservesCounterWriteFailure() throws Exception {
+        String sequencePrefix = "/events";
+        String counterPath = AbstractMetadataStore.sequenceCounterPath(sequencePrefix);
+        // The counter retry check must preserve the async wrapper on non-conflict failures.
+        var counterWriteFailure = new CompletionException(new MetadataStoreException("counter write failed"));
+        try (var metadataStore = new LocalMemoryMetadataStore("memory:local", MetadataStoreConfig.builder().build()) {
+            @Override
+            public CompletableFuture<Stat> storePut(String nodePath, byte[] nodeValue, Optional<Long> expectedVersion,
+                                                    Set<Option> options) {
+                // Let the data write succeed if the sequence counter is accidentally skipped.
+                if (counterPath.equals(nodePath)) {
+                    return CompletableFuture.failedFuture(counterWriteFailure);
+                }
+                return super.storePut(nodePath, nodeValue, expectedVersion, options);
+            }
+        }) {
+            var sequenceWriteFuture = metadataStore.put(sequencePrefix, new byte[0], Optional.empty(),
+                    Set.of(new Option.SequenceKeysDeltas(List.of(1L))));
+            assertThat(sequenceWriteFuture.handle((ignored, error) -> error).get(5, TimeUnit.SECONDS))
+                    .isSameAs(counterWriteFailure);
+        }
     }
 
     static class TestMetadataEventSynchronizer implements MetadataEventSynchronizer {
