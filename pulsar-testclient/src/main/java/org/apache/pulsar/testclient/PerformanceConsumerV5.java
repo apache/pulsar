@@ -19,7 +19,10 @@
 package org.apache.pulsar.testclient;
 
 import static org.apache.commons.lang3.StringUtils.isNotBlank;
+import com.google.common.annotations.VisibleForTesting;
 import io.netty.util.concurrent.DefaultThreadFactory;
+import java.io.IOException;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.List;
@@ -38,7 +41,8 @@ import org.apache.pulsar.client.api.v5.QueueConsumerBuilder;
 import org.apache.pulsar.client.api.v5.StreamConsumer;
 import org.apache.pulsar.client.api.v5.StreamConsumerBuilder;
 import org.apache.pulsar.client.api.v5.Transaction;
-import org.apache.pulsar.client.api.v5.auth.PemFileKeyProvider;
+import org.apache.pulsar.client.api.v5.auth.EncryptionKey;
+import org.apache.pulsar.client.api.v5.auth.PrivateKeyProvider;
 import org.apache.pulsar.client.api.v5.config.ConsumerEncryptionPolicy;
 import org.apache.pulsar.client.api.v5.config.SubscriptionInitialPosition;
 import org.apache.pulsar.client.api.v5.config.TransactionPolicy;
@@ -249,19 +253,24 @@ public class PerformanceConsumerV5 extends
         void ackTxn(MessageId messageId, Transaction txn) throws Exception;
     }
 
-    private ConsumerEncryptionPolicy buildEncryptionPolicyOrNull() {
+    @VisibleForTesting
+    ConsumerEncryptionPolicy buildEncryptionPolicyOrNull() {
         if (!isNotBlank(arguments.encKeyFile)) {
             return null;
         }
-        // We do not know the key name from --encryption-key-value-file alone; PemFileKeyProvider
-        // expects a name → path mapping. Register the file under the same name the producer side
-        // used (defaults to the file path's last component if unset upstream).
-        String keyName = Path.of(arguments.encKeyFile).getFileName().toString();
-        PemFileKeyProvider keys = PemFileKeyProvider.builder()
-                .privateKey(keyName, Path.of(arguments.encKeyFile))
-                .build();
+        // We do not know the key name from --encryption-key-value-file alone; the private key is
+        // loaded once and returned for any key name, mirroring the v4 defaultCryptoKeyReader and
+        // V5MessageSupport.buildFileDecryptionPolicy.
+        final byte[] keyBytes;
+        try {
+            keyBytes = Files.readAllBytes(Path.of(arguments.encKeyFile));
+        } catch (IOException e) {
+            throw new IllegalArgumentException("Failed to read decryption key from " + arguments.encKeyFile, e);
+        }
+        PrivateKeyProvider provider = (keyName, metadata) ->
+                CompletableFuture.completedFuture(EncryptionKey.of(keyBytes));
         return ConsumerEncryptionPolicy.builder()
-                .privateKeyProvider(keys)
+                .privateKeyProvider(provider)
                 .build();
     }
 
