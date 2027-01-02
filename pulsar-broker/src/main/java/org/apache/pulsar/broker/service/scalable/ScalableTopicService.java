@@ -90,6 +90,8 @@ public class ScalableTopicService {
      * initialize() attempt rather than racing to create separate instances.
      */
     private final ConcurrentHashMap<String, ControllerEntry> controllers = new ConcurrentHashMap<>();
+    // Under the service monitor, together with publishing new entries.
+    private boolean controllersStopped;
 
     /**
      * A topic's controller, and the order of the registrations and unsubscribes that wait for it: they are put and
@@ -97,6 +99,12 @@ public class ScalableTopicService {
      */
     static final class ControllerEntry extends CompletableFuture<ScalableTopicController> {
         private final FutureUtil.Sequencer<Void> sessionChanges = FutureUtil.Sequencer.create();
+        // Shutdown must reach a controller even while its initialization is restoring sessions.
+        private final ScalableTopicController controller;
+
+        ControllerEntry(ScalableTopicController controller) {
+            this.controller = controller;
+        }
     }
 
     private final Map<WeakReference<PersistentTopic>, ScheduledFuture<?>> ownerChecks = new HashMap<>();
@@ -170,7 +178,7 @@ public class ScalableTopicService {
     }
 
     public void close() {
-        stopControllerOwnerChecks();
+        stopControllerTasks();
         closeMetrics();
         log.info().attr("controllerCount", controllers.size())
                 .log("Closing ScalableTopicService, releasing controllers");
@@ -202,6 +210,18 @@ public class ScalableTopicService {
     }
 
     // --- Controller management ---
+
+    /**
+     * Stop local tasks before the broker shuts down its executor. Do not wait for controller
+     * initialization or release elections here: PulsarService closes the coordination service separately.
+     */
+    public void stopControllerTasks() {
+        synchronized (this) {
+            controllersStopped = true;
+            stopControllerOwnerChecks();
+        }
+        controllers.values().forEach(entry -> entry.controller.stop());
+    }
 
     /** Cancel delayed checks before the broker shuts down its shared executor. */
     public synchronized void stopControllerOwnerChecks() {
@@ -283,34 +303,51 @@ public class ScalableTopicService {
     @VisibleForTesting
     ControllerEntry controllerEntry(TopicName topic) {
         String key = topic.toString();
-        return controllers.compute(key,
-                (k, existing) -> existing == null || isClosed(existing) ? newController(key, topic) : existing);
+        ControllerEntry existing = controllers.get(key);
+        if (existing != null && !existing.controller.isClosed()) {
+            return existing;
+        }
+        ControllerEntry entry;
+        synchronized (this) {
+            if (controllersStopped) {
+                entry = new ControllerEntry(null);
+                entry.completeExceptionally(new IllegalStateException("Scalable topic service is stopping"));
+                return entry;
+            }
+            existing = controllers.get(key);
+            if (existing != null && !existing.controller.isClosed()) {
+                return existing;
+            }
+            entry = new ControllerEntry(
+                    new ScalableTopicController(topic, resources, brokerService, coordinationService));
+            controllers.put(key, entry);
+        }
+        // Publish before starting any work that can schedule a task, outside the service monitor.
+        initializeController(key, topic, entry);
+        return entry;
     }
 
     private CompletableFuture<ScalableTopicController> whenServing(TopicName topic, ControllerEntry stored) {
         String key = topic.toString();
-        // Evict failed futures so subsequent callers can retry. This runs *outside*
-        // compute, so modifying the map here is safe.
+        // Evict failed futures so subsequent callers can retry.
         return stored.exceptionally(ex -> {
             controllers.remove(key, stored);
             throw new RuntimeException("Failed to initialize controller for " + topic, ex);
         }).thenCompose(this::awaitTakeOver);
     }
 
-    private ControllerEntry newController(String key, TopicName topic) {
-        ScalableTopicController controller = new ScalableTopicController(
-                topic, resources, brokerService, coordinationService);
+    private void initializeController(String key, TopicName topic, ControllerEntry future) {
+        ScalableTopicController controller = future.controller;
         controller.setMetrics(metrics);
         if (consumerMetrics != null) {
             controller.setRebalanceListener(consumerMetrics::recordRebalance);
         }
-        ControllerEntry future = new ControllerEntry();
         // Released once its topic is deleted: the admin delete stops the controller on the
         // broker serving it, not the ones other brokers hold for the topic. Closed before it is
         // removed, as in releaseController().
         controller.setTopicDeletedAction(() -> controller.close()
                 .whenComplete((__, ___) -> controllers.remove(key, future)));
-        controller.initialize().whenComplete((__, ex) -> {
+        FutureUtil.supplySafely(controller::initialize).whenComplete((__, ex) -> {
             if (ex == null) {
                 future.complete(controller);
             } else {
@@ -324,7 +361,6 @@ public class ScalableTopicService {
                 future.completeExceptionally(ex);
             }
         });
-        return future;
     }
 
     /**
@@ -349,10 +385,6 @@ public class ScalableTopicService {
             return null;
         }));
         return result;
-    }
-
-    private static boolean isClosed(CompletableFuture<ScalableTopicController> controller) {
-        return controller.isDone() && !controller.isCompletedExceptionally() && controller.join().isClosed();
     }
 
     private CompletableFuture<ScalableTopicController> awaitTakeOver(ScalableTopicController controller) {

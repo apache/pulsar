@@ -36,6 +36,7 @@ import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import org.apache.pulsar.broker.PulsarService;
 import org.apache.pulsar.broker.ServiceConfiguration;
@@ -404,6 +405,20 @@ public class ScalableTopicControllerAutoScaleTest {
         Awaitility.await().atMost(Duration.ofSeconds(20)).untilAsserted(
                 () -> assertEquals(activeSegmentCount(), 4,
                         "4 consumers must drive convergence to 4 segments"));
+    }
+
+    @Test
+    public void testCloseCancelsPostSplitEvaluation() throws Exception {
+        config.setScalableTopicSplitCooldownSeconds(3600);
+        startController(2);
+        resources.reportSegmentLoadAsync(topicName, 0, new SegmentLoadStats(20_000, 0, 0, 0)).get();
+        controller.evaluateAutoScaleForTest().get();
+        assertEquals(activeSegmentCount(), 3);
+
+        controller.close().get();
+        scheduler.shutdown();
+        assertThat(scheduler.awaitTermination(2, TimeUnit.SECONDS))
+                .as("shutdown must not wait for the split cooldown").isTrue();
     }
 
     @Test

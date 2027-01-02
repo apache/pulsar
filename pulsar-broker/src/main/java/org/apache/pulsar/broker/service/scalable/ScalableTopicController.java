@@ -149,6 +149,9 @@ public class ScalableTopicController {
     /** Periodic auto split/merge evaluation task (PIP-483). Non-null only while leader. */
     private volatile ScheduledFuture<?> autoScaleTask;
 
+    /** One-shot election retries and post-scaling evaluations. Guarded by this. */
+    private final Set<ScheduledFuture<?>> delayedTasks = new HashSet<>();
+
     /** Each election term owns its evaluation gate and its coalesced re-run request. */
     private volatile AutoScaleEvaluationState autoScaleEvaluation = new AutoScaleEvaluationState();
 
@@ -336,7 +339,7 @@ public class ScalableTopicController {
                     long delayMs = backoff.next().toMillis();
                     log.warn().attr("retryInMs", delayMs).exceptionMessage(ex)
                             .log("Failed to re-elect after the controller lock was released");
-                    scheduler().schedule(() -> reElect(backoff), delayMs, TimeUnit.MILLISECONDS);
+                    scheduleDelayedTask(() -> reElect(backoff), delayMs);
                 });
     }
 
@@ -519,7 +522,7 @@ public class ScalableTopicController {
             }
             log.warn().attr("retryDelayMs", retryDelayMs).exceptionMessage(ex)
                     .log("Failed to take over as the scalable topic leader, retrying");
-            scheduler().schedule(() -> startTakeOver(term), retryDelayMs, TimeUnit.MILLISECONDS);
+            scheduleDelayedTask(() -> startTakeOver(term), retryDelayMs);
             return null;
         });
     }
@@ -715,6 +718,29 @@ public class ScalableTopicController {
         return brokerService.getPulsar().getExecutor();
     }
 
+    private synchronized void scheduleDelayedTask(Runnable task, long delayMs) {
+        if (closed) {
+            return;
+        }
+        // Several cooldowns can overlap. Retain each handle only until its callback starts.
+        class DelayedTask implements Runnable {
+            private ScheduledFuture<?> future;
+
+            @Override
+            public void run() {
+                synchronized (ScalableTopicController.this) {
+                    if (!delayedTasks.remove(future)) {
+                        return;
+                    }
+                }
+                task.run();
+            }
+        }
+        var delayed = new DelayedTask();
+        delayed.future = scheduler().schedule(delayed, delayMs, TimeUnit.MILLISECONDS);
+        delayedTasks.add(delayed.future);
+    }
+
     private void runGcTickSafely() {
         if (!isLeader() || closed) {
             return;
@@ -862,7 +888,7 @@ public class ScalableTopicController {
                         if (evaluation.reEvaluate().getAndSet(false) && evaluation == autoScaleEvaluation) {
                             // Re-run off the completion thread for the trigger(s) coalesced
                             // while this evaluation was in flight.
-                            scheduler().execute(() -> runAutoScaleSafely("coalesced", evaluation));
+                            scheduleDelayedTask(() -> runAutoScaleSafely("coalesced", evaluation), 0);
                         }
                     });
         } catch (Throwable t) {
@@ -996,7 +1022,7 @@ public class ScalableTopicController {
             return;
         }
         AutoScaleEvaluationState evaluation = autoScaleEvaluation;
-        scheduler().schedule(() -> runAutoScaleSafely(trigger, evaluation), delayMs, TimeUnit.MILLISECONDS);
+        scheduleDelayedTask(() -> runAutoScaleSafely(trigger, evaluation), delayMs);
     }
 
     /**
@@ -2982,6 +3008,12 @@ public class ScalableTopicController {
         // holding its own): ScalableTopicService replaces a controller seen closed, and the
         // replacement gets an election of its own only once this one is closed.
         CompletableFuture<Void> electionClosed = leaderElection.asyncClose();
+        stop();
+        return electionClosed;
+    }
+
+    /** Stop serving and cancel local tasks without waiting for the metadata store. */
+    void stop() {
         CompletableFuture<Void> endedTerm;
         synchronized (this) {
             closed = true;
@@ -2992,10 +3024,11 @@ public class ScalableTopicController {
             cancelGcTask();
             cancelAutoScaleTask();
             cancelLayoutRecovery();
+            delayedTasks.forEach(task -> task.cancel(false));
+            delayedTasks.clear();
             closeSubscriptions(false);
         }
         endedTerm.complete(null);
-        return electionClosed;
     }
 
     public boolean isClosed() {
