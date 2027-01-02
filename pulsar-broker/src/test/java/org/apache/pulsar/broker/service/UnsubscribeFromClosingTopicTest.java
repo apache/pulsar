@@ -32,6 +32,7 @@ import lombok.Cleanup;
 import org.apache.pulsar.broker.service.BrokerServiceException.TopicFencedException;
 import org.apache.pulsar.broker.service.persistent.PersistentSubscription;
 import org.apache.pulsar.broker.service.persistent.PersistentTopic;
+import org.apache.pulsar.client.admin.PulsarAdminException;
 import org.apache.pulsar.client.admin.PulsarAdminException.ServerSideErrorException;
 import org.apache.pulsar.client.api.Consumer;
 import org.apache.pulsar.client.api.MessageId;
@@ -130,7 +131,9 @@ public class UnsubscribeFromClosingTopicTest extends SharedPulsarBaseTest {
         assertThat(closed.isClosingOrDeleting()).isFalse();
         assertThat(getTopicReference(topic)).containsSame(closed);
 
-        assertThatThrownBy(() -> admin.topics().delete(topic, true)).isInstanceOf(ServerSideErrorException.class);
+        assertThatThrownBy(() -> admin.topics().delete(topic, true))
+                .isInstanceOfSatisfying(PulsarAdminException.class, error -> assertThat(error.getStatusCode())
+                        .as("status code of the delete of the closed topic").isEqualTo(503));
         assertThat(admin.schemas().getSchemaInfo(topic).getType()).isEqualTo(SchemaType.STRING);
         assertThat(admin.topics().getSubscriptions(topic)).containsExactly("sub");
 

@@ -84,6 +84,7 @@ import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.util.FutureUtil;
 import org.assertj.core.api.SoftAssertions;
 import org.awaitility.Awaitility;
+import org.mockito.invocation.InvocationOnMock;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.DataProvider;
@@ -637,6 +638,93 @@ public class BrokerServiceTopicDeletionTest {
         topic.close().get(10, TimeUnit.SECONDS);
         assertThat(service.getBrokerService().getTopicReference(name)).as("the topic after its close").isEmpty();
         return service;
+    }
+
+    private enum DeleteRequest {
+        TOPIC, PARTITIONED_TOPIC, NAMESPACE
+    }
+
+    @DataProvider
+    public Object[][] deleteRequest() {
+        return new Object[][] {{DeleteRequest.TOPIC}, {DeleteRequest.PARTITIONED_TOPIC}, {DeleteRequest.NAMESPACE}};
+    }
+
+    // A partitioned-topic delete and a namespace delete delete their topics through the topic delete endpoint, and
+    // pass on its status.
+    @Test(dataProvider = "deleteRequest", timeOut = 90000)
+    public void testAdminDeleteAnswers503WhenTheBundleIsReleasedAfterTheOwnershipCheck(DeleteRequest request)
+            throws Exception {
+        context.close();
+        context = null;
+        String name = "persistent://prop/ns-abc/refused-delete-" + UUID.randomUUID();
+        String refusedTopic = request == DeleteRequest.PARTITIONED_TOPIC
+                ? TopicName.get(name).getPartition(0).toString() : name;
+        TopicName refusedTopicName = TopicName.get(refusedTopic);
+        AtomicReference<NamespaceBundle> bundleToRelease = new AtomicReference<>();
+        try (InitializingTopicFixture fixture = new InitializingTopicFixture(new CompletableFuture<>()) {
+                 @Override
+                 protected BrokerService customizeNewBrokerService(BrokerService brokerService) {
+                     BrokerService spied = super.customizeNewBrokerService(brokerService);
+                     // Stubbed before the broker starts: other threads call the broker service once it runs.
+                     doAnswer(invocation -> {
+                         NamespaceBundle bundle = bundleToRelease.getAndSet(null);
+                         if (bundle == null) {
+                             return invocation.callRealMethod();
+                         }
+                         // A bundle unload between the admin API's ownership check and the broker service's delete
+                         return pulsar.getNamespaceService().unloadNamespaceBundle(bundle)
+                                 .thenCompose(ignored -> callRealDelete(invocation));
+                     }).when(spied).deleteTopic(eq(refusedTopic), anyBoolean());
+                     return spied;
+                 }
+             }) {
+            fixture.configure(conf -> {
+                conf.setTopicLevelPoliciesEnabled(false);
+                conf.setSystemTopicEnabled(false);
+                conf.setForceDeleteNamespaceAllowed(true);
+            });
+            fixture.setup();
+            PulsarService service = fixture.service();
+            if (request == DeleteRequest.PARTITIONED_TOPIC) {
+                fixture.admin().topics().createPartitionedTopic(name, 1);
+            }
+            try (PulsarClient client = PulsarClient.builder().serviceUrl(service.getBrokerServiceUrl()).build();
+                 Producer<String> producer = client.newProducer(Schema.STRING).topic(name).create()) {
+                producer.send("stored before the delete");
+            }
+            bundleToRelease.set(service.getNamespaceService().getBundle(refusedTopicName));
+
+            assertThatThrownBy(() -> deleteThroughAdmin(fixture.admin(), request, name),
+                    "the %s delete that reached the broker service after the bundle unload", request)
+                    .isInstanceOfSatisfying(PulsarAdminException.class, error -> assertThat(error.getStatusCode())
+                            .as("the status code of the refused %s delete", request).isEqualTo(503));
+            assertThat(service.getPulsarResources().getTopicResources().persistentTopicExists(refusedTopicName)
+                    .get(10, TimeUnit.SECONDS)).as("whether the managed ledger exists after the refused delete")
+                    .isTrue();
+
+            deleteThroughAdmin(fixture.admin(), request, name);
+            assertThat(service.getPulsarResources().getTopicResources().persistentTopicExists(refusedTopicName)
+                    .get(10, TimeUnit.SECONDS)).as("whether the managed ledger exists after the retried delete")
+                    .isFalse();
+        }
+    }
+
+    private static void deleteThroughAdmin(PulsarAdmin admin, DeleteRequest request, String topic)
+            throws PulsarAdminException {
+        switch (request) {
+            case TOPIC -> admin.topics().delete(topic);
+            case PARTITIONED_TOPIC -> admin.topics().deletePartitionedTopic(topic);
+            case NAMESPACE -> admin.namespaces().deleteNamespace(TopicName.get(topic).getNamespace(), true);
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static CompletableFuture<Void> callRealDelete(InvocationOnMock invocation) {
+        try {
+            return (CompletableFuture<Void>) invocation.callRealMethod();
+        } catch (Throwable error) {
+            return CompletableFuture.failedFuture(error);
+        }
     }
 
     // The ownership check of a delete that waited for a close can overlap a bundle unload: the check sees the broker
