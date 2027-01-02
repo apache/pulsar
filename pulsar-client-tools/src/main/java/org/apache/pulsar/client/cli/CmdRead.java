@@ -285,6 +285,9 @@ public class CmdRead extends AbstractCmdConsume {
             try {
                 RateLimiter limiter = (this.readRate > 0) ? RateLimiter.create(this.readRate) : null;
                 while (this.numMessagesToRead == 0 || numMessagesRead < this.numMessagesToRead) {
+                    if (readerSocket.isClosed() && readerSocket.incomingMessages.isEmpty()) {
+                        break;
+                    }
                     if (limiter != null) {
                         limiter.acquire();
                     }
@@ -300,6 +303,11 @@ public class CmdRead extends AbstractCmdConsume {
                         }
                         numMessagesRead += 1;
                     }
+                }
+                if (this.numMessagesToRead > 0 && numMessagesRead < this.numMessagesToRead) {
+                    LOG.error("WebSocket session closed after reading {} of {} messages",
+                            numMessagesRead, this.numMessagesToRead);
+                    returnCode = -1;
                 }
                 readerSocket.awaitClose(2, TimeUnit.SECONDS);
             } catch (Exception e) {
