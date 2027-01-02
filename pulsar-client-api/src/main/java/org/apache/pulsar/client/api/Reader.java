@@ -111,6 +111,8 @@ public interface Reader<T> extends Closeable {
      * will not block.
      *
      * @return true if the are messages available to be read, false otherwise
+     * @throws PulsarClientException.NotSupportedException if no message is buffered locally and the reader
+     *         needs to check a non-persistent topic
      * @throws PulsarClientException if there was any error in the operation
      */
     boolean hasMessageAvailable() throws PulsarClientException;
@@ -120,6 +122,7 @@ public interface Reader<T> extends Closeable {
      *
      * <p>This check can be used by an application to scan through a topic and stop when the reader reaches the current
      * last published message.
+     * The same restrictions as {@link #hasMessageAvailable()} apply to non-persistent topics.
      *
      * @return a future that will yield true if the are messages available to be read, false otherwise, or a
      *         {@link PulsarClientException} if there was any error in the operation
@@ -223,6 +226,7 @@ public interface Reader<T> extends Closeable {
      * Get all the last message id of the topics the reader subscribed.
      *
      * @return the list of TopicMessageId instances of all the topics that the reader subscribed
+     * @throws PulsarClientException.NotSupportedException if any subscribed topic is non-persistent
      * @throws PulsarClientException if failed to get last message id.
      * @apiNote It's guaranteed that the owner topic of each TopicMessageId in the returned list is different from owner
      *   topics of other TopicMessageId instances

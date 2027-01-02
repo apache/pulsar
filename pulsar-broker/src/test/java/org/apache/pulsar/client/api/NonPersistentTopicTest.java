@@ -18,6 +18,8 @@
  */
 package org.apache.pulsar.client.api;
 
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertThrows;
@@ -32,7 +34,9 @@ import org.apache.pulsar.broker.service.SharedPulsarBaseTest;
 import org.apache.pulsar.client.impl.ConsumerImpl;
 import org.apache.pulsar.client.impl.MultiTopicsConsumerImpl;
 import org.apache.pulsar.client.impl.PartitionedProducerImpl;
+import org.apache.pulsar.client.impl.ReaderImpl;
 import org.apache.pulsar.common.naming.TopicName;
+import org.awaitility.Awaitility;
 import org.testng.Assert;
 import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.DataProvider;
@@ -57,6 +61,33 @@ public class NonPersistentTopicTest extends SharedPulsarBaseTest {
     @BeforeMethod
     public void setTestMethodName(Method method) {
         methodName = method.getName();
+    }
+
+    @Test
+    public void testGetLastMessageIdsOnNonPersistentTopic() throws Exception {
+        String topic = "non-persistent://" + getNamespace() + "/last-message-ids";
+        admin.topics().createPartitionedTopic(topic, 2);
+        try (Consumer<byte[]> consumer = pulsarClient.newConsumer().topic(topic).subscriptionName("sub").subscribe()) {
+            assertThatThrownBy(consumer::getLastMessageIds)
+                    .isInstanceOf(PulsarClientException.NotSupportedException.class)
+                    .hasMessageContaining("not supported on non-persistent topic").hasMessageContaining(topic);
+        }
+    }
+
+    @Test
+    public void testHasMessageAvailableOnNonPersistentTopic() throws Exception {
+        String topic = "non-persistent://" + getNamespace() + "/message-available";
+        try (Reader<byte[]> reader = pulsarClient.newReader().topic(topic).startMessageId(MessageId.latest).create();
+             Producer<byte[]> producer = pulsarClient.newProducer().topic(topic).create()) {
+            producer.send(new byte[1]);
+            Awaitility.await().until(() -> ((ReaderImpl<?>) reader).getConsumer().numMessagesInQueue() > 0);
+            assertThat(reader.hasMessageAvailable()).isTrue();
+            assertThat(reader.readNext(5, TimeUnit.SECONDS)).isNotNull();
+
+            assertThatThrownBy(reader::hasMessageAvailable)
+                    .isInstanceOf(PulsarClientException.NotSupportedException.class)
+                    .hasMessageContaining("not supported on non-persistent topic").hasMessageContaining(topic);
+        }
     }
 
     @Test
