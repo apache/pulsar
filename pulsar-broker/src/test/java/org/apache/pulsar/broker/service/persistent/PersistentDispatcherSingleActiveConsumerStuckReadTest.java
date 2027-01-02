@@ -64,6 +64,7 @@ import org.apache.pulsar.broker.service.EntryBatchIndexesAcks;
 import org.apache.pulsar.broker.service.EntryBatchSizes;
 import org.apache.pulsar.broker.testcontext.PulsarTestContext;
 import org.apache.pulsar.client.api.MessageId;
+import org.apache.pulsar.common.api.proto.CommandSubscribe.InitialPosition;
 import org.apache.pulsar.common.api.proto.CommandSubscribe.SubType;
 import org.apache.pulsar.common.policies.data.stats.ConsumerStatsImpl;
 import org.apache.pulsar.compaction.TopicCompactionService;
@@ -231,6 +232,11 @@ public class PersistentDispatcherSingleActiveConsumerStuckReadTest extends Mocke
     private void buildFixture(String ledgerName, int readFailureBackoffMillis, int failoverDelayMillis,
                               TopicCompactionService compactionService)
             throws Exception {
+        buildFixture(ledgerName, readFailureBackoffMillis, failoverDelayMillis, compactionService, false);
+    }
+
+    private void buildFixture(String ledgerName, int readFailureBackoffMillis, int failoverDelayMillis,
+                              TopicCompactionService compactionService, boolean reader) throws Exception {
         ServiceConfiguration svcConfig = new ServiceConfiguration();
         svcConfig.setBrokerShutdownTimeoutMs(0L);
         svcConfig.setLoadBalancerOverrideBrokerNicSpeedGbps(Optional.of(1.0d));
@@ -272,7 +278,9 @@ public class PersistentDispatcherSingleActiveConsumerStuckReadTest extends Mocke
         }
         // Open the cursor AFTER topic construction so the topic does not auto-create a second
         // subscription sharing this cursor.
-        ManagedCursorImpl registered = (ManagedCursorImpl) ledger.openCursor("sub");
+        ManagedCursorImpl registered = (ManagedCursorImpl) (reader
+                ? ledger.newNonDurableCursor(PositionFactory.EARLIEST, "sub", InitialPosition.Earliest, true)
+                : ledger.openCursor("sub"));
         // Only delayed handoffs intercept cursor calls. A spy would copy the registered cursor's
         // generation and metadata version, leaving two independent owners to persist on close.
         cursor = failoverDelayMillis > 0 ? ownMock(mock(ManagedCursorImpl.class, delegatesTo(registered))) : registered;
@@ -1046,6 +1054,52 @@ public class PersistentDispatcherSingleActiveConsumerStuckReadTest extends Mocke
             bkc.setReadHandleInterceptor(null);
             release.complete(null);
         }
+    }
+
+    @DataProvider
+    public Object[][] backlogChanges() {
+        return new Object[][] {{"skip"}, {"expire"}, {"clear"}};
+    }
+
+    @Test(groups = "broker", dataProvider = "backlogChanges", timeOut = 60000)
+    public void testBacklogChangeDuringFirstCompactedRead(String operation) throws Exception {
+        TopicCompactionService service = ownMock(mock(TopicCompactionService.class));
+        buildFixture("first-compacted-backlog-" + operation, 10, 0, service, true);
+        doReturn(1).when(consumer).getAvailablePermits();
+        doReturn(true).when(consumer).readCompacted();
+        doReturn(MessageId.earliest).when(consumer).getStartMessageId();
+        Position first = publish();
+        Position last = publish();
+        // Only the snapshot still has the entries from the previous ledger. Read one at a time.
+        long oldLedger = first.getLedgerId() - 1;
+        List<Position> snapshot = List.of(PositionFactory.create(oldLedger, 0), PositionFactory.create(oldLedger, 1),
+                PositionFactory.create(oldLedger, 2), first, last);
+        var release = new CompletableFuture<Void>();
+        var started = new CompletableFuture<Void>();
+        doReturn(CompletableFuture.completedFuture(last)).when(service).getLastCompactedPosition();
+        doAnswer(call -> {
+            Position from = call.getArgument(0);
+            Position item = snapshot.stream().filter(p -> p.compareTo(from) >= 0).findFirst().orElseThrow();
+            started.complete(null);
+            return release.thenApply(ignored -> List.of(
+                    EntryImpl.create(item.getLedgerId(), item.getEntryId(), new byte[] {1})));
+        }).when(service).readCompactedEntries(any(), anyInt());
+
+        connect(consumer);
+        try {
+            started.get(5, TimeUnit.SECONDS);
+            switch (operation) {
+                case "skip" -> subscription.skipMessages(1).get(5, TimeUnit.SECONDS);
+                case "expire" -> Assert.assertTrue(subscription.expireMessages(first));
+                case "clear" -> subscription.clearBacklog().get(5, TimeUnit.SECONDS);
+                default -> throw new IllegalArgumentException(operation);
+            }
+            Assert.assertEquals(cursor.getMarkDeletedPosition(), "clear".equals(operation) ? last : first);
+        } finally {
+            release.complete(null);
+        }
+        quiesce();
+        Assert.assertEquals(deliveries, snapshot.stream().map(p -> Delivery.of("c1", p)).toList());
     }
 
     @DataProvider

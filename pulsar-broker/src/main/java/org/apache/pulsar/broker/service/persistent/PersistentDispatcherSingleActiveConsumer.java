@@ -190,12 +190,13 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
     synchronized void readEntriesComplete(List<Entry> entries, Consumer readConsumer, long epoch,
                                           long readOpEpoch, Position originalLedgerReadPosition) {
         readEntriesComplete(entries, readConsumer, epoch, readOpEpoch, getActiveConsumerGeneration(),
-                originalLedgerReadPosition, null);
+                originalLedgerReadPosition, null, null);
     }
 
     private synchronized void readEntriesComplete(List<Entry> entries, Consumer readConsumer, long epoch,
                                                   long readOpEpoch, long readConsumerGeneration,
-                                                  Position originalLedgerReadPosition, Object generation) {
+                                                  Position originalLedgerReadPosition, Object generation,
+                                                  Position initialSnapshotMark) {
         if (readOpEpoch != this.readOpEpoch) {
             // The redelivery owns the cursor now, including any new read it may already have armed.
             log.debug()
@@ -228,6 +229,14 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
                 notifyActiveConsumerChanged(currentConsumer);
                 readMoreEntries(currentConsumer);
             }
+            return;
+        }
+        if (initialSnapshotMark != null && entries.isEmpty() && originalLedgerReadPosition == null
+                && cursor.getMarkDeletedPosition().compareTo(initialSnapshotMark) > 0) {
+            // A skip or backlog clear can move the cursor while the first snapshot batch is in flight.
+            // The rejected batch delivered nothing. Retry from earliest, including keys in trimmed ledgers.
+            firstReadMarkDeletePosition = null;
+            readMoreEntries(currentConsumer);
             return;
         }
         isFirstRead = false;
@@ -510,9 +519,11 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
                 final var epoch = compacted ? DEFAULT_CONSUMER_EPOCH : consumer.getConsumerEpoch();
                 final CompletableFuture<List<Entry>> entriesFuture;
                 final AtomicReference<Position> originalLedgerRead = compacted ? new AtomicReference<>() : null;
+                final boolean initialRead = firstReadMarkDeletePosition == null;
+                final Position initialSnapshotMark;
                 if (isFirstRead) {
                     Position markDeletePosition = cursor.getMarkDeletedPosition();
-                    if (firstReadMarkDeletePosition == null) {
+                    if (initialRead) {
                         firstReadMarkDeletePosition = markDeletePosition;
                     } else if (!firstReadMarkDeletePosition.equals(markDeletePosition)) {
                         // The position can move after the rewind, while the consumer has no permits. A repeated first
@@ -530,10 +541,13 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
                             && MessageId.earliest.equals(consumer.getStartMessageId())
                             && (!cursor.isDurable() || cursor.getName().equals(Compactor.COMPACTION_SUBSCRIPTION)
                             || isInitialMarkDeletePosition(cursor));
+                    initialSnapshotMark = initialRead && readFromEarliest && !cursor.isDurable()
+                            ? firstReadMarkDeletePosition : null;
                     entriesFuture = CompactedTopicUtils.asyncReadCompactedEntries(topic.getTopicCompactionService(),
                             cursor, messagesToRead, bytesToRead, topic.getMaxReadPosition(), readFromEarliest, true,
                             originalLedgerReadPosition, originalLedgerRead::set, generation);
                 } else {
+                    initialSnapshotMark = null;
                     // The continuation below dispatches to our executor. With inline read completion enabled,
                     // cache hits skip the managed-ledger executor handoff and its unrelated publishing work.
                     entriesFuture = CursorReadGuard.readEntries(cursor, generation, messagesToRead, bytesToRead,
@@ -542,7 +556,8 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
                 entriesFuture.whenCompleteAsync((entries, e) -> {
                     if (e == null) {
                         readEntriesComplete(entries, consumer, epoch, readOpEpoch, readConsumerGeneration,
-                                originalLedgerRead == null ? null : originalLedgerRead.get(), generation);
+                                originalLedgerRead == null ? null : originalLedgerRead.get(), generation,
+                                initialSnapshotMark);
                     } else {
                         readEntriesFailed(e, consumer, readOpEpoch, readConsumerGeneration, generation);
                     }
