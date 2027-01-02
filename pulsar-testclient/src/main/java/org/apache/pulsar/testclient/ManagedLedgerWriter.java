@@ -22,10 +22,10 @@ import static java.util.concurrent.TimeUnit.NANOSECONDS;
 import static org.apache.pulsar.testclient.PerfClientUtils.LATENCY_HISTOGRAM_SIGNIFICANT_DIGITS;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.ObjectWriter;
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.util.concurrent.RateLimiter;
 import io.netty.buffer.ByteBuf;
 import io.netty.util.concurrent.DefaultThreadFactory;
-import java.text.DecimalFormat;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -37,7 +37,8 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.stream.Collectors;
 import lombok.Cleanup;
@@ -62,7 +63,6 @@ import org.apache.pulsar.metadata.api.MetadataStoreConfig;
 import org.apache.pulsar.metadata.api.extended.MetadataStoreExtended;
 import org.apache.pulsar.metadata.bookkeeper.AbstractMetadataDriver;
 import org.apache.pulsar.metadata.bookkeeper.PulsarMetadataClientDriver;
-import org.apache.pulsar.testclient.utils.PaddingDecimalFormat;
 import picocli.CommandLine;
 import picocli.CommandLine.Command;
 import picocli.CommandLine.Option;
@@ -70,6 +70,8 @@ import picocli.CommandLine.Option;
 @Command(name = "managed-ledger", description = "Write directly on managed-ledgers")
 @CustomLog
 public class ManagedLedgerWriter extends CmdBase{
+
+    private static final int WRITE_TIMEOUT_SECONDS = 30;
 
     private final LongAdder messagesSent = new LongAdder();
     private final LongAdder bytesSent = new LongAdder();
@@ -175,7 +177,7 @@ public class ManagedLedgerWriter extends CmdBase{
 
         ClientConfiguration bkConf = new ClientConfiguration();
         bkConf.setUseV2WireProtocol(true);
-        bkConf.setAddEntryTimeout(30);
+        bkConf.setAddEntryTimeout(WRITE_TIMEOUT_SECONDS);
         bkConf.setReadEntryTimeout(30);
         bkConf.setThrottleValue(0);
         bkConf.setNumChannelsPerBookie(this.maxConnections);
@@ -228,12 +230,13 @@ public class ManagedLedgerWriter extends CmdBase{
                 .newCachedThreadPool(new DefaultThreadFactory("pulsar-perf-managed-ledger-exec"));
         Thread shutdownHookThread = PerfClientUtils.addShutdownHook(() -> {
             executor.shutdownNow();
-            printAggregatedThroughput(start);
-            printAggregatedStats();
+            double elapsed = (System.nanoTime() - start) / 1e9;
+            printAggregatedThroughput(totalMessagesSent.sum(), totalBytesSent.sum(), elapsed);
+            printAggregatedStats(cumulativeRecorder.getIntervalHistogram());
         });
 
         Collections.shuffle(managedLedgers);
-        AtomicBoolean isDone = new AtomicBoolean();
+        AtomicReference<Throwable> failure = new AtomicReference<>();
 
         Map<Integer, List<ManagedLedger>> managedLedgersPerThread = allocateToThreads(managedLedgers,
                 this.numThreads);
@@ -276,13 +279,15 @@ public class ManagedLedgerWriter extends CmdBase{
                         @Override
                         public void addFailed(ManagedLedgerException exception, Object ctx) {
                             log.warn().exception(exception).log("Write error on message");
-                            PerfClientUtils.exit(1);
+                            failure.compareAndSet(null, exception);
+                            semaphore.release();
                         }
                     };
 
                     // Send messages on all topics/producers
                     long totalSent = 0;
-                    while (!Thread.currentThread().isInterrupted()) {
+                    send:
+                    while (failure.get() == null) {
                         for (int j = 0; j < nunManagedLedgersForThisThread; j++) {
                             if (this.testTime > 0) {
                                 if (System.nanoTime() > testEndTime) {
@@ -291,9 +296,7 @@ public class ManagedLedgerWriter extends CmdBase{
                                             .log("------------- DONE (reached the maximum"
                                                     + " duration: [ seconds] of production)"
                                                     + " --------------");
-                                    isDone.set(true);
-                                    Thread.sleep(5000);
-                                    PerfClientUtils.exit(0);
+                                    break send;
                                 }
                             }
 
@@ -304,20 +307,41 @@ public class ManagedLedgerWriter extends CmdBase{
                                             .log("------------- DONE (reached the maximum"
                                                     + " number: [] of production)"
                                                     + " --------------");
-                                    isDone.set(true);
-                                    Thread.sleep(5000);
-                                    PerfClientUtils.exit(0);
+                                    break send;
                                 }
                             }
 
-                            semaphore.acquire();
+                            // Recheck the deadline and failures even if another write never completes.
+                            long waitStartNanos = 0;
+                            while (!semaphore.tryAcquire(1, TimeUnit.SECONDS)) {
+                                if (failure.get() != null || (testTime > 0 && System.nanoTime() >= testEndTime)) {
+                                    break send;
+                                }
+                                long now = System.nanoTime();
+                                if (waitStartNanos == 0) {
+                                    waitStartNanos = now;
+                                } else if (now - waitStartNanos >= TimeUnit.SECONDS.toNanos(WRITE_TIMEOUT_SECONDS)) {
+                                    throw new TimeoutException("Timed out waiting for a managed ledger write permit");
+                                }
+                            }
                             rateLimiter.acquire();
+                            if (failure.get() != null || Thread.currentThread().isInterrupted()) {
+                                semaphore.release();
+                                break send;
+                            }
 
                             final long sendTime = System.nanoTime();
                             managedLedgersForThisThread.get(j).asyncAddEntry(payloadBuffer, addEntryCallback, sendTime);
                         }
                     }
+                    // Each callback returns one permit after recording its result.
+                    if (failure.get() == null
+                            && !semaphore.tryAcquire(maxOutstandingForThisThread, WRITE_TIMEOUT_SECONDS,
+                            TimeUnit.SECONDS)) {
+                        throw new TimeoutException("Timed out waiting for managed ledger writes");
+                    }
                 } catch (Throwable t) {
+                    failure.compareAndSet(null, t);
                     if (PerfClientUtils.hasInterruptedException(t)) {
                         Thread.currentThread().interrupt();
                     } else {
@@ -327,23 +351,28 @@ public class ManagedLedgerWriter extends CmdBase{
             });
         }
 
-        // Print report stats
-        long oldTime = System.nanoTime();
+        executor.shutdown();
+        try {
+            reportStats(executor);
+        } finally {
+            executor.shutdownNow();
+            try {
+                factory.shutdown();
+                payloadBuffer.release();
+            } finally {
+                PerfClientUtils.removeAndRunShutdownHook(shutdownHookThread);
+            }
+        }
+        if (failure.get() != null) {
+            throw new IllegalStateException("Managed ledger writer failed", failure.get());
+        }
+    }
 
+    private void reportStats(ExecutorService executor) throws InterruptedException {
+        long oldTime = System.nanoTime();
         Histogram reportHistogram = null;
 
-        while (!Thread.currentThread().isInterrupted()) {
-            try {
-                Thread.sleep(10000);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                break;
-            }
-
-            if (isDone.get()) {
-                break;
-            }
-
+        while (!executor.awaitTermination(10, TimeUnit.SECONDS)) {
             long now = System.nanoTime();
             double elapsed = (now - oldTime) / 1e9;
 
@@ -352,32 +381,27 @@ public class ManagedLedgerWriter extends CmdBase{
             double throughput = bytesSent.sumThenReset() / elapsed / 1024 / 1024 * 8;
 
             reportHistogram = recorder.getIntervalHistogram(reportHistogram);
-
-            log.info()
-                    .attr("produced", INTFORMAT.format(total))
-                    .attr("msg", THROUGHPUTFORMAT.format(rate))
-                    .attr("msg2", THROUGHPUTFORMAT.format(throughput))
-                    .attr("mean", DEC.format(reportHistogram.getMean() / 1000.0))
-                    .attr("med", DEC.format(reportHistogram.getValueAtPercentile(50) / 1000.0))
-                    .attr("pct", DEC.format(reportHistogram.getValueAtPercentile(95) / 1000.0))
-                    .attr("pct2", DEC.format(reportHistogram.getValueAtPercentile(99) / 1000.0))
-                    .attr("pct3", DEC.format(reportHistogram.getValueAtPercentile(99.9) / 1000.0))
-                    .attr("pct4", DEC.format(reportHistogram.getValueAtPercentile(99.99) / 1000.0))
-                    .attr("max", DEC.format(reportHistogram.getMaxValue() / 1000.0))
-                    .log("Throughput produced:  msg ---  msg/s ---  Mbit/s"
-                            + " --- Latency: mean:  ms - med: - 95pct:"
-                            + "  - 99pct:  - 99.9pct:  - 99.99pct:"
-                            + "  - Max:");
-
+            printIntervalStats(total, rate, throughput, reportHistogram);
             reportHistogram.reset();
 
             oldTime = now;
         }
+    }
 
-        factory.shutdown();
-        payloadBuffer.release();
-
-        PerfClientUtils.removeAndRunShutdownHook(shutdownHookThread);
+    @VisibleForTesting
+    static void printIntervalStats(long total, double rate, double throughput, Histogram reportHistogram) {
+        log.infof("Throughput produced: %7d msg --- %8.1f msg/s --- %8.1f Mbit/s"
+                        + " --- Latency: mean: %7.3f ms - med: %7.3f"
+                        + " - 95pct: %7.3f - 99pct: %7.3f"
+                        + " - 99.9pct: %7.3f - 99.99pct: %7.3f - Max: %7.3f",
+                total, rate, throughput,
+                reportHistogram.getMean() / 1000.0,
+                reportHistogram.getValueAtPercentile(50) / 1000.0,
+                reportHistogram.getValueAtPercentile(95) / 1000.0,
+                reportHistogram.getValueAtPercentile(99) / 1000.0,
+                reportHistogram.getValueAtPercentile(99.9) / 1000.0,
+                reportHistogram.getValueAtPercentile(99.99) / 1000.0,
+                reportHistogram.getMaxValue() / 1000.0);
     }
 
     long getTotalMessagesSent() {
@@ -419,37 +443,27 @@ public class ManagedLedgerWriter extends CmdBase{
         return map;
     }
 
-    private void printAggregatedThroughput(long start) {
-        double elapsed = (System.nanoTime() - start) / 1e9;
-        double rate = totalMessagesSent.sum() / elapsed;
-        double throughput = totalBytesSent.sum() / elapsed / 1024 / 1024 * 8;
-        log.info()
-                .attr("stats", totalMessagesSent)
-                .attr("sent", TOTALFORMAT.format(rate))
-                .attr("msg", TOTALFORMAT.format(throughput))
-                .log("Aggregated throughput stats --- records sent --- msg/s --- Mbit/s");
+    @VisibleForTesting
+    static void printAggregatedThroughput(long total, long bytes, double elapsed) {
+        double rate = total / elapsed;
+        double throughput = bytes / elapsed / 1024 / 1024 * 8;
+        log.infof("Aggregated throughput stats --- %d records sent --- %.3f msg/s --- %.3f Mbit/s",
+                total, rate, throughput);
     }
 
-    private void printAggregatedStats() {
-        Histogram reportHistogram = cumulativeRecorder.getIntervalHistogram();
-
-        log.info()
-                .attr("mean", DEC.format(reportHistogram.getMean() / 1000.0))
-                .attr("med", DEC.format(reportHistogram.getValueAtPercentile(50) / 1000.0))
-                .attr("pct", DEC.format(reportHistogram.getValueAtPercentile(95) / 1000.0))
-                .attr("pct2", DEC.format(reportHistogram.getValueAtPercentile(99) / 1000.0))
-                .attr("pct3", DEC.format(reportHistogram.getValueAtPercentile(99.9) / 1000.0))
-                .attr("pct4", DEC.format(reportHistogram.getValueAtPercentile(99.99) / 1000.0))
-                .attr("pct5", DEC.format(reportHistogram.getValueAtPercentile(99.999) / 1000.0))
-                .attr("max", DEC.format(reportHistogram.getMaxValue() / 1000.0))
-                .log("Aggregated latency stats --- Latency: mean:"
-                        + "  ms - med:  - 95pct:  - 99pct:"
-                        + "  - 99.9pct: - 99.99pct:  - 99.999pct:"
-                        + "  - Max:");
+    @VisibleForTesting
+    static void printAggregatedStats(Histogram reportHistogram) {
+        log.infof("Aggregated latency stats --- Latency: mean: %7.3f ms"
+                        + " - med: %7.3f - 95pct: %7.3f - 99pct: %7.3f"
+                        + " - 99.9pct: %7.3f - 99.99pct: %7.3f"
+                        + " - 99.999pct: %7.3f - Max: %7.3f",
+                reportHistogram.getMean() / 1000.0,
+                reportHistogram.getValueAtPercentile(50) / 1000.0,
+                reportHistogram.getValueAtPercentile(95) / 1000.0,
+                reportHistogram.getValueAtPercentile(99) / 1000.0,
+                reportHistogram.getValueAtPercentile(99.9) / 1000.0,
+                reportHistogram.getValueAtPercentile(99.99) / 1000.0,
+                reportHistogram.getValueAtPercentile(99.999) / 1000.0,
+                reportHistogram.getMaxValue() / 1000.0);
     }
-
-    static final DecimalFormat THROUGHPUTFORMAT = new PaddingDecimalFormat("0.0", 8);
-    static final DecimalFormat DEC = new PaddingDecimalFormat("0.000", 7);
-    static final DecimalFormat TOTALFORMAT = new DecimalFormat("0.000");
-    static final DecimalFormat INTFORMAT = new PaddingDecimalFormat("0", 7);
 }

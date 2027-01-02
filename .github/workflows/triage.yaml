@@ -29,6 +29,8 @@
 #   variable TRIAGE_ENABLED                  "true" turns the workflow on; with any other value no run does anything,
 #                                            scheduled or manual
 #   variable TRIAGE_APPLY                    "true" lets scheduled runs write labels and comments (default: dry run)
+#   variable TRIAGE_LIMIT                    at most this many pull requests and this many issues in a run (default: 100);
+#                                            the limit input of a manual run overrides it
 #   variable TRIAGE_ENFORCE_CLOSE            "true" lets a run close pull requests instead of proposing it
 #   variable TRIAGE_ENFORCE_REQUEST_CHANGES  "true" lets a run submit "request changes" reviews
 name: Triage
@@ -51,8 +53,8 @@ on:
         description: 'Triage only this issue number'
         required: false
       limit:
-        description: 'At most this many pull requests and this many issues'
-        default: '10'
+        description: 'At most this many pull requests and this many issues (empty: the TRIAGE_LIMIT variable, or 100)'
+        required: false
       llm:
         description: 'Use the LLM judge (unchecked: hard signals only)'
         type: boolean
@@ -91,7 +93,7 @@ jobs:
       apply: ${{ (github.event_name == 'schedule' && vars.TRIAGE_APPLY == 'true') || inputs.apply == true }}
       pr: ${{ inputs.pr }}
       issue: ${{ inputs.issue }}
-      limit: ${{ inputs.limit || '10' }}
+      limit: ${{ inputs.limit || vars.TRIAGE_LIMIT || '100' }}
       # A scheduled dry run labels nothing, so it would judge the same items every hour: it uses hard signals only.
       llm: ${{ (github.event_name == 'schedule' && vars.TRIAGE_APPLY == 'true') || inputs.llm == true }}
       reset-state: ${{ inputs.reset-state == true }}

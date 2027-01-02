@@ -218,6 +218,17 @@ public class MessageChunkingSharedTest extends SharedPulsarBaseTest {
         assertNotNull(msg1);
     }
 
+    @Test
+    public void testExpireBeforeChunkedMessage() throws Exception {
+        String topic = newTopicName();
+        String value = createChunkedMessage(4);
+        MessageIdAdv id = sendChunkedMessageBetweenOthers(topic, value);
+
+        admin.topics().expireMessages(topic, "sub", id, true);
+
+        assertReceivedFirst(topic, "sub", value, "last");
+    }
+
     // Issue #28630
     @Test
     public void testResetCursorToChunkedMessage() throws Exception {
@@ -228,6 +239,23 @@ public class MessageChunkingSharedTest extends SharedPulsarBaseTest {
         admin.topics().resetCursor(topic, "sub", chunkedId);
 
         assertReceivedFirst(topic, "sub", chunkedValue, "last");
+    }
+
+    @Test
+    public void testSeekAcknowledgesAllSkippedChunks() throws Exception {
+        String topic = newTopicName();
+        MessageIdAdv chunkedId = sendChunkedMessageBetweenOthers(topic, createChunkedMessage(4));
+        @Cleanup
+        Consumer<String> consumer = pulsarClient.newConsumer(Schema.STRING).topic(topic)
+                .subscriptionName("sub").startPaused(true).isAckReceiptEnabled(true).subscribe();
+        consumer.seek(chunkedId);
+        consumer.resume();
+
+        Message<String> last = consumer.receive(10, TimeUnit.SECONDS);
+        assertThat(last).isNotNull();
+        assertThat(last.getValue()).isEqualTo("last");
+        consumer.acknowledge(last);
+        assertThat(admin.topics().getStats(topic, true).getSubscriptions().get("sub").getMsgBacklog()).isZero();
     }
 
     @Test

@@ -19,11 +19,36 @@
 package org.apache.pulsar.client.impl.v5;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatIllegalArgumentException;
+import static org.assertj.core.api.Assertions.assertThatNullPointerException;
 import java.time.Duration;
+import org.apache.pulsar.client.api.v5.config.BatchingPolicy;
+import org.apache.pulsar.client.api.v5.config.MemorySize;
 import org.apache.pulsar.client.api.v5.schema.Schema;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 public class ProducerBuilderV5Test {
+
+    @Test
+    public void testNullSendTimeoutIsRejected() {
+        ProducerBuilderV5<byte[]> builder = new ProducerBuilderV5<>(null, Schema.bytes());
+        builder.sendTimeout(Duration.ofMillis(10));
+
+        assertThatNullPointerException().isThrownBy(() -> builder.sendTimeout(null))
+                .withMessage("sendTimeout must not be null");
+        assertThat(builder.getConfForTesting().getSendTimeoutMs()).isEqualTo(10);
+    }
+
+    @Test
+    public void testNegativeSendTimeoutIsRejected() {
+        ProducerBuilderV5<byte[]> builder = new ProducerBuilderV5<>(null, Schema.bytes());
+        builder.sendTimeout(Duration.ofMillis(10));
+
+        assertThatIllegalArgumentException().isThrownBy(() -> builder.sendTimeout(Duration.ofMillis(-1)));
+        assertThatIllegalArgumentException().isThrownBy(() -> builder.sendTimeout(Duration.ofNanos(-1)));
+        assertThat(builder.getConfForTesting().getSendTimeoutMs()).isEqualTo(10);
+    }
 
     @Test
     public void testPositiveSubMillisecondSendTimeoutStaysEnabled() {
@@ -36,5 +61,30 @@ public class ProducerBuilderV5Test {
 
         builder.sendTimeout(Duration.ZERO);
         assertThat(builder.getConfForTesting().getSendTimeoutMs()).as("explicitly disabled").isZero();
+    }
+
+    @DataProvider
+    public Object[][] oversizedBatchSizes() {
+        return new Object[][]{{MemorySize.ofGigabytes(2)}, {MemorySize.ofGigabytes(4)}};
+    }
+
+    @Test(dataProvider = "oversizedBatchSizes")
+    public void testRejectsOversizedBatchWithoutChangingPolicy(MemorySize size) {
+        ProducerBuilderV5<byte[]> builder = new ProducerBuilderV5<>(null, Schema.bytes());
+        builder.batchingPolicy(BatchingPolicy.builder()
+                .enabled(false)
+                .maxPublishDelay(Duration.ofMillis(5))
+                .maxMessages(10)
+                .maxSize(MemorySize.ofBytes(Integer.MAX_VALUE))
+                .build());
+        BatchingPolicy oversized = BatchingPolicy.builder().maxSize(size).build();
+
+        assertThatIllegalArgumentException().isThrownBy(() -> builder.batchingPolicy(oversized))
+                .withMessageContaining(size.bytes() + " bytes");
+        var conf = builder.getConfForTesting();
+        assertThat(conf.isBatchingEnabled()).isFalse();
+        assertThat(conf.getBatchingMaxPublishDelayMicros()).isEqualTo(5_000);
+        assertThat(conf.getBatchingMaxMessages()).isEqualTo(10);
+        assertThat(conf.getBatchingMaxBytes()).isEqualTo(Integer.MAX_VALUE);
     }
 }

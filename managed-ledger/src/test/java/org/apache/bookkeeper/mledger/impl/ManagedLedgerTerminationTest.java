@@ -463,6 +463,7 @@ public class ManagedLedgerTerminationTest extends MockedBookKeeperTestCase {
             assertThat(putIntercepted.await(5, TimeUnit.SECONDS)).isTrue();
             // Writes are rejected before the final metadata update is durable. A replayed terminate must still wait.
             assertThat(ledger.getState()).isEqualTo(ManagedLedgerImpl.State.Terminated);
+            assertThat(ledger.isTerminationComplete()).isFalse();
             duplicate = terminateAsync(ledger);
             assertThat(terminated.isDone()).isFalse();
             assertThat(duplicate.isDone())
@@ -479,6 +480,7 @@ public class ManagedLedgerTerminationTest extends MockedBookKeeperTestCase {
                     .hasRootCauseMessage(injectedFailure.getMessage());
             assertThat(duplicate.handle((position, error) -> error).get(5, TimeUnit.SECONDS)).isSameAs(failure);
             assertThat(spyStoreFactory.getManagedLedgerInfo(ledgerName).terminatedPosition).isNull();
+            assertThat(ledger.isTerminationComplete()).isFalse();
             // A temporary metadata failure must not turn the next attempt into either a false success or a sticky
             // failure. It has to retry the durable write after storage recovers.
             assertThat(terminateAsync(ledger).get(5, TimeUnit.SECONDS)).isEqualTo(lastPosition);
@@ -488,12 +490,14 @@ public class ManagedLedgerTerminationTest extends MockedBookKeeperTestCase {
             assertThat(duplicate.get(5, TimeUnit.SECONDS)).isEqualTo(lastPosition);
         }
         assertTerminatedAt(spyStoreFactory, ledger, lastPosition);
+        assertThat(ledger.isTerminationComplete()).isTrue();
 
         int putsAfterTermination = putCount.get();
         assertThat(terminateAsync(ledger).get(5, TimeUnit.SECONDS)).isEqualTo(lastPosition);
         assertThat(putCount.get()).isEqualTo(putsAfterTermination);
         ledger.close();
         ManagedLedger reopened = spyStoreFactory.open(ledgerName, config);
+        assertThat(reopened.isTerminationComplete()).isTrue();
         CompletableFuture<Position> recoveredTermination = terminateAsync(reopened);
         assertThat(recoveredTermination.isDone()).as("Recovered durable termination completes immediately").isTrue();
         assertThat(recoveredTermination.get(5, TimeUnit.SECONDS)).isEqualTo(lastPosition);

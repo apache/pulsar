@@ -20,6 +20,7 @@ package org.apache.pulsar.functions.worker.rest.api;
 
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.ByteBufOutputStream;
+import io.netty.buffer.ByteBufUtil;
 import io.prometheus.client.CollectorRegistry;
 import io.prometheus.client.exporter.common.TextFormat;
 import io.prometheus.metrics.expositionformats.PrometheusTextFormatWriter;
@@ -61,11 +62,10 @@ public class FunctionsMetricsResource extends FunctionApiResource {
         try {
             SimpleTextOutputStream stream = new SimpleTextOutputStream(buf);
             workerService.generateFunctionsStats(stream);
-            byte[] payload = buf.array();
-            int arrayOffset = buf.arrayOffset();
-            int readableBytes = buf.readableBytes();
+            // The StreamingOutput runs after this method has returned and released the buffer, so it needs a copy
+            byte[] payload = ByteBufUtil.getBytes(buf);
             StreamingOutput streamOut = out -> {
-                out.write(payload, arrayOffset, readableBytes);
+                out.write(payload);
                 out.flush();
             };
             return Response

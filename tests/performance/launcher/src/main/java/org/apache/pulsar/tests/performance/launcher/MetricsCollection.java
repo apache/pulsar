@@ -34,6 +34,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.function.Consumer;
 import org.apache.pulsar.tests.integration.containers.PulsarContainer;
+import org.apache.pulsar.tests.integration.oxia.OxiaContainer;
 import org.apache.pulsar.tests.integration.topologies.PulsarCluster;
 import org.apache.pulsar.tests.performance.metrics.Grafana;
 import org.apache.pulsar.tests.performance.metrics.GrafanaApi;
@@ -114,15 +115,19 @@ final class MetricsCollection implements AutoCloseable {
                 status.accept("Metrics: starting the metrics stack for this run, since it doesn't run");
                 startedStack = MetricsStack.start(composeFile, bindAddress, false);
             }
+            boolean oxia = pulsarCluster.getOxia() != null;
             List<RunScrape.Component> components = List.of(
                     new RunScrape.Component("broker", PulsarContainer.BROKER_HTTP_PORT,
                             targets(pulsarCluster.getBrokers())),
                     new RunScrape.Component("bookie", STATS_PORT, targets(pulsarCluster.getBookies())),
-                    new RunScrape.Component("zookeeper", STATS_PORT, targets(List.of(pulsarCluster.getZooKeeper()))));
+                    oxia ? new RunScrape.Component("oxia", OxiaContainer.METRICS_PORT,
+                            targets(List.of(pulsarCluster.getOxia())))
+                            : new RunScrape.Component("zookeeper", STATS_PORT,
+                                    targets(List.of(pulsarCluster.getZooKeeper()))));
             RunScrape scrape = RunScrape.start(pulsarCluster.getClusterName(), components,
                     Map.of("cluster", cluster, "run_id", runId), settings.intervalSeconds());
-            status.accept(String.format("Metrics: VictoriaMetrics scrapes the brokers, the bookies and ZooKeeper every"
-                    + " %d s, as the cluster %s", settings.intervalSeconds(), cluster));
+            status.accept(String.format("Metrics: VictoriaMetrics scrapes the brokers, the bookies and %s every"
+                    + " %d s, as the cluster %s", oxia ? "Oxia" : "ZooKeeper", settings.intervalSeconds(), cluster));
             Map<String, List<String>> instances = new LinkedHashMap<>();
             for (RunScrape.Component component : components) {
                 instances.put(component.job(), component.targets().stream().map(target ->

@@ -59,6 +59,7 @@ import org.apache.bookkeeper.mledger.AsyncCallbacks.CloseCallback;
 import org.apache.bookkeeper.mledger.AsyncCallbacks.DeleteLedgerCallback;
 import org.apache.bookkeeper.mledger.ManagedLedgerConfig;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
+import org.apache.bookkeeper.mledger.ManagedLedgerException.ManagedLedgerFencedException;
 import org.apache.bookkeeper.mledger.ManagedLedgerFactory;
 import org.apache.bookkeeper.mledger.impl.ManagedLedgerImpl;
 import org.apache.pulsar.broker.BrokerTestUtil;
@@ -994,6 +995,24 @@ public class BrokerServiceTopicDeletionTest {
     }
 
     @Test
+    public void testFailedCleanupOfCursorLedgersKeepsManagedLedgerForRetry() throws Exception {
+        String name = "persistent://public/default/failed-cursor-ledger-cleanup";
+        String path = "/managed-ledgers/" + TopicName.get(name).getPersistenceNamingEncoding();
+        context.getLocalMetadataStore().put(path, new byte[0], Optional.empty()).get(5, TimeUnit.SECONDS);
+        context.getLocalMetadataStore().put(path + "/sub", new byte[0], Optional.empty()).get(5, TimeUnit.SECONDS);
+        ManagedLedgerFactory factory = context.getDefaultManagedLedgerFactory();
+        ManagedLedgerException failure = new ManagedLedgerException("Injected cursor read failure");
+        doReturn(CompletableFuture.failedFuture(failure)).doReturn(CompletableFuture.completedFuture(Map.of()))
+                .when(factory).getCursorPropertiesAsync(anyString(), eq("sub"));
+
+        assertThatThrownBy(() -> broker.deleteTopic(name, true).get(5, TimeUnit.SECONDS)).hasRootCause(failure);
+        assertThat(metadataDeletes.get()).as("the cursors must keep the IDs of their ledgers").isZero();
+
+        broker.deleteTopic(name, true).get(5, TimeUnit.SECONDS);
+        assertThat(metadataDeletes.get()).isEqualTo(1);
+    }
+
+    @Test
     public void testMetadataDeletionBlocksNewLoadAndConcurrentDeleteAndBundleUnload() throws Exception {
         String name = "persistent://public/default/load-during-delete";
         CompletableFuture<Void> deleting = new CompletableFuture<>();
@@ -1021,6 +1040,52 @@ public class BrokerServiceTopicDeletionTest {
                 .hasCauseInstanceOf(ServiceUnitNotReadyException.class);
         assertThat(metadataDeletes.get()).isEqualTo(1);
         assertThat(broker.getTopics()).doesNotContainKey(name);
+    }
+
+    @Test
+    public void testBundleUnloadWhileCompactionCursorLosesOwnership() throws Exception {
+        context.close();
+        context = null;
+        TopicName topic = TopicName.get("persistent://prop/ns-abc/unload-during-compaction-open-" + UUID.randomUUID());
+        CompletableFuture<Void> checking = new CompletableFuture<>();
+        CompletableFuture<Void> release = new CompletableFuture<>();
+        try (InitializingTopicFixture fixture = new InitializingTopicFixture(release, 30) {
+            @Override
+            protected BrokerService customizeNewBrokerService(BrokerService brokerService) {
+                BrokerService spied = super.customizeNewBrokerService(brokerService);
+                doAnswer(invocation -> {
+                    checking.complete(null);
+                    return release.thenApply(ignored -> false);
+                }).when(spied).isTopicNsOwnedByBrokerAsync(topic);
+                return spied;
+            }
+        }) {
+            fixture.configure(conf -> conf.setBrokerServiceCompactionThresholdInBytes(1));
+            fixture.setup();
+            fixture.acquireOwnership(topic.toString());
+            BrokerService service = fixture.service().getBrokerService();
+            NamespaceBundle bundle = fixture.service().getNamespaceService().getBundle(topic);
+            var loading = service.getTopic(topic.toString(), true);
+            checking.get(10, TimeUnit.SECONDS);
+            var unloading = service.unloadServiceUnit(bundle, true, true, 10, TimeUnit.SECONDS);
+            assertThat(unloading).isNotDone();
+
+            release.complete(null);
+            assertThatThrownBy(() -> loading.get(5, TimeUnit.SECONDS))
+                    .hasRootCauseInstanceOf(ManagedLedgerFencedException.class);
+            unloading.get(5, TimeUnit.SECONDS);
+            assertThat(service.getTopics()).doesNotContainKey(topic.toString());
+        }
+    }
+
+    @Test
+    public void testBundleUnloadPropagatesFenceDuringTopicClose() {
+        Topic topic = mock(Topic.class);
+        ManagedLedgerFencedException failure = new ManagedLedgerFencedException("Fenced during close");
+        when(topic.close(true, true)).thenReturn(CompletableFuture.failedFuture(failure));
+        var unloading = broker.unloadServiceUnit(mock(NamespaceBundle.class), true, true, 10, TimeUnit.SECONDS,
+                Map.of("persistent://public/default/closing", CompletableFuture.completedFuture(Optional.of(topic))));
+        assertThatThrownBy(() -> unloading.get(5, TimeUnit.SECONDS)).hasCause(failure);
     }
 
     @Test
