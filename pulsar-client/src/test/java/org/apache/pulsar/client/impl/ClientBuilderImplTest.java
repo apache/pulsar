@@ -25,6 +25,7 @@ import com.google.gson.Gson;
 import com.google.gson.JsonObject;
 import java.io.IOException;
 import java.net.InetSocketAddress;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
@@ -146,6 +147,19 @@ public class ClientBuilderImplTest {
     public void testClientBuilderWithDNSServerIP() throws PulsarClientException {
         PulsarClient.builder().dnsServerAddresses(
                 Arrays.asList(new InetSocketAddress("1.2.3.4", 53)));
+    }
+
+    @Test
+    public void testDnsServerAddressesRetainOrderWhenCallerClearsList() {
+        var first = new InetSocketAddress("192.0.2.1", 53);
+        var second = new InetSocketAddress("192.0.2.2", 53);
+        var servers = new ArrayList<>(Arrays.asList(first, second));
+        var builder = new ClientBuilderImpl();
+
+        builder.dnsServerAddresses(servers);
+        servers.clear();
+
+        assertThat(builder.getClientConfigurationData().getDnsServerAddresses()).containsExactly(first, second);
     }
 
     @Test
