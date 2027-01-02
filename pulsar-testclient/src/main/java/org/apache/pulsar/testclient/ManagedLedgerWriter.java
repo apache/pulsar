@@ -77,6 +77,7 @@ public class ManagedLedgerWriter extends CmdBase{
     private final LongAdder bytesSent = new LongAdder();
     private final LongAdder totalMessagesSent = new LongAdder();
     private final LongAdder totalBytesSent = new LongAdder();
+    private final ThroughputWindow throughputWindow = new ThroughputWindow();
 
     // Latencies are recorded in microseconds. A managed-ledger write slower than this means the
     // benchmark is broken rather than slow, so values are clamped instead of widening the range.
@@ -225,13 +226,11 @@ public class ManagedLedgerWriter extends CmdBase{
 
         log.info().attr("created", managedLedgers.size()).log("Created managed ledgers");
 
-        long start = System.nanoTime();
         ExecutorService executor = Executors
                 .newCachedThreadPool(new DefaultThreadFactory("pulsar-perf-managed-ledger-exec"));
         Thread shutdownHookThread = PerfClientUtils.addShutdownHook(() -> {
             executor.shutdownNow();
-            double elapsed = (System.nanoTime() - start) / 1e9;
-            printAggregatedThroughput(totalMessagesSent.sum(), totalBytesSent.sum(), elapsed);
+            printAggregatedThroughput(totalMessagesSent.sum(), totalBytesSent.sum(), throughputWindow);
             printAggregatedStats(cumulativeRecorder.getIntervalHistogram());
         });
 
@@ -268,8 +267,9 @@ public class ManagedLedgerWriter extends CmdBase{
                             totalMessagesSent.increment();
                             totalBytesSent.add(payloadData.length);
 
-                            long latencyMicros = Math.min(
-                                    NANOSECONDS.toMicros(System.nanoTime() - sendTime), MAX_LATENCY_MICROS);
+                            long now = System.nanoTime();
+                            throughputWindow.recordCompletion(now);
+                            long latencyMicros = Math.min(NANOSECONDS.toMicros(now - sendTime), MAX_LATENCY_MICROS);
                             recorder.recordValue(latencyMicros);
                             cumulativeRecorder.recordValue(latencyMicros);
 
@@ -278,6 +278,7 @@ public class ManagedLedgerWriter extends CmdBase{
 
                         @Override
                         public void addFailed(ManagedLedgerException exception, Object ctx) {
+                            throughputWindow.recordCompletion(System.nanoTime());
                             log.warn().exception(exception).log("Write error on message");
                             failure.compareAndSet(null, exception);
                             semaphore.release();
@@ -286,6 +287,7 @@ public class ManagedLedgerWriter extends CmdBase{
 
                     // Send messages on all topics/producers
                     long totalSent = 0;
+                    boolean firstWrite = true;
                     send:
                     while (failure.get() == null) {
                         for (int j = 0; j < nunManagedLedgersForThisThread; j++) {
@@ -331,6 +333,10 @@ public class ManagedLedgerWriter extends CmdBase{
                             }
 
                             final long sendTime = System.nanoTime();
+                            if (firstWrite) {
+                                throughputWindow.recordStart(sendTime);
+                                firstWrite = false;
+                            }
                             managedLedgersForThisThread.get(j).asyncAddEntry(payloadBuffer, addEntryCallback, sendTime);
                         }
                     }
@@ -444,9 +450,9 @@ public class ManagedLedgerWriter extends CmdBase{
     }
 
     @VisibleForTesting
-    static void printAggregatedThroughput(long total, long bytes, double elapsed) {
-        double rate = total / elapsed;
-        double throughput = bytes / elapsed / 1024 / 1024 * 8;
+    static void printAggregatedThroughput(long total, long bytes, ThroughputWindow window) {
+        double rate = window.rate(total);
+        double throughput = window.rate(bytes) / 1024 / 1024 * 8;
         log.infof("Aggregated throughput stats --- %d records sent --- %.3f msg/s --- %.3f Mbit/s",
                 total, rate, throughput);
     }

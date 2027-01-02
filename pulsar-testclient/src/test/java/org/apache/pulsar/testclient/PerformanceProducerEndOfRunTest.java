@@ -20,10 +20,14 @@ package org.apache.pulsar.testclient;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import java.text.NumberFormat;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+import org.apache.commons.lang3.StringUtils;
+import org.apache.pulsar.utils.TestLogAppender;
 import org.testng.annotations.Test;
 
 /**
@@ -32,6 +36,29 @@ import org.testng.annotations.Test;
  * tick of its 10 s reporting interval, and only once they have closed their clients.
  */
 public class PerformanceProducerEndOfRunTest {
+
+    @Test(timeOut = 30000)
+    public void excludesClientShutdownFromAggregatedThroughput() throws Exception {
+        FakeProducer producer = new FakeProducer();
+        producer.arguments.numMessages = 2;
+        producer.arguments.warmupTimeSeconds = 60;
+
+        try (TestLogAppender appender = TestLogAppender.create(PerformanceProducer.class)) {
+            producer.run();
+
+            String summary = appender.getEvents().stream().map(e -> e.getMessage().getFormattedMessage())
+                    .filter(line -> line.startsWith("Aggregated throughput stats")).findFirst().orElseThrow();
+            assertThat(summary).contains("2 records sent");
+            NumberFormat format = NumberFormat.getNumberInstance();
+            double rate = format.parse(StringUtils.substringAfter(summary, "records sent --- ")).doubleValue();
+            double mbits = format.parse(StringUtils.substringAfter(summary, "msg/s --- ")).doubleValue();
+            // Both sends must fit between the first client creation and the start of the last close.
+            double maxSeconds = (producer.lastCloseStarted.get() - producer.firstClientCreated.get()) / 1e9;
+            assertThat(rate).as("msg/s including warm-up sends").isGreaterThanOrEqualTo(2 / maxSeconds - 0.001);
+            assertThat(mbits).as("Mbit/s including warm-up sends")
+                    .isGreaterThanOrEqualTo(2 * producer.arguments.msgSize * 8.0 / 1024 / 1024 / maxSeconds - 0.001);
+        }
+    }
 
     @Test(timeOut = 30000)
     public void returnsOnceTheMessagesAreSent() throws Exception {
@@ -105,6 +132,8 @@ public class PerformanceProducerEndOfRunTest {
         // A close that takes a while, like a real client's, so that an interrupt would land in it.
         private static final long CLOSE_MILLIS = 500;
 
+        private final AtomicLong firstClientCreated = new AtomicLong(Long.MAX_VALUE);
+        private final AtomicLong lastCloseStarted = new AtomicLong(Long.MIN_VALUE);
         private final AtomicInteger sends = new AtomicInteger();
         private final AtomicInteger clientsClosed = new AtomicInteger();
         private final AtomicInteger closesInterrupted = new AtomicInteger();
@@ -120,6 +149,7 @@ public class PerformanceProducerEndOfRunTest {
 
         @Override
         protected Object createClient() {
+            firstClientCreated.accumulateAndGet(System.nanoTime(), Math::min);
             if (interruptDuringClientCreation) {
                 Thread.currentThread().interrupt();
                 throw new IllegalStateException("Client creation interrupted");
@@ -129,6 +159,7 @@ public class PerformanceProducerEndOfRunTest {
 
         @Override
         protected void closeClient(Object client) {
+            lastCloseStarted.accumulateAndGet(System.nanoTime(), Math::max);
             try {
                 Thread.sleep(CLOSE_MILLIS);
                 clientsClosed.incrementAndGet();

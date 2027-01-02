@@ -94,6 +94,7 @@ public abstract class PerformanceProducerBase<ClientT, ProducerT, TxnT> {
 
     private final LongAdder totalMessagesSent = new LongAdder();
     private final LongAdder totalBytesSent = new LongAdder();
+    private final ThroughputWindow throughputWindow = new ThroughputWindow();
 
     // Publish latencies are recorded in microseconds. A send slower than this means the benchmark is
     // broken rather than slow, so values are clamped to keep HdrHistogram in range.
@@ -257,13 +258,11 @@ public abstract class PerformanceProducerBase<ClientT, ProducerT, TxnT> {
 
         prepareRun();
 
-        long start = System.nanoTime();
-
         ExecutorService executor = Executors
                 .newCachedThreadPool(new DefaultThreadFactory("pulsar-perf-producer-exec"));
         Thread shutdownHookThread = PerfClientUtils.addShutdownHook(() -> {
             executorShutdownNow(executor);
-            printAggregatedThroughput(start);
+            printAggregatedThroughput();
             printAggregatedStats();
         });
 
@@ -450,6 +449,7 @@ public abstract class PerformanceProducerBase<ClientT, ProducerT, TxnT> {
         totalBytesSent.add(payloadData.length);
 
         long now = System.nanoTime();
+        throughputWindow.recordCompletion(now);
         if (now > warmupEndTime) {
             long latencyMicros = Math.min(NANOSECONDS.toMicros(now - sendTime), MAX_LATENCY_MICROS);
             recorder.recordValue(latencyMicros);
@@ -469,6 +469,7 @@ public abstract class PerformanceProducerBase<ClientT, ProducerT, TxnT> {
             Thread.currentThread().interrupt();
             return;
         }
+        throughputWindow.recordCompletion(System.nanoTime());
         log.warn().exception(ex).log("Write message error with exception");
         messagesFailed.increment();
         if (arguments.exitOnFailure) {
@@ -551,6 +552,7 @@ public abstract class PerformanceProducerBase<ClientT, ProducerT, TxnT> {
             AtomicLong remaining = new AtomicLong(numMessages);
             CompletableFuture<Void> drained = new CompletableFuture<>();
             long totalIssued = 0;
+            boolean firstSend = true;
             AtomicLong numMessageSend = new AtomicLong(0);
             Semaphore numMsgPerTxnLimit = new Semaphore(arguments.numMessagesPerTransaction);
             // Send futures of the in-flight transaction, awaited before the transaction is ended when
@@ -616,6 +618,10 @@ public abstract class PerformanceProducerBase<ClientT, ProducerT, TxnT> {
                         messageKey = String.valueOf(ThreadLocalRandom.current().nextInt());
                     } else if (msgKeyMode == MessageKeyGenerationMode.autoIncrement) {
                         messageKey = String.valueOf(totalSent.get());
+                    }
+                    if (firstSend) {
+                        throughputWindow.recordStart(System.nanoTime());
+                        firstSend = false;
                     }
                     CompletableFuture<?> sendFuture = trackSendCompletion(
                             sendMessage(producer, payloadData, transaction, messageKey, deliverAfterSeconds),
@@ -779,6 +785,7 @@ public abstract class PerformanceProducerBase<ClientT, ProducerT, TxnT> {
         final boolean abort = arguments.isAbortTransaction;
         CompletableFuture<Void> endFuture = abort ? abortTransaction(transaction) : commitTransaction(transaction);
         return endFuture.thenRun(() -> {
+            throughputWindow.recordCompletion(System.nanoTime());
             log.debug().log(abort ? "Abort transaction" : "Committed transaction");
             totalEndTxnOpSuccessNum.increment();
             numTxnOpSuccess.increment();
@@ -787,6 +794,7 @@ public abstract class PerformanceProducerBase<ClientT, ProducerT, TxnT> {
                 Thread.currentThread().interrupt();
                 return null;
             }
+            throughputWindow.recordCompletion(System.nanoTime());
             log.error()
                     .exception(exception)
                     .log(abort ? "Abort transaction failed with exception"
@@ -796,10 +804,9 @@ public abstract class PerformanceProducerBase<ClientT, ProducerT, TxnT> {
         });
     }
 
-    private void printAggregatedThroughput(long start) {
-        double elapsed = (System.nanoTime() - start) / 1e9;
-        double rate = totalMessagesSent.sum() / elapsed;
-        double throughput = totalBytesSent.sum() / elapsed / 1024 / 1024 * 8;
+    private void printAggregatedThroughput() {
+        double rate = throughputWindow.rate(totalMessagesSent.sum());
+        double throughput = throughputWindow.rate(totalBytesSent.sum()) / 1024 / 1024 * 8;
         long totalTxnSuccess = 0;
         long totalTxnFail = 0;
         double rateOpenTxn = 0;
@@ -809,7 +816,7 @@ public abstract class PerformanceProducerBase<ClientT, ProducerT, TxnT> {
         if (arguments.isEnableTransaction) {
             totalTxnSuccess = totalEndTxnOpSuccessNum.sum();
             totalTxnFail = totalEndTxnOpFailNum.sum();
-            rateOpenTxn = (totalTxnSuccess + totalTxnFail) / elapsed;
+            rateOpenTxn = throughputWindow.rate(totalTxnSuccess + totalTxnFail);
             numTransactionOpenFailed = totalNumTxnOpenTxnFail.sum();
             numTransactionOpenSuccess = totalNumTxnOpenTxnSuccess.sum();
             log.infof("--- Transaction: %d transaction end successfully"

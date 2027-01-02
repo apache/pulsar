@@ -29,17 +29,20 @@ import static org.testng.Assert.assertSame;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.expectThrows;
 import io.netty.buffer.ByteBuf;
+import java.text.NumberFormat;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import org.HdrHistogram.Histogram;
 import org.apache.bookkeeper.mledger.AsyncCallbacks.AddEntryCallback;
 import org.apache.bookkeeper.mledger.AsyncCallbacks.OpenLedgerCallback;
 import org.apache.bookkeeper.mledger.ManagedLedger;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
 import org.apache.bookkeeper.mledger.impl.ManagedLedgerFactoryImpl;
+import org.apache.commons.lang3.StringUtils;
 import org.apache.pulsar.utils.TestLogAppender;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
@@ -91,10 +94,13 @@ public class ManagedLedgerWriterShutdownTest {
         latencies.recordValueWithCount(500, 90);
         latencies.recordValueWithCount(600, 9);
         latencies.recordValue(700);
+        ThroughputWindow window = new ThroughputWindow();
+        window.recordStart(0);
+        window.recordCompletion(TimeUnit.SECONDS.toNanos(2));
 
         try (TestLogAppender appender = TestLogAppender.create(ManagedLedgerWriter.class)) {
             ManagedLedgerWriter.printIntervalStats(12, 2.5, 1.5, latencies);
-            ManagedLedgerWriter.printAggregatedThroughput(12, 1024 * 1024, 2.0);
+            ManagedLedgerWriter.printAggregatedThroughput(12, 1024 * 1024, window);
             ManagedLedgerWriter.printAggregatedStats(latencies);
 
             String latency = ("Latency: mean: %.3f ms - med: %.3f - 95pct: %.3f - 99pct: %.3f"
@@ -122,9 +128,13 @@ public class ManagedLedgerWriterShutdownTest {
         CompletableFuture<Void> secondWrite = new CompletableFuture<>();
         AtomicInteger submitted = new AtomicInteger();
         AtomicInteger completed = new AtomicInteger();
+        AtomicLong firstWrite = new AtomicLong(Long.MAX_VALUE);
+        AtomicLong shutdown = new AtomicLong();
+        int delayMillis = 500;
         doAnswer(invocation -> {
             AddEntryCallback callback = invocation.getArgument(1);
             Object ctx = invocation.getArgument(2);
+            firstWrite.accumulateAndGet((long) ctx, Math::min);
             if (submitted.incrementAndGet() == 1) {
                 // Keep one writer's last entry outstanding after the other writer finishes.
                 secondWrite.thenRunAsync(() -> {
@@ -134,7 +144,7 @@ public class ManagedLedgerWriterShutdownTest {
                     } else {
                         callback.addComplete(null, null, ctx);
                     }
-                }, CompletableFuture.delayedExecutor(500, TimeUnit.MILLISECONDS));
+                }, CompletableFuture.delayedExecutor(delayMillis, TimeUnit.MILLISECONDS));
             } else {
                 completed.incrementAndGet();
                 callback.addComplete(null, null, ctx);
@@ -149,11 +159,12 @@ public class ManagedLedgerWriterShutdownTest {
                 return null;
             }).when(factory).asyncOpen(any(), any(), any(), any(), any());
             doAnswer(invocation -> {
+                shutdown.set(System.nanoTime());
                 assertTrue(submitted.get() >= 2);
                 assertEquals(completed.get(), submitted.get());
                 return null;
             }).when(factory).shutdown();
-        })) {
+        }); TestLogAppender appender = TestLogAppender.create(ManagedLedgerWriter.class)) {
             ManagedLedgerWriter writer = new ManagedLedgerWriter();
             writer.parse(new String[]{"-md", "memory:local", "--threads", "2", "-r", "2", limit, value});
             if (fail) {
@@ -162,6 +173,15 @@ public class ManagedLedgerWriterShutdownTest {
                 writer.run();
             }
             verify(factories.constructed().get(0)).shutdown();
+
+            String summary = writerMessages(appender).stream()
+                    .filter(line -> line.startsWith("Aggregated throughput stats")).findFirst().orElseThrow();
+            double rate = NumberFormat.getNumberInstance()
+                    .parse(StringUtils.substringAfter(summary, "records sent --- ")).doubleValue();
+            double maxSeconds = (shutdown.get() - firstWrite.get()) / 1e9;
+            long sent = writer.getTotalMessagesSent();
+            assertThat(rate).as("msg/s excluding ramp-up and including the delayed callback")
+                    .isBetween(sent / maxSeconds - 0.001, sent * 1_000.0 / delayMillis + 0.001);
         }
     }
 }
