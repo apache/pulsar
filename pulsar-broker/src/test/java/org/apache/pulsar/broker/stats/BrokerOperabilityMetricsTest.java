@@ -152,6 +152,25 @@ public class BrokerOperabilityMetricsTest {
     }
 
     @Test
+    public void testPublishLatencyPreservesSubMillisecondPrecision() {
+        var metricReader = InMemoryMetricReader.create();
+        try (var meterProvider = SdkMeterProvider.builder().registerMetricReader(metricReader).build();
+             var brokerMetrics = new BrokerOperabilityMetrics(
+                     mockPulsar(meterProvider.get("test")), new PrometheusRegistry())) {
+            brokerMetrics.recordPublishLatency(500, TimeUnit.MICROSECONDS);
+            brokerMetrics.recordPublishLatency(1_900_000, TimeUnit.NANOSECONDS);
+
+            var publishLatency = histogramPoint(metricReader.collectAllMetrics(),
+                    BrokerOperabilityMetrics.TOPIC_PUBLISH_LATENCY_METRIC_NAME, Attributes.empty());
+            assertEquals(publishLatency.getCount(), 2L);
+            assertEquals(publishLatency.getSum(), 0.0024, 1e-9);
+            // Expect 0.5 ms in the first bucket (<= 1 ms) and 1.9 ms in the second (1 ms, 5 ms].
+            // Truncating to whole milliseconds would put both samples (0 ms and 1 ms) in the first bucket.
+            assertEquals(publishLatency.getCounts().subList(0, 2), List.of(1L, 1L));
+        }
+    }
+
+    @Test
     public void testPartitionedMetadataRequestMetrics() {
         InMemoryMetricReader reader = InMemoryMetricReader.create();
         OpenTelemetrySdk openTelemetry = OpenTelemetrySdk.builder()

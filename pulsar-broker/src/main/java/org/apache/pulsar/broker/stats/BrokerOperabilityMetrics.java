@@ -424,7 +424,7 @@ public class BrokerOperabilityMetrics implements AutoCloseable {
     }
 
     public void recordPublishLatency(long latency, TimeUnit unit) {
-        this.topicPublishLatencyHistogram.record(unit.toMillis(latency) / 1000.0);
+        this.topicPublishLatencyHistogram.record(MetricsUtil.convertToSeconds(latency, unit));
         PUBLISH_LATENCY.observe(latency, unit);
     }
 }
