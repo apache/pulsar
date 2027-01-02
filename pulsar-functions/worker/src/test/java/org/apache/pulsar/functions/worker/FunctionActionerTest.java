@@ -47,8 +47,11 @@ import org.apache.distributedlog.api.namespace.Namespace;
 import org.apache.pulsar.client.admin.Namespaces;
 import org.apache.pulsar.client.admin.Packages;
 import org.apache.pulsar.client.admin.PulsarAdmin;
+import org.apache.pulsar.client.admin.PulsarAdminException;
+import org.apache.pulsar.client.admin.ScalableTopics;
 import org.apache.pulsar.client.admin.Topics;
 import org.apache.pulsar.common.functions.MemoryLimit;
+import org.apache.pulsar.common.policies.data.ScalableTopicMetadata;
 import org.apache.pulsar.common.util.ObjectMapperFactory;
 import org.apache.pulsar.functions.auth.FunctionAuthProvider;
 import org.apache.pulsar.functions.instance.InstanceConfig;
@@ -281,6 +284,39 @@ public class FunctionActionerTest {
         verify(topics).deleteSubscription("persistent://test-tenant/other-namespace/input", "test-subscription");
         verify(namespaces).unsubscribeNamespace("test-tenant/other-namespace", "test-subscription");
         verifyNoMoreInteractions(topics, namespaces);
+    }
+
+    @Test
+    public void testCleanupTerminatedFunctionRetriesFailedMigrationCheck() throws Exception {
+        PulsarAdmin pulsarAdmin = mock(PulsarAdmin.class);
+        Topics topics = mock(Topics.class);
+        ScalableTopics scalableTopics = mock(ScalableTopics.class);
+        doReturn(topics).when(pulsarAdmin).topics();
+        doReturn(scalableTopics).when(pulsarAdmin).scalableTopics();
+        FunctionActioner actioner = new FunctionActioner(new WorkerConfig(), mock(RuntimeFactory.class),
+                mock(Namespace.class), mock(ConnectorsManager.class), mock(FunctionsManager.class),
+                pulsarAdmin, mock(PackageUrlValidator.class));
+
+        String migratedInput = "persistent://test-tenant/test-namespace/migrated";
+        String scalableTopic = "topic://test-tenant/test-namespace/migrated";
+        String unmigratedInput = "persistent://test-tenant/test-namespace/unmigrated";
+        String subscription = "test-subscription";
+        FunctionDetails details = new FunctionDetails().setTenant("test-tenant").setNamespace("test-namespace")
+                .setName("func-1").setClientApi(FunctionDetails.ClientApi.V5);
+        SourceSpec source = details.setSource().setCleanupSubscription(true).setSubscriptionName(subscription);
+        source.putInputSpecs(migratedInput).setIsRegexPattern(false);
+        source.putInputSpecs(unmigratedInput).setIsRegexPattern(false);
+        doThrow(new PulsarAdminException("Metadata lookup failed")).doReturn(new ScalableTopicMetadata())
+                .when(scalableTopics).getMetadata(scalableTopic);
+        doThrow(new PulsarAdminException.NotFoundException(null, "Not found", 404))
+                .when(scalableTopics).getMetadata("topic://test-tenant/test-namespace/unmigrated");
+
+        actioner.cleanupTerminatedFunction(details);
+
+        verify(topics, never()).deleteSubscription(migratedInput, subscription);
+        verify(scalableTopics, times(2)).getMetadata(scalableTopic);
+        verify(scalableTopics).deleteSubscription(scalableTopic, subscription);
+        verify(topics).deleteSubscription(unmigratedInput, subscription);
     }
 
     @Test
