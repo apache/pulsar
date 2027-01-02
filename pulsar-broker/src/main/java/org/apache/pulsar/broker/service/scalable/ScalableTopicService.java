@@ -43,6 +43,7 @@ import org.apache.pulsar.broker.service.BrokerService;
 import org.apache.pulsar.broker.service.GetStatsOptions;
 import org.apache.pulsar.broker.service.TransportCnx;
 import org.apache.pulsar.broker.service.persistent.PersistentTopic;
+import org.apache.pulsar.broker.web.PulsarWebResource;
 import org.apache.pulsar.client.admin.PulsarAdmin;
 import org.apache.pulsar.common.api.proto.ScalableConsumerType;
 import org.apache.pulsar.common.naming.TopicDomain;
@@ -451,7 +452,16 @@ public class ScalableTopicService {
         // eager materialization here is a happy-path latency optimization, not a correctness
         // requirement. The creation lock keeps it from interleaving with a migration of the
         // regular topic of the same name (see ScalableTopicResources#runWithCreationLock).
-        return resources.runWithCreationLock(topic, __ -> resources.createScalableTopicAsync(topic, metadata))
+        return PulsarWebResource.checkLocalOrGetPeerReplicationCluster(brokerService.getPulsar(),
+                        topic.getNamespaceObject())
+                .thenCompose(peerCluster -> {
+                    if (peerCluster != null) {
+                        throw new IllegalStateException("Namespace " + topic.getNamespace()
+                                + " is owned by a peer cluster");
+                    }
+                    return resources.runWithCreationLock(topic,
+                            __ -> resources.createScalableTopicAsync(topic, metadata));
+                })
                 .thenCompose(__ -> {
                     List<CompletableFuture<Void>> segmentFutures =
                             metadata.getSegments().values().stream()
