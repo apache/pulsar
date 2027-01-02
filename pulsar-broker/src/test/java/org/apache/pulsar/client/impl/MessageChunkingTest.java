@@ -337,6 +337,28 @@ public class MessageChunkingTest extends SharedPulsarBaseTest {
         msg.send();
     }
 
+    @Test(timeOut = 60000)
+    public void testReaderStartingAtLatestBetweenChunksKeepsUnreadMessage() throws Exception {
+        String topic = newTopicName();
+        @Cleanup
+        Producer<String> producer = client.newProducer(Schema.STRING).topic(topic)
+                .enableChunking(true).enableBatching(false).chunkMaxMessageSize(100).create();
+        sendSingleChunk(producer, "partial", 0, 2);
+        @Cleanup
+        Reader<String> reader = client.newReader(Schema.STRING).topic(topic).subscriptionName("reader")
+                .startMessageId(MessageId.latest).create();
+        producer.send("unread");
+        sendSingleChunk(producer, "partial", 1, 2);
+        admin.topics().terminateTopic(topic);
+
+        // Only the trailing chunk can be acknowledged before the application reads the interleaved message.
+        Awaitility.await().untilAsserted(() -> assertThat(
+                admin.topics().getStats(topic, true).getSubscriptions().get("reader").getMsgBacklog()).isOne());
+        assertFalse(reader.hasReachedEndOfTopic());
+        assertThat(reader.readNext(5, TimeUnit.SECONDS).getValue()).isEqualTo("unread");
+        Awaitility.await().until(reader::hasReachedEndOfTopic);
+    }
+
     /**
      * Verifies that expiry of incomplete chunked messages still works after an earlier chunked
      * message has completed.

@@ -753,6 +753,26 @@ public class ReaderTest extends MockedPulsarServiceBaseTest {
     }
 
     @Test(timeOut = 60000)
+    public void testEndOfTopicWhenReaderStartsInsideChunkedMessage() throws Exception {
+        String topic = BrokerTestUtil.newUniqueName("persistent://my-property/my-ns/end-of-topic-chunks");
+        @Cleanup
+        Producer<byte[]> producer = pulsarClient.newProducer().topic(topic)
+                .enableChunking(true).enableBatching(false).chunkMaxMessageSize(100).create();
+        MessageIdAdv firstChunk = ((MessageIdAdv) producer.send(new byte[350])).getFirstChunkMessageId();
+        admin.topics().terminateTopic(topic);
+
+        MessageId secondChunk = new MessageIdImpl(firstChunk.getLedgerId(), firstChunk.getEntryId() + 1,
+                firstChunk.getPartitionIndex());
+        @Cleanup
+        Reader<byte[]> reader = pulsarClient.newReader().topic(topic).subscriptionName(subscription)
+                .startMessageId(secondChunk).startMessageIdInclusive().create();
+        assertNull(reader.readNext(1, TimeUnit.SECONDS));
+        Awaitility.await().untilAsserted(() -> assertEquals(
+                admin.topics().getStats(topic).getSubscriptions().get(subscription).getMsgBacklog(), 0));
+        Awaitility.await().untilAsserted(() -> assertTrue(reader.hasReachedEndOfTopic()));
+    }
+
+    @Test(timeOut = 60000)
     public void testDurableSubscriptionKeepsMessagesOutsideOfKeyHashRange() throws Exception {
         String topic = BrokerTestUtil.newUniqueName("persistent://my-property/my-ns/key-hash-range-durable");
         Range range = Range.of(0, StickyKeyConsumerSelector.DEFAULT_RANGE_SIZE / 2);
