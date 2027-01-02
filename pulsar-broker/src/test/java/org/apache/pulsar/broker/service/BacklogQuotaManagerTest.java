@@ -1370,6 +1370,50 @@ public class BacklogQuotaManagerTest {
                 1);
     }
 
+    @DataProvider
+    public Object[][] entryExpired() {
+        return new Object[][] {{false}, {true}};
+    }
+
+    @Test(dataProvider = "entryExpired")
+    public void testAgeQuotaWhenSizeEvictionRoundsDownToZero(boolean expired) throws Exception {
+        @Cleanup
+        AutoCloseable pausedQuotaChecks = pauseBacklogQuotaChecks();
+        config.setPreciseTimeBasedBacklogQuotaCheck(true);
+        var policy = BacklogQuota.RetentionPolicy.consumer_backlog_eviction;
+        admin.namespaces().setBacklogQuota("prop/ns-quota",
+                BacklogQuota.builder().limitSize(3000).retentionPolicy(policy).build(), destination_storage);
+        admin.namespaces().setBacklogQuota("prop/ns-quota",
+                BacklogQuota.builder().limitTime(60).retentionPolicy(policy).build(), message_age);
+
+        BackdatingClock clock = new BackdatingClock();
+        clock.setOffset(Duration.ofSeconds(expired ? 120 : 0));
+        String topicName = BrokerTestUtil.newUniqueName("persistent://prop/ns-quota/single-entry");
+        try (PulsarClient client = PulsarClient.builder().serviceUrl(adminUrl.toString()).clock(clock).build()) {
+            client.newConsumer().topic(topicName).subscriptionName("sub").subscribe().close();
+            createProducer(client, topicName).send(new byte[3200]);
+        }
+
+        BrokerService broker = pulsar.getBrokerService();
+        PersistentTopic topic = (PersistentTopic) broker.getTopicReference(topicName).orElseThrow();
+        PersistentSubscription subscription = topic.getSubscription("sub");
+        assertThat(subscription.getNumberOfEntriesInBacklog(false)).isOne();
+        Awaitility.await().until(() -> topic.isSizeBacklogExceeded()
+                && topic.getBacklogQuota(message_age).getLimitTime() == 60);
+        assertThat(computeEntriesToEvict(topic.getBacklogSize(), 3000, 1)).isZero();
+
+        for (int i = 0; i < 2; i++) {
+            broker.checkBacklogQuota(topic).get(5, SECONDS);
+            // The quota check starts expiry asynchronously. Let it finish before the next pass.
+            Awaitility.await().until(() -> !subscription.getExpiryMonitor().isExpirationCheckInProgress());
+        }
+        assertThat(subscription.getNumberOfEntriesInBacklog(true)).isEqualTo(expired ? 0 : 1);
+        assertThat(topic.getPersistentTopicMetrics().getBacklogQuotaMetrics()
+                .getSizeBasedBacklogQuotaExceededEvictionCount()).isZero();
+        assertThat(topic.getPersistentTopicMetrics().getBacklogQuotaMetrics()
+                .getTimeBasedBacklogQuotaExceededEvictionCount()).isEqualTo(expired ? 1 : 0);
+    }
+
     @SuppressWarnings("deprecation")
     @Test
     public void testConsumerBacklogEvictionTimeQuotaPrecise() throws Exception {

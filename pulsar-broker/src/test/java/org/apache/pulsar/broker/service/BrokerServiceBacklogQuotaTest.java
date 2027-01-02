@@ -68,12 +68,16 @@ public class BrokerServiceBacklogQuotaTest {
             CompletableFuture<Void> ageRead = new CompletableFuture<>();
             when(topic.updateOldPositionInfo()).thenReturn(ageRead);
             BacklogQuotaManager quotaManager = mock(BacklogQuotaManager.class);
+            when(quotaManager.applyBacklogQuota(topic, destination_storage, false))
+                    .thenReturn(BacklogQuotaManager.QuotaResult.ROUNDED_TO_ZERO);
             doReturn(quotaManager).when(context.getBrokerService()).getBacklogQuotaManager();
 
             CompletableFuture<Void> check = context.getBrokerService().checkBacklogQuota(topic);
 
             // Size eviction must run on the checker thread, before the storage callback can run.
-            verify(quotaManager).handleExceededBacklogQuota(topic, destination_storage, false);
+            var order = inOrder(quotaManager, topic);
+            order.verify(quotaManager).applyBacklogQuota(topic, destination_storage, false);
+            order.verify(topic).updateOldPositionInfo();
             assertThat(check).isNotDone();
             var failure = new ManagedLedgerException("Failed to read the oldest entry");
             ageRead.completeExceptionally(failure);
