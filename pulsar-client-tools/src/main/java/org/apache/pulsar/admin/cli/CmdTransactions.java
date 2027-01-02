@@ -230,7 +230,8 @@ public class CmdTransactions extends CmdBase {
 
         @Override
         void run() throws Exception {
-            getAdmin().transactions().getPositionStatsInPendingAck(topic, subName, ledgerId, entryId, batchIndex);
+            print(getAdmin().transactions().getPositionStatsInPendingAck(topic, subName, ledgerId, entryId,
+                    batchIndex));
         }
     }
 
