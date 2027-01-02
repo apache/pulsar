@@ -1,0 +1,52 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# Splits with a backlog: 2 applications of 4 pods read 5,000 msg/s from three topics of 16 segments with stream consumers.
+# One of them keeps up. The other one joins 60 s into the measurement and has a backlog when one segment of each topic is
+# split, 90 s into it. A stream consumer gets the two new segments only once every message of the old one is acknowledged
+# and the topic's controller has noticed that. segment-receipts.csv of each application has the last message of the old
+# segment and the first ones of the new, and segment-splits.json the splits.
+extends: iot-scalable-telemetry.yaml
+cluster:
+  brokers:
+    env:
+      # So that the broker keeps a segment that every subscription has read until the end of the run: when it removes one,
+      # the consumers don't have to wait for it to be drained anymore
+      defaultRetentionTimeInMinutes: "60"
+      defaultRetentionSizeInMB: "-1"
+workloads:
+  iotTelemetry:
+    topics:
+      scalable:
+        splits:
+          # 1 segment of each topic. The run fails when the late application hasn't opened its pods by then, which takes
+          # longer with a backlog. Several rounds, or every segment, with rounds, intervalSeconds and segmentsPerTopic
+          startSeconds: 90
+          segmentsPerTopic: 1
+    measurement:
+      seconds: 180
+    timeoutSeconds: 600
+    applications:
+      count: 2
+      podsPerApplication: 4
+      scalableConsumer: stream
+      clientCount: 8
+      joinSeconds: [0, 60]
+      # Above the 5,000 msg/s of the gateways, so that it catches up slowly. It decides, with the times above and the 20 s
+      # of warmup, whose messages the application receives too, how long after the split the old segments are drained
+      lateReceiveRate: 8200
+      drainCheckSeconds: 60

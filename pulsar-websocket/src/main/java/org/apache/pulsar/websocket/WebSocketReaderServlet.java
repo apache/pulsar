@@ -42,6 +42,7 @@ public class WebSocketReaderServlet extends JettyWebSocketServlet {
         }
         factory.setCreator((request, response) -> {
             ReaderHandler readerHandler = new ReaderHandler(service, request.getHttpServletRequest(), response);
+            readerHandler.closeIfUpgradeFails();
             return readerHandler.isAllowConnect() && response.getStatusCode() < 400 ? readerHandler : null;
         });
     }
