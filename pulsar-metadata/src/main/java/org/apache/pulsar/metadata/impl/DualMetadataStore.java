@@ -34,6 +34,7 @@ import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -91,6 +92,10 @@ public class DualMetadataStore implements MetadataStoreExtended {
 
     private volatile MigrationState migrationState = MigrationState.NOT_STARTED;
     private final Object migrationLock = new Object();
+    private final FutureUtil.Sequencer<Void> migrationReads = FutureUtil.Sequencer.create();
+    // Guarded by migrationLock
+    private ScheduledFuture<?> migrationReadRetry;
+    private boolean closed;
 
     private final MetadataStoreConfig config;
     private String participantId;
@@ -200,9 +205,7 @@ public class DualMetadataStore implements MetadataStoreExtended {
 
     private void readCurrentState() throws MetadataStoreException {
         try {
-            // Read the current state, force ZK to sync to read the latest value
-            sourceStore.sync(MigrationState.MIGRATION_FLAG_PATH).get();
-            var initialState = migrationStateCache.get(MigrationState.MIGRATION_FLAG_PATH).get();
+            var initialState = readLatestMigrationState().get();
             initialState.ifPresent(state -> this.migrationState = state);
 
             if (migrationState.getPhase() == MigrationPhase.COMPLETED) {
@@ -213,6 +216,15 @@ public class DualMetadataStore implements MetadataStoreExtended {
         } catch (Exception e) {
             throw new MetadataStoreException(e);
         }
+    }
+
+    private CompletableFuture<Optional<MigrationState>> readLatestMigrationState() {
+        String path = MigrationState.MIGRATION_FLAG_PATH;
+        return sourceStore.sync(path).thenCompose(ignored -> {
+            // A cached value (or a load already in flight) can predate the sync.
+            migrationStateCache.invalidate(path);
+            return migrationStateCache.get(path);
+        });
     }
 
     private void registerAsParticipant() throws MetadataStoreException {
@@ -228,30 +240,65 @@ public class DualMetadataStore implements MetadataStoreExtended {
     }
 
     private Runnable watchForMigrationEvents() {
-        // Register listener for migration-related paths
-        return sourceStore.registerCancellableListener(notification -> {
-            if (!MigrationState.MIGRATION_FLAG_PATH.equals(notification.getPath())) {
+        Runnable cancelNotifications = sourceStore.registerCancellableListener(notification -> {
+            if (MigrationState.MIGRATION_FLAG_PATH.equals(notification.getPath())) {
+                refreshMigrationState(false);
+            }
+        });
+        Runnable cancelSessionEvents = sourceStore.registerCancellableSessionListener(event -> {
+            // A persistent watch doesn't replay changes made while the source was disconnected.
+            if (event.isConnected()) {
+                refreshMigrationState(true);
+            }
+        });
+        return () -> {
+            cancelNotifications.run();
+            cancelSessionEvents.run();
+        };
+    }
+
+    private void refreshMigrationState(boolean reconnect) {
+        // Order reads and their results together so a slow reconnect read can't overwrite a later notification.
+        migrationReads.sequential(() -> {
+            synchronized (migrationLock) {
+                if (closed) {
+                    return CompletableFuture.completedFuture(null);
+                }
+                if (migrationReadRetry != null) {
+                    migrationReadRetry.cancel(false);
+                    migrationReadRetry = null;
+                }
+            }
+            var read = reconnect ? readLatestMigrationState()
+                    : migrationStateCache.get(MigrationState.MIGRATION_FLAG_PATH);
+            return read.thenAccept(state -> applyMigrationState(state.orElse(MigrationState.NOT_STARTED)));
+        }).exceptionally(error -> {
+            synchronized (migrationLock) {
+                if (!closed && migrationReadRetry == null) {
+                    log.warn().exception(error).log("Failed to read the migration state, retrying");
+                    migrationReadRetry = executor.schedule(() -> refreshMigrationState(true), 1, TimeUnit.SECONDS);
+                }
+            }
+            return null;
+        });
+    }
+
+    private void applyMigrationState(MigrationState newState) {
+        synchronized (migrationLock) {
+            if (closed || migrationState.equals(newState)) {
                 return;
             }
-
-            migrationStateCache.get(MigrationState.MIGRATION_FLAG_PATH)
-                    .thenAccept(state -> {
-                        MigrationState newState = state.orElse(MigrationState.NOT_STARTED);
-                        synchronized (migrationLock) {
-                            hasSeenCompleted |= newState.getPhase() == MigrationPhase.COMPLETED;
-                            this.migrationState = newState;
-                        }
-
-                        switch (newState.getPhase()) {
-                            case PREPARATION -> executor.execute(this::handleMigrationStart);
-                            case COMPLETED -> executor.execute(this::handleMigrationComplete);
-                            case FAILED -> executor.execute(this::handleMigrationFailed);
-                            default -> {
-                                // no-op
-                            }
-                        }
-                    });
-        });
+            hasSeenCompleted |= newState.getPhase() == MigrationPhase.COMPLETED;
+            migrationState = newState;
+            switch (newState.getPhase()) {
+                case PREPARATION -> executor.execute(this::handleMigrationStart);
+                case COMPLETED -> executor.execute(this::handleMigrationComplete);
+                case FAILED -> executor.execute(this::handleMigrationFailed);
+                default -> {
+                    // no-op
+                }
+            }
+        }
     }
 
     private void handleMigrationStart() {
@@ -879,6 +926,9 @@ public class DualMetadataStore implements MetadataStoreExtended {
     @Override
     public void close() throws Exception {
         log.info("Closing DualMetadataStore");
+        synchronized (migrationLock) {
+            closed = true;
+        }
         cancelMigrationEventsListener.run();
 
         // Close target store first (if exists)
