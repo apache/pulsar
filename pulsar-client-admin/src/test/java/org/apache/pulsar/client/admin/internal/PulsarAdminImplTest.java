@@ -99,6 +99,23 @@ public class PulsarAdminImplTest {
     }
 
     @Test
+    public void testPeekMessagesWithLowercasePropertyHeader() throws Exception {
+        @Cleanup("stop")
+        WireMockServer server = new WireMockServer(WireMockConfiguration.wireMockConfig().dynamicPort());
+        server.start();
+        server.stubFor(get("/admin/v2/persistent/public/default/test/subscription/sub/position/1")
+                .willReturn(ok().withHeader("x-pulsar-message-id", "1:2")
+                        .withHeader("x-pulsar-property", "{\"myKey\":\"myValue\"}")
+                        .withBody("payload")));
+
+        @Cleanup
+        PulsarAdminImpl admin = new PulsarAdminImpl(server.baseUrl(), new ClientConfigurationData(), null);
+        assertThat(admin.topics().peekMessages("persistent://public/default/test", "sub", 1))
+                .singleElement().satisfies(message -> assertThat(message.getProperties())
+                        .containsEntry("myKey", "myValue"));
+    }
+
+    @Test
     public void testBacklogSizeAndOffloadUseLastChunkPosition() throws Exception {
         @Cleanup("stop")
         WireMockServer server = new WireMockServer(WireMockConfiguration.wireMockConfig().dynamicPort());
