@@ -127,16 +127,12 @@ class LockManagerImpl<T> implements LockManager<T> {
         // for the next one.
         sequencer.sequential(() -> FutureUtil.composeAsync(() -> {
             final List<CompletableFuture<Void>> futures = new ArrayList<>();
-            if (se == SessionEvent.SessionReestablished) {
-                log.info("Metadata store session has been re-established. Revalidating all the existing locks.");
+            // The locks have to be checked even if the session is still the same: a lock may have been deleted while
+            // disconnected, and ZooKeeper doesn't replay the notifications that were missed.
+            if (se == SessionEvent.SessionReestablished || se == SessionEvent.Reconnected) {
+                log.info().attr("event", se).log("Metadata store is connected again. Revalidating all the locks.");
                 for (ResourceLockImpl<T> lock : locks.values()) {
                     futures.add(lock.silentRevalidateOnce());
-                }
-
-            } else if (se == SessionEvent.Reconnected) {
-                log.info("Metadata store connection has been re-established. Revalidating locks that were pending.");
-                for (ResourceLockImpl<T> lock : locks.values()) {
-                    futures.add(lock.revalidateIfNeededAfterReconnection());
                 }
             }
             return FutureUtil.waitForAll(futures)
