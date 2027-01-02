@@ -246,12 +246,12 @@ class WatchTcAssignmentsDiscovery implements TcDiscovery, ClientCnx.TcAssignment
 
     /**
      * Pick the leader URL matching the client's TLS setting and parse it. Throws if no usable URL is
-     * present (e.g. a non-TLS client and a TLS-only leader) — the caller skips that partition rather
-     * than tearing down the watch.
+     * present (e.g. a non-TLS client and a TLS-only leader, or a TLS client and a plaintext-only
+     * leader) — the caller skips that partition rather than tearing down the watch.
      */
     private URI selectLeaderUri(String url, String urlTls) {
         boolean tls = pulsarClient.getConfiguration().isUseTls();
-        String chosen = tls && urlTls != null && !urlTls.isBlank() ? urlTls : url;
+        String chosen = tls ? urlTls : url;
         if (chosen == null || chosen.isBlank()) {
             throw new IllegalArgumentException("No usable leader URL (useTls=" + tls
                     + ", url=" + url + ", urlTls=" + urlTls + ")");
