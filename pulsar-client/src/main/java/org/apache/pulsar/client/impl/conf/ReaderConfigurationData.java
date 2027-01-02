@@ -18,6 +18,7 @@
  */
 package org.apache.pulsar.client.impl.conf;
 
+import static com.google.common.base.Preconditions.checkArgument;
 import com.fasterxml.jackson.annotation.JsonIgnore;
 import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import io.swagger.v3.oas.annotations.media.Schema;
@@ -200,6 +201,11 @@ public class ReaderConfigurationData<T> implements Serializable, Cloneable {
         //Compatible with a single topic
         this.topicNames.clear();
         this.topicNames.add(topicNames);
+    }
+
+    public void setAutoUpdatePartitionsIntervalSeconds(long intervalSeconds) {
+        checkArgument(intervalSeconds >= 1, "Auto update partition interval needs to be >= 1 second");
+        this.autoUpdatePartitionsIntervalSeconds = intervalSeconds;
     }
 
     @SuppressWarnings("unchecked")
