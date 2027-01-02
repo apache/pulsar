@@ -61,6 +61,7 @@ import org.jline.terminal.Terminal;
 import org.jline.terminal.TerminalBuilder;
 import org.jline.terminal.impl.DumbTerminal;
 import org.testng.annotations.BeforeMethod;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 @CustomLog
@@ -180,10 +181,16 @@ public class PulsarShellTest {
 
     }
 
-    @Test
+    @DataProvider(name = "failOnError")
+    public Object[][] failOnError() {
+        return new Object[][]{{true}, {false}};
+    }
+
+    @Test(dataProvider = "failOnError")
     @SuppressWarnings("unchecked")
-    public void testFileMode() throws Exception {
-        Terminal terminal = TerminalBuilder.builder().build();
+    public void testFileMode(boolean failOnError) throws Exception {
+        final ByteArrayOutputStream output = new ByteArrayOutputStream();
+        Terminal terminal = newDumbTerminal(output);
         final MockLineReader linereader = new MockLineReader(terminal);
         final Properties props = new Properties();
         props.setProperty("webServiceUrl", "http://localhost:8080");
@@ -191,11 +198,16 @@ public class PulsarShellTest {
         final String shellFile = Thread.currentThread()
                 .getContextClassLoader().getResource("test-shell-file").getFile();
 
-        final TestPulsarShell testPulsarShell = new TestPulsarShell(new String[]{"-f", shellFile},
-                props, pulsarAdmin);
+        final String[] args = failOnError
+                ? new String[]{"-f", shellFile, "--fail-on-error"} : new String[]{"-f", shellFile};
+        final TestPulsarShell testPulsarShell = new TestPulsarShell(args, props, pulsarAdmin);
         testPulsarShell.run((a) -> linereader, () -> terminal);
         verify(topics).createNonPartitionedTopic(eq("persistent://public/default/my-topic"), any(Map.class));
         verify(testPulsarShell.cmdProduceHolder.get()).call();
+        assertEquals((int) testPulsarShell.exitCode, 0);
+        final String out = output.toString(StandardCharsets.UTF_8);
+        assertTrue(out.contains("\u2714 admin topics create"), out);
+        assertTrue(out.contains("\u2714 client produce"), out);
     }
 
     @Test
@@ -219,7 +231,7 @@ public class PulsarShellTest {
         }
 
         verify(topics).createNonPartitionedTopic(eq("persistent://public/default/my-topic"), any(Map.class));
-        verify(testPulsarShell.cmdProduceHolder.get(), times(0)).run();
+        verify(testPulsarShell.cmdProduceHolder.get(), times(0)).call();
     }
 
     @Test

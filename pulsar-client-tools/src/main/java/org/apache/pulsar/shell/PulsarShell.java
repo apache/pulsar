@@ -487,7 +487,7 @@ public class PulsarShell {
                 synchronized (interruptLock) {
                     interruptTarget = Thread.currentThread();
                 }
-                systemRegistry.execute(line);
+                commandOk = systemRegistry.execute(line) instanceof Integer exitCode && exitCode == 0;
             } catch (InterruptShellException t) {
                 // no-op
             } catch (Throwable t) {
@@ -619,7 +619,18 @@ public class PulsarShell {
         registerProvider(configShell, shellCommander, providerMap);
 
         Supplier<Path> workDir = () -> Paths.get(DEFAULT_PULSAR_SHELL_ROOT_DIRECTORY);
-        PicocliCommands picocliCommands = new PicocliCommands(shellCommander);
+        PicocliCommands picocliCommands = new PicocliCommands(shellCommander) {
+            // PicocliCommands.invoke discards the exit code and returns the parse result.
+            @Override
+            public Integer invoke(CommandSession session, String command, Object... args) {
+                String[] argv = new String[args.length + 1];
+                argv[0] = command;
+                for (int i = 0; i < args.length; i++) {
+                    argv[i + 1] = args[i].toString();
+                }
+                return shellCommander.execute(argv);
+            }
+        };
         systemRegistry = new SystemRegistryImpl(parser, terminal, workDir, null);
         systemRegistry.setCommandRegistries(picocliCommands);
         systemRegistry.register("help", picocliCommands);
