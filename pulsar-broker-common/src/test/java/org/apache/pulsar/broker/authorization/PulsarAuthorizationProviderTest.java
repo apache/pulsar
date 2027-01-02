@@ -39,6 +39,7 @@ import org.apache.pulsar.broker.ServiceConfiguration;
 import org.apache.pulsar.broker.resources.NamespaceResources;
 import org.apache.pulsar.broker.resources.PulsarResources;
 import org.apache.pulsar.broker.resources.TenantResources;
+import org.apache.pulsar.common.naming.NamespaceName;
 import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.policies.data.AuthAction;
 import org.apache.pulsar.common.policies.data.Policies;
@@ -318,6 +319,19 @@ public class PulsarAuthorizationProviderTest {
 
         ExecutionException e = expectThrows(ExecutionException.class, () -> provider.copyPermissionsAsync(
                 TopicName.get("persistent://tenant/ns/orders"), TopicName.get("topic://tenant/ns/orders")).get());
+        assertTrue(e.getCause() instanceof IllegalStateException, "Unexpected failure: " + e.getCause());
+    }
+
+    /**
+     * Only revoking answers read-only policies with a 403: granting a permission on a subscription still fails with the
+     * {@link IllegalStateException} that its caller handles.
+     */
+    @Test
+    public void testGrantSubscriptionPermissionFailsWithReadOnlyPolicies() throws Exception {
+        PulsarAuthorizationProvider provider = providerUpdatingPolicies(new Policies(), true);
+
+        ExecutionException e = expectThrows(ExecutionException.class, () -> provider.grantSubscriptionPermissionAsync(
+                NamespaceName.get("tenant/ns"), "sub", Set.of(ROLE), null).get());
         assertTrue(e.getCause() instanceof IllegalStateException, "Unexpected failure: " + e.getCause());
     }
 }

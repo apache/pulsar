@@ -454,7 +454,7 @@ public class PulsarAuthorizationProvider implements AuthorizationProvider {
         return getPoliciesReadOnlyAsync().thenCompose(readonly -> {
             if (readonly) {
                 log.debug("Policies are read-only. Broker cannot do read-write operations");
-                throw new IllegalStateException("policies are in readonly mode");
+                throw new RestException(Response.Status.FORBIDDEN, "Broker is forbidden to do read-write operations");
             }
             return pulsarResources.getNamespaceResources()
                     .setPoliciesAsync(namespaceName, policies -> {
@@ -494,6 +494,10 @@ public class PulsarAuthorizationProvider implements AuthorizationProvider {
         return getPoliciesReadOnlyAsync().thenCompose(readonly -> {
             if (readonly) {
                 log.debug("Policies are read-only. Broker cannot do read-write operations");
+                if (remove) {
+                    throw new RestException(Response.Status.FORBIDDEN,
+                            "Broker is forbidden to do read-write operations");
+                }
                 throw new IllegalStateException("policies are in readonly mode");
             }
             return pulsarResources.getNamespaceResources()
@@ -512,7 +516,9 @@ public class PulsarAuthorizationProvider implements AuthorizationProvider {
                                         .attr("role", roles)
                                         .attr("sub", subscriptionName)
                                         .log("Couldn't find role while revoking for sub");
-                                throw new IllegalArgumentException("couldn't find subscription");
+                                throw new RestException(Response.Status.NOT_FOUND, String.format(
+                                        "Subscription %s has no permissions on namespace %s",
+                                        subscriptionName, namespace));
                             }
                         } else {
                             policies.auth_policies.getSubscriptionAuthentication().put(subscriptionName, roles);
