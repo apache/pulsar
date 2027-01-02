@@ -617,6 +617,43 @@ public class AdminApiTransactionTest extends MockedPulsarServiceBaseTest {
         assertEquals(transactionMetadata.timeoutAt, 60000);
     }
 
+    @Test(timeOut = 30000)
+    public void testTransactionMetadataWithUnloadedTopic() throws Exception {
+        initTransaction(1);
+        String loaded = BrokerTestUtil.newUniqueName("persistent://public/default/loaded");
+        String unloaded = BrokerTestUtil.newUniqueName("persistent://public/default/unloaded");
+        String sub = "sub";
+        Transaction first = pulsarClient.newTransaction().withTransactionTimeout(60, TimeUnit.SECONDS).build().get();
+        Transaction second = pulsarClient.newTransaction().withTransactionTimeout(60, TimeUnit.SECONDS).build().get();
+        try (Producer<byte[]> producer = pulsarClient.newProducer().topic(loaded).create()) {
+            producer.newMessage(first).value(new byte[]{1}).send();
+            producer.newMessage(second).value(new byte[]{2}).send();
+            try (Producer<byte[]> other = pulsarClient.newProducer().topic(unloaded).create();
+                 Consumer<byte[]> consumer = pulsarClient.newConsumer().topic(unloaded)
+                         .subscriptionName(sub).subscribe()) {
+                MessageId id = other.send(new byte[]{3});
+                consumer.acknowledgeCumulativeAsync(id, second).get();
+                other.newMessage(second).value(new byte[]{4}).send();
+            }
+
+            Map<String, TransactionMetadata> expected = admin.transactions().getSlowTransactions(1, TimeUnit.SECONDS);
+            assertEquals(expected.keySet(), Set.of(first.getTxnID().toString(), second.getTxnID().toString()));
+            TransactionMetadata affected = expected.get(second.getTxnID().toString());
+            assertNotNull(affected.producedPartitions.get(loaded).startPosition);
+            assertNotNull(affected.producedPartitions.get(unloaded).startPosition);
+            assertNotNull(affected.ackedPartitions.get(unloaded).get(sub).cumulativeAckPosition);
+
+            admin.topics().unload(unloaded);
+            affected.producedPartitions.put(unloaded, null);
+            affected.ackedPartitions.get(unloaded).put(sub, null);
+            assertEquals(admin.transactions().getSlowTransactions(1, TimeUnit.SECONDS), expected);
+            assertEquals(admin.transactions().getTransactionMetadata(second.getTxnID()), affected);
+        } finally {
+            first.abort().get();
+            second.abort().get();
+        }
+    }
+
     private static Position getPositionByMessageId(MessageId messageId) {
         return PositionFactory.create(((MessageIdImpl) messageId).getLedgerId(), ((MessageIdImpl) messageId)
                 .getEntryId());
