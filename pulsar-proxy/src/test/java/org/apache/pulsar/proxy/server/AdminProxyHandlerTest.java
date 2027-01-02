@@ -18,25 +18,39 @@
  */
 package org.apache.pulsar.proxy.server;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
+import jakarta.servlet.DispatcherType;
 import jakarta.servlet.ServletConfig;
 import jakarta.servlet.ServletContext;
 import jakarta.servlet.ServletException;
+import jakarta.servlet.http.HttpServlet;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import java.io.ByteArrayInputStream;
 import java.io.InputStream;
 import java.lang.reflect.Field;
+import java.net.InetSocketAddress;
 import java.nio.ByteBuffer;
+import java.util.Collections;
+import java.util.EnumSet;
+import java.util.List;
+import java.util.concurrent.atomic.AtomicReference;
+import lombok.Cleanup;
+import org.apache.pulsar.broker.web.AuthenticationFilter;
 import org.apache.pulsar.client.api.Authentication;
 import org.apache.pulsar.policies.data.loadbalancer.LoadManagerReport;
 import org.eclipse.jetty.client.HttpClient;
 import org.eclipse.jetty.client.Request;
+import org.eclipse.jetty.ee10.servlet.FilterHolder;
+import org.eclipse.jetty.ee10.servlet.ServletContextHandler;
+import org.eclipse.jetty.ee10.servlet.ServletHolder;
 import org.eclipse.jetty.io.Content;
+import org.eclipse.jetty.server.Server;
 import org.testng.Assert;
 import org.testng.annotations.BeforeClass;
 import org.testng.annotations.DataProvider;
@@ -205,6 +219,65 @@ public class AdminProxyHandlerTest {
 
         assertEquals(handler.rewriteTarget(request("/admin/v2/brokers/test", null)),
                 "http://localhost:8080/admin/v2/brokers/test");
+    }
+
+    @DataProvider
+    public static Object[][] originalPrincipalHeaders() {
+        return new Object[][]{
+                // authenticated role, X-Original-Principal values in the client request, values in the proxied request
+                {"role1", List.of(), List.of("role1")},
+                {"role1", List.of("role1"), List.of("role1")},
+                {"role1", List.of("role2"), List.of("role1")},
+                {"role1", List.of("Role1"), List.of("role1")},
+                {"role1", List.of("role2, role1"), List.of("role1")},
+                {"role1", List.of("role2", "role1"), List.of("role1")},
+                {"role1,role3", List.of("role3,role1"), List.of("role1,role3")},
+                {null, List.of(), List.of()},
+                {null, List.of("role2"), List.of()},
+                {null, List.of("role2", "role3"), List.of()},
+        };
+    }
+
+    @Test(dataProvider = "originalPrincipalHeaders")
+    public void testOriginalPrincipalHeaderIsSetFromAuthenticatedRole(String authenticatedRole,
+                                                                      List<String> clientValues,
+                                                                      List<String> proxiedValues) throws Exception {
+        AtomicReference<List<String>> receivedValues = new AtomicReference<>();
+        @Cleanup("stop")
+        Server broker = new Server(new InetSocketAddress("localhost", 0));
+        ServletContextHandler brokerContext = new ServletContextHandler("/");
+        brokerContext.addServlet(new ServletHolder(new HttpServlet() {
+            @Override
+            protected void doGet(HttpServletRequest request, HttpServletResponse response) {
+                receivedValues.set(Collections.list(request.getHeaders("X-Original-Principal")));
+            }
+        }), "/*");
+        broker.setHandler(brokerContext);
+        broker.start();
+
+        ProxyConfiguration proxyConfiguration = new ProxyConfiguration();
+        proxyConfiguration.setBrokerWebServiceURL("http://localhost:" + broker.getURI().getPort());
+        @Cleanup("stop")
+        Server proxy = new Server(new InetSocketAddress("localhost", 0));
+        ServletContextHandler proxyContext = new ServletContextHandler("/");
+        proxyContext.addFilter(new FilterHolder((request, response, chain) -> {
+            request.setAttribute(AuthenticationFilter.AuthenticatedRoleAttributeName, authenticatedRole);
+            chain.doFilter(request, response);
+        }), "/*", EnumSet.of(DispatcherType.REQUEST));
+        proxyContext.addServlet(new ServletHolder(new AdminProxyHandler(proxyConfiguration,
+                mock(BrokerDiscoveryProvider.class), mock(Authentication.class))), "/*");
+        proxy.setHandler(proxyContext);
+        proxy.start();
+
+        @Cleanup("stop")
+        HttpClient client = new HttpClient();
+        client.start();
+        Request request = client.newRequest("http://localhost:" + proxy.getURI().getPort() + "/admin/v2/clusters");
+        // header names are case-insensitive
+        request.headers(headers -> clientValues.forEach(value -> headers.add("x-original-principal", value)));
+
+        assertThat(request.send().getStatus()).isEqualTo(HttpServletResponse.SC_OK);
+        assertThat(receivedValues.get()).isEqualTo(proxiedValues);
     }
 
     private static AdminProxyHandler newInitializedHandler(ProxyConfiguration proxyConfiguration,

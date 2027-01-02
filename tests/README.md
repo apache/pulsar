@@ -53,6 +53,18 @@ that goes into them has changed, or when the image has been removed, so the test
 To run the whole suite, use
 [Personal CI](../CONTRIBUTING.md#running-the-full-ci-pipeline-personal-ci).
 
+### Process-crash durability tests
+
+`ProcessFailureDurabilityTest` is part of the messaging suite. Run it on its own with:
+
+```shell
+./gradlew :tests:integration:integrationTest \
+  --tests 'org.apache.pulsar.tests.integration.messaging.ProcessFailureDurabilityTest' -PtestRetryCount=0
+```
+
+These tests cover process crashes and pauses. The Docker host and its page cache stay alive, so
+the tests do not simulate power loss or disk failure.
+
 ### Profiling an integration test
 
 > [!NOTE]

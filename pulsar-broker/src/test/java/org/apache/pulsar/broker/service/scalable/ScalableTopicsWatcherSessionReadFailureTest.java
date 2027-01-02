@@ -22,6 +22,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import io.netty.buffer.ByteBuf;
@@ -180,6 +181,42 @@ public class ScalableTopicsWatcherSessionReadFailureTest {
 
         assertThat(clientView).as("topics after the delete").isEmpty();
         assertThat(reads).as("reads of the record").isEqualTo(1);
+    }
+
+    @Test
+    public void reconnectionListingReplacesAnEarlierReadRetry() throws Exception {
+        startWithListing(List.of());
+        readsToFail = 1;
+        topicRecord = recordOwnedBy("alice");
+        notifySession(NotificationType.Created);
+        ScheduledFuture<?> retry = scheduledRetry();
+
+        when(resources.findScalableTopicsByPropertiesAsync(NAMESPACE, FILTERS))
+                .thenReturn(CompletableFuture.completedFuture(List.of(TOPIC.toString())));
+        session.onReconnected();
+        verify(retry).cancel(false);
+        runScheduledTasks();
+
+        assertThat(clientView).as("topics from the listing").containsExactly(TOPIC.toString());
+        assertThat(reads).as("no retry after the listing").isEqualTo(1);
+    }
+
+    @Test
+    public void eventDuringReconnectionListingKeepsItsReadRetry() throws Exception {
+        startWithListing(List.of());
+        CompletableFuture<List<String>> listing = new CompletableFuture<>();
+        when(resources.findScalableTopicsByPropertiesAsync(NAMESPACE, FILTERS)).thenReturn(listing);
+        session.onReconnected();
+
+        readsToFail = 1;
+        topicRecord = recordOwnedBy("alice");
+        notifySession(NotificationType.Created);
+        ScheduledFuture<?> retry = scheduledRetry();
+        listing.complete(List.of());
+        verify(retry, never()).cancel(false);
+        runScheduledTasks();
+
+        assertThat(clientView).as("topic added after the listing began").containsExactly(TOPIC.toString());
     }
 
     @Test
