@@ -50,7 +50,10 @@ import org.apache.pulsar.common.util.FutureUtil;
  * <p>Only one read may advance this cursor at a time. A registered wait for new entries counts as a pending read.
  * An overlapping asynchronous read fails through {@link ReadEntriesCallback#readEntriesFailed} with a
  * {@link ManagedLedgerException.ConcurrentWaitCallbackException}, leaving the original read or wait intact.
- * After a seek, rewind or reset, a new read can start even if the old storage request has yet to complete.
+ *
+ * <p>A seek, rewind or successful reset completes a registered wait with an empty list. A read already in flight
+ * returns an empty list if it succeeds after being displaced. A storage failure can still reach the caller.
+ * A new read can start at the new position without waiting for the old storage request to complete.
  *
  * <p>Depending on the completion policy in {@link ManagedLedgerConfig}, successful read callbacks may run before the
  * asynchronous read method returns, including on the calling thread for a cache hit, or on another completing thread.
@@ -304,7 +307,8 @@ public interface ManagedCursor {
     /**
      * Read entries from the ManagedLedger, up to the specified number. The returned list can be smaller.
      *
-     * <p/>If no entries are available, the method will block until at least a new message will be persisted.
+     * <p>If no entries are available, this method waits for a new entry. A seek, rewind or successful reset
+     * can end the wait early and return an empty list.
      *
      * @param numberOfEntriesToRead
      *            maximum number of entries to return
@@ -317,8 +321,8 @@ public interface ManagedCursor {
     /**
      * Read entries from the ManagedLedger, up to the specified number and size.
      *
-     * <p/>
-     * If no entries are available, the method will block until at least a new message will be persisted.
+     * <p>If no entries are available, this method waits for a new entry. A seek, rewind or successful reset
+     * can end the wait early and return an empty list.
      *
      * @param maxEntries
      *            maximum number of entries to return
@@ -334,7 +338,8 @@ public interface ManagedCursor {
     /**
      * Asynchronously read entries from the ManagedLedger.
      *
-     * <p>If no entries are available, the accepted read waits for a new entry.
+     * <p>If no entries are available, the accepted read waits for a new entry. A seek, rewind or successful
+     * reset can complete the wait with an empty list.
      *
      * @see #readEntriesOrWait(int)
      * @param numberOfEntriesToRead
@@ -352,7 +357,8 @@ public interface ManagedCursor {
     /**
      * Asynchronously read entries from the ManagedLedger, up to the specified number and size.
      *
-     * <p>If no entries are available, the accepted read waits for a new entry.
+     * <p>If no entries are available, the accepted read waits for a new entry. A seek, rewind or successful
+     * reset can complete the wait with an empty list.
      *
      * @see #readEntriesOrWait(int, long)
      * @param maxEntries
@@ -372,7 +378,8 @@ public interface ManagedCursor {
     /**
      * Asynchronously read entries from the ManagedLedger, up to the specified number and size.
      *
-     * <p>If no entries are available, the accepted read waits for a new entry.
+     * <p>If no entries are available, the accepted read waits for a new entry. A seek, rewind or successful
+     * reset can complete the wait with an empty list.
      *
      * @see #readEntriesOrWait(int, long)
      * @param maxEntries
@@ -394,7 +401,8 @@ public interface ManagedCursor {
     /**
      * Asynchronously read entries from the ManagedLedger, up to the specified number and size.
      *
-     * <p>If no entries are available, the accepted read waits for a new entry.
+     * <p>If no entries are available, the accepted read waits for a new entry. A seek, rewind or successful
+     * reset can complete the wait with an empty list.
      *
      * @see #readEntriesOrWait(int, long)
      * @param maxEntries
