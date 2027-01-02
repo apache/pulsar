@@ -54,6 +54,8 @@ public class ShadowManagedLedgerImpl extends ManagedLedgerImpl {
     private boolean loaded;
     private ManagedLedgerInfo pendingSourceInfo;
     private Stat pendingSourceStat;
+    // The source has deleted all ledgers before this one
+    private long firstSourceLedgerId;
     // Kept so that closing this instance unwatches the source only if no other instance has started watching it
     private final MetaStore.UpdateCallback<ManagedLedgerInfo> sourceManagedLedgerInfoCallback =
             (managedLedgerInfo, stat) ->
@@ -305,6 +307,26 @@ public class ShadowManagedLedgerImpl extends ManagedLedgerImpl {
         }
     }
 
+    /**
+     * The source can't report the number of entries of a ledger that it has deleted, and the shadow's count of such a
+     * ledger can be the one from when it opened the ledger. A cursor that acknowledges an entry beyond that count is
+     * moved to the next ledger, so count the entries up to the given one, which the shadow has received.
+     */
+    private void countEntriesOfDeletedLedger(Position received) {
+        if (received.getLedgerId() >= firstSourceLedgerId) {
+            return;
+        }
+        ledgers.computeIfPresent(received.getLedgerId(), (ledgerId, info) -> info.getEntries() > received.getEntryId()
+                ? info : new LedgerInfo().copyFrom(info).setEntries(received.getEntryId() + 1));
+    }
+
+    @Override
+    void updateLastPositionAndCounter(Position addedEntry) {
+        // Before the entry is the last confirmed one, so that an acknowledgment of it finds it counted
+        countEntriesOfDeletedLedger(addedEntry);
+        super.updateLastPositionAndCounter(addedEntry);
+    }
+
     @Override
     protected synchronized void internalAsyncAddEntry(OpAddEntry addOperation) {
         if (!beforeAddEntry(addOperation)) {
@@ -450,6 +472,9 @@ public class ShadowManagedLedgerImpl extends ManagedLedgerImpl {
                             currentLedger = lh;
                             currentLedgerEntries = 0;
                             currentLedgerSize = 0;
+                            // Must be before initLastConfirmedEntry(): while the new ledger is empty, that takes the
+                            // last entry of the ledger before it, which must not be a ledger that is removed here.
+                            removeLedgersDeletedInSource();
                             initLastConfirmedEntry();
                             updateLedgersIdsComplete(null);
                             maybeUpdateCursorBeforeTrimmingConsumedLedger();
@@ -475,18 +500,40 @@ public class ShadowManagedLedgerImpl extends ManagedLedgerImpl {
         }
 
         //handle old ledgers deleted.
-        List<LedgerInfo> ledgersToDelete = new ArrayList<>(ledgers.headMap(newLedgerInfos.firstKey(), false).values());
-        if (!ledgersToDelete.isEmpty()) {
-            log.info().attr("name", name).attr("size", ledgersToDelete.size()).log("Ledgers deleted in source");
-            try {
-                advanceCursorsIfNecessary(ledgersToDelete);
-            } catch (ManagedLedgerException.LedgerNotExistException e) {
-                log.info().attr("name", name).log("First non deleted Ledger is not found, advanceCursors fails");
-            }
-            doDeleteLedgers(ledgersToDelete);
-        }
+        firstSourceLedgerId = newLedgerInfos.firstKey();
+        removeLedgersDeletedInSource();
     }
 
+    /**
+     * Moves the cursors past the ledgers that the source has deleted, and removes these ledgers. The current ledger
+     * stays until the next one is open, also when the source has deleted it: before that, the cursors can't move to the
+     * next ledger, and would be left at a position in a ledger that doesn't exist anymore.
+     */
+    private synchronized void removeLedgersDeletedInSource() {
+        if (lastConfirmedEntry != null) {
+            // Also when no ledger is removed yet: cursors acknowledge entries of a current ledger that is kept
+            countEntriesOfDeletedLedger(lastConfirmedEntry);
+        }
+        long firstLedgerIdToKeep = currentLedger == null ? firstSourceLedgerId
+                : Math.min(firstSourceLedgerId, currentLedger.getId());
+        List<LedgerInfo> ledgersToDelete = new ArrayList<>(ledgers.headMap(firstLedgerIdToKeep, false).values());
+        if (ledgersToDelete.isEmpty()) {
+            return;
+        }
+        log.info().attr("name", name).attr("size", ledgersToDelete.size()).log("Ledgers deleted in source");
+        if (lastConfirmedEntry != null && currentLedger != null
+                && lastConfirmedEntry.getLedgerId() < currentLedger.getId()) {
+            // An add that is replicated late moves the last confirmed entry back to an older ledger. Cursors are only
+            // moved up to that entry, so it must not be before the end of the ledgers to delete.
+            initLastConfirmedEntry();
+        }
+        try {
+            advanceCursorsIfNecessary(ledgersToDelete);
+        } catch (ManagedLedgerException.LedgerNotExistException e) {
+            log.info().attr("name", name).log("First non deleted Ledger is not found, advanceCursors fails");
+        }
+        doDeleteLedgers(ledgersToDelete);
+    }
 
     @Override
     public synchronized void asyncClose(AsyncCallbacks.CloseCallback callback, Object ctx) {
