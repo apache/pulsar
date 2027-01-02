@@ -72,6 +72,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.atomic.AtomicReferenceFieldUpdater;
 import java.util.concurrent.locks.StampedLock;
 import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
 import java.util.function.IntSupplier;
 import java.util.function.LongPredicate;
 import java.util.function.Predicate;
@@ -304,6 +305,9 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
      */
     protected final CallbackMutex metadataMutex = new CallbackMutex();
     protected final CallbackMutex trimmerMutex = new CallbackMutex();
+    // Non-null while an async trim metadata update that removed ledgers from memory is in flight.
+    // Completes only after ledgers are restored (on failure) and this field is cleared.
+    private volatile CompletableFuture<Void> inFlightTrim;
 
     protected final CallbackMutex offloadMutex = new CallbackMutex();
     private final AutomaticOffloadTriggerController automaticOffloadTriggerController =
@@ -1485,16 +1489,13 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
             return;
         }
 
-        if (verifyOwnership && mlOwnershipChecker != null) {
-            FutureUtil.supplySafely(mlOwnershipChecker).whenComplete((owned, error) -> {
+        CompletableFuture<Void> pendingTrim = inFlightTrim;
+        boolean waitForTrim = pendingTrim != null && initialPosition == InitialPosition.Earliest
+                && hasNoRetainedEntriesForEarliestCursor();
+        if (!waitForTrim && verifyOwnership && mlOwnershipChecker != null) {
+            checkCursorOwnership(error -> {
                 if (error != null) {
-                    callback.openCursorFailed(ManagedLedgerException.getManagedLedgerException(
-                            FutureUtil.unwrapCompletionException(error)), ctx);
-                    return;
-                }
-                if (!Boolean.TRUE.equals(owned)) {
-                    callback.openCursorFailed(new ManagedLedgerFencedException(
-                            "Managed ledger " + name + " is not owned by this broker"), ctx);
+                    callback.openCursorFailed(error, ctx);
                     return;
                 }
                 asyncOpenCursor(cursorName, initialPosition, properties, cursorProperties, callback, ctx, false);
@@ -1502,61 +1503,123 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
             return;
         }
 
-        // Create a new one and persist it
+        // Reserve the name so a same-name Latest open cannot overtake a waiting Earliest open.
         log.debug().attr("cursorName", cursorName).log("Creating new cursor");
-        final ManagedCursorImpl cursor = createCursor(bookKeeper, cursorName);
         CompletableFuture<ManagedCursor> cursorFuture = new CompletableFuture<>();
         uninitializedCursors.put(cursorName, cursorFuture);
-        long startTimeInit = System.currentTimeMillis();
-        AtomicBoolean initializationCallbackEntered = new AtomicBoolean();
-        VoidCallback initializationCallback = new VoidCallback() {
-            @Override
-            public void operationComplete() {
-                synchronized (ManagedLedgerImpl.this) {
-                    if (uninitializedCursors.get(cursorName) != cursorFuture || cursorFuture.isDone()) {
-                        return;
-                    }
-                    initializationCallbackEntered.set(true);
-                    log.info().attr("cursor", cursor)
-                            .attr("cost ms", System.currentTimeMillis() - startTimeInit).log("Opened new cursor");
-                    cursor.setActive();
-                    if (!cursor.isRecoveredFromExistingCursor()) {
-                        // Update the ack position, ignoring entries written while the cursor was being created.
-                        cursor.initializeCursorPosition(InitialPosition.Earliest == initialPosition
-                                ? getFirstPositionAndCounter() : getLastPositionAndCounter());
-                    }
-                    addCursor(cursor);
-                    if (!uninitializedCursors.remove(cursorName, cursorFuture)) {
-                        return;
-                    }
-                }
-                cursorFuture.complete(cursor);
-                callback.openCursorComplete(cursor, ctx);
-            }
-
-            @Override
-            public void operationFailed(ManagedLedgerException exception) {
-                synchronized (ManagedLedgerImpl.this) {
-                    if (!uninitializedCursors.remove(cursorName, cursorFuture)) {
-                        return;
-                    }
-                    initializationCallbackEntered.set(true);
-                }
-                log.warn().attr("cursor", cursor).log("Failed to open cursor");
-                cursorFuture.completeExceptionally(exception);
-                callback.openCursorFailed(exception, ctx);
-            }
-        };
-        try {
-            Position position = InitialPosition.Earliest == initialPosition ? getFirstPosition() : getLastPosition();
-            cursor.initialize(position, properties, cursorProperties, initializationCallback);
-        } catch (Throwable error) {
-            if (initializationCallbackEntered.get()) {
-                // Do not reinterpret a callback or post-persistence initialization error as a new failed open.
-                throw error;
-            }
-            initializationCallback.operationFailed(ManagedLedgerException.getManagedLedgerException(error));
+        if (waitForTrim) {
+            // Check ownership after the first retained position stabilizes, even on trim rollback.
+            pendingTrim.whenComplete((ignored, error) -> checkCursorOwnership(failure ->
+                    initializeNewCursor(cursorName, initialPosition, properties, cursorProperties,
+                            callback, ctx, cursorFuture, failure)));
+            return;
         }
+        initializeNewCursor(cursorName, initialPosition, properties, cursorProperties,
+                callback, ctx, cursorFuture, null);
+    }
+
+    private void checkCursorOwnership(Consumer<ManagedLedgerException> onChecked) {
+        if (mlOwnershipChecker == null) {
+            onChecked.accept(null);
+            return;
+        }
+        FutureUtil.supplySafely(mlOwnershipChecker).whenComplete((owned, error) -> {
+            if (error != null) {
+                onChecked.accept(ManagedLedgerException.getManagedLedgerException(
+                        FutureUtil.unwrapCompletionException(error)));
+            } else if (!Boolean.TRUE.equals(owned)) {
+                onChecked.accept(new ManagedLedgerFencedException(
+                        "Managed ledger " + name + " is not owned by this broker"));
+            } else {
+                onChecked.accept(null);
+            }
+        });
+    }
+
+    private void initializeNewCursor(final String cursorName, final InitialPosition initialPosition,
+            Map<String, Long> properties, Map<String, String> cursorProperties,
+            final OpenCursorCallback callback, final Object ctx,
+            final CompletableFuture<ManagedCursor> cursorFuture, ManagedLedgerException failure) {
+        synchronized (this) {
+            if (uninitializedCursors.get(cursorName) != cursorFuture || cursorFuture.isDone()) {
+                return;
+            }
+            ManagedCursorImpl createdCursor = null;
+            if (failure == null) {
+                try {
+                    checkManagedLedgerIsOpen();
+                    checkFenced();
+                    createdCursor = createCursor(bookKeeper, cursorName);
+                } catch (Throwable error) {
+                    failure = ManagedLedgerException.getManagedLedgerException(error);
+                }
+            }
+            if (failure != null) {
+                uninitializedCursors.remove(cursorName, cursorFuture);
+            } else {
+                final ManagedCursorImpl cursor = createdCursor;
+                long startTimeInit = System.currentTimeMillis();
+                AtomicBoolean initializationCallbackEntered = new AtomicBoolean();
+                AtomicReference<Position> persistedInitialPosition = new AtomicReference<>();
+                VoidCallback initializationCallback = new VoidCallback() {
+                    @Override
+                    public void operationComplete() {
+                        synchronized (ManagedLedgerImpl.this) {
+                            if (uninitializedCursors.get(cursorName) != cursorFuture || cursorFuture.isDone()) {
+                                return;
+                            }
+                            initializationCallbackEntered.set(true);
+                            log.info().attr("cursor", cursor)
+                                    .attr("cost ms", System.currentTimeMillis() - startTimeInit)
+                                    .log("Opened new cursor");
+                            cursor.setActive();
+                            if (!cursor.isRecoveredFromExistingCursor()) {
+                                // Keep the persisted Earliest position across trim rollback. For Latest, skip
+                                // entries written while the cursor was being created.
+                                cursor.initializeCursorPosition(InitialPosition.Earliest == initialPosition
+                                        ? getPositionAndCounter(persistedInitialPosition.get())
+                                        : getLastPositionAndCounter());
+                            }
+                            addCursor(cursor);
+                            if (!uninitializedCursors.remove(cursorName, cursorFuture)) {
+                                return;
+                            }
+                        }
+                        cursorFuture.complete(cursor);
+                        callback.openCursorComplete(cursor, ctx);
+                    }
+
+                    @Override
+                    public void operationFailed(ManagedLedgerException exception) {
+                        synchronized (ManagedLedgerImpl.this) {
+                            if (!uninitializedCursors.remove(cursorName, cursorFuture)) {
+                                return;
+                            }
+                            initializationCallbackEntered.set(true);
+                        }
+                        log.warn().attr("cursor", cursor).log("Failed to open cursor");
+                        cursorFuture.completeExceptionally(exception);
+                        callback.openCursorFailed(exception, ctx);
+                    }
+                };
+                try {
+                    Position position = InitialPosition.Earliest == initialPosition
+                            ? getFirstPosition() : getLastPosition();
+                    persistedInitialPosition.set(position);
+                    cursor.initialize(position, properties, cursorProperties, initializationCallback);
+                } catch (Throwable error) {
+                    if (initializationCallbackEntered.get()) {
+                        // Do not reinterpret a callback or post-persistence initialization error
+                        // as a new failed open.
+                        throw error;
+                    }
+                    initializationCallback.operationFailed(ManagedLedgerException.getManagedLedgerException(error));
+                }
+                return;
+            }
+        }
+        cursorFuture.completeExceptionally(failure);
+        callback.openCursorFailed(failure, ctx);
     }
 
     protected ManagedCursorImpl createCursor(BookKeeper bookKeeper, String cursorName) {
@@ -5339,18 +5402,23 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
             return;
         }
 
+        boolean nothingToTrim;
         try {
-            boolean nothingToTrim = !tryTrimLedgers(isTruncate, promise);
-            if (nothingToTrim) {
-                promise.complete(null);
-            }
-        } catch (Exception e) {
-            promise.completeExceptionally(e);
+            nothingToTrim = !tryTrimLedgers(isTruncate, promise);
+        } catch (Throwable t) {
+            trimmerMutex.unlock();
+            promise.completeExceptionally(t);
+            return;
+        }
+        if (nothingToTrim) {
+            promise.complete(null);
         }
     }
 
     /**
-     * Attempts to trim after the caller has acquired the trimmer mutex.
+     * Attempts to trim after the caller has acquired the trimmer mutex. If this method throws, the caller
+     * releases it. Once both mutexes are held, either an empty refreshed candidate list or the first completion
+     * of the metadata update (including any read-back) releases them.
      *
      * @return true if a retry or metadata callback will complete the promise, false if there is nothing to trim
      */
@@ -5358,7 +5426,8 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
         List<LedgerInfo> ledgersToDelete = new ArrayList<>();
         List<LedgerInfo> offloadedLedgersToDelete = new ArrayList<>();
         Optional<OffloadPolicies> optionalOffloadPolicies = getOffloadPoliciesIfAppendable();
-        Throwable submitFailure = null;
+        final CompletableFuture<Stat> trimResult;
+        final CompletableFuture<Void> currentInFlightTrim;
         synchronized (this) {
             log.debug().attr("ledgers", ledgers.keySet())
                     .attr("totalSize", TOTAL_SIZE_UPDATER.get(this))
@@ -5366,13 +5435,11 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
             State currentState = STATE_UPDATER.get(this);
             if (currentState == State.Closed) {
                 log.debug("Ignoring trimming request since the managed ledger was already closed");
-                trimmerMutex.unlock();
                 throw new ManagedLedgerAlreadyClosedException("Can't trim closed ledger");
             }
             // Allow for FencedForDeletion
             if (currentState == State.Fenced) {
                 log.debug("Ignoring trimming request since the managed ledger was already fenced");
-                trimmerMutex.unlock();
                 throw new ManagedLedgerFencedException("Can't trim fenced ledger");
             }
             // The slowest position below only covers the cursors in the container: a cursor that is still being
@@ -5380,14 +5447,13 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
             if (!uninitializedCursors.isEmpty()) {
                 log.debug().attr("cursors", uninitializedCursors.keySet())
                         .log("Deferring trimming until the cursors are initialized");
-                trimmerMutex.unlock();
                 scheduleDeferredTrimming(isTruncate, promise);
+                trimmerMutex.unlock();
                 return true;
             }
             if (!failedLazyRecoveryCursors.isEmpty()) {
                 log.debug().attr("cursors", failedLazyRecoveryCursors)
                         .log("Ignoring trimming request since cursors failed to recover");
-                trimmerMutex.unlock();
                 throw new ManagedLedgerException(
                         "Can't trim ledger until cursors are recovered: " + failedLazyRecoveryCursors);
             }
@@ -5421,7 +5487,6 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                         slowestReaderLedgerId = slowestReaderPosition.getLedgerId();
                     }
                 } else {
-                    trimmerMutex.unlock();
                     throw new ManagedLedgerException("Couldn't find reader position");
                 }
             }
@@ -5508,35 +5573,37 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                 return false;
             }
 
+            // The first callback owns the outcome even if read-back is pending and submission then throws.
+            AtomicBoolean callbackCompleted = new AtomicBoolean();
+            AtomicBoolean readBackFailed = new AtomicBoolean();
+            CompletableFuture<Stat> update = new CompletableFuture<>();
             if (currentState == State.CreatingLedger // Give up now and schedule a new trimming
                     || !metadataMutex.tryLock()) { // Avoid deadlocks with other operations updating the ledgers list
-                trimmerMutex.unlock();
                 scheduleDeferredTrimming(isTruncate, promise);
+                trimmerMutex.unlock();
                 return true;
             }
 
+            final Position previousLastTrimmedPosition = lastTrimmedPosition;
+            CompletableFuture<Void> trimFinished = null;
             try {
-                // Refresh candidates in case a property update or shadow source callback modified ledgers before
-                // metadataMutex was acquired.
+                // A metadata update may have replaced a candidate while we were selecting ledgers.
                 ledgersToDelete.replaceAll(ls -> ledgers.get(ls.getLedgerId()));
                 offloadedLedgersToDelete.replaceAll(ls -> ledgers.get(ls.getLedgerId()));
+                // A shadow's source ledger open callback may have removed a candidate.
                 ledgersToDelete.removeIf(Objects::isNull);
                 offloadedLedgersToDelete.removeIf(Objects::isNull);
+                if (ledgersToDelete.isEmpty() && offloadedLedgersToDelete.isEmpty()) {
+                    metadataMutex.unlock();
+                    trimmerMutex.unlock();
+                    return false;
+                }
                 advanceCursorsIfNecessary(ledgersToDelete);
-            } catch (Exception e) {
-                log.info().exceptionMessage(e).log("Failed to advance cursors while trimming ledgers");
-                metadataMutex.unlock();
-                trimmerMutex.unlock();
-                throw e;
-            }
-
-            final Position previousLastTrimmedPosition = lastTrimmedPosition;
-            // After an asynchronous failure, only deletion excludes concurrent cursor creation.
-            final boolean restoreOnAsyncFailure = currentState == State.FencedForDeletion;
-            final AtomicBoolean callbackCompleted = new AtomicBoolean();
-
-            try {
                 doDeleteLedgers(ledgersToDelete);
+                if (!ledgersToDelete.isEmpty()) {
+                    trimFinished = new CompletableFuture<>();
+                    inFlightTrim = trimFinished;
+                }
 
                 for (LedgerInfo ls : offloadedLedgersToDelete) {
                     LedgerInfo newInfo = new LedgerInfo();
@@ -5556,10 +5623,9 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                 final MetaStoreCallback<Void> callback = new MetaStoreCallback<Void>() {
                     @Override
                     public void operationComplete(Void result, Stat stat) {
-                        if (!callbackCompleted.compareAndSet(false, true)) {
-                            return;
+                        if (callbackCompleted.compareAndSet(false, true)) {
+                            update.complete(stat);
                         }
-                        completeTrimUpdate(stat, ledgersToDelete, offloadedLedgersToDelete, promise);
                     }
 
                     @Override
@@ -5568,9 +5634,7 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                             return;
                         }
                         log.warn().exception(e).log("Failed to update the list of ledgers after trimming");
-                        resolveTrimUpdateFailure(e, restoreOnAsyncFailure, ledgersToDelete,
-                                offloadedLedgersToDelete, promise, trimmedInfo, expectedStat,
-                                previousLastTrimmedPosition);
+                        resolveTrimUpdateFailure(e, trimmedInfo, expectedStat, update, readBackFailed);
                     }
                 };
 
@@ -5578,57 +5642,47 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                 store.asyncUpdateLedgerIds(name, trimmedInfo, expectedStat, callback);
             } catch (Throwable t) {
                 if (callbackCompleted.compareAndSet(false, true)) {
-                    // Submission failed while we still hold the monitor. No new cursor has seen the trimmed list.
-                    restoreLedgersAfterFailedTrim(ledgersToDelete, offloadedLedgersToDelete);
-                    lastTrimmedPosition = previousLastTrimmedPosition;
-                    metadataMutex.unlock();
-                    trimmerMutex.unlock();
-                    submitFailure = t;
+                    update.completeExceptionally(t);
                 }
             }
-        }
-        if (submitFailure != null) {
-            promise.completeExceptionally(submitFailure);
-        }
-        return true;
-    }
 
-    /**
-     * Restore entries before releasing the metadata and trimmer mutexes. The caller must hold the managed
-     * ledger monitor and ensure no new cursor has observed the shortened ledger list.
-     */
-    private void restoreLedgersAfterFailedTrim(List<LedgerInfo> ledgersToDelete,
-                                               List<LedgerInfo> offloadedLedgersToDelete) {
-        if (!ownsLedgerData()) {
-            return;
+            currentInFlightTrim = trimFinished;
+            // Restore before releasing either mutex. A shadow's source may already have deleted these ledgers.
+            trimResult = update.whenComplete((stat, error) -> {
+                synchronized (this) {
+                    try {
+                        // An unverified trim may have committed. Only deletion can restore it without exposing
+                        // trimmed entries to readers.
+                        if (error != null && (!readBackFailed.get() || currentState == State.FencedForDeletion)) {
+                            restoreLedgersAfterFailedTrim(ledgersToDelete, offloadedLedgersToDelete,
+                                    previousLastTrimmedPosition);
+                        }
+                    } finally {
+                        if (currentInFlightTrim != null && inFlightTrim == currentInFlightTrim) {
+                            inFlightTrim = null;
+                        }
+                    }
+                }
+            });
         }
-        for (LedgerInfo ls : ledgersToDelete) {
-            if (ledgers.putIfAbsent(ls.getLedgerId(), ls) == null) {
-                NUMBER_OF_ENTRIES_UPDATER.addAndGet(this, ls.getEntries());
-                TOTAL_SIZE_UPDATER.addAndGet(this, ls.getSize());
+
+        // Release the locks and notify the caller outside the monitor, even for inline completion.
+        trimResult.whenComplete((stat, error) -> {
+            try {
+                if (error != null) {
+                    handleBadVersion(FutureUtil.unwrapCompletionException(error));
+                    return;
+                }
+                ledgersStat = stat;
+                log.info().attr("ledgerCount", ledgers.size())
+                        .attr("totalSize", TOTAL_SIZE_UPDATER.get(this))
+                        .log("End TrimConsumedLedgers");
+            } finally {
+                metadataMutex.unlock();
+                trimmerMutex.unlock();
             }
-        }
-        for (LedgerInfo ls : offloadedLedgersToDelete) {
-            ledgers.put(ls.getLedgerId(), ls);
-        }
-    }
-
-    private void completeTrimUpdate(Stat stat, List<LedgerInfo> ledgersToDelete,
-                                    List<LedgerInfo> offloadedLedgersToDelete, CompletableFuture<?> promise) {
-        try {
-            log.info().attr("ledgerCount", ledgers.size())
-                    .attr("totalSize", TOTAL_SIZE_UPDATER.get(this))
-                    .log("End TrimConsumedLedgers");
-            ledgersStat = stat;
-        } finally {
-            metadataMutex.unlock();
-            trimmerMutex.unlock();
-        }
-
-        try {
             for (LedgerInfo ls : ledgersToDelete) {
-                log.info().attr("ledgerId", ls.getLedgerId()).attr("size", ls.getSize())
-                        .log("Removing ledger");
+                log.info().attr("ledgerId", ls.getLedgerId()).attr("size", ls.getSize()).log("Removing ledger");
                 asyncDeleteLedger(ls.getLedgerId(), ls);
             }
             for (LedgerInfo ls : offloadedLedgersToDelete) {
@@ -5647,33 +5701,60 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                     return null;
                 });
             }
-            promise.complete(null);
-        } catch (Throwable t) {
-            // Do not let the metadata store report this as a failure of the update: the update succeeded,
-            // and a second completion of the callback would release the mutexes twice
-            promise.completeExceptionally(t);
-        }
+        }).whenComplete((stat, error) -> {
+            if (currentInFlightTrim != null) {
+                currentInFlightTrim.complete(null);
+            }
+            if (error == null) {
+                promise.complete(null);
+            } else {
+                Throwable cause = FutureUtil.unwrapCompletionException(error);
+                log.warn().exception(cause).log("Failed to trim ledgers");
+                promise.completeExceptionally(cause);
+            }
+        });
+        return true;
     }
 
-    private void resolveTrimUpdateFailure(MetaStoreException failure, boolean restoreOnAsyncFailure,
-                                          List<LedgerInfo> ledgersToDelete,
-                                          List<LedgerInfo> offloadedLedgersToDelete,
-                                          CompletableFuture<?> promise, ManagedLedgerInfo attemptedInfo,
-                                          Stat expectedStat, Position previousLastTrimmedPosition) {
+    /**
+     * Restore entries before releasing the metadata and trimmer mutexes. The caller must hold the managed
+     * ledger monitor.
+     */
+    private void restoreLedgersAfterFailedTrim(List<LedgerInfo> ledgersToDelete,
+                                               List<LedgerInfo> offloadedLedgersToDelete,
+                                               Position previousLastTrimmedPosition) {
+        if (!ownsLedgerData()) {
+            return;
+        }
+        for (LedgerInfo ls : ledgersToDelete) {
+            if (ledgers.putIfAbsent(ls.getLedgerId(), ls) == null) {
+                NUMBER_OF_ENTRIES_UPDATER.addAndGet(this, ls.getEntries());
+                TOTAL_SIZE_UPDATER.addAndGet(this, ls.getSize());
+            }
+        }
+        for (LedgerInfo ls : offloadedLedgersToDelete) {
+            ledgers.put(ls.getLedgerId(), ls);
+        }
+        lastTrimmedPosition = previousLastTrimmedPosition;
+    }
+
+    private void resolveTrimUpdateFailure(MetaStoreException failure, ManagedLedgerInfo attemptedInfo,
+                                          Stat expectedStat, CompletableFuture<Stat> update,
+                                          AtomicBoolean readBackFailed) {
         // The initial read and its one retry share a deadline while both trim mutexes are held.
         CompletableFuture<Stat> confirmation = new CompletableFuture<>();
         confirmation.whenComplete((stat, error) -> {
             if (stat != null) {
                 log.info().attr("version", stat.getVersion())
                         .log("Trim metadata update was committed before its failure was reported");
-                completeTrimUpdate(stat, ledgersToDelete, offloadedLedgersToDelete, promise);
-            } else {
-                if (error != null) {
-                    log.debug().exceptionMessage(error).log("Could not verify a failed trim update");
-                }
-                failTrimUpdate(failure, restoreOnAsyncFailure, ledgersToDelete, offloadedLedgersToDelete, promise,
-                        previousLastTrimmedPosition);
+                update.complete(stat);
+                return;
             }
+            if (error != null) {
+                readBackFailed.set(true);
+                log.debug().exceptionMessage(error).log("Could not verify a failed trim update");
+            }
+            update.completeExceptionally(failure);
         });
         try {
             Duration timeout = Duration.ofSeconds(config.getMetadataOperationsTimeoutSeconds());
@@ -5715,27 +5796,6 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
         } catch (Throwable t) {
             confirmation.completeExceptionally(t);
         }
-    }
-
-    private void failTrimUpdate(MetaStoreException e, boolean restoreOnAsyncFailure,
-                                List<LedgerInfo> ledgersToDelete, List<LedgerInfo> offloadedLedgersToDelete,
-                                CompletableFuture<?> promise, Position previousLastTrimmedPosition) {
-        try {
-            handleBadVersion(e);
-        } catch (Throwable t) {
-            log.error().exception(t).log("Failed to fence the managed ledger");
-        } finally {
-            if (restoreOnAsyncFailure) {
-                synchronized (this) {
-                    restoreLedgersAfterFailedTrim(ledgersToDelete, offloadedLedgersToDelete);
-                    lastTrimmedPosition = previousLastTrimmedPosition;
-                }
-            }
-            metadataMutex.unlock();
-            trimmerMutex.unlock();
-        }
-
-        promise.completeExceptionally(e);
     }
 
     private static boolean isTrimUpdateCommitted(ManagedLedgerInfo attemptedInfo, Stat expectedStat,
@@ -7011,13 +7071,47 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
         Map.Entry<Long, LedgerInfo> firstLedger = ledgers.firstEntry();
         Position lastPosition = lastConfirmedEntry;
         if (firstLedger == null) {
-            // A recovered terminated ledger can have no retained data ledgers. Its final position
-            // is still the boundary for a new cursor, including when the ledger was always empty.
-            return lastPosition;
+            if (state == State.Terminated) {
+                // A recovered terminated ledger can have no retained data ledgers. Its final position
+                // is still the boundary for a new cursor, including when the ledger was always empty.
+                return lastPosition;
+            }
+            return PositionFactory.create(lastPosition.getLedgerId(), -1);
         }
         long ledgerId = firstLedger.getKey();
         if (ledgerId > lastPosition.getLedgerId()) {
             checkState(firstLedger.getValue().getEntries() == 0);
+            ledgerId = lastPosition.getLedgerId();
+        }
+        return PositionFactory.create(ledgerId, -1);
+    }
+
+    private boolean hasNoRetainedEntriesForEarliestCursor() {
+        Map.Entry<Long, LedgerInfo> firstLedger = ledgers.firstEntry();
+        return firstLedger == null || firstLedger.getKey() > lastConfirmedEntry.getLedgerId();
+    }
+
+    /**
+     * Returns the initial mark-delete position for a new non-durable {@link InitialPosition#Earliest} cursor.
+     * While an in-flight trim has temporarily removed older ledgers leaving no retained entries in memory,
+     * return {@code lastConfirmedEntry} so the mark-delete position matches the empty backlog even if the trim
+     * rolls back. Outside an in-flight trim this behaves identically to {@link #getFirstPosition()}.
+     */
+    private Position getInitialNonDurableEarliestPosition() {
+        Map.Entry<Long, LedgerInfo> firstLedger = ledgers.firstEntry();
+        Position lastPosition = lastConfirmedEntry;
+        if (firstLedger == null) {
+            if (state == State.Terminated || inFlightTrim != null) {
+                return lastPosition;
+            }
+            return PositionFactory.create(lastPosition.getLedgerId(), -1);
+        }
+        long ledgerId = firstLedger.getKey();
+        if (ledgerId > lastPosition.getLedgerId()) {
+            checkState(firstLedger.getValue().getEntries() == 0);
+            if (inFlightTrim != null) {
+                return lastPosition;
+            }
             ledgerId = lastPosition.getLedgerId();
         }
         return PositionFactory.create(ledgerId, -1);
@@ -7083,12 +7177,27 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
         Pair<Position, Long> lastPositionAndCounter;
 
         do {
-            pos = getFirstPosition();
+            pos = getInitialNonDurableEarliestPosition();
             lastPositionAndCounter = getLastPositionAndCounter();
             count = lastPositionAndCounter.getRight()
                     - getNumberOfEntries(Range.openClosed(pos, lastPositionAndCounter.getLeft()));
-        } while (pos.compareTo(getFirstPosition()) != 0
+        } while (pos.compareTo(getInitialNonDurableEarliestPosition()) != 0
                 || lastPositionAndCounter.getLeft().compareTo(getLastPosition()) != 0);
+        return Pair.of(pos, count);
+    }
+
+    /**
+     * Compute the consumed-entry counter associated with a fixed starting position.
+     */
+    Pair<Position, Long> getPositionAndCounter(Position pos) {
+        long count;
+        Pair<Position, Long> lastPositionAndCounter;
+
+        do {
+            lastPositionAndCounter = getLastPositionAndCounter();
+            count = lastPositionAndCounter.getRight()
+                    - getNumberOfEntries(Range.openClosed(pos, lastPositionAndCounter.getLeft()));
+        } while (lastPositionAndCounter.getLeft().compareTo(getLastPosition()) != 0);
         return Pair.of(pos, count);
     }
 

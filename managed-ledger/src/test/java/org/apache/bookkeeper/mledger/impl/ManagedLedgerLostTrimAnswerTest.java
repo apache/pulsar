@@ -18,22 +18,26 @@
  */
 package org.apache.bookkeeper.mledger.impl;
 
+import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doCallRealMethod;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.spy;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
+import org.apache.bookkeeper.mledger.ManagedCursor;
 import org.apache.bookkeeper.mledger.ManagedLedgerConfig;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
 import org.apache.bookkeeper.mledger.ManagedLedgerException.ManagedLedgerFencedException;
 import org.apache.bookkeeper.test.MockedBookKeeperTestCase;
+import org.apache.pulsar.common.api.proto.CommandSubscribe.InitialPosition;
 import org.apache.pulsar.metadata.api.MetadataStoreException;
 import org.apache.pulsar.metadata.api.MetadataStoreException.BadVersionException;
 import org.apache.pulsar.metadata.api.Stat;
@@ -135,30 +139,36 @@ public class ManagedLedgerLostTrimAnswerTest extends MockedBookKeeperTestCase {
 
     @DataProvider
     public Object[][] readFailures() {
-        return new Object[][] {{false}, {true}};
+        return new Object[][] {
+                {false, new BadVersionException("answer lost")},
+                {true, new BadVersionException("answer lost")},
+                {false, new MetadataStoreException("answer lost")},
+                {true, new MetadataStoreException("answer lost")}
+        };
     }
 
     @Test(timeOut = 30_000, dataProvider = "readFailures")
-    public void failedReadBackStillFences(boolean stalled) throws Exception {
+    public void failedReadBackOnlyFencesOnBadVersion(boolean stalled, MetadataStoreException error) throws Exception {
         String name = "failed-trim-read-back";
         String path = "/managed-ledgers/" + name;
         FaultInjectionMetadataStore store = spy(metadataStore);
         ManagedLedgerFactoryImpl storeFactory = new ManagedLedgerFactoryImpl(store, bkc);
         try {
-            ManagedLedgerConfig config = initManagedLedgerConfig(new ManagedLedgerConfig()).setMaxEntriesPerLedger(2)
+            ManagedLedgerConfig config = initManagedLedgerConfig(new ManagedLedgerConfig()).setMaxEntriesPerLedger(3)
                     .setRetentionTime(1, TimeUnit.DAYS).setRetentionSizeInMB(-1);
             ManagedLedgerImpl ledger = (ManagedLedgerImpl) storeFactory.open(name, config);
-            for (int i = 0; i < 3; i++) {
-                ledger.addEntry(("entry-" + i).getBytes());
+            for (int i = 0; i < 4; i++) {
+                ledger.addEntry(("entry-" + i).getBytes(UTF_8));
             }
+            var existing = ledger.openCursor("active", InitialPosition.Latest);
+            ledger.addEntry("retained".getBytes(UTF_8));
             Set<Long> ledgerIds = Set.copyOf(bkc.getLedgers());
             assertThat(ledgerIds).hasSize(2);
 
             doAnswer(invocation -> {
                 @SuppressWarnings("unchecked")
                 CompletableFuture<Stat> update = (CompletableFuture<Stat>) invocation.callRealMethod();
-                return update.thenCompose(stat ->
-                        CompletableFuture.failedFuture(new BadVersionException("answer lost")));
+                return update.thenCompose(stat -> CompletableFuture.failedFuture(error));
             }).doCallRealMethod().when(store).put(eq(path), any(byte[].class), any());
             config.setMetadataOperationsTimeoutSeconds(1);
             doReturn(stalled ? new CompletableFuture<>()
@@ -169,17 +179,38 @@ public class ManagedLedgerLostTrimAnswerTest extends MockedBookKeeperTestCase {
             ledger.internalTrimConsumedLedgers(trim);
             assertThatThrownBy(() -> trim.get(5, TimeUnit.SECONDS))
                     .isInstanceOf(ExecutionException.class)
-                    .hasCauseInstanceOf(ManagedLedgerException.BadVersionException.class);
+                    .hasCauseInstanceOf(error instanceof BadVersionException
+                            ? ManagedLedgerException.BadVersionException.class
+                            : ManagedLedgerException.MetaStoreException.class)
+                    .hasRootCause(error);
 
             assertThat(ledger.metadataMutex.tryLock()).isTrue();
             ledger.metadataMutex.unlock();
             assertThat(ledger.trimmerMutex.tryLock()).isTrue();
             ledger.trimmerMutex.unlock();
-            assertThat(ledger.getState()).isEqualTo(ManagedLedgerImpl.State.Fenced);
             assertThat(bkc.getLedgers()).containsExactlyInAnyOrderElementsOf(ledgerIds);
-            assertThatThrownBy(ledger::close).isInstanceOf(ManagedLedgerFencedException.class);
+            if (error instanceof BadVersionException) {
+                assertThat(ledger.getState()).isEqualTo(ManagedLedgerImpl.State.Fenced);
+                assertThatThrownBy(ledger::close).isInstanceOf(ManagedLedgerFencedException.class);
+                return;
+            }
+
+            // The existing reader must keep consuming without a reload or another write.
+            doCallRealMethod().when(store).get(eq(path), any());
+            assertNextEntry(existing, "retained");
+            // The trim committed. A new reader must not see the first ledger again.
+            assertNextEntry(ledger.openCursor("reader", InitialPosition.Earliest), "entry-3");
         } finally {
             storeFactory.shutdown();
+        }
+    }
+
+    private static void assertNextEntry(ManagedCursor cursor, String expected) throws Exception {
+        var entry = cursor.readEntries(1).get(0);
+        try {
+            assertThat(entry.getData()).isEqualTo(expected.getBytes(UTF_8));
+        } finally {
+            entry.release();
         }
     }
 }
