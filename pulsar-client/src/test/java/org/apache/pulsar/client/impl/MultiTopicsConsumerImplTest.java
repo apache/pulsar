@@ -532,6 +532,36 @@ public class MultiTopicsConsumerImplTest {
     }
 
     @Test(timeOut = 10000)
+    public void testRedeliverKeepsChunkIdsOfDeliveredMessage() throws Exception {
+        String topic = "persistent://public/default/topic-partition-0";
+        ConsumerConfigurationData<byte[]> conf = new ConsumerConfigurationData<>();
+        conf.setSubscriptionName("subscriptionName");
+        conf.setSubscriptionType(SubscriptionType.Failover);
+        MultiTopicsConsumerImpl<byte[]> parent = createMultiTopicsConsumer(conf);
+        ConsumerImpl<byte[]> partition = addPartitionConsumer(parent, topic, null, 10);
+
+        // The partition registers both sequences, but the application receives only the first message.
+        MessageIdImpl[] first = {new MessageIdImpl(1, 0, 0), new MessageIdImpl(1, 1, 0), new MessageIdImpl(1, 2, 0)};
+        MessageIdImpl[] second = {new MessageIdImpl(1, 3, 0), new MessageIdImpl(1, 4, 0)};
+        for (MessageIdImpl[] chunks : List.of(first, second)) {
+            ChunkMessageIdImpl id = new ChunkMessageIdImpl(chunks[0], chunks[chunks.length - 1]);
+            partition.unAckedChunkedMessageIdSequenceMap.put(id, chunks);
+            parent.enqueueMessageAndCheckBatchReceive(new TopicMessageImpl<>(topic, newMessage(topic, id), partition));
+        }
+        Message<byte[]> delivered = parent.receive(1, TimeUnit.SECONDS);
+        assertThat(delivered).isNotNull();
+
+        parent.redeliverUnacknowledgedMessages();
+        parent.internalPinnedExecutor.submit(() -> { }).get();
+
+        verify(partition).redeliverUnacknowledgedMessages();
+        assertThat(parent.getTotalIncomingMessages()).isZero();
+        assertThat(partition.unAckedChunkedMessageIdSequenceMap).hasSize(1);
+        assertThat(partition.unAckedChunkedMessageIdSequenceMap.get(delivered.getMessageId()))
+                .as("all chunks needed to acknowledge the delivered message").containsExactly(first);
+    }
+
+    @Test(timeOut = 10000)
     @SuppressWarnings("unchecked")
     public void testRedeliverGivesBackPermitsOfMessagesQueuedForListener() throws Exception {
         String topic = "persistent://public/default/topic-partition-0";

@@ -185,6 +185,34 @@ public class MessageChunkingSharedTest extends SharedPulsarBaseTest {
         assertEquals(receivedUuidList1, Arrays.asList("A-0", "B-0", "B-1", "A-1"));
     }
 
+    @Test(timeOut = 30000)
+    public void testAckChunkedMessageAfterRedeliveryRequest() throws Exception {
+        String topic = newTopicName();
+        admin.topics().createPartitionedTopic(topic, 1);
+        @Cleanup
+        Consumer<String> consumer = pulsarClient.newConsumer(Schema.STRING)
+                .topic(topic)
+                .subscriptionName("sub")
+                .subscriptionType(SubscriptionType.Failover)
+                .receiverQueueSize(1)
+                .isAckReceiptEnabled(true)
+                .subscribe();
+        @Cleanup
+        Producer<String> producer = createProducer(topic);
+        producer.send(createChunkedMessage(3));
+        Message<String> message = consumer.receive(10, TimeUnit.SECONDS);
+        assertThat(message).isNotNull();
+
+        // With only one permit, pausing prevents the partition from assembling a new copy before the ack.
+        consumer.pause();
+        consumer.redeliverUnacknowledgedMessages();
+        ((MultiTopicsConsumerImpl<?>) consumer).internalPinnedExecutor.submit(() -> { }).get();
+        consumer.acknowledge(message);
+
+        assertThat(admin.topics().getStats(message.getTopicName(), true).getSubscriptions().get("sub").getMsgBacklog())
+                .as("all three chunks should be acknowledged").isZero();
+    }
+
     // Issue #25220
     @Test
     public void testNegativeAckChunkedMessage() throws Exception {
