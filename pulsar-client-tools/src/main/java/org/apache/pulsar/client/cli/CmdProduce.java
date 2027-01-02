@@ -88,9 +88,6 @@ public class CmdProduce extends AbstractCmd {
 
     final Logger log = Logger.get(CmdProduce.class);
 
-    /** Counterpart of {@link #log} for the static message-body helper. */
-    private static final Logger STATIC_LOG = Logger.get(CmdProduce.class);
-
     @Parameters(description = "TopicName", arity = "1")
     protected String topic;
 
@@ -293,7 +290,7 @@ public class CmdProduce extends AbstractCmd {
      * @return list of message bodies
      */
     static List<byte[]> generateMessageBodies(List<String> stringMessages, List<String> messageFileNames,
-                                              org.apache.avro.Schema avroSchema) {
+                                              org.apache.avro.Schema avroSchema) throws IOException {
         List<byte[]> messageBodies = new ArrayList<>();
 
         for (String m : stringMessages) {
@@ -306,15 +303,8 @@ public class CmdProduce extends AbstractCmd {
             }
         }
 
-        try {
-            for (String filename : messageFileNames) {
-                byte[] fileBytes = Files.readAllBytes(Paths.get(filename));
-                messageBodies.add(fileBytes);
-            }
-        } catch (Exception e) {
-            if (!isInterruption(e)) {
-                STATIC_LOG.error().exception(e).log(e.getMessage());
-            }
+        for (String filename : messageFileNames) {
+            messageBodies.add(Files.readAllBytes(Paths.get(filename)));
         }
 
         return messageBodies;
