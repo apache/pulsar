@@ -25,6 +25,7 @@ import java.io.IOException;
 import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
@@ -2056,7 +2057,7 @@ public class CmdNamespaces extends CmdBase {
         void run() throws PulsarAdminException {
             String namespace = validateNamespace(namespaceName);
             System.out.println(getAdmin().namespaces().getSchemaAutoUpdateCompatibilityStrategy(namespace)
-                               .toString().toUpperCase());
+                               .toString().toUpperCase(Locale.ROOT));
         }
     }
 
@@ -2079,7 +2080,7 @@ public class CmdNamespaces extends CmdBase {
             String namespace = validateNamespace(namespaceName);
 
             SchemaAutoUpdateCompatibilityStrategy strategy = null;
-            String strategyStr = strategyParam != null ? strategyParam.toUpperCase() : "";
+            String strategyStr = strategyParam != null ? strategyParam.toUpperCase(Locale.ROOT) : "";
             if (disabled) {
                 strategy = SchemaAutoUpdateCompatibilityStrategy.AutoUpdateDisabled;
             } else if (strategyStr.equals("FULL")) {
@@ -2106,7 +2107,7 @@ public class CmdNamespaces extends CmdBase {
         void run() throws PulsarAdminException {
             String namespace = validateNamespace(namespaceName);
             System.out.println(getAdmin().namespaces().getSchemaCompatibilityStrategy(namespace)
-                    .toString().toUpperCase());
+                    .toString().toUpperCase(Locale.ROOT));
         }
     }
 
@@ -2128,7 +2129,7 @@ public class CmdNamespaces extends CmdBase {
         void run() throws PulsarAdminException {
             String namespace = validateNamespace(namespaceName);
 
-            String strategyStr = strategyParam != null ? strategyParam.toUpperCase() : "";
+            String strategyStr = strategyParam != null ? strategyParam.toUpperCase(Locale.ROOT) : "";
             SchemaCompatibilityStrategy strategy;
             try {
                 strategy = SchemaCompatibilityStrategy.valueOf(strategyStr);
