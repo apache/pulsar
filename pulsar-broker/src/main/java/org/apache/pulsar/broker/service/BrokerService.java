@@ -2068,6 +2068,18 @@ public class BrokerService implements Closeable {
             }
             return pulsar.getTopicPoliciesService().deleteTopicPoliciesAsync(tn);
         })
+        .thenCompose(__ -> {
+            if (tn.isSegment() || !PersistentTopic.isTransactionBufferEnabled(this, tn)) {
+                return CompletableFuture.completedFuture(null);
+            }
+            // As in TopicTransactionBuffer.clearSnapshotAndClose, a failed tombstone must not prevent deletion.
+            return FutureUtil.supplySafely(() -> pulsar.getTransactionBufferSnapshotServiceFactory()
+                    .clearSnapshotForUnloadedTopic(pulsar, tn)).exceptionally(error -> {
+                log.warn().attr("topic", topic).exception(error)
+                        .log("Failed to clear the transaction buffer snapshot of an unloaded topic");
+                return null;
+            });
+        })
         .whenComplete((v, ex) -> {
             if (ex != null) {
                 future.completeExceptionally(ex);

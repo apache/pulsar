@@ -58,6 +58,7 @@ import org.apache.pulsar.broker.transaction.buffer.metadata.v2.TransactionBuffer
 import org.apache.pulsar.broker.transaction.buffer.metadata.v2.TransactionBufferSnapshotIndexesMetadata;
 import org.apache.pulsar.broker.transaction.buffer.metadata.v2.TransactionBufferSnapshotSegment;
 import org.apache.pulsar.broker.transaction.buffer.metadata.v2.TxnIDData;
+import org.apache.pulsar.client.api.Message;
 import org.apache.pulsar.client.api.Schema;
 import org.apache.pulsar.client.api.transaction.TxnID;
 import org.apache.pulsar.client.impl.JavaStringHash;
@@ -497,14 +498,14 @@ public class SnapshotSegmentAbortedTxnProcessorImpl extends AbstractSnapshotAbor
         convertTypeToTxnID(snapshotSegment.getAborts()).forEach(txnID -> aborts.put(txnID, txnID));
     }
 
-    private long getSystemClientOperationTimeoutMs() throws Exception {
-        PulsarClientImpl pulsarClient = (PulsarClientImpl) topic.getBrokerService().getPulsar().getClient();
-        return pulsarClient.getConfiguration().getOperationTimeoutMs();
+    private <R> R waitForResource(CompletableFuture<R> future, String msg, Consumer<R> cleanup) throws Exception {
+        return waitForResource(topic.getBrokerService().getPulsar(), future, msg, cleanup);
     }
 
-    private <R> R waitForResource(CompletableFuture<R> future, String msg, Consumer<R> cleanup) throws Exception {
+    private static <R> R waitForResource(PulsarService pulsar, CompletableFuture<R> future, String msg,
+                                         Consumer<R> cleanup) throws Exception {
         try {
-            return wait(future, msg);
+            return wait(pulsar, future, msg);
         } catch (Exception e) {
             // Stopping the wait does not cancel the operation; its successful result still needs to be released.
             future.thenAccept(cleanup);
@@ -513,16 +514,21 @@ public class SnapshotSegmentAbortedTxnProcessorImpl extends AbstractSnapshotAbor
     }
 
     private <R> R wait(CompletableFuture<R> future, String msg) throws Exception {
+        return wait(topic.getBrokerService().getPulsar(), future, msg);
+    }
+
+    private static <R> R wait(PulsarService pulsar, CompletableFuture<R> future, String msg) throws Exception {
         try {
-            return future.get(getSystemClientOperationTimeoutMs(), TimeUnit.MILLISECONDS);
+            var client = (PulsarClientImpl) pulsar.getClient();
+            return future.get(client.getConfiguration().getOperationTimeoutMs(), TimeUnit.MILLISECONDS);
         } catch (ExecutionException e) {
             throw new CompletionException("Failed to " + msg, e.getCause());
         }
     }
 
-    private <T> void closeReader(SystemTopicClient.Reader<T> reader) {
+    private static <T> void closeReader(SystemTopicClient.Reader<T> reader) {
         reader.closeAsync().exceptionally(e -> {
-            log.warn().exceptionMessage(e).log("Failed to close reader");
+            LOG.warn().exceptionMessage(e).log("Failed to close reader");
             return null;
         });
     }
@@ -844,7 +850,8 @@ public class SnapshotSegmentAbortedTxnProcessorImpl extends AbstractSnapshotAbor
                             namespaceName, EventType.TRANSACTION_BUFFER_SNAPSHOT_SEGMENTS, pulsar)
                     .thenCompose(exists -> {
                         if (exists) {
-                            return persistentWorker.clearAllSnapshotSegments();
+                            return snapshotSegmentsWriter.getFuture().thenCompose(writer ->
+                                    clearAllSnapshotSegments(pulsar, TopicName.get(topic.getName()), writer));
                         }
                         return CompletableFuture.completedFuture(null);
                     });
@@ -869,61 +876,6 @@ public class SnapshotSegmentAbortedTxnProcessorImpl extends AbstractSnapshotAbor
             return res;
         }
 
-        /**
-         * Because the operation of writing segment and index is not atomic,
-         * we cannot use segment index to clear the snapshot segments.
-         * If we use segment index to clear snapshot segments, there will case dirty data in the below case:
-         * <p>
-         *     1. Write snapshot segment 1, 2, 3, update index (1, 2, 3)
-         *     2. Write snapshot 4, failing to update index
-         *     3. Trim expired snapshot segment 1, 2, 3, update index (empty)
-         *     4. Write snapshot segment 1, 2, update  index (1, 2)
-         *     5. Delete topic, clear all snapshot segment (segment1. segment2).
-         *     Segment 3 and segment 4 can not be cleared until this namespace being deleted.
-         * </p>
-         */
-        private CompletableFuture<Void> clearAllSnapshotSegments() {
-            final var future = new CompletableFuture<Void>();
-            final var pulsar = topic.getBrokerService().getPulsar();
-            pulsar.getTransactionExecutorProvider().getExecutor(this).execute(() -> {
-                try {
-                    final var reader = wait(pulsar.getTransactionBufferSnapshotServiceFactory()
-                            .getTxnBufferSnapshotSegmentService().createReader(TopicName.get(topic.getName()))
-                            , "create reader");
-                    try {
-                        while (wait(reader.hasMoreEventsAsync(), "has more events")) {
-                            final var message = wait(reader.readNextAsync(), "read next");
-                            final String topicName;
-                            final String key;
-                            try {
-                                topicName = message.getValue().getTopicName();
-                                key = message.getKey();
-                            } finally {
-                                message.release();
-                            }
-                            if (topic.getName().equals(topicName)) {
-                                snapshotSegmentsWriter.getFuture().get().write(key, null);
-                            }
-                        }
-                        future.complete(null);
-                    } finally {
-                        closeReader(reader);
-                    }
-                } catch (Throwable throwable) {
-                    future.completeExceptionally(throwable);
-                }
-            });
-            return future;
-        }
-
-        private <R> R wait(CompletableFuture<R> future, String msg) throws Exception {
-            try {
-                return future.get(getSystemClientOperationTimeoutMs(), TimeUnit.MILLISECONDS);
-            } catch (ExecutionException e) {
-                throw new CompletionException("Failed to " + msg, e.getCause());
-            }
-        }
-
         synchronized CompletableFuture<Void> closeAsync() {
             if (!closed) {
                 closed = true;
@@ -932,6 +884,42 @@ public class SnapshotSegmentAbortedTxnProcessorImpl extends AbstractSnapshotAbor
             }
             return CompletableFuture.completedFuture(null);
         }
+    }
+
+    /**
+     * Segment and index writes are not atomic. Scan the segments topic so a segment written before a failed
+     * index update is removed too, even when there is no loaded transaction buffer.
+     */
+    public static CompletableFuture<Void> clearAllSnapshotSegments(PulsarService pulsar, TopicName topic,
+            SystemTopicClient.Writer<TransactionBufferSnapshotSegment> writer) {
+        return FutureUtil.composeAsync(() -> {
+            try {
+                var reader = waitForResource(pulsar, pulsar.getTransactionBufferSnapshotServiceFactory()
+                        .getTxnBufferSnapshotSegmentService().createReader(topic), "create reader",
+                        SnapshotSegmentAbortedTxnProcessorImpl::closeReader);
+                try {
+                    while (wait(pulsar, reader.hasMoreEventsAsync(), "has more events")) {
+                        var message = waitForResource(pulsar, reader.readNextAsync(), "read next", Message::release);
+                        String key;
+                        try {
+                            var segment = message.getValue();
+                            if (segment == null || !topic.toString().equals(segment.getTopicName())) {
+                                continue;
+                            }
+                            key = message.getKey();
+                        } finally {
+                            message.release();
+                        }
+                        writer.write(key, null);
+                    }
+                } finally {
+                    closeReader(reader);
+                }
+                return CompletableFuture.completedFuture(null);
+            } catch (Exception e) {
+                return CompletableFuture.failedFuture(e);
+            }
+        }, pulsar.getTransactionExecutorProvider().getExecutor(topic));
     }
 
     private LinkedList<TxnID> convertTypeToTxnID(List<TxnIDData> snapshotSegment) {
