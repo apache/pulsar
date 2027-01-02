@@ -113,7 +113,7 @@ public class NonPersistentTopicE2ETest extends BrokerTestBase {
         topic.get().addSchema(schemaData).join();
         assertTrue(topicHasSchema(topicName2));
 
-        admin.topics().deleteSubscription(topicName2, subName);
+        admin.topics().deleteSubscription(topicName2, subName, true);
         consumer.close();
 
         runGC();

@@ -35,6 +35,7 @@ import org.apache.pulsar.broker.service.AbstractSubscription;
 import org.apache.pulsar.broker.service.AnalyzeBacklogResult;
 import org.apache.pulsar.broker.service.BrokerServiceException;
 import org.apache.pulsar.broker.service.BrokerServiceException.ServerMetadataException;
+import org.apache.pulsar.broker.service.BrokerServiceException.SubscriptionBusyException;
 import org.apache.pulsar.broker.service.BrokerServiceException.SubscriptionFencedException;
 import org.apache.pulsar.broker.service.Consumer;
 import org.apache.pulsar.broker.service.Dispatcher;
@@ -318,11 +319,14 @@ public class NonPersistentSubscription extends AbstractSubscription {
 
     }
 
-    private CompletableFuture<Void> fence() {
+    // Check and fence under the same lock as addConsumer so a consumer cannot join between the two.
+    private synchronized boolean fenceIfIdle() {
+        if (dispatcher != null && dispatcher.isConsumerConnected()) {
+            return false;
+        }
         IS_FENCED_UPDATER.set(this, TRUE);
-        return CompletableFuture.completedFuture(null);
+        return true;
     }
-
 
     /**
      * Fence this subscription and optionally disconnect all consumers.
@@ -404,16 +408,10 @@ public class NonPersistentSubscription extends AbstractSubscription {
                 closeSubscriptionFuture.completeExceptionally(ex);
                 return null;
             });
+        } else if (fenceIfIdle()) {
+            closeSubscriptionFuture.complete(null);
         } else {
-            this.fence().thenRun(() -> {
-                closeSubscriptionFuture.complete(null);
-            }).exceptionally(exception -> {
-                log.error()
-                        .exception(exception)
-                        .log("Error closing subscription");
-                closeSubscriptionFuture.completeExceptionally(exception);
-                return null;
-            });
+            return CompletableFuture.failedFuture(new SubscriptionBusyException("Subscription has active consumers"));
         }
 
         // cursor close handles pending delete (ack) operations

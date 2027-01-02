@@ -1293,18 +1293,8 @@ public class AdminApiTest extends MockedPulsarServiceBaseTest {
 
         assertEquals(admin.topics().getSubscriptions(partitionedTopicName), List.of("my-sub"));
 
-        try {
-            if (isPersistent) {
-                // TODO: for non-persistent topics, deleteSubscription might throw NotFoundException
-                admin.topics().deleteSubscription(partitionedTopicName, "my-sub");
-                // TODO: for non-persistent topics, deleteSubscription won't fail
-                fail("should have failed");
-            }
-        } catch (PreconditionFailedException e) {
-            // ok
-        } catch (Exception e) {
-            fail(e.getMessage());
-        }
+        assertThrows(PreconditionFailedException.class,
+                () -> admin.topics().deleteSubscription(partitionedTopicName, "my-sub"));
 
         Consumer<byte[]> consumer1 = client.newConsumer().topic(partitionedTopicName).subscriptionName("my-sub-1")
                 .subscribe();
