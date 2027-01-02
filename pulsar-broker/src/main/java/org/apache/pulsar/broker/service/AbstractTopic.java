@@ -132,6 +132,7 @@ public abstract class AbstractTopic implements Topic, TopicPolicyListener {
 
     // Prefix for replication cursors
     protected final String replicatorPrefix;
+    private final boolean allowReplicatorsWithExclusiveProducers;
 
     protected final ReentrantReadWriteLock lock = new ReentrantReadWriteLock();
 
@@ -238,6 +239,7 @@ public abstract class AbstractTopic implements Topic, TopicPolicyListener {
         this.isFenced = false;
         ServiceConfiguration config = brokerService.pulsar().getConfiguration();
         this.replicatorPrefix = config.getReplicatorPrefix();
+        this.allowReplicatorsWithExclusiveProducers = config.isAllowReplicatorsWithExclusiveProducers();
 
         topicPolicies = new HierarchyTopicPolicies();
         updateTopicPolicyByBrokerConfig();
@@ -961,7 +963,7 @@ public abstract class AbstractTopic implements Topic, TopicPolicyListener {
         try {
             switch (producer.getAccessMode()) {
             case Shared:
-                if (hasExclusiveProducerOrWaiters()) {
+                if (shouldRejectSharedProducer(producer)) {
                     return FutureUtil.failedFuture(exclusiveAccessConflictException());
                 } else {
                     // Normal producer getting added, we don't need a new epoch
@@ -973,7 +975,7 @@ public abstract class AbstractTopic implements Topic, TopicPolicyListener {
                     return FutureUtil.failedFuture(
                             new ProducerFencedException(
                                     "Topic has an existing exclusive producer: " + getExclusiveProducerName()));
-                } else if (!producers.isEmpty()) {
+                } else if (hasProducersPreventingExclusiveAccess()) {
                     return FutureUtil.failedFuture(new ProducerFencedException("Topic has existing shared producers"));
                 }
                 return handleTopicEpochForExclusiveProducer(producer);
@@ -996,6 +998,9 @@ public abstract class AbstractTopic implements Topic, TopicPolicyListener {
                         handle.getKey().close(true);
                     });
                     producers.forEach((k, currentProducer) -> {
+                        if (canCoexistWithExclusiveProducer(currentProducer)) {
+                            return;
+                        }
                         log.info()
                                 .attr("currentProducer", currentProducer)
                                 .log("Fencing out producer");
@@ -1004,7 +1009,7 @@ public abstract class AbstractTopic implements Topic, TopicPolicyListener {
                 }
                 return handleTopicEpochForExclusiveProducer(producer);
             case WaitForExclusive: {
-                if (hasExclusiveProducer() || !producers.isEmpty()) {
+                if (hasExclusiveProducer() || hasProducersPreventingExclusiveAccess()) {
                     CompletableFuture<Optional<Long>> future = new CompletableFuture<>();
                     log.info()
                             .attr("producer", producer)
@@ -1075,7 +1080,6 @@ public abstract class AbstractTopic implements Topic, TopicPolicyListener {
             // to be fenced, because a new producer had been present in between.
             return FutureUtil.failedFuture(staleTopicEpochException(producer));
         }
-        // There are currently no existing producers
         exclusiveProducer = producer;
 
         CompletableFuture<Long> future;
@@ -1178,7 +1182,7 @@ public abstract class AbstractTopic implements Topic, TopicPolicyListener {
             }
 
             if (producer.getAccessMode() == ProducerAccessMode.Shared) {
-                if (hasExclusiveProducerOrWaiters()) {
+                if (shouldRejectSharedProducer(producer)) {
                     return FutureUtil.failedFuture(exclusiveAccessConflictException());
                 }
             } else if (exclusiveProducer != producer) {
@@ -1304,8 +1308,9 @@ public abstract class AbstractTopic implements Topic, TopicPolicyListener {
         // this conditional check is an optimization so we only need to acquire the write lock
         // and execute following routine when:
         // 1. If there was an exclusive producer before.
-        // 2. If this was the last producer closed and there are waiting exclusive producers
-        if (hasExclusiveProducer() || (producers.isEmpty() && !waitingExclusiveProducers.isEmpty())) {
+        // 2. If a producer is waiting and the last producer preventing exclusive access closed.
+        if (hasExclusiveProducer()
+                || (!waitingExclusiveProducers.isEmpty() && !hasProducersPreventingExclusiveAccess())) {
             releaseExclusiveProducer(producer);
         }
         log.debug()
@@ -1351,8 +1356,8 @@ public abstract class AbstractTopic implements Topic, TopicPolicyListener {
         lock.writeLock().lock();
         try {
             if (exclusiveProducer == producer && producers.get(producer.getProducerName()) != producer) {
-                // This producer will never be removed, so hand over to one that will be, if any
-                exclusiveProducer = producers.values().stream().findFirst().orElse(null);
+                // Only a producer that still prevents exclusive access can inherit the reservation.
+                exclusiveProducer = findFirstProducerPreventingExclusiveAccess();
                 promoteNextWaitingProducerIfIdle();
             }
         } finally {
@@ -1362,7 +1367,7 @@ public abstract class AbstractTopic implements Topic, TopicPolicyListener {
 
     // must be called with the write lock held
     private void promoteNextWaitingProducerIfIdle() {
-        if (exclusiveProducer != null || !producers.isEmpty()) {
+        if (exclusiveProducer != null || hasProducersPreventingExclusiveAccess()) {
             return;
         }
         Pair<Producer, CompletableFuture<Optional<Long>>> nextWaitingProducer = waitingExclusiveProducers.poll();
@@ -1838,5 +1843,33 @@ public abstract class AbstractTopic implements Topic, TopicPolicyListener {
 
     protected ExecutorService getPoliciesNotifyThread() {
         return topicPoliciesNotifyThread;
+    }
+
+    // Must be called with the write lock held.
+    private boolean shouldRejectSharedProducer(Producer producer) {
+        return hasExclusiveProducerOrWaiters() && !canCoexistWithExclusiveProducer(producer);
+    }
+
+    private boolean canCoexistWithExclusiveProducer(Producer producer) {
+        // isRemote() checks only the name prefix. A matching name must never exempt
+        // an exclusive producer from fencing.
+        return allowReplicatorsWithExclusiveProducers
+                && producer.isRemote()
+                && producer.getAccessMode() == ProducerAccessMode.Shared;
+    }
+
+    private boolean hasProducersPreventingExclusiveAccess() {
+        return allowReplicatorsWithExclusiveProducers
+                ? findFirstProducerPreventingExclusiveAccess() != null
+                : !producers.isEmpty();
+    }
+
+    private Producer findFirstProducerPreventingExclusiveAccess() {
+        for (Producer producer : producers.values()) {
+            if (!canCoexistWithExclusiveProducer(producer)) {
+                return producer;
+            }
+        }
+        return null;
     }
 }

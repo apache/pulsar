@@ -19,6 +19,7 @@
 package org.apache.pulsar.broker.service;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.catchThrowable;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.same;
@@ -27,6 +28,7 @@ import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -53,11 +55,15 @@ import org.apache.pulsar.broker.resources.ClusterResources;
 import org.apache.pulsar.broker.resources.LocalPoliciesResources;
 import org.apache.pulsar.broker.resources.PulsarResources;
 import org.apache.pulsar.broker.service.BrokerServiceException.ProducerBusyException;
+import org.apache.pulsar.broker.service.BrokerServiceException.ProducerFencedException;
 import org.apache.pulsar.broker.service.BrokerServiceException.TopicFencedException;
 import org.apache.pulsar.common.api.proto.ProducerAccessMode;
 import org.apache.pulsar.common.policies.data.ClusterPolicies.ClusterUrl;
 import org.apache.pulsar.common.policies.data.ClusterPoliciesImpl;
+import org.apache.pulsar.common.util.FutureUtil;
+import org.mockito.verification.VerificationMode;
 import org.testng.annotations.BeforeMethod;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 @Test(groups = "broker")
@@ -67,27 +73,144 @@ public class AbstractTopicTest {
 
     @BeforeMethod
     public void beforeMethod() {
-        BrokerService brokerService = mock(BrokerService.class);
-        PulsarService pulsarService = mock(PulsarService.class);
-        ServiceConfiguration serviceConfiguration = mock(ServiceConfiguration.class);
-        BacklogQuotaManager backlogQuotaManager = mock(BacklogQuotaManager.class);
+        topic = createMockTopic(new ServiceConfiguration());
         subscription = mock(AbstractSubscription.class);
-
-        when(brokerService.pulsar()).thenReturn(pulsarService);
-        doReturn(pulsarService).when(brokerService).getPulsar();
-        when(pulsarService.getConfiguration()).thenReturn(serviceConfiguration);
-        when(brokerService.getBacklogQuotaManager()).thenReturn(backlogQuotaManager);
-        doReturn(AsyncTokenBucket.DEFAULT_SNAPSHOT_CLOCK).when(pulsarService).getMonotonicClock();
-        when(brokerService.checkTopicNsOwnership(anyString())).thenReturn(CompletableFuture.completedFuture(null));
-
-        topic = mock(AbstractTopic.class, withSettings()
-                .useConstructor("topic", brokerService)
-                .defaultAnswer(CALLS_REAL_METHODS));
-        doReturn(CompletableFuture.completedFuture(0L)).when(topic).incrementTopicEpoch(any());
-
         final var subscriptions = new ConcurrentHashMap<String, Subscription>();
         subscriptions.put("subscription", subscription);
         when(topic.getSubscriptions()).thenAnswer(invocation -> subscriptions);
+    }
+
+    @Test
+    public void testReplicatorPreventsExclusiveAccessByDefault() throws Exception {
+        Producer replicationProducer = mockReplicationProducer();
+        Producer exclusiveProducer = mockExclusiveProducer("local-exclusive");
+        Producer waitingExclusiveProducer = mockWaitingExclusiveProducer("waiting-exclusive");
+
+        addProducer(replicationProducer).get(5, TimeUnit.SECONDS);
+        assertAddProducerFails(addProducer(exclusiveProducer), ProducerFencedException.class,
+                "exclusive producer joining a replicator with the default configuration");
+
+        var addWaitingProducerFuture = addProducer(waitingExclusiveProducer);
+        assertThat(addWaitingProducerFuture).as("exclusive access while the replicator is connected").isNotDone();
+        topic.removeProducer(replicationProducer);
+        assertThat(addWaitingProducerFuture).as("promotion after the replicator disconnects")
+                .succeedsWithin(5, TimeUnit.SECONDS);
+        assertAddProducerFails(addProducer(replicationProducer), ProducerBusyException.class,
+                "replicator reconnecting after the waiting producer gains exclusive access");
+    }
+
+    @Test
+    public void testLocalSharedProducerPreventsExclusiveAccessWithReplicator() throws Exception {
+        topic = createTopicAllowingReplicatorsWithExclusiveProducers();
+        Producer replicationProducer = mockReplicationProducer();
+        Producer localSharedProducer = mockSharedProducer("local-shared");
+        Producer exclusiveProducer = mockExclusiveProducer("local-exclusive");
+
+        addProducer(replicationProducer).get(5, TimeUnit.SECONDS);
+        addProducer(localSharedProducer).get(5, TimeUnit.SECONDS);
+        assertAddProducerFails(addProducer(exclusiveProducer), ProducerFencedException.class,
+                "exclusive access while a local shared producer is connected");
+
+        topic.removeProducer(localSharedProducer);
+        assertThat(addProducer(exclusiveProducer)).as("exclusive access when only the replicator remains")
+                .succeedsWithin(5, TimeUnit.SECONDS);
+        assertThat(topic.getProducers().values()).as("producers after granting exclusive access")
+                .containsExactlyInAnyOrder(replicationProducer, exclusiveProducer);
+    }
+
+    @Test
+    public void testWaitForExclusiveDoesNotQueueBehindReplicator() {
+        topic = createTopicAllowingReplicatorsWithExclusiveProducers();
+        Producer replicationProducer = mockReplicationProducer();
+        Producer waitingExclusiveProducer = mockWaitingExclusiveProducer("waiting-exclusive");
+        var producerQueuedFuture = new CompletableFuture<Void>();
+
+        assertThat(addProducer(replicationProducer)).isCompleted();
+        var registrationFuture = topic.addProducer(waitingExclusiveProducer, producerQueuedFuture);
+
+        assertThat(registrationFuture).as("exclusive registration").succeedsWithin(5, TimeUnit.SECONDS);
+        assertThat(producerQueuedFuture).as("queue notification when only the replicator is connected").isNotDone();
+        assertThat(topic.getProducers().values())
+                .containsExactlyInAnyOrder(replicationProducer, waitingExclusiveProducer);
+    }
+
+    @Test
+    public void testWaitingProducerIsPromotedWhenOnlyReplicatorRemains() throws Exception {
+        topic = createTopicAllowingReplicatorsWithExclusiveProducers();
+        Producer sharedProducer = mockSharedProducer("local-shared");
+        Producer anotherSharedProducer = mockSharedProducer("another-local-shared");
+        Producer waitingExclusiveProducer = mockWaitingExclusiveProducer("waiting-exclusive");
+        Producer replicationProducer = mockReplicationProducer();
+
+        addProducer(sharedProducer).get(5, TimeUnit.SECONDS);
+        var addWaitingProducerFuture = addProducer(waitingExclusiveProducer);
+        addProducer(replicationProducer).get(5, TimeUnit.SECONDS);
+        assertThat(addWaitingProducerFuture).as("exclusive access while the local shared producer is connected")
+                .isNotDone();
+        assertAddProducerFails(addProducer(anotherSharedProducer), ProducerBusyException.class,
+                "another local shared producer joining while an exclusive producer is waiting");
+
+        topic.removeProducer(sharedProducer);
+        assertThat(addWaitingProducerFuture).as("promotion while the replicator remains connected")
+                .succeedsWithin(5, TimeUnit.SECONDS);
+        assertAddProducerFails(addProducer(sharedProducer), ProducerBusyException.class,
+                "local shared producer reconnecting after promotion");
+        assertThat(topic.getProducers().values()).as("producers after the local shared producer disconnects")
+                .containsExactlyInAnyOrder(replicationProducer, waitingExclusiveProducer);
+    }
+
+    @Test
+    public void testFailedAddWithReplicatorPromotesWaitingProducer() throws Exception {
+        topic = createTopicAllowingReplicatorsWithExclusiveProducers();
+        Producer replicationProducer = mockReplicationProducer();
+        Producer firstExclusiveProducer = mockExclusiveProducer("first-exclusive");
+        Producer waitingExclusiveProducer = mockWaitingExclusiveProducer("waiting-exclusive");
+        CompletableFuture<Void> pendingExclusiveRegistration = new CompletableFuture<>();
+        doReturn(pendingExclusiveRegistration).when(topic).internalAddProducer(firstExclusiveProducer);
+
+        addProducer(replicationProducer).get(5, TimeUnit.SECONDS);
+        var addFirstProducerFuture = addProducer(firstExclusiveProducer);
+        var addWaitingProducerFuture = addProducer(waitingExclusiveProducer);
+        assertThat(addWaitingProducerFuture).as("waiting producer while the first registration is pending")
+                .isNotDone();
+
+        pendingExclusiveRegistration.completeExceptionally(new ProducerBusyException("injected registration failure"));
+        assertAddProducerFails(addFirstProducerFuture, ProducerBusyException.class,
+                "registration of the first exclusive producer");
+        assertThat(addWaitingProducerFuture)
+                .as("promotion after the first exclusive producer fails to register")
+                .succeedsWithin(5, TimeUnit.SECONDS);
+        assertThat(topic.getProducers().values()).as("producers after the first registration fails")
+                .containsExactlyInAnyOrder(replicationProducer, waitingExclusiveProducer);
+    }
+
+    @DataProvider
+    public Object[][] replicatorFencingCases() {
+        return new Object[][] {
+                {false, times(1)},
+                {true, never()}
+        };
+    }
+
+    @Test(dataProvider = "replicatorFencingCases")
+    public void testReplicatorIsFencedUnlessCoexistenceIsEnabled(
+            boolean allowReplicatorsWithExclusiveProducers,
+            VerificationMode expectedReplicatorFencing) throws Exception {
+        ServiceConfiguration brokerConfig = new ServiceConfiguration();
+        brokerConfig.setAllowReplicatorsWithExclusiveProducers(allowReplicatorsWithExclusiveProducers);
+        topic = createMockTopic(brokerConfig);
+
+        Producer sharedProducer = mockSharedProducer("local-shared");
+        Producer replicationProducer = mockReplicationProducer();
+        Producer fencingProducer = mockProducer(mock(TransportCnx.class), "fencing-exclusive",
+                ProducerAccessMode.ExclusiveWithFencing);
+
+        addProducer(sharedProducer).get(5, TimeUnit.SECONDS);
+        addProducer(replicationProducer).get(5, TimeUnit.SECONDS);
+        addProducer(fencingProducer).get(5, TimeUnit.SECONDS);
+
+        verify(sharedProducer).fence();
+        verify(replicationProducer, expectedReplicatorFencing).fence();
     }
 
     @Test
@@ -184,19 +307,24 @@ public class AbstractTopicTest {
         }
     }
 
-    @Test
-    public void testSharedProducerRetryWhileExclusiveProducerIsBeingPromoted() {
+    @DataProvider
+    public Object[][] booleans() {
+        return new Object[][] {{false}, {true}};
+    }
+
+    @Test(dataProvider = "booleans")
+    public void testSharedProducerRetryWhileExclusiveProducerIsBeingPromoted(boolean isReplicator) {
         // 1. A replacement Shared producer waits for the old connection's liveness check.
         // 2. The old producer disconnects, and a waiting exclusive producer starts promotion.
         // 3. The Shared producer retries while the epoch write is still pending.
         // The retry must fail because exclusive access is already reserved, even though the producer map is empty.
 
-        Producer oldSharedProducer = mockSharedProducer("producer");
+        Producer oldSharedProducer = isReplicator ? mockReplicationProducer() : mockSharedProducer("producer");
         var oldRegistrationFuture = addProducer(oldSharedProducer);
         assertThat(oldRegistrationFuture).isCompleted();
 
         var connectionLivenessFuture = pauseConnectionLivenessCheck(oldSharedProducer);
-        Producer replacementSharedProducer = mockSharedProducer("producer");
+        Producer replacementSharedProducer = isReplicator ? mockReplicationProducer() : mockSharedProducer("producer");
         var replacementRegistrationFuture = addProducer(replacementSharedProducer);
         assertThat(replacementRegistrationFuture).as("waiting for the old connection's liveness check").isNotDone();
 
@@ -230,7 +358,43 @@ public class AbstractTopicTest {
     }
 
     @Test
-    public void testSharedProducerRejectedWhenExclusiveProducerRegistersFirst() {
+    public void testReplicatorCanReconnectDuringExclusiveProducerRegistration() {
+        topic = createTopicAllowingReplicatorsWithExclusiveProducers();
+
+        Producer oldReplicationProducer = mockReplicationProducer();
+        assertThat(addProducer(oldReplicationProducer)).isCompleted();
+
+        // Pause the reconnect until the old connection's liveness check completes.
+        var connectionLivenessFuture = pauseConnectionLivenessCheck(oldReplicationProducer);
+        Producer newReplicationProducer = mockReplicationProducer();
+        var reconnectFuture = addProducer(newReplicationProducer);
+        assertThat(reconnectFuture).as("waiting for the old connection's liveness check").isNotDone();
+
+        // Reserve exclusive access while the epoch write is pending.
+        var topicEpochIncrementFuture = pauseTopicEpochIncrement();
+        Producer exclusiveProducer = mockExclusiveProducer("exclusive");
+        var exclusiveRegistrationFuture = addProducer(exclusiveProducer);
+        assertThat(exclusiveRegistrationFuture).as("waiting for the epoch write").isNotDone();
+
+        topic.removeProducer(oldReplicationProducer);
+        connectionLivenessFuture.complete(Optional.of(false));
+        assertThat(reconnectFuture).as("replicator reconnect before the epoch write completes").isCompleted();
+        assertSharedProducerRejectedAsBusy(addProducer(mockSharedProducer("local-shared")),
+                "Topic has an existing exclusive producer: exclusive");
+
+        topicEpochIncrementFuture.complete(0L);
+        assertThat(exclusiveRegistrationFuture).isCompletedWithValue(Optional.of(0L));
+        assertThat(topic.getProducers().values())
+                .containsExactlyInAnyOrder(newReplicationProducer, exclusiveProducer);
+    }
+
+    @Test(dataProvider = "booleans")
+    public void testSharedProducerRejectedWhenExclusiveProducerRegistersFirst(
+            boolean allowReplicatorsWithExclusiveProducers) {
+        if (allowReplicatorsWithExclusiveProducers) {
+            topic = createTopicAllowingReplicatorsWithExclusiveProducers();
+        }
+
         // 1. A Shared producer passes the initial check but pauses before registration.
         // 2. An Exclusive producer registers first.
         // 3. The Shared producer resumes and must be rejected.
@@ -408,6 +572,46 @@ public class AbstractTopicTest {
         when(producer.getProducerName()).thenReturn(producerName);
         when(producer.getAccessMode()).thenReturn(accessMode);
         when(producer.getCnx()).thenReturn(producerConnection);
+        when(producer.getTopicEpoch()).thenReturn(Optional.empty());
         return producer;
+    }
+
+    private AbstractTopic createMockTopic(ServiceConfiguration serviceConfiguration) {
+        BrokerService brokerService = mock(BrokerService.class);
+        PulsarService pulsarService = mock(PulsarService.class);
+        BacklogQuotaManager backlogQuotaManager = mock(BacklogQuotaManager.class);
+
+        when(brokerService.pulsar()).thenReturn(pulsarService);
+        doReturn(pulsarService).when(brokerService).getPulsar();
+        when(pulsarService.getConfiguration()).thenReturn(serviceConfiguration);
+        when(brokerService.getBacklogQuotaManager()).thenReturn(backlogQuotaManager);
+        doReturn(AsyncTokenBucket.DEFAULT_SNAPSHOT_CLOCK).when(pulsarService).getMonotonicClock();
+        when(brokerService.checkTopicNsOwnership(anyString())).thenReturn(CompletableFuture.completedFuture(null));
+
+        AbstractTopic mockTopic = mock(AbstractTopic.class, withSettings()
+                .useConstructor("topic", brokerService)
+                .defaultAnswer(CALLS_REAL_METHODS));
+        doReturn(CompletableFuture.completedFuture(0L)).when(mockTopic).incrementTopicEpoch(any());
+        return mockTopic;
+    }
+
+    private AbstractTopic createTopicAllowingReplicatorsWithExclusiveProducers() {
+        ServiceConfiguration brokerConfig = new ServiceConfiguration();
+        brokerConfig.setAllowReplicatorsWithExclusiveProducers(true);
+        return createMockTopic(brokerConfig);
+    }
+
+    private Producer mockReplicationProducer() {
+        Producer replicationProducer = mockSharedProducer("incoming-replicator");
+        when(replicationProducer.isRemote()).thenReturn(true);
+        return replicationProducer;
+    }
+
+    private static void assertAddProducerFails(CompletableFuture<?> addProducerFuture,
+                                               Class<? extends BrokerServiceException> expectedExceptionType,
+                                               String description) {
+        Throwable addProducerError = catchThrowable(() -> addProducerFuture.get(5, TimeUnit.SECONDS));
+        assertThat(FutureUtil.unwrapCompletionException(addProducerError))
+                .as(description).isInstanceOf(expectedExceptionType);
     }
 }
