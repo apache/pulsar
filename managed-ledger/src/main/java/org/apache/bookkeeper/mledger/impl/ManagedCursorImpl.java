@@ -232,6 +232,16 @@ public class ManagedCursorImpl implements ManagedCursor {
     // Guarded by cursorPropertiesLock. Deletion must drain submitted writes before reusing the name.
     private int pendingMetadataWrites;
     private CompletableFuture<Void> metadataWritesDrained;
+    // A cursor property update and the closing write both replace the cursor z-node under a version check, so they must
+    // not overlap: the closing write waits for the updates in progress, and later updates wait for the closing write.
+    // Guarded by cursorPropertiesLock.
+    private int cursorPropertyUpdatesInProgress;
+    // Guarded by cursorPropertiesLock. Null until the closing write is ready to wait for the updates in progress.
+    private CompletableFuture<Void> cursorPropertyUpdatesFinished;
+    private final CompletableFuture<Void> closingWriteFinished = new CompletableFuture<>();
+    // Written under cursorPropertiesLock. Set while a closing write that is not submitted yet counts as a pending
+    // metadata write, so that a deletion does not remove the cursor before it.
+    private volatile boolean closingWriteReserved;
     private volatile ManagedCursorInfo managedCursorInfo;
 
     // Cursor ledgers whose publication in the cursor z-node may have committed, by ledger ID. Each is deleted once
@@ -614,10 +624,12 @@ public class ManagedCursorImpl implements ManagedCursor {
      * Once the cache has moved past {@code expectedStat}, a record from a different node no longer
      * overrides it: the stores' wall clocks cannot order the two nodes.
      *
+     * @param requireOpen whether the record is another writer's and must not be adopted once close starts
      * @return whether the record was adopted; retained-ledger cleanup and the completion of the
      *         caller's future stay with the caller, outside the lock
      */
-    private boolean adoptCursorInfoIfNotOlder(ManagedCursorInfo cursorInfo, Stat stat, Stat expectedStat) {
+    private boolean adoptCursorInfoIfNotOlder(ManagedCursorInfo cursorInfo, Stat stat, Stat expectedStat,
+                                              boolean requireOpen) {
         // The three fields describe one persisted cursor state: the properties are rebuilt from
         // the info so a version refresh cannot pair a fresh stat with stale properties. The stat
         // is written last: a lock-free reader that observes the new stat then also observes the
@@ -628,6 +640,10 @@ public class ManagedCursorImpl implements ManagedCursor {
             rebuiltProperties.put(property.getName(), property.getValue());
         }
         synchronized (cursorPropertiesLock) {
+            // A waiting close must not use another writer's version to overwrite its checkpoint.
+            if (requireOpen && state.isClosed()) {
+                return false;
+            }
             Stat localStat = this.cursorLedgerStat;
             boolean notOlder;
             if (localStat == null || isSameRecord(localStat, expectedStat)) {
@@ -670,7 +686,7 @@ public class ManagedCursorImpl implements ManagedCursor {
      * @return whether the cached record was updated
      */
     private boolean updateCursorLedgerStat(ManagedCursorInfo cursorInfo, Stat stat, Stat expectedStat) {
-        boolean adopted = adoptCursorInfoIfNotOlder(cursorInfo, stat, expectedStat);
+        boolean adopted = adoptCursorInfoIfNotOlder(cursorInfo, stat, expectedStat, false);
         if (adopted) {
             deleteUnreferencedRetainedCursorLedgers(cursorInfo, stat);
         }
@@ -760,6 +776,76 @@ public class ManagedCursorImpl implements ManagedCursor {
             return updateCursorPropertiesResult;
         }
 
+        final boolean waitForClosingWrite;
+        synchronized (cursorPropertiesLock) {
+            waitForClosingWrite = cursorPropertyUpdatesFinished != null;
+            if (!waitForClosingWrite) {
+                cursorPropertyUpdatesInProgress++;
+            }
+        }
+        if (waitForClosingWrite) {
+            return closingWriteFinished.thenCompose(__ -> persistCursorProperties(updateFunction));
+        }
+        FutureUtil.supplySafely(() -> persistCursorProperties(updateFunction)).whenComplete((__, e) -> {
+            // Do this before notifying the caller, whose callback may close the cursor and wait for the result.
+            cursorPropertyUpdateFinished();
+            if (e == null) {
+                updateCursorPropertiesResult.complete(null);
+            } else {
+                updateCursorPropertiesResult.completeExceptionally(e);
+            }
+        });
+        return updateCursorPropertiesResult;
+    }
+
+    private void cursorPropertyUpdateFinished() {
+        final CompletableFuture<Void> finished;
+        synchronized (cursorPropertiesLock) {
+            finished = --cursorPropertyUpdatesInProgress == 0 ? cursorPropertyUpdatesFinished : null;
+        }
+        if (finished != null) {
+            finished.complete(null);
+        }
+    }
+
+    /**
+     * Makes the cursor property updates that start from now on wait for the closing write.
+     *
+     * @return a future that completes once the updates already in progress have finished, successfully or not
+     */
+    private CompletableFuture<Void> holdCursorPropertyUpdates() {
+        synchronized (cursorPropertiesLock) {
+            if (cursorPropertyUpdatesInProgress == 0) {
+                cursorPropertyUpdatesFinished = CompletableFuture.completedFuture(null);
+            } else {
+                cursorPropertyUpdatesFinished = new CompletableFuture<>();
+                // A deletion waits for a submitted closing write before it removes the cursor. It has to wait for
+                // this one too: if the removal fails, the acknowledgments must have been saved.
+                if (state == State.Closing && ledger.beginCursorMetadataOperation()) {
+                    closingWriteReserved = true;
+                    pendingMetadataWrites++;
+                }
+            }
+            return cursorPropertyUpdatesFinished;
+        }
+    }
+
+    private void finishClosingWrite() {
+        final boolean reserved;
+        synchronized (cursorPropertiesLock) {
+            reserved = closingWriteReserved;
+            closingWriteReserved = false;
+        }
+        if (reserved) {
+            metadataWriteFinished();
+        }
+        // Release the held updates last: the reservation must not admit them while a deletion is in progress.
+        closingWriteFinished.complete(null);
+    }
+
+    private CompletableFuture<Void> persistCursorProperties(
+            final Function<Map<String, String>, Map<String, String>> updateFunction) {
+        CompletableFuture<Void> updateCursorPropertiesResult = new CompletableFuture<>();
         final Stat lastCursorLedgerStat;
         final Map<String, String> currentProperties;
         synchronized (cursorPropertiesLock) {
@@ -791,9 +877,7 @@ public class ManagedCursorImpl implements ManagedCursor {
                         // and the publication are atomic, so a concurrent refresh cannot install
                         // a newer snapshot in between; a committed reply too old to adopt still
                         // reports success.
-                        if (adoptCursorInfoIfNotOlder(copy, stat, lastCursorLedgerStat)) {
-                            deleteUnreferencedRetainedCursorLedgers(copy, stat);
-                        }
+                        updateCursorLedgerStat(copy, stat, lastCursorLedgerStat);
                         updateCursorPropertiesResult.complete(result);
                     }
 
@@ -814,29 +898,27 @@ public class ManagedCursorImpl implements ManagedCursor {
                                 boolean ownWrite = !copy.getPublication().isEmpty()
                                         && copy.getPublication().equals(current.getPublication());
                                 Runnable fail = () -> updateCursorPropertiesResult.completeExceptionally(e);
-                                if (ledger.mlOwnershipChecker == null) {
-                                    // Without a checker, adopt only this cursor's own write, never
-                                    // another writer's version, and not once the cursor is closed.
-                                    if (ownWrite) {
-                                        if (!state.isClosed()
-                                                && adoptCursorInfoIfNotOlder(current, stat, lastCursorLedgerStat)) {
-                                            deleteUnreferencedRetainedCursorLedgers(current, stat);
-                                        }
-                                        updateCursorPropertiesResult.complete(null);
-                                    } else {
-                                        fail.run();
+                                if (ownWrite) {
+                                    // Nobody has changed the record since this write, so adopting its version cannot
+                                    // let a later write overwrite another writer, even without the ownership. An
+                                    // unload gives up the ownership before it closes the cursor, and the closing
+                                    // write needs this version. Once the cursor is closed, nothing is adopted,
+                                    // unless a deletion is still waiting for the closing write.
+                                    if (!state.isClosed() || state == State.Closing || closingWriteReserved) {
+                                        updateCursorLedgerStat(current, stat, lastCursorLedgerStat);
                                     }
+                                    updateCursorPropertiesResult.complete(null);
+                                    return;
+                                }
+                                if (ledger.mlOwnershipChecker == null) {
+                                    // Without a checker, never adopt another writer's version.
+                                    fail.run();
                                     return;
                                 }
                                 FutureUtil.supplySafely(ledger.mlOwnershipChecker).whenComplete((owned, error) -> {
-                                    if (error == null && Boolean.TRUE.equals(owned) && !state.isClosed()) {
-                                        if (adoptCursorInfoIfNotOlder(current, stat, lastCursorLedgerStat)) {
-                                            deleteUnreferencedRetainedCursorLedgers(current, stat);
-                                        }
-                                        if (ownWrite) {
-                                            updateCursorPropertiesResult.complete(null);
-                                            return;
-                                        }
+                                    if (error == null && Boolean.TRUE.equals(owned)
+                                            && adoptCursorInfoIfNotOlder(current, stat, lastCursorLedgerStat, true)) {
+                                        deleteUnreferencedRetainedCursorLedgers(current, stat);
                                     }
                                     fail.run();
                                 });
@@ -4437,7 +4519,8 @@ public class ManagedCursorImpl implements ManagedCursor {
         boolean accepted;
         synchronized (cursorPropertiesLock) {
             State current = state;
-            accepted = !current.isDeletingOrDeleted() && current != State.DeletingFailed
+            // A deletion waits for a reserved closing write, so writing is still safe then.
+            accepted = (closingWriteReserved || !current.isDeletingOrDeleted() && current != State.DeletingFailed)
                     && ledger.beginCursorMetadataOperation();
             if (accepted) {
                 pendingMetadataWrites++;
@@ -4625,7 +4708,11 @@ public class ManagedCursorImpl implements ManagedCursor {
         boolean alreadyClosing;
         Futures.CloseFuture result;
         synchronized (pendingMarkDeleteOps) {
-            State previousState = changeStateIfNotClosed(State.Closing);
+            // Serialize the transition with the check and adoption of a competing property update.
+            State previousState;
+            synchronized (cursorPropertiesLock) {
+                previousState = changeStateIfNotClosed(State.Closing);
+            }
             alreadyClosing = previousState.isClosed();
             if (!alreadyClosing) {
                 closeResult = new Futures.CloseFuture();
@@ -4665,16 +4752,20 @@ public class ManagedCursorImpl implements ManagedCursor {
         closeWaitingCursor();
         setInactive();
         failUnsubmittedMarkDeletes(failedMarkDeletes);
-        readyToClose.thenRun(() -> persistPositionAndCompleteClose(result, ctx))
+        readyToClose.thenCompose(__ -> holdCursorPropertyUpdates())
+                .thenRun(() -> persistPositionAndCompleteClose(result, ctx))
                 .exceptionally(error -> {
+                    finishClosingWrite();
                     result.completeExceptionally(error);
                     return null;
                 });
     }
 
     private void persistPositionAndCompleteClose(AsyncCallbacks.CloseCallback callback, Object ctx) {
-        if (state != State.Closing) {
+        if (state != State.Closing && !closingWriteReserved) {
             // Deletion took ownership while close waited for a reset or a ledger switch.
+            // There is no closing write, so release the property updates that wait for it.
+            finishClosingWrite();
             callback.closeComplete(ctx);
             return;
         }
@@ -4685,6 +4776,7 @@ public class ManagedCursorImpl implements ManagedCursor {
                     @Override
                     public void closeComplete(Object ctx) {
                         STATE_UPDATER.compareAndSet(ManagedCursorImpl.this, State.Closing, State.Closed);
+                        finishClosingWrite();
                         callback.closeComplete(ctx);
                     }
 
@@ -4693,6 +4785,7 @@ public class ManagedCursorImpl implements ManagedCursor {
                         log.warn("Persistent position failure when closing,"
                                 + " the state will remain in state-closing"
                                 + " and will no longer work");
+                        finishClosingWrite();
                         callback.closeFailed(exception, ctx);
                     }
                 }, ctx);
