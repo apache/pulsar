@@ -118,8 +118,9 @@ public class OverloadShedder implements LoadSheddingStrategy {
                     // Sort by throughput in reverse order
                     return Double.compare(e2.getRight(), e1.getRight());
                 }).forEach(e -> {
-                    if (trafficMarkedToOffload.doubleValue() < minimumThroughputToOffload
-                            || atLeastOneBundleSelected.isFalse()) {
+                    if ((trafficMarkedToOffload.doubleValue() < minimumThroughputToOffload
+                            || atLeastOneBundleSelected.isFalse())
+                            && loadData.canUnloadBundle(broker, e.getLeft())) {
                        selectedBundlesCache.put(broker, e.getLeft());
                        trafficMarkedToOffload.add(e.getRight());
                        atLeastOneBundleSelected.setTrue();
