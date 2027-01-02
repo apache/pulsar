@@ -216,6 +216,41 @@ func TestInstanceConf_WithDetails(t *testing.T) {
 	assert.Equal(t, pb.SubscriptionPosition_EARLIEST, instanceConf.funcDetails.SubscriptionPosition)
 }
 
+func TestInstanceConf_WithNewerFunctionDetails(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		fields           string
+		subscriptionType pb.SubscriptionType
+	}{
+		{"known fields only", `"retainOrdering":true`, pb.SubscriptionType_FAILOVER},
+		{"client API", `"retainOrdering":true,"clientApi":"V4"`, pb.SubscriptionType_FAILOVER},
+		{"memory limit", `"retainKeyOrdering":true,"pulsarClientMemoryLimit":{"limitInBytes":"1048576"}`,
+			pb.SubscriptionType_KEY_SHARED},
+		{"future field", `"retainOrdering":true,"futureField":true`, pb.SubscriptionType_FAILOVER},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			instance := newInstanceConfWithConf(&cfg.Conf{
+				AutoACK: true,
+				FunctionDetails: fmt.Sprintf(`{
+					"autoAck":true, %s,
+					"source":{"subscriptionType":"%s","negativeAckRedeliveryDelayMs":"15000"},
+					"sink":{"producerSpec":{"compressionType":"ZSTD",
+						"batchingSpec":{"enabled":true,"batchingMaxMessages":100}}}
+				}`, tc.fields, tc.subscriptionType),
+			})
+
+			details := &instance.funcDetails
+			assert.Equal(t, tc.subscriptionType, details.GetSource().GetSubscriptionType())
+			assert.Equal(t, tc.subscriptionType == pb.SubscriptionType_FAILOVER, details.GetRetainOrdering())
+			assert.Equal(t, tc.subscriptionType == pb.SubscriptionType_KEY_SHARED, details.GetRetainKeyOrdering())
+			assert.Equal(t, uint64(15000), details.GetSource().GetNegativeAckRedeliveryDelayMs())
+			producer := details.GetSink().GetProducerSpec()
+			assert.Equal(t, pb.CompressionType_ZSTD, producer.GetCompressionType())
+			assert.Equal(t, int32(100), producer.GetBatchingSpec().GetBatchingMaxMessages())
+		})
+	}
+}
+
 func TestInstanceConf_WithEmptyOrInvalidDetails(t *testing.T) {
 	testCases := []struct {
 		name    string

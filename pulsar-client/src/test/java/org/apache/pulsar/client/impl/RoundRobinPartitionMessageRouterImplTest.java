@@ -21,7 +21,6 @@ package org.apache.pulsar.client.impl;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
-import static org.testng.Assert.assertTrue;
 import java.time.Clock;
 import java.time.Instant;
 import java.time.ZoneId;
@@ -92,20 +91,20 @@ public class RoundRobinPartitionMessageRouterImplTest {
     }
 
     @Test
-    public void testChoosePartitionWithNegativeTime() {
+    public void testBatchRoutingAcrossIntegerMaxValue() {
         Message<?> msg = mock(Message.class);
-        when(msg.getKey()).thenReturn(null);
-
-        // Fake clock, simulate timestamp that resolves into a negative Integer value
         Clock clock = mock(Clock.class);
-        when(clock.millis()).thenReturn((long) Integer.MAX_VALUE);
+        long partitionSwitchMs = 5;
+        // The window index crosses the int boundary after dividing the timestamp by the switch interval.
+        long boundaryMs = (Integer.MAX_VALUE + 1L) * partitionSwitchMs;
+        when(clock.millis()).thenReturn(boundaryMs - 1, boundaryMs);
 
         RoundRobinPartitionMessageRouterImpl router = new RoundRobinPartitionMessageRouterImpl(
-                HashingScheme.JavaStringHash, 3, true, 5, clock);
+                HashingScheme.JavaStringHash, 2, true, partitionSwitchMs, clock);
+        TopicMetadataImpl metadata = new TopicMetadataImpl(5);
 
-        int idx = router.choosePartition(msg, new TopicMetadataImpl(5));
-        assertTrue(idx >= 0);
-        assertTrue(idx < 5);
+        assertEquals(router.choosePartition(msg, metadata), 4);
+        assertEquals(router.choosePartition(msg, metadata), 0);
     }
 
     @Test

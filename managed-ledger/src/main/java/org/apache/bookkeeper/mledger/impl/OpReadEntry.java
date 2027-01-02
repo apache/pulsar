@@ -37,6 +37,7 @@ import org.apache.bookkeeper.mledger.AsyncCallbacks.ReadEntriesCallback;
 import org.apache.bookkeeper.mledger.AsyncCallbacks.ReadEntriesWithStartCallback;
 import org.apache.bookkeeper.mledger.Entry;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
+import org.apache.bookkeeper.mledger.ManagedLedgerException.NoMoreEntriesToReadException;
 import org.apache.bookkeeper.mledger.ManagedLedgerException.NonRecoverableLedgerException;
 import org.apache.bookkeeper.mledger.ManagedLedgerException.TooManyRequestsException;
 import org.apache.bookkeeper.mledger.Position;
@@ -210,6 +211,19 @@ class OpReadEntry implements ReadEntriesCallback {
     // A claimed wait that was never dispatched has no pending read to complete.
     void failWaitingRead(ManagedLedgerException exception) {
         fail(exception, ctx);
+    }
+
+    void endOfTopic() {
+        // A wait-only read never incremented pendingReadOps. Release it before the callback can reenter.
+        ReadEntriesCallback observer = callback;
+        Object context = ctx;
+        recycle();
+        try {
+            observer.readEntriesFailed(new NoMoreEntriesToReadException("Topic was terminated"), context);
+        } catch (Throwable error) {
+            // An observer failure is not a second completion of the terminal read.
+            log.debug().exception(error).log("Terminal read callback failed");
+        }
     }
 
     void internalReadEntriesFailed(Collection<Entry> ret, ManagedLedgerException exception, Object ctx) {

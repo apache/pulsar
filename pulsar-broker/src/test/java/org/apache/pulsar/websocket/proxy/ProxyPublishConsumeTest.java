@@ -18,6 +18,8 @@
  */
 package org.apache.pulsar.websocket.proxy;
 
+import static java.nio.charset.StandardCharsets.US_ASCII;
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNotNull;
@@ -35,6 +37,10 @@ import jakarta.ws.rs.client.Invocation;
 import jakarta.ws.rs.client.WebTarget;
 import jakarta.ws.rs.core.MediaType;
 import jakarta.ws.rs.core.Response;
+import java.io.BufferedReader;
+import java.io.IOException;
+import java.io.InputStreamReader;
+import java.net.Socket;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -45,6 +51,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
@@ -56,6 +63,7 @@ import org.apache.pulsar.broker.service.SharedPulsarCluster;
 import org.apache.pulsar.client.api.Producer;
 import org.apache.pulsar.client.api.ProducerAccessMode;
 import org.apache.pulsar.common.policies.data.AutoTopicCreationOverride;
+import org.apache.pulsar.common.policies.data.TopicStats;
 import org.apache.pulsar.common.policies.data.TopicType;
 import org.apache.pulsar.common.stats.Metrics;
 import org.apache.pulsar.websocket.WebSocketService;
@@ -74,6 +82,7 @@ import org.glassfish.jersey.client.ClientConfig;
 import org.glassfish.jersey.logging.LoggingFeature;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 @Test(groups = "websocket")
@@ -1113,5 +1122,67 @@ public class ProxyPublishConsumeTest extends SharedPulsarBaseTest {
         } finally {
             stopWebSocketClient(consumerClient1, consumerClient2);
         }
+    }
+
+    @DataProvider
+    public static Object[][] endpoints() {
+        return new Object[][] {
+                {"/ws/v2/producer/persistent/%s"},
+                {"/ws/v2/consumer/persistent/%s/my-sub"},
+                {"/ws/v2/reader/persistent/%s"},
+                {"/ws/v3/consumer/my-sub?topics=%1$s,%1$s-2"}
+        };
+    }
+
+    @Test(dataProvider = "endpoints", timeOut = 30000)
+    public void testHandlerIsClosedWhenExtensionIsRefused(String endpoint) throws Exception {
+        String topic = getNamespace() + "/extension-refused";
+        @Cleanup
+        Socket socket = new Socket("localhost", proxyServer.getListenPortHTTP().get());
+        assertThat(sendUpgradeRequest(socket, String.format(endpoint, topic),
+                "Sec-WebSocket-Extensions: permessage-deflate; unknown_parameter")).isEqualTo(400);
+        assertHandlerIsClosed();
+    }
+
+    @Test(dataProvider = "endpoints", timeOut = 30000)
+    public void testHandlerIsClosedWhenRequestBodyIsMissing(String endpoint) throws Exception {
+        String topic = getNamespace() + "/request-body-missing";
+        @Cleanup
+        Socket socket = new Socket("localhost", proxyServer.getListenPortHTTP().get());
+        // The response is sent before the server finds out that the request is incomplete and closes the connection
+        assertThat(sendUpgradeRequest(socket, String.format(endpoint, topic), "Content-Length: 10")).isEqualTo(101);
+        assertHandlerIsClosed();
+    }
+
+    private void assertHandlerIsClosed() {
+        Awaitility.await().untilAsserted(() -> {
+            assertThat(service.getProducers().values()).as("producer handlers").allMatch(Set::isEmpty);
+            assertThat(service.getConsumers().values()).as("consumer handlers").allMatch(Set::isEmpty);
+            assertThat(service.getReaders().values()).as("reader handlers").allMatch(Set::isEmpty);
+            // The handler has created its topics when it connected
+            List<String> topics = admin.topics().getList(getNamespace());
+            assertThat(topics).isNotEmpty();
+            for (String topic : topics) {
+                TopicStats stats = admin.topics().getStats(topic);
+                assertThat(stats.getPublishers()).as("producers of " + topic).isEmpty();
+                assertThat(stats.getSubscriptions().values()).as("consumers of " + topic)
+                        .allMatch(subscription -> subscription.getConsumers().isEmpty());
+            }
+        });
+    }
+
+    private static int sendUpgradeRequest(Socket socket, String path, String header) throws IOException {
+        socket.setSoTimeout(10000);
+        socket.getOutputStream().write(String.join("\r\n",
+                "GET " + path + " HTTP/1.1",
+                "Host: localhost",
+                "Connection: Upgrade",
+                "Upgrade: websocket",
+                "Sec-WebSocket-Version: 13",
+                "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==",
+                header,
+                "", "").getBytes(US_ASCII));
+        String statusLine = new BufferedReader(new InputStreamReader(socket.getInputStream(), US_ASCII)).readLine();
+        return Integer.parseInt(statusLine.split(" ")[1]);
     }
 }

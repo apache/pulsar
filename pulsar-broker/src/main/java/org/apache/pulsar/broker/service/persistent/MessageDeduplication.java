@@ -26,12 +26,14 @@ import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.Maps;
 import io.github.merlimat.slog.Logger;
 import io.netty.buffer.ByteBuf;
+import java.time.Duration;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import org.apache.bookkeeper.mledger.AsyncCallbacks.DeleteCursorCallback;
@@ -48,6 +50,7 @@ import org.apache.pulsar.common.api.proto.KeyValue;
 import org.apache.pulsar.common.api.proto.MessageMetadata;
 import org.apache.pulsar.common.protocol.Commands;
 import org.apache.pulsar.common.protocol.Markers;
+import org.apache.pulsar.common.util.Backoff;
 
 /**
  * Class that contains all the logic to control and perform the deduplication on the broker side.
@@ -106,6 +109,11 @@ public class MessageDeduplication {
 
     private volatile Status status;
     private CompletableFuture<Void> statusChangeFuture = CompletableFuture.completedFuture(null);
+    private final Backoff statusRetryBackoff = Backoff.builder()
+            .initialDelay(Duration.ofSeconds(1))
+            .maxBackoff(Duration.ofMinutes(1))
+            .build();
+    private ScheduledFuture<?> statusRetryTask;
 
     // Map that contains the highest sequenceId that have been sent by each producers. The map will be updated before
     // the messages are persisted
@@ -173,6 +181,9 @@ public class MessageDeduplication {
      * returning a future to track the completion of the task
      */
     public CompletableFuture<Void> checkStatus() {
+        if (topic.isClosed()) {
+            return CompletableFuture.completedFuture(null);
+        }
         boolean shouldBeEnabled = topic.isDeduplicationEnabled();
         synchronized (this) {
             if (status == Status.Recovering) {
@@ -192,23 +203,31 @@ public class MessageDeduplication {
                         new DeleteCursorCallback() {
                             @Override
                             public void deleteCursorComplete(Object ctx) {
-                                status = Status.Disabled;
+                                synchronized (MessageDeduplication.this) {
+                                    status = Status.Disabled;
+                                    resetStatusRetry();
+                                }
                                 log.info("Deleted deduplication cursor");
                             }
 
                             @Override
                             public void deleteCursorFailed(ManagedLedgerException exception, Object ctx) {
                                 if (exception instanceof ManagedLedgerException.CursorNotFoundException) {
-                                    status = Status.Disabled;
+                                    synchronized (MessageDeduplication.this) {
+                                        status = Status.Disabled;
+                                        resetStatusRetry();
+                                    }
                                 } else {
-                            log.error()
-                                    .exception(exception)
-                                    .log("Deleted deduplication cursor error");
-                            // Leave Removing so the next checkStatus() retries the delete
-                            status = Status.Failed;
-                        }
-                    }
-                }, null);
+                                    log.error()
+                                            .exception(exception)
+                                            .log("Deleted deduplication cursor error");
+                                    synchronized (MessageDeduplication.this) {
+                                        status = Status.Failed;
+                                        scheduleStatusRetry();
+                                    }
+                                }
+                            }
+                        }, null);
             }
 
             if ((status == Status.Enabled || status == Status.Failed) && !shouldBeEnabled) {
@@ -220,10 +239,13 @@ public class MessageDeduplication {
 
                             @Override
                             public void deleteCursorComplete(Object ctx) {
-                                status = Status.Disabled;
-                                managedCursor = null;
-                                highestSequencedPushed.clear();
-                                highestSequencedPersisted.clear();
+                                synchronized (MessageDeduplication.this) {
+                                    status = Status.Disabled;
+                                    managedCursor = null;
+                                    highestSequencedPushed.clear();
+                                    highestSequencedPersisted.clear();
+                                    resetStatusRetry();
+                                }
                                 future.complete(null);
                                 log.info("Disabled deduplication");
                             }
@@ -232,16 +254,22 @@ public class MessageDeduplication {
                             public void deleteCursorFailed(ManagedLedgerException exception, Object ctx) {
                                 // It's ok for disable message deduplication.
                                 if (exception instanceof ManagedLedgerException.CursorNotFoundException) {
-                                    status = Status.Disabled;
-                                    managedCursor = null;
-                                    highestSequencedPushed.clear();
-                                    highestSequencedPersisted.clear();
+                                    synchronized (MessageDeduplication.this) {
+                                        status = Status.Disabled;
+                                        managedCursor = null;
+                                        highestSequencedPushed.clear();
+                                        highestSequencedPersisted.clear();
+                                        resetStatusRetry();
+                                    }
                                     future.complete(null);
                                 } else {
                                     log.warn()
                                             .exceptionMessage(exception)
                                             .log("Failed to disable deduplication");
-                                    status = Status.Failed;
+                                    synchronized (MessageDeduplication.this) {
+                                        status = Status.Failed;
+                                        scheduleStatusRetry();
+                                    }
                                     future.completeExceptionally(exception);
                                 }
                             }
@@ -260,12 +288,20 @@ public class MessageDeduplication {
                     status = Status.Failed;
                     statusChangeFuture = CompletableFuture.failedFuture(e);
                     log.error().exception(e).log("Failed to enable deduplication");
+                    scheduleStatusRetry();
                     return statusChangeFuture;
                 }
                 statusChangeFuture = future.whenComplete((__, e) -> {
                     if (e != null) {
-                        status = Status.Failed;
                         log.error().exception(e).log("Failed to enable deduplication");
+                        synchronized (MessageDeduplication.this) {
+                            status = Status.Failed;
+                            scheduleStatusRetry();
+                        }
+                    } else {
+                        synchronized (MessageDeduplication.this) {
+                            resetStatusRetry();
+                        }
                     }
                 });
                 return statusChangeFuture;
@@ -273,6 +309,30 @@ public class MessageDeduplication {
                 // Nothing to do, we are in the correct state
                 return CompletableFuture.completedFuture(null);
             }
+        }
+    }
+
+    private void scheduleStatusRetry() {
+        if (topic.isClosed() || (statusRetryTask != null && !statusRetryTask.isDone())) {
+            return;
+        }
+        long delayMs = statusRetryBackoff.next().toMillis();
+        log.debug().attr("delayMs", delayMs).log("Scheduling deduplication status retry");
+        statusRetryTask = pulsar.getExecutor().schedule(this::retryCheckStatus, delayMs, TimeUnit.MILLISECONDS);
+    }
+
+    private void retryCheckStatus() {
+        synchronized (this) {
+            statusRetryTask = null;
+            checkStatus();
+        }
+    }
+
+    private void resetStatusRetry() {
+        statusRetryBackoff.reset();
+        if (statusRetryTask != null) {
+            statusRetryTask.cancel(false);
+            statusRetryTask = null;
         }
     }
 
