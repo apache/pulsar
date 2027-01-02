@@ -21,6 +21,7 @@ package org.apache.pulsar.client.processor;
 import io.netty.buffer.ByteBuf;
 import java.util.ArrayList;
 import java.util.List;
+import lombok.Cleanup;
 import lombok.CustomLog;
 import lombok.RequiredArgsConstructor;
 import org.apache.pulsar.broker.service.persistent.PersistentTopic;
@@ -43,10 +44,11 @@ public class CustomBatchProducer {
     }
 
     public void flush() {
+        @Cleanup("release")
         final ByteBuf buf = CustomBatchFormat.serialize(messages);
+        @Cleanup("release")
         final ByteBuf headerAndPayload = Commands.serializeMetadataAndPayload(Commands.ChecksumType.None,
                 createCustomMetadata(), buf);
-        buf.release();
         persistentTopic.publishMessage(headerAndPayload, (e, ledgerId, entryId) -> {
             if (e == null) {
                 log.info()
