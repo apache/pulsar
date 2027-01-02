@@ -31,6 +31,7 @@ import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -709,13 +710,20 @@ final class ScalableStreamConsumer<T>
         CompletableFuture<Void> result = new CompletableFuture<>();
         long deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(
                 client.v4Client().getConfiguration().getOperationTimeoutMs());
+        client.registerStreamSubscribe(result);
         attemptInitialSubscribe(assigned, deadlineNanos, result);
         return result;
     }
 
     private void attemptInitialSubscribe(List<ActiveSegment> assigned, long deadlineNanos,
                                          CompletableFuture<Void> result) {
-        subscribeAssigned(assigned).whenComplete((__, ex) -> {
+        if (result.isDone()) {
+            return;
+        }
+        FutureUtil.supplySafely(() -> subscribeAssigned(assigned)).whenComplete((__, ex) -> {
+            if (result.isDone()) {
+                return;
+            }
             if (ex == null) {
                 synchronized (this) {
                     reconcileBackoff.reset();
@@ -744,11 +752,15 @@ final class ScalableStreamConsumer<T>
             // retrying the stale assignment would keep asking for a segment another member now owns.
             // The assignment listener is only registered once the initial subscribe succeeds, so the
             // session, not latestAssignment, holds the updates that arrived in the meantime.
-            scheduler().schedule(() -> {
-                List<ActiveSegment> current = session.currentAssignment();
-                latestAssignment = current;
-                attemptInitialSubscribe(current, deadlineNanos, result);
-            }, delay.toMillis(), TimeUnit.MILLISECONDS);
+            try {
+                scheduler().schedule(() -> {
+                    List<ActiveSegment> current = session.currentAssignment();
+                    latestAssignment = current;
+                    attemptInitialSubscribe(current, deadlineNanos, result);
+                }, delay.toMillis(), TimeUnit.MILLISECONDS);
+            } catch (RejectedExecutionException e) {
+                result.completeExceptionally(e);
+            }
         });
     }
 
