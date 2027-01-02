@@ -97,7 +97,10 @@ public class ZeroQueueConsumerImpl<T> extends ConsumerImpl<T> {
     protected CompletableFuture<Message<T>> internalReceiveAsync() {
         CompletableFutureCancellationHandler cancellationHandler = new CompletableFutureCancellationHandler();
         CompletableFuture<Message<T>> result = cancellationHandler.createFuture();
-        internalPinnedExecutor.execute(() -> {
+        executeCleanupTask(internalPinnedExecutor, () -> {
+            if (failReceiveIfClosed(result)) {
+                return;
+            }
             Message<T> message = incomingMessages.poll();
             if (message != null) {
                 messageProcessed(message);

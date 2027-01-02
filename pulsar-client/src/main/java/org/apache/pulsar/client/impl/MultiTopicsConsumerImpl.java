@@ -526,7 +526,10 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
     protected CompletableFuture<Messages<T>> internalBatchReceiveAsync() {
         CompletableFutureCancellationHandler cancellationHandler = new CompletableFutureCancellationHandler();
         CompletableFuture<Messages<T>> result = cancellationHandler.createFuture();
-        internalPinnedExecutor.execute(() -> {
+        executeCleanupTask(internalPinnedExecutor, () -> {
+            if (failReceiveIfClosed(result)) {
+                return;
+            }
             if (hasEnoughMessagesForBatchReceive()) {
                 notifyPendingBatchReceivedCallBack(result);
             } else {
@@ -545,7 +548,10 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
     protected CompletableFuture<Message<T>> internalReceiveAsync() {
         CompletableFutureCancellationHandler cancellationHandler = new CompletableFutureCancellationHandler();
         CompletableFuture<Message<T>> result = cancellationHandler.createFuture();
-        internalPinnedExecutor.execute(() -> {
+        executeCleanupTask(internalPinnedExecutor, () -> {
+            if (failReceiveIfClosed(result)) {
+                return;
+            }
             Message<T> message = incomingMessages.poll();
             if (message == null) {
                 expectMoreIncomingMessages();
@@ -758,7 +764,7 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
                 log.info("Closed Topics Consumer");
                 // fail all pending-receive futures to notify application
                 return failPendingReceive();
-            }, internalPinnedExecutor)
+            }, this::executeCloseTask)
             .whenComplete((r, ex) -> {
                 closeInterceptors();
                 if (ex == null) {

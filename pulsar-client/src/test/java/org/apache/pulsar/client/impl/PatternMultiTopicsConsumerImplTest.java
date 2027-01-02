@@ -60,7 +60,6 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -1428,10 +1427,8 @@ public class PatternMultiTopicsConsumerImplTest {
             assertThat(result).isCompletedExceptionally();
             verify(failed, never()).closeAsync(false);
         } finally {
-            // The base close path also needs the deliberately terminated internal executor.
-            assertThatThrownBy(() -> consumer.closeAsync().get(5, TimeUnit.SECONDS))
-                    .hasCauseInstanceOf(RejectedExecutionException.class);
-            consumer.getUnAckedMessageTracker().close();
+            assertThat(consumer.closeAsync()).succeedsWithin(Duration.ofSeconds(5));
+            assertThat(consumer.getState()).isEqualTo(HandlerState.State.Closed);
         }
     }
 
@@ -1466,10 +1463,8 @@ public class PatternMultiTopicsConsumerImplTest {
             verify(failed).closeAsync(false);
         } finally {
             release.countDown();
-            // The base close path also needs the deliberately terminated internal executor.
-            assertThatThrownBy(() -> consumer.closeAsync().get(5, TimeUnit.SECONDS))
-                    .hasCauseInstanceOf(RejectedExecutionException.class);
-            consumer.getUnAckedMessageTracker().close();
+            assertThat(consumer.closeAsync()).succeedsWithin(Duration.ofSeconds(5));
+            assertThat(consumer.getState()).isEqualTo(HandlerState.State.Closed);
         }
     }
 
