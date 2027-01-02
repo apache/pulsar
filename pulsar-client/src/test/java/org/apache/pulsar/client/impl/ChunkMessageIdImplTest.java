@@ -75,6 +75,22 @@ public class ChunkMessageIdImplTest {
     }
 
     @Test
+    public void testChunkAndLastChunkHashCode() {
+        MessageIdImpl first = new MessageIdImpl(5, 2, 0);
+        MessageIdImpl last = new MessageIdImpl(5, 3, 0);
+        ChunkMessageIdImpl chunk = new ChunkMessageIdImpl(first, last);
+        ChunkMessageIdImpl otherChunk = new ChunkMessageIdImpl(new MessageIdImpl(5, 1, 0), last);
+        TopicMessageIdImpl topicChunk = new TopicMessageIdImpl("persistent://public/default/topic", chunk);
+
+        assertEquals(chunk, last);
+        assertEquals(last, chunk);
+        assertEquals(chunk, otherChunk);
+        assertEquals(chunk.hashCode(), last.hashCode());
+        assertEquals(chunk.hashCode(), otherChunk.hashCode());
+        assertEquals(topicChunk.hashCode(), last.hashCode());
+    }
+
+    @Test
     public void serializeAndDeserializeTest() throws IOException {
         ChunkMessageIdImpl chunkMessageId = new ChunkMessageIdImpl(
                 new MessageIdImpl(0, 0, 0),
