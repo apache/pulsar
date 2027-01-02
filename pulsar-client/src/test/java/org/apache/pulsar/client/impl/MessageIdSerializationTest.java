@@ -95,17 +95,24 @@ public class MessageIdSerializationTest {
                 BatchMessageIdImpl.newAckSet(batchSize)).toByteArray();
 
         MessageIdAdv plain = (MessageIdAdv) MessageId.fromByteArray(serialized);
+        MessageIdAdv plainAgain = (MessageIdAdv) MessageId.fromByteArray(serialized);
         MessageIdAdv withTopic = (MessageIdAdv) MessageId.fromByteArrayWithTopic(serialized, "my-topic");
+        MessageIdAdv withTopicAgain = (MessageIdAdv) MessageId.fromByteArrayWithTopic(serialized, "my-topic");
         BitSet pending = new BitSet();
         pending.set(0, batchSize);
         assertThat(plain.getBatchSize()).isEqualTo(batchSize);
         assertThat(withTopic.getBatchSize()).isEqualTo(batchSize);
-        assertThat(withTopic.getAckSet()).isEqualTo(pending);
+        assertThat(withTopicAgain.getAckSet()).isEqualTo(pending);
 
-        assertThat(MessageIdAdvUtils.acknowledge(withTopic, true)).isFalse();
+        assertThat(MessageIdAdvUtils.acknowledge(withTopicAgain, true)).isFalse();
+        assertThat(plainAgain.getAckSet()).isEqualTo(pending);
+        assertThat(MessageIdAdvUtils.acknowledge(plainAgain, true)).isFalse();
+
         assertThat(plain.getAckSet()).isEqualTo(pending);
-        pending.clear(lastIndex);
         assertThat(withTopic.getAckSet()).isEqualTo(pending);
+        pending.clear(lastIndex);
+        assertThat(plainAgain.getAckSet()).isEqualTo(pending);
+        assertThat(withTopicAgain.getAckSet()).isEqualTo(pending);
     }
 
     @Test
