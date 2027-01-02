@@ -25,9 +25,12 @@ import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.RejectedExecutionException;
 import org.apache.pulsar.broker.authentication.AuthenticationDataSource;
+import org.apache.pulsar.broker.authentication.AuthenticationDataSubscription;
 import org.apache.pulsar.broker.loadbalance.extensions.data.BrokerLookupData;
 import org.apache.pulsar.common.api.proto.FeatureFlags;
 import org.apache.pulsar.common.api.proto.ScalableConsumerAssignment;
+import org.apache.pulsar.common.naming.TopicName;
+import org.apache.pulsar.common.policies.data.TopicOperation;
 
 public interface TransportCnx {
 
@@ -52,6 +55,27 @@ public interface TransportCnx {
     String getAuthRole();
 
     AuthenticationDataSource getAuthenticationData();
+
+    /**
+     * Check whether an existing producer or consumer of this connection is still allowed to perform its operation on
+     * the topic. Must only be called when the broker has an authorization service.
+     *
+     * @param topicName the topic of the producer or consumer
+     * @param subscriptionName the subscription of the consumer, null for a producer
+     * @param operation the operation to check
+     * @param role the role the producer or consumer was created with; an implementation that knows all roles of the
+     *             connection may check those instead
+     * @return a future with true when the operation is still allowed
+     */
+    default CompletableFuture<Boolean> isTopicOperationStillAllowed(TopicName topicName, String subscriptionName,
+                                                                    TopicOperation operation, String role) {
+        AuthenticationDataSource authData = getAuthenticationData();
+        if (subscriptionName != null) {
+            authData = new AuthenticationDataSubscription(authData, subscriptionName);
+        }
+        return getBrokerService().getAuthorizationService()
+                .allowTopicOperationAsync(topicName, operation, role, authData);
+    }
 
     boolean isActive();
 

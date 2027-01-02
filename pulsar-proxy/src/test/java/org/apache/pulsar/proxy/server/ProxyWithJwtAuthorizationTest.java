@@ -29,6 +29,7 @@ import jakarta.ws.rs.core.Response;
 import java.lang.reflect.Method;
 import java.util.Base64;
 import java.util.Collections;
+import java.util.Date;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Optional;
@@ -42,6 +43,8 @@ import org.apache.pulsar.broker.authentication.AuthenticationService;
 import org.apache.pulsar.broker.authentication.utils.AuthTokenUtils;
 import org.apache.pulsar.broker.authorization.MultiRolesTokenAuthorizationProvider;
 import org.apache.pulsar.broker.resources.PulsarResources;
+import org.apache.pulsar.broker.service.Subscription;
+import org.apache.pulsar.broker.service.Topic;
 import org.apache.pulsar.client.admin.PulsarAdmin;
 import org.apache.pulsar.client.admin.PulsarAdminBuilder;
 import org.apache.pulsar.client.admin.PulsarAdminException;
@@ -62,6 +65,7 @@ import org.apache.pulsar.common.policies.data.ClusterData;
 import org.apache.pulsar.common.policies.data.SubscriptionAuthMode;
 import org.apache.pulsar.common.policies.data.TenantInfoImpl;
 import org.apache.pulsar.metadata.impl.ZKMetadataStore;
+import org.awaitility.Awaitility;
 import org.glassfish.jersey.client.ClientConfig;
 import org.glassfish.jersey.logging.LoggingFeature;
 import org.mockito.Mockito;
@@ -110,6 +114,8 @@ public class ProxyWithJwtAuthorizationTest extends ProducerConsumerBase {
     private WebServer webServer;
     private final ProxyConfiguration proxyConfig = new ProxyConfiguration();
     private Authentication proxyClientAuthentication;
+    private volatile String currentProxyToken;
+    private boolean proxyIsSuperUser;
 
     @BeforeMethod
     public void setupForTest(Method method) throws Exception {
@@ -117,6 +123,8 @@ public class ProxyWithJwtAuthorizationTest extends ProducerConsumerBase {
                 ? ANONYMOUS_ROLE : null;
         conf.setAuthenticateOriginalAuthData(
                 !method.getName().equals("testForwardedPrincipalPermissions"));
+        currentProxyToken = proxyToken;
+        proxyIsSuperUser = !method.getName().equals("testPermissionChecksAfterProxyTokenExpires");
         proxyConfig.setForwardAuthorizationCredentials(true);
         conf.setAnonymousUserRole(anonymousRole);
         proxyConfig.setAnonymousUserRole(anonymousRole);
@@ -139,7 +147,9 @@ public class ProxyWithJwtAuthorizationTest extends ProducerConsumerBase {
 
         Set<String> superUserRoles = new HashSet<>();
         superUserRoles.add(ADMIN_ROLE);
-        superUserRoles.add(PROXY_ROLE);
+        if (proxyIsSuperUser) {
+            superUserRoles.add(PROXY_ROLE);
+        }
         superUserRoles.add(BROKER_ROLE);
         conf.setSuperUserRoles(superUserRoles);
         conf.setProxyRoles(Collections.singleton(PROXY_ROLE));
@@ -179,8 +189,7 @@ public class ProxyWithJwtAuthorizationTest extends ProducerConsumerBase {
 
         AuthenticationService authService =
                 new AuthenticationService(PulsarConfigurationLoader.convertFrom(proxyConfig));
-        proxyClientAuthentication = AuthenticationFactory.create(proxyConfig.getBrokerClientAuthenticationPlugin(),
-                proxyConfig.getBrokerClientAuthenticationParameters());
+        proxyClientAuthentication = new AuthenticationToken(() -> currentProxyToken);
         proxyClientAuthentication.start();
         proxyService = Mockito.spy(new ProxyService(proxyConfig, authService, proxyClientAuthentication));
         webServer = new WebServer(proxyConfig, authService);
@@ -374,6 +383,93 @@ public class ProxyWithJwtAuthorizationTest extends ProducerConsumerBase {
                 // Subscription should be rejected.
             }
         }).isInstanceOf(PulsarClientException.AuthorizationException.class);
+    }
+
+    @DataProvider
+    public Object[][] topicDomains() {
+        return new Object[][]{{"persistent"}, {"non-persistent"}};
+    }
+
+    @Test(dataProvider = "topicDomains")
+    public void testClientPermissionChangeAppliesToConnectedProducerAndConsumer(String topicDomain) throws Exception {
+        startProxy();
+        createAdminClient();
+        admin.clusters().createCluster(CLUSTER_NAME,
+                ClusterData.builder().serviceUrl(brokerUrl.toString()).build());
+        admin.tenants().createTenant("permission-change",
+                new TenantInfoImpl(Set.of(ADMIN_ROLE), Set.of(CLUSTER_NAME)));
+        String namespace = "permission-change/ns";
+        admin.namespaces().createNamespace(namespace);
+        admin.namespaces().grantPermissionOnNamespace(namespace, CLIENT_ROLE,
+                Set.of(AuthAction.produce, AuthAction.consume));
+
+        String topicName = topicDomain + "://" + namespace + "/topic";
+        @Cleanup
+        PulsarClient client = PulsarClient.builder().serviceUrl(proxyService.getServiceUrl())
+                .authentication(AuthenticationFactory.token(clientToken)).operationTimeout(5, TimeUnit.SECONDS).build();
+        @Cleanup
+        Consumer<byte[]> consumer = client.newConsumer().topic(topicName).subscriptionName("sub").subscribe();
+        @Cleanup
+        Producer<byte[]> producer = client.newProducer().topic(topicName).create();
+        Topic topic = pulsar.getBrokerService().getTopicReference(topicName).orElseThrow();
+        Subscription subscription = topic.getSubscription("sub");
+        assertThat(topic.getProducers()).hasSize(1);
+        assertThat(subscription.getConsumers()).hasSize(1);
+
+        admin.namespaces().revokePermissionsOnNamespace(namespace, CLIENT_ROLE);
+
+        Awaitility.await().untilAsserted(() -> {
+            assertThat(topic.getProducers()).isEmpty();
+            assertThat(subscription.getConsumers()).isEmpty();
+        });
+    }
+
+    @Test
+    public void testPermissionChecksAfterProxyTokenExpires() throws Exception {
+        startProxy();
+        createAdminClient();
+        admin.clusters().createCluster(CLUSTER_NAME,
+                ClusterData.builder().serviceUrl(brokerUrl.toString()).build());
+        admin.tenants().createTenant("token-expiry",
+                new TenantInfoImpl(Set.of(ADMIN_ROLE), Set.of(CLUSTER_NAME)));
+        String namespace = "token-expiry/ns";
+        admin.namespaces().createNamespace(namespace);
+        for (String role : List.of(CLIENT_ROLE, PROXY_ROLE)) {
+            admin.namespaces().grantPermissionOnNamespace(namespace, role,
+                    Set.of(AuthAction.produce, AuthAction.consume));
+        }
+        String topicName = "persistent://" + namespace + "/topic";
+        admin.topics().createNonPartitionedTopic(topicName);
+
+        // The proxy authenticates each of its connections to the broker with the token that is current at that time.
+        Date expiration = new Date(System.currentTimeMillis() + 10_000);
+        currentProxyToken = Jwts.builder().claim(roleClaim, PROXY_ROLE).expiration(expiration)
+                .signWith(SECRET_KEY).compact();
+        @Cleanup
+        PulsarClient client = PulsarClient.builder().serviceUrl(proxyService.getServiceUrl())
+                .authentication(AuthenticationFactory.token(clientToken)).operationTimeout(5, TimeUnit.SECONDS).build();
+        @Cleanup
+        Consumer<byte[]> consumer = client.newConsumer().topic(topicName).subscriptionName("sub").subscribe();
+        @Cleanup
+        Producer<byte[]> producer = client.newProducer().topic(topicName).create();
+        Topic topic = pulsar.getBrokerService().getTopicReference(topicName).orElseThrow();
+        Subscription subscription = topic.getSubscription("sub");
+        var brokerProducer = topic.getProducers().values().iterator().next();
+        var brokerConsumer = subscription.getConsumers().get(0);
+        Awaitility.await().atMost(30, TimeUnit.SECONDS)
+                .until(() -> System.currentTimeMillis() > expiration.getTime() + 1000);
+
+        brokerProducer.checkPermissionsAsync().get();
+        brokerConsumer.checkPermissionsAsync().get();
+        assertThat(brokerProducer.isDisconnecting()).isFalse();
+        assertThat(topic.getProducers()).containsValue(brokerProducer);
+        assertThat(subscription.getConsumers()).hasSize(1).first().isSameAs(brokerConsumer);
+
+        admin.namespaces().revokePermissionsOnNamespace(namespace, PROXY_ROLE);
+        Awaitility.await().untilAsserted(() -> {
+            assertThat(topic.getProducers()).isEmpty();
+            assertThat(subscription.getConsumers()).isEmpty();
+        });
     }
 
     /**

@@ -759,12 +759,22 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
 
     private CompletableFuture<Boolean> isTopicOperationAllowed(TopicName topicName, TopicOperation operation,
                     AuthenticationDataSource authDataSource, AuthenticationDataSource originalAuthDataSource) {
+        return warnIfNotAllowed(topicName, operation,
+                checkTopicOperation(topicName, operation, authDataSource, originalAuthDataSource));
+    }
+
+    private CompletableFuture<Boolean> checkTopicOperation(TopicName topicName, TopicOperation operation,
+                    AuthenticationDataSource authDataSource, AuthenticationDataSource originalAuthDataSource) {
         if (!service.isAuthorizationEnabled()) {
             return CompletableFuture.completedFuture(true);
         }
-        CompletableFuture<Boolean> result = service.getAuthorizationService().allowTopicOperationAsync(
+        return service.getAuthorizationService().allowTopicOperationAsync(
                 topicName, operation, originalPrincipal, authRole,
                 originalAuthDataSource != null ? originalAuthDataSource : authDataSource, authDataSource);
+    }
+
+    private CompletableFuture<Boolean> warnIfNotAllowed(TopicName topicName, TopicOperation operation,
+                                                        CompletableFuture<Boolean> result) {
         result.thenAccept(isAuthorized -> {
             if (!isAuthorized) {
                 log.warn()
@@ -791,6 +801,49 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
         } else {
             return CompletableFuture.completedFuture(true);
         }
+    }
+
+    /**
+     * Repeats the check made when the producer or consumer was created: on a proxied connection both the proxy role and
+     * the original principal must be allowed. The roles are those of the connection, {@code role} is not used.
+     * <p>
+     * When the credentials of the original client are forwarded, only those are refreshed. An authorization provider
+     * that validates credentials then refuses the proxy role once the credentials the proxy connected with have
+     * expired. In that case the permissions of the proxy role are checked by its name, without credentials.
+     * Permissions that the proxy has only through other roles in its credentials do not count then.
+     * <p>
+     * A subclass may add producers and consumers without handling the CONNECT command. Such a connection has no roles
+     * of its own, and {@code role} is checked instead.
+     */
+    @Override
+    public CompletableFuture<Boolean> isTopicOperationStillAllowed(TopicName topicName, String subscriptionName,
+                                                                   TopicOperation operation, String role) {
+        if (authRole == null && originalPrincipal == null) {
+            return TransportCnx.super.isTopicOperationStillAllowed(topicName, subscriptionName, operation, role);
+        }
+        CompletableFuture<Boolean> result =
+                checkExistingOperation(topicName, subscriptionName, operation, authenticationData)
+                        .thenCompose(isAllowed -> {
+                            if (isAllowed || originalAuthState == null || !authState.isExpired()) {
+                                return CompletableFuture.completedFuture(isAllowed);
+                            }
+                            return checkExistingOperation(topicName, subscriptionName, operation,
+                                    AuthenticationDataForwarded.INSTANCE);
+                        });
+        // Only the final result is logged, not each of the checks.
+        return warnIfNotAllowed(topicName, operation, result);
+    }
+
+    private CompletableFuture<Boolean> checkExistingOperation(TopicName topicName, String subscriptionName,
+                                                              TopicOperation operation,
+                                                              AuthenticationDataSource authData) {
+        if (subscriptionName == null) {
+            return checkTopicOperation(topicName, operation, authData, originalAuthData);
+        }
+        return checkTopicOperation(topicName, operation,
+                new AuthenticationDataSubscription(authData, subscriptionName),
+                originalAuthData != null
+                        ? new AuthenticationDataSubscription(originalAuthData, subscriptionName) : null);
     }
 
     /**
