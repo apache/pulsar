@@ -140,6 +140,38 @@ public class CmdScalableTopics extends CmdBase {
         }
     }
 
+    private abstract class OffloadCommand extends CliCommand {
+        @Parameters(description = "tenant/namespace/topic", arity = "1")
+        String topic;
+
+        @Option(names = {"-s", "--segment-id"}, description = "Target one segment (default: all segments)")
+        Long segmentId;
+    }
+
+    @Command(description = "Offload closed ledgers, including the last ledger of sealed segments")
+    private class OffloadCmd extends OffloadCommand {
+        @Override
+        void run() throws Exception {
+            if (segmentId == null) {
+                scalableTopics().triggerOffload(topic);
+            } else {
+                scalableTopics().triggerSegmentOffload(topic, segmentId);
+            }
+        }
+    }
+
+    @Command(description = "Get the latest manual offload status per segment")
+    private class OffloadStatusCmd extends OffloadCommand {
+        @Override
+        void run() throws Exception {
+            if (segmentId == null) {
+                prettyPrint(scalableTopics().offloadStatus(topic));
+            } else {
+                prettyPrint(scalableTopics().segmentOffloadStatus(topic, segmentId));
+            }
+        }
+    }
+
     @Command(description = "Delete a scalable topic and all its segments")
     private class DeleteCmd extends CliCommand {
         @Parameters(description = "tenant/namespace/topic", arity = "1")
@@ -290,6 +322,8 @@ public class CmdScalableTopics extends CmdBase {
         addCommand("migrate", new MigrateCmd());
         addCommand("get-metadata", new GetMetadataCmd());
         addCommand("stats", new GetStatsCmd());
+        addCommand("offload", new OffloadCmd());
+        addCommand("offload-status", new OffloadStatusCmd());
         addCommand("segment-stats", new GetSegmentStatsCmd());
         addCommand("delete", new DeleteCmd());
         addCommand("split-segment", new SplitSegmentCmd());

@@ -21,8 +21,10 @@ package org.apache.pulsar.client.api.v5;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertNotEquals;
 import static org.testng.Assert.assertNotNull;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import lombok.Cleanup;
+import org.apache.pulsar.client.admin.LongRunningProcessStatus.Status;
 import org.apache.pulsar.client.api.v5.config.BatchingPolicy;
 import org.apache.pulsar.client.api.v5.schema.Schema;
 import org.apache.pulsar.common.naming.TopicName;
@@ -98,5 +100,21 @@ public class V5MultiBrokerScalableTopicStatsTest extends V5MultiBrokerClientBase
         assertEquals(segmentStats.getSubscriptions().get(subscription).getMsgBacklog(),
                 stats.getSubscriptions().get(subscription).getSegments().get(0L).getMsgBacklog(),
                 "the per-segment view and the topic-level breakdown agree");
+    }
+
+    @Test
+    public void testOffloadAcrossBrokers() throws Exception {
+        String topic = newScalableTopic(3);
+        var first = admin.scalableTopics().getMetadata(topic).getSegments().get(0L);
+        var segment = SegmentTopicName.fromParent(TopicName.get(topic),
+                HashRange.of(first.getHashRange().getStart(), first.getHashRange().getEnd()), 0L);
+        int owner = findOwnerIndex(segment);
+        var remote = admins.get((owner + 1) % brokers.size()).scalableTopics();
+        assertEquals(remote.segmentOffloadStatus(topic, 0).getStatus(), Status.NOT_RUN);
+        remote.triggerOffload(topic);
+        var statuses = remote.offloadStatus(topic);
+        assertEquals(statuses.keySet(), Set.of(0L, 1L, 2L));
+        // These brokers have no appendable offloader. Each owner must report the failure.
+        statuses.values().forEach(status -> assertEquals(status.getStatus(), Status.ERROR));
     }
 }
