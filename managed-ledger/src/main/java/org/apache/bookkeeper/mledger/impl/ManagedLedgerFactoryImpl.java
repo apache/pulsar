@@ -127,7 +127,7 @@ import org.apache.pulsar.metadata.api.extended.SessionEvent;
 
 @CustomLog
 public class ManagedLedgerFactoryImpl implements ManagedLedgerFactory {
-    private final MetaStore store;
+    private final MetaStoreImpl store;
     private final Runnable cancelSessionListener;
     private final BookkeeperFactoryForCustomEnsemblePlacementPolicy bookkeeperFactory;
     private final boolean isBookkeeperManaged;
@@ -350,6 +350,11 @@ public class ManagedLedgerFactoryImpl implements ManagedLedgerFactory {
             });
         } else if (e == SessionEvent.SessionReestablished) {
             metadataSessionLost = false;
+        }
+        // After session loss, ZooKeeper reports Reconnected before the persistent watch is restored.
+        // Wait for SessionReestablished in that case so there is no gap after the refresh.
+        if (e.isConnected() && !metadataSessionLost && !closed) {
+            store.refreshWatchedLedgerInfo();
         }
     }
 
