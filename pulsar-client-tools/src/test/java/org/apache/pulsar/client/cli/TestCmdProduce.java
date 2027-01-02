@@ -19,16 +19,21 @@
 package org.apache.pulsar.client.cli;
 
 
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.Mockito.mock;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertNull;
 import static org.testng.Assert.expectThrows;
 import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.CompletableFuture;
 import org.apache.avro.generic.GenericDatumReader;
 import org.apache.avro.generic.GenericRecord;
 import org.apache.avro.io.DecoderFactory;
 import org.apache.pulsar.client.api.v5.schema.SchemaType;
+import org.eclipse.jetty.websocket.api.Session;
 import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.Test;
 
@@ -52,6 +57,33 @@ public class TestCmdProduce {
         String topicNameV2 = "persistent://public/default/issue-11067";
         assertEquals(cmdProduce.getWebSocketProduceUri(topicNameV2),
                 "ws://localhost:8080/ws/v2/producer/persistent/public/default/issue-11067");
+    }
+
+    @Test
+    public void testWebSocketPublishAcknowledgments() throws Exception {
+        CmdProduce.ProducerSocket socket = new CmdProduce.ProducerSocket(new CompletableFuture<>());
+        socket.onConnect(mock(Session.class));
+
+        CompletableFuture<Void> accepted = socket.send(0, new byte[]{1});
+        socket.onMessage("{\"result\":\"ok\",\"messageId\":\"AQ==\"}");
+        assertThat(accepted).isCompleted();
+
+        CompletableFuture<Void> rejected = socket.send(1, new byte[]{2});
+        socket.onMessage("{\"result\":\"send-error:8\",\"errorMsg\":\"publish failed\"}");
+        assertThat(rejected).isCompletedExceptionally();
+        assertThatThrownBy(rejected::join).hasMessageContaining("send-error:8").hasMessageContaining("publish failed");
+    }
+
+    @Test
+    public void testInvalidWebSocketPublishAcknowledgments() throws Exception {
+        CmdProduce.ProducerSocket socket = new CmdProduce.ProducerSocket(new CompletableFuture<>());
+        socket.onConnect(mock(Session.class));
+
+        for (String ack : List.of("{}", "null", "not JSON")) {
+            CompletableFuture<Void> result = socket.send(0, new byte[]{1});
+            socket.onMessage(ack);
+            assertThat(result).as("ack: %s", ack).isCompletedExceptionally();
+        }
     }
 
     @Test

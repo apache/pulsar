@@ -21,7 +21,6 @@ package org.apache.pulsar.client.cli;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.util.concurrent.RateLimiter;
-import com.google.gson.JsonParseException;
 import io.github.merlimat.slog.Logger;
 import java.io.ByteArrayOutputStream;
 import java.io.EOFException;
@@ -54,6 +53,7 @@ import org.apache.pulsar.client.api.ClientBuilder;
 import org.apache.pulsar.client.api.v5.PulsarClientBuilder;
 import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.util.ObjectMapperFactory;
+import org.apache.pulsar.websocket.data.ProducerAck;
 import org.apache.pulsar.websocket.data.ProducerMessage;
 import org.eclipse.jetty.client.HttpClient;
 import org.eclipse.jetty.util.ssl.SslContextFactory;
@@ -490,12 +490,25 @@ public class CmdProduce extends AbstractCmd {
         }
 
         @OnWebSocketMessage
-        public synchronized void onMessage(String msg) throws JsonParseException {
+        public synchronized void onMessage(String msg) {
             log.info().attr("ack", msg).log("Received ack");
-            // A text frame can arrive outside a pending send — before the first send() or after
-            // close() — in which case there is no future to complete and the frame is ignored.
-            if (this.result != null) {
-                this.result.complete(null);
+            CompletableFuture<Void> pending = result;
+            if (pending == null || pending.isDone()) {
+                return;
+            }
+
+            try {
+                ProducerAck ack = ObjectMapperFactory.getMapper().reader().readValue(msg, ProducerAck.class);
+                if (ack == null || ack.result == null) {
+                    pending.completeExceptionally(new IOException("Missing WebSocket publish result"));
+                } else if ("ok".equals(ack.result)) {
+                    pending.complete(null);
+                } else {
+                    pending.completeExceptionally(new IOException("WebSocket publish failed: " + ack.result
+                            + (ack.errorMsg == null ? "" : " - " + ack.errorMsg)));
+                }
+            } catch (IOException e) {
+                pending.completeExceptionally(e);
             }
         }
 
