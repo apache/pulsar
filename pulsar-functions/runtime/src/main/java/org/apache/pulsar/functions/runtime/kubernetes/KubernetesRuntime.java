@@ -61,6 +61,7 @@ import java.util.LinkedList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.Callable;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -105,6 +106,7 @@ public class KubernetesRuntime implements Runtime {
             Pattern.compile("[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*",
                     Pattern.CASE_INSENSITIVE);
     private static final String PULSARFUNCTIONS_CONTAINER_NAME = "pulsarfunction";
+    private static final List<String> IDENTITY_LABELS = List.of("tenant", "namespace", "name");
 
     private final AppsV1Api appsClient;
     private final CoreV1Api coreClient;
@@ -294,8 +296,9 @@ public class KubernetesRuntime implements Runtime {
     @Override
     public void start() throws Exception {
 
+        boolean createdService = false;
         try {
-            submitService();
+            createdService = submitService();
             submitStatefulSet();
 
         } catch (Exception e) {
@@ -303,7 +306,17 @@ public class KubernetesRuntime implements Runtime {
                     .attr("namespace", instanceConfig.getFunctionDetails().getNamespace())
                     .attr("name", instanceConfig.getFunctionDetails().getName())
                     .exception(e).log("Failed start function in Kubernetes");
-            stop();
+            // remove only what this start created: the existing resources can be a running deployment of this function
+            if (createdService) {
+                try {
+                    deleteService();
+                } catch (Exception cleanupFailure) {
+                    if (cleanupFailure instanceof InterruptedException) {
+                        Thread.currentThread().interrupt();
+                    }
+                    e.addSuppressed(cleanupFailure);
+                }
+            }
             throw e;
         }
 
@@ -460,13 +473,18 @@ public class KubernetesRuntime implements Runtime {
         return true;
     }
 
-    private void submitService() throws Exception {
+    /**
+     * Submits the service and returns whether this call created it, rather than finding it already present.
+     */
+    private boolean submitService() throws Exception {
         final V1Service service = createService();
         log.info().attr("service", JSON.serialize(service))
                 .log("Submitting the following service to k8");
 
         String fqfn = FunctionCommon.getFullyQualifiedName(instanceConfig.getFunctionDetails());
+        String serviceName = createJobName(instanceConfig.getFunctionDetails(), this.jobName);
 
+        AtomicBoolean created = new AtomicBoolean(false);
         Actions.Action createService = Actions.Action.builder()
                 .actionName(String.format("Submitting service for function %s", fqfn))
                 .numRetries(KubernetesRuntimeFactory.numRetries)
@@ -474,12 +492,14 @@ public class KubernetesRuntime implements Runtime {
                 .supplier(() -> {
                     try {
                         coreClient.createNamespacedService(jobNamespace, service).execute();
+                        created.set(true);
                     } catch (ApiException e) {
                         // already exists
                         if (e.getCode() == HTTP_CONFLICT) {
                             log.warn().attr("function", fqfn)
                                     .log("Service already present for function");
-                            return Actions.ActionResult.builder().success(true).build();
+                            return checkExistingResource("Service", () -> getOwnerLabels(
+                                    coreClient.readNamespacedService(serviceName, jobNamespace).execute()));
                         }
 
                         String errorMsg = e.getResponseBody() != null ? e.getResponseBody() : e.getMessage();
@@ -504,6 +524,7 @@ public class KubernetesRuntime implements Runtime {
         if (!success.get()) {
             throw new RuntimeException(String.format("Failed to create service for function %s", fqfn));
         }
+        return created.get();
     }
 
     @VisibleForTesting
@@ -556,6 +577,7 @@ public class KubernetesRuntime implements Runtime {
                 .log("Submitting the following spec to k8");
 
         String fqfn = FunctionCommon.getFullyQualifiedName(instanceConfig.getFunctionDetails());
+        String statefulSetName = createJobName(instanceConfig.getFunctionDetails(), this.jobName);
 
         Actions.Action createStatefulSet = Actions.Action.builder()
                 .actionName(String.format("Submitting statefulset for function %s", fqfn))
@@ -569,7 +591,8 @@ public class KubernetesRuntime implements Runtime {
                         if (e.getCode() == HTTP_CONFLICT) {
                             log.warn().attr("function", fqfn)
                                     .log("Statefulset already present for function");
-                            return Actions.ActionResult.builder().success(true).build();
+                            return checkExistingResource("StatefulSet", () -> getOwnerLabels(
+                                    appsClient.readNamespacedStatefulSet(statefulSetName, jobNamespace).execute()));
                         }
 
                         String errorMsg = e.getResponseBody() != null ? e.getResponseBody() : e.getMessage();
@@ -607,6 +630,14 @@ public class KubernetesRuntime implements Runtime {
                 .sleepBetweenInvocationsMs(KubernetesRuntimeFactory.sleepBetweenRetriesMs)
                 .supplier(() -> {
                     try {
+                        V1StatefulSet existing =
+                                appsClient.readNamespacedStatefulSet(statefulSetName, jobNamespace).execute();
+                        if (!hasLabelsOfFunction(getOwnerLabels(existing))) {
+                            log.warn().attr("function", fqfn)
+                                    .attr("statefulSet", statefulSetName)
+                                    .log("StatefulSet labels do not match the function, not deleting it");
+                            return Actions.ActionResult.builder().success(true).build();
+                        }
                         appsClient.deleteNamespacedStatefulSet(
                                 statefulSetName,
                                 jobNamespace)
@@ -653,6 +684,10 @@ public class KubernetesRuntime implements Runtime {
                                 .success(false)
                                 .errorMsg(errorMsg)
                                 .build();
+                    }
+                    // the resource of this function is gone if another function uses the name
+                    if (!hasLabelsOfFunction(getOwnerLabels(response))) {
+                        return Actions.ActionResult.builder().success(true).build();
                     }
                     return Actions.ActionResult.builder()
                             .success(false)
@@ -735,6 +770,13 @@ public class KubernetesRuntime implements Runtime {
                 .sleepBetweenInvocationsMs(KubernetesRuntimeFactory.sleepBetweenRetriesMs)
                 .supplier(() -> {
                     try {
+                        V1Service existing = coreClient.readNamespacedService(serviceName, jobNamespace).execute();
+                        if (!hasLabelsOfFunction(getOwnerLabels(existing))) {
+                            log.warn().attr("function", fqfn)
+                                    .attr("service", serviceName)
+                                    .log("Service labels do not match the function, not deleting it");
+                            return Actions.ActionResult.builder().success(true).build();
+                        }
                         coreClient.deleteNamespacedService(serviceName, jobNamespace)
                                 .gracePeriodSeconds(0)
                                 .propagationPolicy("Foreground")
@@ -777,6 +819,10 @@ public class KubernetesRuntime implements Runtime {
                                 .success(false)
                                 .errorMsg(errorMsg)
                                 .build();
+                    }
+                    // the resource of this function is gone if another function uses the name
+                    if (!hasLabelsOfFunction(getOwnerLabels(response))) {
+                        return Actions.ActionResult.builder().success(true).build();
                     }
                     return Actions.ActionResult.builder()
                             .success(false)
@@ -975,6 +1021,64 @@ public class KubernetesRuntime implements Runtime {
             labels.putAll(customLabels);
         }
         return labels;
+    }
+
+    private static Map<String, String> getOwnerLabels(V1Service service) {
+        return getOwnerLabels(service.getSpec() != null ? service.getSpec().getSelector() : null,
+                service.getMetadata());
+    }
+
+    private static Map<String, String> getOwnerLabels(V1StatefulSet statefulSet) {
+        return getOwnerLabels(statefulSet.getSpec() != null && statefulSet.getSpec().getSelector() != null
+                ? statefulSet.getSpec().getSelector().getMatchLabels() : null, statefulSet.getMetadata());
+    }
+
+    /**
+     * Returns the labels that tell which function a service or statefulset belongs to: the selector labels, or the
+     * metadata labels when a manifest customizer has replaced the selector with one that has none of the tenant,
+     * namespace and name labels. The selector is preferred, since a manifest customizer can add extra labels to the
+     * metadata.
+     */
+    private static Map<String, String> getOwnerLabels(Map<String, String> selectorLabels, V1ObjectMeta metadata) {
+        if (selectorLabels != null && IDENTITY_LABELS.stream().anyMatch(selectorLabels::containsKey)) {
+            return selectorLabels;
+        }
+        return metadata != null ? metadata.getLabels() : null;
+    }
+
+    /**
+     * Checks whether the owner labels of an existing service or statefulset are the ones of this function.
+     * The resource name alone isn't enough to tell, since it isn't always unique to a function.
+     */
+    private boolean hasLabelsOfFunction(Map<String, String> ownerLabels) {
+        if (ownerLabels == null) {
+            return false;
+        }
+        Map<String, String> functionLabels = getLabels(instanceConfig.getFunctionDetails());
+        return IDENTITY_LABELS.stream().allMatch(key -> {
+            String value = ownerLabels.get(key);
+            // resources created by older versions can have label values that aren't converted
+            return value != null && toValidLabelName(value).equals(functionLabels.get(key));
+        });
+    }
+
+    /**
+     * Handles a resource that already exists when creating it: it can be used only when it's for this function.
+     */
+    private Actions.ActionResult checkExistingResource(String resourceType,
+                                                       Callable<Map<String, String>> ownerLabelsSupplier) {
+        String errorMsg;
+        try {
+            if (hasLabelsOfFunction(ownerLabelsSupplier.call())) {
+                return Actions.ActionResult.builder().success(true).build();
+            }
+            errorMsg = resourceType + " already present with labels that do not match the function";
+        } catch (ApiException e) {
+            errorMsg = e.getResponseBody() != null ? e.getResponseBody() : e.getMessage();
+        } catch (Exception e) {
+            errorMsg = e.getMessage();
+        }
+        return Actions.ActionResult.builder().success(false).errorMsg(errorMsg).build();
     }
 
     private V1PodSpec getPodSpec(List<String> instanceCommand, Resources resource) {
