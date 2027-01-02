@@ -230,6 +230,7 @@ import org.apache.pulsar.common.semaphore.AsyncDualMemoryLimiter;
 import org.apache.pulsar.common.semaphore.AsyncDualMemoryLimiterImpl;
 import org.apache.pulsar.common.semaphore.AsyncSemaphore;
 import org.apache.pulsar.common.stats.Metrics;
+import org.apache.pulsar.common.util.Codec;
 import org.apache.pulsar.common.util.FieldParser;
 import org.apache.pulsar.common.util.FutureUtil;
 import org.apache.pulsar.common.util.GracefulExecutorServicesShutdown;
@@ -2086,7 +2087,7 @@ public class BrokerService implements Closeable {
                         return config;
                     });
             mlConfigFuture.thenCompose(config ->
-                    // The deletion of the managed ledger removes the cursors, and with them the IDs of these ledgers.
+                    // Keep the cursors until cleanup succeeds so a retry can still find the ledgers and stores.
                     deleteLedgersReferencedByCursors(tn, config).thenApply(__ -> config)
             ).thenAccept(config -> {
                 getManagedLedgerFactoryForTopic(tn, config.getStorageClassName())
@@ -2115,15 +2116,16 @@ public class BrokerService implements Closeable {
     }
 
     /**
-     * Deletes the ledgers of an unloaded topic that only its cursors reference: the compacted ledger and the
-     * snapshots of the delayed messages. A cursor ledger or a property that can't be read doesn't fail the deletion,
-     * because a topic that can't be loaded must still be deletable.
+     * Deletes the compacted ledger, delayed message snapshots and subscription pending ack stores of an unloaded
+     * topic. A cursor ledger or a property that can't be read doesn't fail the deletion, because a topic that
+     * can't be loaded must still be deletable.
      */
     private CompletableFuture<Void> deleteLedgersReferencedByCursors(TopicName topicName, ManagedLedgerConfig config) {
         ManagedLedgerFactory factory = getManagedLedgerFactoryForTopic(topicName, config.getStorageClassName());
         String managedLedgerName = topicName.getPersistenceNamingEncoding();
         return pulsar.getPulsarResources().getTopicResources().getManagedLedgerCursorsFromStoreAsync(topicName)
                 .thenCompose(cursors -> {
+                    String replicatorPrefix = pulsar.getConfiguration().getReplicatorPrefix();
                     List<CompletableFuture<Void>> deletions = new ArrayList<>();
                     for (String cursor : cursors.orElse(List.of())) {
                         deletions.add(factory.getCursorPropertiesAsync(managedLedgerName, cursor)
@@ -2136,6 +2138,11 @@ public class BrokerService implements Closeable {
                                                 : deleteLedgerCreatedForTopic(topicName, ledgerId,
                                                         LedgerMetadataUtils.METADATA_PROPERTY_COMPACTEDTOPIC);
                                     }));
+                        }
+                        if (!PersistentTopic.isDedupCursorName(cursor)
+                                && !AbstractReplicator.isReplicatorCursor(replicatorPrefix, cursor)) {
+                            deletions.add(FutureUtil.supplySafely(() -> PersistentTopic.deletePendingAckStore(
+                                    this, topicName.toString(), Codec.decode(cursor), config)));
                         }
                     }
                     return FutureUtil.waitForAll(deletions);

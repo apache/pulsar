@@ -25,6 +25,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assertions.catchThrowable;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
@@ -53,8 +54,10 @@ import java.util.concurrent.atomic.AtomicInteger;
 import lombok.Cleanup;
 import lombok.CustomLog;
 import org.apache.bookkeeper.client.api.BKException;
+import org.apache.bookkeeper.mledger.AsyncCallbacks.DeleteLedgerCallback;
 import org.apache.bookkeeper.mledger.ManagedCursor;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
+import org.apache.bookkeeper.mledger.ManagedLedgerFactory;
 import org.apache.bookkeeper.mledger.Position;
 import org.apache.commons.collections4.map.LinkedMap;
 import org.apache.pulsar.PrometheusMetricsTestUtil;
@@ -1374,20 +1377,74 @@ public class PendingAckPersistentTest extends TransactionTestBase {
                 assertThat(subscription.getNumberOfEntriesInBacklog(true)).as("backlog after the commit").isZero());
     }
 
-    @Test(timeOut = 60_000)
-    public void testDeleteTopicDeletesPendingAckStores() throws Exception {
+    @DataProvider
+    public Object[][] unloadBeforeDelete() {
+        return new Object[][]{{false}, {true}};
+    }
+
+    @Test(timeOut = 60_000, dataProvider = "unloadBeforeDelete")
+    public void testDeleteTopicDeletesPendingAckStores(boolean unload) throws Exception {
         String topic = BrokerTestUtil.newUniqueName("persistent://" + NAMESPACE1 + "/delete-pending-ack-stores");
         admin.topics().createNonPartitionedTopic(topic);
+        admin.topics().createSubscription(topic, "without-pending-acks", MessageId.latest);
         List<String> stores = new ArrayList<>();
-        for (String subscription : List.of("sub-1", "sub-2")) {
+        List<Long> ledgerIds = new ArrayList<>();
+        for (String subscription : List.of("sub-1", "sub + 2")) {
             acknowledgeInOpenTransaction(topic, subscription);
-            stores.add(MLPendingAckStore.getTransactionPendingAckStoreSuffix(topic, subscription));
+            String store = MLPendingAckStore.getTransactionPendingAckStoreSuffix(topic, subscription);
+            stores.add(store);
+            var info = pulsarServiceList.get(0).getDefaultManagedLedgerFactory()
+                    .getManagedLedgerInfo(TopicName.get(store).getPersistenceNamingEncoding());
+            assertThat(info.ledgers).isNotEmpty();
+            info.ledgers.forEach(ledger -> ledgerIds.add(ledger.ledgerId));
         }
         assertThat(listManagedLedgers()).containsAll(stores);
+        if (unload) {
+            admin.topics().unload(topic);
+        }
 
         admin.topics().delete(topic);
 
         assertThat(listManagedLedgers()).doesNotContainAnyElementsOf(stores).doesNotContain(topic);
+        assertThat(pulsarTestContexts.get(0).getMockBookKeeper().getLedgers()).doesNotContainAnyElementsOf(ledgerIds);
+    }
+
+    @Test(timeOut = 60_000)
+    public void testRetryUnloadedTopicDeletionAfterPendingAckStoreDeleteFails() throws Exception {
+        String topic = BrokerTestUtil.newUniqueName("persistent://" + NAMESPACE1 + "/retry-delete");
+        acknowledgeInOpenTransaction(topic, "sub").commit().get(30, TimeUnit.SECONDS);
+        admin.topics().unload(topic);
+
+        String store = MLPendingAckStore.getTransactionPendingAckStoreSuffix(topic, "sub");
+        BrokerService broker = spy(pulsarServiceList.get(0).getBrokerService());
+        ManagedLedgerFactory failingFactory = mock(ManagedLedgerFactory.class);
+        var failure = new ManagedLedgerException("Failed to delete pending ack store");
+        doAnswer(invocation -> {
+            DeleteLedgerCallback callback = invocation.getArgument(2);
+            callback.deleteLedgerFailed(failure, invocation.getArgument(3));
+            return null;
+        }).when(failingFactory).asyncDelete(any(), any(), any(), any());
+        doReturn(failingFactory).doCallRealMethod().when(broker).getManagedLedgerFactoryForTopic(
+                eq(TopicName.get(store)), any());
+
+        assertThatThrownBy(() -> broker.deleteTopic(topic, false).get(30, TimeUnit.SECONDS)).hasCause(failure);
+        assertThat(listManagedLedgers()).contains(topic, store);
+
+        broker.deleteTopic(topic, false).get(30, TimeUnit.SECONDS);
+        assertThat(listManagedLedgers()).doesNotContain(topic, store);
+    }
+
+    @Test(timeOut = 60_000)
+    public void testDeleteNamespaceWithUnloadedTopicAndPendingAckStore() throws Exception {
+        String namespace = BrokerTestUtil.newUniqueName(TENANT + "/delete-namespace");
+        admin.namespaces().createNamespace(namespace, 1);
+        String topic = "persistent://" + namespace + "/topic";
+        acknowledgeInOpenTransaction(topic, "sub").commit().get(30, TimeUnit.SECONDS);
+        admin.topics().unload(topic);
+
+        admin.namespaces().deleteNamespace(namespace, true);
+
+        assertThat(admin.namespaces().getNamespaces(TENANT)).doesNotContain(namespace);
     }
 
     /** Publishes a message and acknowledges it in a transaction that is left open, which creates the store. */

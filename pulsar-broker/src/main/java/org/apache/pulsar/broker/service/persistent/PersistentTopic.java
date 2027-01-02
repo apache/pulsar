@@ -1574,11 +1574,26 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
             return FutureUtil.failedFuture(new TopicFencedException("Topic is closed"));
         }
         CompletableFuture<Void> unsubscribeFuture = new CompletableFuture<>();
+        FutureUtil.supplySafely(() -> deletePendingAckStore(brokerService, topic, subscriptionName, ledger.getConfig()))
+                .thenRun(() -> asyncDeleteCursorWithClearDelayedMessage(subscriptionName, expectedSubscription,
+                        unsubscribeFuture))
+                .exceptionally(ex -> {
+                    unsubscribeFuture.completeExceptionally(FutureUtil.unwrapCompletionException(ex));
+                    log.error()
+                            .attr("subscription", subscriptionName)
+                            .exception(ex)
+                            .log("Error deleting subscription pending ack store");
+                    return null;
+                });
+        return unsubscribeFuture;
+    }
 
+    /** Delete the subscription's store before its cursor, even if transactions have since been disabled. */
+    public static CompletableFuture<Void> deletePendingAckStore(BrokerService brokerService, String topic,
+                                                                 String subscriptionName,
+                                                                 ManagedLedgerConfig topicConfig) {
         TopicName tn = TopicName.get(MLPendingAckStore
                 .getTransactionPendingAckStoreSuffix(topic, subscriptionName));
-        // The subscription may have a pending ack store from before transactions were disabled.
-        ManagedLedgerConfig topicConfig = ledger.getConfig();
         // The pending ack store is a separate managed ledger that owns its ledgers. The config of a shadow
         // topic carries its shadow source, so a config without topic properties is used in that case. The
         // storage class and the offloader of the topic are kept, since new pending ack stores are created
@@ -1590,44 +1605,29 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                     pendingAckStoreConfig.setLedgerOffloader(topicConfig.getLedgerOffloader());
                     return pendingAckStoreConfig;
                 });
-        pendingAckStoreConfigFuture.thenAccept(managedLedgerConfig -> {
-            ManagedLedgerFactory managedLedgerFactory = getBrokerService()
+        return pendingAckStoreConfigFuture.thenCompose(managedLedgerConfig -> {
+            CompletableFuture<Void> deletion = new CompletableFuture<>();
+            ManagedLedgerFactory managedLedgerFactory = brokerService
                     .getManagedLedgerFactoryForTopic(tn, managedLedgerConfig.getStorageClassName());
             managedLedgerFactory.asyncDelete(tn.getPersistenceNamingEncoding(),
                 CompletableFuture.completedFuture(managedLedgerConfig),
                 new AsyncCallbacks.DeleteLedgerCallback() {
                     @Override
                     public void deleteLedgerComplete(Object ctx) {
-                        asyncDeleteCursorWithClearDelayedMessage(subscriptionName, expectedSubscription,
-                                unsubscribeFuture);
+                        deletion.complete(null);
                     }
 
                     @Override
                     public void deleteLedgerFailed(ManagedLedgerException exception, Object ctx) {
                         if (exception instanceof MetadataNotFoundException) {
-                            asyncDeleteCursorWithClearDelayedMessage(subscriptionName, expectedSubscription,
-                                    unsubscribeFuture);
-                            return;
+                            deletion.complete(null);
+                        } else {
+                            deletion.completeExceptionally(exception);
                         }
-
-                        unsubscribeFuture.completeExceptionally(exception);
-                        log.error()
-                                .attr("subscription", subscriptionName)
-                                .exception(exception)
-                                .log("Error deleting subscription pending ack store");
                     }
                 }, null);
-        }).exceptionally(ex -> {
-            Throwable cause = FutureUtil.unwrapCompletionException(ex);
-            unsubscribeFuture.completeExceptionally(cause);
-            log.error()
-                    .attr("subscription", subscriptionName)
-                    .exception(cause)
-                    .log("Error deleting subscription pending ack store");
-            return null;
+            return deletion;
         });
-
-        return unsubscribeFuture;
     }
 
     private void asyncDeleteCursorWithClearDelayedMessage(String subscriptionName,

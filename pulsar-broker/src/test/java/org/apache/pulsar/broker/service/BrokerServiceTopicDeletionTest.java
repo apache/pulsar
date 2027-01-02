@@ -997,7 +997,8 @@ public class BrokerServiceTopicDeletionTest {
     @Test
     public void testFailedCleanupOfCursorLedgersKeepsManagedLedgerForRetry() throws Exception {
         String name = "persistent://public/default/failed-cursor-ledger-cleanup";
-        String path = "/managed-ledgers/" + TopicName.get(name).getPersistenceNamingEncoding();
+        String ledgerName = TopicName.get(name).getPersistenceNamingEncoding();
+        String path = "/managed-ledgers/" + ledgerName;
         context.getLocalMetadataStore().put(path, new byte[0], Optional.empty()).get(5, TimeUnit.SECONDS);
         context.getLocalMetadataStore().put(path + "/sub", new byte[0], Optional.empty()).get(5, TimeUnit.SECONDS);
         ManagedLedgerFactory factory = context.getDefaultManagedLedgerFactory();
@@ -1006,10 +1007,11 @@ public class BrokerServiceTopicDeletionTest {
                 .when(factory).getCursorPropertiesAsync(anyString(), eq("sub"));
 
         assertThatThrownBy(() -> broker.deleteTopic(name, true).get(5, TimeUnit.SECONDS)).hasRootCause(failure);
-        assertThat(metadataDeletes.get()).as("the cursors must keep the IDs of their ledgers").isZero();
+        // The same factory also deletes pending ack stores. Only the topic ledger holds the cursors needed for retry.
+        verify(factory, never()).asyncDelete(eq(ledgerName), any(), any(), any());
 
         broker.deleteTopic(name, true).get(5, TimeUnit.SECONDS);
-        assertThat(metadataDeletes.get()).isEqualTo(1);
+        verify(factory).asyncDelete(eq(ledgerName), any(), any(), any());
     }
 
     @Test
