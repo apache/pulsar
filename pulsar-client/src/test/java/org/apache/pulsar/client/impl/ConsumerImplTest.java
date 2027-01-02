@@ -3261,6 +3261,59 @@ public class ConsumerImplTest {
                 .containsExactlyInAnyOrder("4:40", "4:41", "4:42");
     }
 
+    @Test
+    public void testRetrySubscriptionTypeWithNormalizedRetryTopicNames() {
+        // A fully qualified retry letter topic matching the consumer topic stays Shared.
+        assertSubscriptionType("persistent://tenant/ns1/orders",
+                "persistent://tenant/ns1/orders", SubscriptionType.Exclusive,
+                CommandSubscribe.SubType.Shared);
+        // A partitioned retry letter topic matches the internal partition consumer.
+        assertSubscriptionType("persistent://tenant/ns1/orders-retry-partition-1",
+                "persistent://tenant/ns1/orders-retry", SubscriptionType.Failover,
+                CommandSubscribe.SubType.Shared);
+        // Short retry letter topics resolve to the same namespace and name.
+        assertSubscriptionType("persistent://public/default/orders-retry",
+                "orders-retry", SubscriptionType.Exclusive, CommandSubscribe.SubType.Shared);
+        assertSubscriptionType("persistent://tenant/ns1/orders-retry",
+                "tenant/ns1/orders-retry", SubscriptionType.Failover, CommandSubscribe.SubType.Shared);
+        // A different topic keeps the configured subscription type.
+        assertSubscriptionType("persistent://tenant/ns1/orders",
+                "persistent://tenant/ns1/other-retry", SubscriptionType.Exclusive,
+                CommandSubscribe.SubType.Exclusive);
+        assertSubscriptionType("persistent://tenant/ns1/orders",
+                "persistent://tenant/ns1/other-retry", SubscriptionType.Failover,
+                CommandSubscribe.SubType.Failover);
+        // Missing or invalid retry letter topic names do not break consumer creation.
+        assertSubscriptionType("persistent://tenant/ns1/orders-retry",
+                "", SubscriptionType.Exclusive, CommandSubscribe.SubType.Exclusive);
+        assertSubscriptionType("persistent://tenant/ns1/orders-retry",
+                "tenant/ns1/orders/retry", SubscriptionType.Exclusive, CommandSubscribe.SubType.Exclusive);
+    }
+
+    @Test
+    public void testExplicitRetryPartitionMatchesOnlyThatPartition() {
+        String retryPartition = "tenant/ns1/orders-partition-0";
+        assertSubscriptionType("persistent://tenant/ns1/orders", retryPartition,
+                SubscriptionType.Failover, CommandSubscribe.SubType.Failover);
+        assertSubscriptionType("persistent://tenant/ns1/orders-partition-1", retryPartition,
+                SubscriptionType.Exclusive, CommandSubscribe.SubType.Exclusive);
+        assertSubscriptionType("persistent://tenant/ns1/orders-partition-0", retryPartition,
+                SubscriptionType.Exclusive, CommandSubscribe.SubType.Shared);
+    }
+
+    private void assertSubscriptionType(String topicName, String retryLetterTopic,
+                                        SubscriptionType configuredType,
+                                        CommandSubscribe.SubType expectedSubType) {
+        ConsumerConfigurationData<byte[]> conf = new ConsumerConfigurationData<>();
+        conf.setSubscriptionType(configuredType);
+        conf.setDeadLetterPolicy(DeadLetterPolicy.builder()
+                .maxRedeliverCount(10)
+                .retryLetterTopic(retryLetterTopic)
+                .build());
+        createConsumer(conf, topicName);
+        Assert.assertEquals(consumer.getSubType(), expectedSubType);
+    }
+
     @DataProvider
     public static Object[][] compactedReadSubscriptions() {
         return new Object[][] {{"__compaction", 0}, {"test-sub", 1}};
