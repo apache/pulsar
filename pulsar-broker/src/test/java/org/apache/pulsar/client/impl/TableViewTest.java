@@ -142,6 +142,22 @@ public class TableViewTest extends MockedPulsarServiceBaseTest {
         return keys;
     }
 
+    @DataProvider(name = "shortTopicName")
+    public static Object[] shortTopicName() {
+        return new Object[]{"tableview-refresh-local", "public/default/tableview-refresh-namespaced"};
+    }
+
+    @Test(dataProvider = "shortTopicName")
+    public void testRefreshWithShortTopicName(String topic) throws Exception {
+        admin.topics().createNonPartitionedTopic(topic);
+        Set<String> keys = publishMessages(topic, 1, false);
+
+        try (TableView<byte[]> view = pulsarClient.newTableView(Schema.BYTES).topic(topic).create()) {
+            assertEquals(view.keySet(), keys);
+            view.refreshAsync().get(5, TimeUnit.SECONDS);
+        }
+    }
+
     @DataProvider(name = "partition")
     public static Object[][] partition () {
         return new Object[][] {
