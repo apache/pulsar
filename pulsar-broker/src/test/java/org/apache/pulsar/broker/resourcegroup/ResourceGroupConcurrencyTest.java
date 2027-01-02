@@ -30,6 +30,7 @@ import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertTrue;
 import java.util.Collections;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
@@ -58,6 +59,7 @@ import org.apache.pulsar.metadata.api.MetadataStore;
 import org.apache.pulsar.metadata.api.Notification;
 import org.apache.pulsar.metadata.api.NotificationType;
 import org.awaitility.Awaitility;
+import org.mockito.ArgumentCaptor;
 import org.testng.annotations.Test;
 
 public class ResourceGroupConcurrencyTest {
@@ -298,6 +300,91 @@ public class ResourceGroupConcurrencyTest {
             service.close();
             executor.shutdownNow();
         }
+    }
+
+    @Test
+    public void testResourceGroupRecreatedBetweenListReads() throws Exception {
+        MetadataStore store = mock(MetadataStore.class);
+        when(store.registerCancellableListener(any())).thenReturn(() -> { });
+        PulsarResources resources = mockPulsarResources(store);
+        ResourceGroupResources groups = resources.getResourcegroupResources();
+        String name = "rg-recreated";
+        String path = "/admin/resourcegroups/" + name;
+        when(groups.listResourceGroupsAsync()).thenReturn(CompletableFuture.completedFuture(List.of(name, "other")));
+        var original = publishRateConfig(100);
+        when(groups.getResourceGroupAsync(name)).thenReturn(CompletableFuture.completedFuture(Optional.of(original)));
+        when(groups.getResourceGroupAsync("other"))
+                .thenReturn(CompletableFuture.completedFuture(Optional.of(original)));
+        PulsarService pulsar = mockPulsarService(mock(ScheduledExecutorService.class), resources);
+        try (ResourceGroupService service = new ResourceGroupService(pulsar)) {
+            ResourceGroupConfigListener listener = getGroupListener(store);
+            Notification changed = new Notification(NotificationType.ChildrenChanged, "/admin/resourcegroups");
+            listener.accept(changed);
+            assertEquals(service.getPublishRateLimiters(name).messages, 100);
+
+            // Both changes have committed before the broker reads the group list again.
+            when(groups.getResourceGroupAsync(name))
+                    .thenReturn(CompletableFuture.completedFuture(Optional.of(publishRateConfig(999))));
+            listener.accept(new Notification(NotificationType.Deleted, path));
+            listener.accept(new Notification(NotificationType.Created, path));
+            listener.accept(changed);
+            assertEquals(service.getPublishRateLimiters(name).messages, 999);
+            verify(groups).getResourceGroupAsync("other");
+        }
+    }
+
+    @Test
+    public void testResourceGroupRefreshIgnoresStaleReads() throws Exception {
+        MetadataStore store = mock(MetadataStore.class);
+        when(store.registerCancellableListener(any())).thenReturn(() -> { });
+        PulsarResources resources = mockPulsarResources(store);
+        ResourceGroupResources groups = resources.getResourcegroupResources();
+        String name = "rg-refresh";
+        String path = "/admin/resourcegroups/" + name;
+        when(groups.listResourceGroupsAsync()).thenReturn(CompletableFuture.completedFuture(List.of(name)));
+        PulsarService pulsar = mockPulsarService(mock(ScheduledExecutorService.class), resources);
+        try (ResourceGroupService service = new ResourceGroupService(pulsar)) {
+            ResourceGroupConfigListener listener = getGroupListener(store);
+            service.resourceGroupCreate(name, publishRateConfig(100));
+            Notification created = new Notification(NotificationType.Created, path);
+            var delayed = new CompletableFuture<Optional<org.apache.pulsar.common.policies.data.ResourceGroup>>();
+            var closing = new CompletableFuture<Optional<org.apache.pulsar.common.policies.data.ResourceGroup>>();
+            when(groups.getResourceGroupAsync(name)).thenReturn(delayed)
+                    .thenReturn(CompletableFuture.completedFuture(Optional.of(publishRateConfig(999))))
+                    .thenReturn(CompletableFuture.completedFuture(Optional.empty()))
+                    .thenReturn(CompletableFuture.failedFuture(new IllegalStateException("read failed")))
+                    .thenReturn(closing);
+
+            listener.accept(created);
+            listener.accept(new Notification(NotificationType.Modified, path));
+            assertEquals(service.getPublishRateLimiters(name).messages, 999);
+            delayed.complete(Optional.of(publishRateConfig(500)));
+            assertEquals(service.getPublishRateLimiters(name).messages, 999);
+
+            // The group can disappear again or the read can fail after the notification.
+            listener.accept(created);
+            listener.accept(created);
+            assertEquals(service.getPublishRateLimiters(name).messages, 999);
+
+            listener.accept(created);
+            verify(groups, times(5)).getResourceGroupAsync(name);
+            listener.close();
+            closing.complete(Optional.of(publishRateConfig(200)));
+            assertEquals(service.getPublishRateLimiters(name).messages, 999);
+        }
+    }
+
+    private static ResourceGroupConfigListener getGroupListener(MetadataStore store) {
+        ArgumentCaptor<ResourceGroupConfigListener> captor = ArgumentCaptor.captor();
+        verify(store).registerCancellableListener(captor.capture());
+        return captor.getValue();
+    }
+
+    private static org.apache.pulsar.common.policies.data.ResourceGroup publishRateConfig(int messages) {
+        var config = new org.apache.pulsar.common.policies.data.ResourceGroup();
+        config.setPublishRateInMsgs(messages);
+        config.setPublishRateInBytes(-1L);
+        return config;
     }
 
     private static final class ControllableScheduledExecutor extends ScheduledThreadPoolExecutor {
