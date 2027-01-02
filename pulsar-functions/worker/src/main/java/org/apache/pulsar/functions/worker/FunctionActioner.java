@@ -115,6 +115,9 @@ public class FunctionActioner {
 
 
     public void startFunction(FunctionRuntimeInfo functionRuntimeInfo) {
+        if (functionRuntimeInfo.getStartupException() != null) {
+            functionRuntimeInfo.setStartupException(null);
+        }
         try {
             FunctionMetaData functionMetaData = functionRuntimeInfo.getFunctionInstance().getFunctionMetaData();
             FunctionDetails functionDetails = functionMetaData.getFunctionDetails();
