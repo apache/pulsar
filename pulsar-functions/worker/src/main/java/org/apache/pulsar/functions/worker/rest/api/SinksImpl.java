@@ -399,11 +399,17 @@ public class SinksImpl extends ComponentImpl implements Sinks<PulsarWorkerServic
             if (sinkConfig.getTransformFunctionConfig() != null) {
                 details.clearUserConfig();
             }
-            // LightProto reuses input specs and skips zero values when copying into an existing queue size.
+            // LightProto reuses input specs and skips zero values and absent fields.
             var source = details.getSource();
             functionDetails.getSource().forEachInputSpecs((topic, input) -> {
+                var existingInput = source.getInputSpecs(topic);
                 if (input.hasReceiverQueueSize()) {
-                    source.getInputSpecs(topic).clearReceiverQueueSize();
+                    existingInput.clearReceiverQueueSize();
+                }
+                if (isNotBlank(input.getSchemaType())) {
+                    existingInput.clearSerdeClassName();
+                } else if (isNotBlank(input.getSerdeClassName())) {
+                    existingInput.clearSchemaType();
                 }
             });
             details.copyFrom(functionDetails);
