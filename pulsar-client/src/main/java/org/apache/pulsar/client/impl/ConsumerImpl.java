@@ -1951,6 +1951,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         final MessagePayloadImpl payload = MessagePayloadImpl.create(byteBuf);
         MessagePayloadContextImpl entryContext = null;
         final AtomicInteger skippedMessages = new AtomicInteger(0);
+        final List<MessageImpl<T>> pendingCompactedDeliveries = newPendingCompactedDeliveries();
         final AtomicInteger deliveredMessages = new AtomicInteger(0);
         final BitSet deliveredIndexes = new BitSet();
         int chargedPermits = 0;
@@ -1972,7 +1973,11 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                         skippedMessages.incrementAndGet();
                         return;
                     }
-                    executeNotifyCallback(msgImpl);
+                    if (pendingCompactedDeliveries != null) {
+                        pendingCompactedDeliveries.add(msgImpl);
+                    } else {
+                        executeNotifyCallback(msgImpl);
+                    }
                     if (deliveredMessageId instanceof MessageIdAdv msgIdAdv
                             && MessageIdAdvUtils.isBatch(msgIdAdv)
                             && msgIdAdv.getAckSet() == sharedAckSet) {
@@ -1983,6 +1988,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                     skippedMessages.incrementAndGet();
                 }
             });
+            clearCompactedOutIndexes(sharedAckSet, entryContext.getCompactedOutIndexes());
             // The broker did not charge permits for batch indexes it already acknowledged.
             permitsToReturn = entryContext.isBatch()
                     ? Math.min(skippedMessages.get(), chargedPermits - deliveredMessages.get())
@@ -2009,6 +2015,9 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                 entryContext.recycle();
             }
             payload.release(); // byteBuf.release() is called in this method
+            if (pendingCompactedDeliveries != null) {
+                pendingCompactedDeliveries.forEach(this::executeNotifyCallback);
+            }
         }
 
         if (permitsToReturn > 0) {
@@ -2554,6 +2563,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         }
         Deque<MessageImpl<T>> pendingDeadLetterDeliveries = possibleToDeadLetter != null
                 && redeliveryCount == deadLetterPolicy.getMaxRedeliverCount() ? new ArrayDeque<>() : null;
+        List<MessageImpl<T>> pendingCompactedDeliveries = newPendingCompactedDeliveries();
 
         BitSet ackSetInMessageId = BatchMessageIdImpl.newAckSet(batchSize);
         DiscardedBatchIndexes discardedBatchIndexes =
@@ -2571,6 +2581,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         int deliveredMessages = 0;
         BitSet skippedPrefixIndexes = null;
         BitSet duplicatePrefixIndexes = null;
+        BitSet compactedOutIndexes = null;
         boolean failed = false;
         try {
             for (int i = 0; i < batchSize; ++i) {
@@ -2592,6 +2603,12 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                     break;
                 }
                 if (message == null) {
+                    if (singleMessageMetadata.isCompactedOut()) {
+                        if (compactedOutIndexes == null) {
+                            compactedOutIndexes = new BitSet();
+                        }
+                        compactedOutIndexes.set(i);
+                    }
                     // If it is not in ackBitSet, it means Broker does not want to deliver it to the client, and
                     // did not decrease the permits in the broker-side.
                     // So do not acquire more permits for this message.
@@ -2631,10 +2648,16 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                 }
                 if (pendingDeadLetterDeliveries != null) {
                     pendingDeadLetterDeliveries.add(message);
+                } else if (pendingCompactedDeliveries != null) {
+                    pendingCompactedDeliveries.add(message);
+                    deliveredMessages++;
                 } else {
                     executeNotifyCallback(message);
                     deliveredMessages++;
                 }
+            }
+            if (!failed) {
+                clearCompactedOutIndexes(ackSetInMessageId, compactedOutIndexes);
             }
             if (!failed && possibleToDeadLetter != null) {
                 // Publish the complete batch before an application callback can acknowledge it or close the consumer.
@@ -2660,6 +2683,9 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             if (ackBitSet != null) {
                 ackBitSet.recycle();
             }
+            if (pendingCompactedDeliveries != null) {
+                pendingCompactedDeliveries.forEach(this::executeNotifyCallback);
+            }
         }
 
         log.debug().attr("size", incomingMessages.size())
@@ -2668,6 +2694,32 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
 
         if (!failed && skippedMessages > 0) {
             increaseAvailablePermits(cnx, skippedMessages);
+        }
+    }
+
+    /**
+     * With compacted reads, the messages of a batch are held back until the whole batch is parsed. Only then are all
+     * the messages that compaction dropped cleared from the ack set that the batch shares. Otherwise the application
+     * could acknowledge the last delivered message while a dropped one still counts as unacknowledged. The messages
+     * that are held back are always delivered, even when the rest of the batch is corrupted, so callers count them as
+     * delivered.
+     *
+     * @return the list that holds the messages back, or null to deliver each message right away
+     */
+    private List<MessageImpl<T>> newPendingCompactedDeliveries() {
+        return readCompacted ? new ArrayList<>() : null;
+    }
+
+    /**
+     * Clears the messages that compaction dropped from the ack set that the batch shares. The application never gets
+     * them, so it can't acknowledge them. Only for a batch that was parsed completely: discarding a corrupted batch
+     * already covers the messages that were not delivered, and has to find them in the ack set.
+     */
+    private static void clearCompactedOutIndexes(BitSet ackSetInMessageId, BitSet compactedOutIndexes) {
+        if (compactedOutIndexes != null) {
+            synchronized (ackSetInMessageId) {
+                ackSetInMessageId.andNot(compactedOutIndexes);
+            }
         }
     }
 
