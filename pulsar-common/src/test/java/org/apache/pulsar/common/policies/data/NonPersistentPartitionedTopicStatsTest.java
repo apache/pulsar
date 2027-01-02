@@ -20,6 +20,7 @@ package org.apache.pulsar.common.policies.data;
 
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
+import static org.testng.Assert.assertTrue;
 import org.apache.pulsar.common.policies.data.stats.NonPersistentPartitionedTopicStatsImpl;
 import org.apache.pulsar.common.policies.data.stats.NonPersistentPublisherStatsImpl;
 import org.apache.pulsar.common.policies.data.stats.NonPersistentReplicatorStatsImpl;
@@ -106,5 +107,31 @@ public class NonPersistentPartitionedTopicStatsTest {
         assertEquals(target.getPublishers().get(0).getMsgRateIn(), 4);
         assertEquals(target.getPublishers().get(1).getMsgRateIn(), 6);
         assertEquals(target.getPublishers().get(2).getMsgRateIn(), 5);
+    }
+
+    @Test
+    public void testAggregateReplicationConnected() {
+        NonPersistentTopicStatsImpl partition1 = new NonPersistentTopicStatsImpl();
+        NonPersistentReplicatorStatsImpl replicator1 = new NonPersistentReplicatorStatsImpl();
+        replicator1.setConnected(true);
+        partition1.getNonPersistentReplicators().put("cluster", replicator1);
+
+        NonPersistentPartitionedTopicStatsImpl aggregate = new NonPersistentPartitionedTopicStatsImpl();
+        aggregate.add(partition1);
+        assertTrue(aggregate.getNonPersistentReplicators().get("cluster").isConnected());
+
+        NonPersistentTopicStatsImpl partition2 = new NonPersistentTopicStatsImpl();
+        NonPersistentReplicatorStatsImpl replicator2 = new NonPersistentReplicatorStatsImpl();
+        replicator2.setConnected(true);
+        partition2.getNonPersistentReplicators().put("cluster", replicator2);
+        aggregate.add(partition2);
+        assertTrue(aggregate.getNonPersistentReplicators().get("cluster").isConnected());
+
+        NonPersistentTopicStatsImpl partition3 = new NonPersistentTopicStatsImpl();
+        NonPersistentReplicatorStatsImpl replicator3 = new NonPersistentReplicatorStatsImpl();
+        replicator3.setConnected(false);
+        partition3.getNonPersistentReplicators().put("cluster", replicator3);
+        aggregate.add(partition3);
+        assertFalse(aggregate.getNonPersistentReplicators().get("cluster").isConnected());
     }
 }
