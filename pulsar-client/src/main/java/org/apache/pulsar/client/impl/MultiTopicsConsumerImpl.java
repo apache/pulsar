@@ -67,6 +67,8 @@ import org.apache.pulsar.client.api.Messages;
 import org.apache.pulsar.client.api.PulsarClientException;
 import org.apache.pulsar.client.api.PulsarClientException.NotSupportedException;
 import org.apache.pulsar.client.api.Schema;
+import org.apache.pulsar.client.api.SubscriptionInitialPosition;
+import org.apache.pulsar.client.api.SubscriptionMode;
 import org.apache.pulsar.client.api.SubscriptionType;
 import org.apache.pulsar.client.api.TopicMessageId;
 import org.apache.pulsar.client.impl.conf.ConsumerConfigurationData;
@@ -1410,7 +1412,7 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
                         String partitionName = TopicName.get(topicName).getPartition(partitionIndex).toString();
                         subscribeList.add(addNewConsumerIfNotExists(partitionName,
                                 () -> createInternalConsumer(configurationData, partitionName, partitionIndex,
-                                        new CompletableFuture<>(), createIfDoesNotExist, schema)));
+                                        new CompletableFuture<>(), createIfDoesNotExist, schema, startMessageId)));
                     }
                 } finally {
                     // All the children are in the map now (or none will be), what is left is their own subscribe.
@@ -1436,7 +1438,7 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
                         return existingValue;
                     } else {
                         ConsumerImpl<T> newConsumer = createInternalConsumer(internalConfig, topicName,
-                                -1, subscribeFuture, createIfDoesNotExist, schema);
+                                -1, subscribeFuture, createIfDoesNotExist, schema, startMessageId);
                         return newConsumer;
                     }
                 });
@@ -1480,7 +1482,8 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
 
     private ConsumerImpl<T> createInternalConsumer(ConsumerConfigurationData<T> configurationData, String partitionName,
                                                    int partitionIndex, CompletableFuture<Consumer<T>> subFuture,
-                                                   boolean createIfDoesNotExist, Schema<T> schema) {
+                                                   boolean createIfDoesNotExist, Schema<T> schema,
+                                                   MessageId childStartMessageId) {
         // only the consumer's own topic: a copy of every topic's name for each consumer would take memory and time
         // in the square of the number of topics
         configurationData = configurationData.cloneForTopic(partitionName);
@@ -1496,7 +1499,7 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
         return ConsumerImpl.newConsumerImpl(client, partitionName,
                 configurationData, client.externalExecutorProvider(),
                 partitionIndex, true, listener != null, subFuture,
-                startMessageId, schema, this.internalConsumerInterceptors,
+                childStartMessageId, schema, this.internalConsumerInterceptors,
                 createIfDoesNotExist, startMessageRollbackDurationInSec, consumerInstanceId);
     }
 
@@ -1810,13 +1813,25 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
             int partitionIndex = TopicName.getPartitionIndex(partitionName);
             return addNewConsumerIfNotExists(partitionName,
                     () -> createInternalConsumer(getInternalConsumerConfig(topicName), partitionName,
-                            partitionIndex, new CompletableFuture<>(), true, schema), childrenPublished);
+                            partitionIndex, new CompletableFuture<>(), true, schema, startMessageIdForNewPartition()),
+                    childrenPublished);
         } finally {
             synchronized (partitionPublications) {
                 partitionPublications.remove(publication);
             }
             publication.complete(null);
         }
+    }
+
+    private MessageId startMessageIdForNewPartition() {
+        // The broker copies durable subscriptions to new partitions. For a non-durable subscription,
+        // using latest at discovery or on retry would skip messages published since the partition was added.
+        if (conf.getSubscriptionMode() != SubscriptionMode.NonDurable) {
+            return startMessageId;
+        }
+        boolean startsAtLatest = startMessageId != null ? MessageId.latest.equals(startMessageId)
+                : conf.getSubscriptionInitialPosition() == SubscriptionInitialPosition.Latest;
+        return startsAtLatest ? MessageId.earliest : startMessageId;
     }
 
     private CompletableFuture<Consumer<T>> addNewConsumerIfNotExists(String internalTopicName,
