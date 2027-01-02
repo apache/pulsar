@@ -638,7 +638,7 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                 propertiesMap = loadedProperties;
 
                 // Last ledger stat may be zeroed, we must update it
-                if (!ledgers.isEmpty() && isLastLedgerDeletedFromBookKeeper()) {
+                if (!ledgers.isEmpty() && isOffloadedAndDeletedFromBookKeeper(ledgers.lastEntry().getValue())) {
                     // An empty successor may have been dropped during rollover, leaving a closed, offloaded
                     // ledger last even on a writable managed ledger. Its stored entry count and size are final.
                     if (state == State.Terminated || managedLedgerInterceptor == null) {
@@ -803,11 +803,10 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
         }
     }
 
-    private boolean isLastLedgerDeletedFromBookKeeper() {
-        LedgerInfo lastLedger = ledgers.lastEntry().getValue();
-        return lastLedger.hasOffloadContext()
-                && lastLedger.getOffloadContext().isComplete()
-                && lastLedger.getOffloadContext().isBookkeeperDeleted();
+    static boolean isOffloadedAndDeletedFromBookKeeper(LedgerInfo ledger) {
+        return ledger.hasOffloadContext()
+                && ledger.getOffloadContext().isComplete()
+                && ledger.getOffloadContext().isBookkeeperDeleted();
     }
 
     protected synchronized void initializeBookKeeper(final ManagedLedgerInitializeLedgerCallback callback) {
