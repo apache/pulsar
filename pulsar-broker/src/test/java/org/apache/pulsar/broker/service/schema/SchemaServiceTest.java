@@ -88,6 +88,7 @@ import org.apache.pulsar.common.schema.SchemaInfo;
 import org.apache.pulsar.common.schema.SchemaInfoWithVersion;
 import org.apache.pulsar.common.schema.SchemaType;
 import org.apache.pulsar.common.util.ObjectMapperFactory;
+import org.apache.pulsar.metadata.api.MetadataStoreException;
 import org.apache.pulsar.opentelemetry.OpenTelemetryAttributes;
 import org.assertj.core.api.InstanceOfAssertFactories;
 import org.awaitility.Awaitility;
@@ -282,6 +283,49 @@ public class SchemaServiceTest extends MockedPulsarServiceBaseTest {
         deleteSchema(schemaId1, version(1));
 
         assertNull(schemaRegistryService.getSchema(schemaId1).get());
+    }
+
+    @DataProvider
+    public Object[][] schemaRegistrationDuringDelete() {
+        return new Object[][] {{false}, {true}};
+    }
+
+    @Test(dataProvider = "schemaRegistrationDuringDelete")
+    public void testRegisterSchemaDuringForceDelete(boolean recreate) throws Exception {
+        String schemaId = "public/default/" + UUID.randomUUID();
+        PulsarMockBookKeeper bookKeeper = pulsarTestContext.getMockBookKeeper();
+        putSchema(schemaId, schemaData1, version(0));
+
+        // Hold the first ledger deletion after the locator has been read.
+        CompletableFuture<Void> ledgerDeletion = bookKeeper.promiseAfter(0);
+        CompletableFuture<SchemaVersion> delete = schemaRegistryService.deleteSchema(schemaId, userId, true);
+        try {
+            Awaitility.await().atMost(Duration.ofSeconds(10)).until(() -> ledgerDeletion.getNumberOfDependents() > 0);
+            if (recreate) {
+                // A second delete wins the race and the next registration starts a new history.
+                schemaRegistryService.deleteSchema(schemaId, userId, true).get(10, TimeUnit.SECONDS);
+                putSchema(schemaId, schemaData1, version(0));
+            }
+            putSchema(schemaId, schemaData2, version(1));
+            assertThat(schemaLedgers(bookKeeper, schemaId)).hasSize(2);
+            assertThat(delete).isNotDone();
+        } finally {
+            ledgerDeletion.complete(null);
+        }
+
+        if (recreate) {
+            assertThatThrownBy(() -> delete.get(10, TimeUnit.SECONDS))
+                    .hasCauseInstanceOf(MetadataStoreException.BadVersionException.class);
+            assertThat(getLatestSchema(schemaId, version(1))).isEqualTo(schemaData2);
+            assertThat(schemaLedgers(bookKeeper, schemaId)).hasSize(2);
+        } else {
+            delete.get(10, TimeUnit.SECONDS);
+            assertThat(pulsar.getLocalMetadataStore().exists("/schemas/" + schemaId).get(10, TimeUnit.SECONDS))
+                    .isFalse();
+            assertThat(schemaLedgers(bookKeeper, schemaId))
+                    .as("Deleting the locator must also remove the concurrently registered schema ledger")
+                    .isEmpty();
+        }
     }
 
     @DataProvider

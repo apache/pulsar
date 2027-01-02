@@ -455,61 +455,74 @@ public class BookkeeperSchemaStorage implements SchemaStorage {
                 : ignoreUnrecoverableBKException(getSchema(schemaId))).thenCompose(schemaAndVersion -> {
             if (!forcefully && isNull(schemaAndVersion)) {
                 return completedFuture(null);
-            } else {
-                // The version is only for the compatibility of the current interface
-                final long version = -1;
-                CompletableFuture<Long> future = new CompletableFuture<>();
-                getLocator(schemaId).whenComplete((locator, ex) -> {
-                    if (ex != null) {
-                        future.completeExceptionally(ex);
-                    } else {
-                        if (!locator.isPresent()) {
-                            future.complete(null);
-                            return;
-                        }
-                        SchemaLocator schemaLocator = locator.get().locator;
-                        List<CompletableFuture<Void>> deleteFutures = new ArrayList<>(schemaLocator.getIndexsCount());
-                        for (int i = 0; i < schemaLocator.getIndexsCount(); i++) {
-                            IndexEntry indexEntry = schemaLocator.getIndexAt(i);
-                            final long ledgerId = indexEntry.getPosition().getLedgerId();
-                            CompletableFuture<Void> deleteFuture = new CompletableFuture<>();
-                            deleteFutures.add(deleteFuture);
-                            bookKeeper.asyncDeleteLedger(ledgerId, (int rc, Object cnx) -> {
-                                if (rc != BKException.Code.OK) {
-                                    // It's not a serious error, we didn't need call future.completeExceptionally()
-                                    log.warn()
-                                            .attr("ledgerId", ledgerId)
-                                            .attr("schemaId", schemaId)
-                                            .attr("rc", rc)
-                                            .log("Failed to delete ledger of");
-                                }
-                                deleteFuture.complete(null);
-                            }, null);
-                        }
-                        FutureUtil.waitForAll(deleteFutures).whenComplete((v, e) -> {
-                            final String path = getSchemaPath(schemaId);
-                            store.delete(path, Optional.empty())
-                                    .thenRun(() -> {
-                                        future.complete(version);
-                                    }).exceptionally(zkException -> {
-                                        if (zkException.getCause()
-                                                instanceof MetadataStoreException.NotFoundException) {
-                                            // The znode has been deleted by others.
-                                            // In some cases, the program may enter this logic.
-                                            // Since the znode is gone, we don’t need to deal with it.
-                                            log.debug().attr("path", path).log("No node for schema path");
-                                            future.complete(null);
-                                        } else {
-                                            future.completeExceptionally(zkException);
-                                        }
-                                        return null;
-                            });
-                        });
-                    }
-                });
-                return future;
             }
+            return getLocator(schemaId).thenCompose(locator -> {
+                if (locator.isEmpty()) {
+                    return completedFuture(null);
+                }
+                LocatorEntry entry = locator.get();
+                return deleteSchemaLedgers(schemaId, entry, 0).exceptionallyCompose(error -> {
+                    if (!(FutureUtil.unwrapCompletionException(error) instanceof BadVersionException)) {
+                        return CompletableFuture.failedFuture(error);
+                    }
+                    return retrySchemaDeletion(schemaId, entry.locator, error);
+                });
+            });
         });
+    }
+
+    private CompletableFuture<Long> retrySchemaDeletion(String schemaId, SchemaLocator previous, Throwable conflict) {
+        // A registration may have appended versions while the ledger deletes were in flight.
+        return getLocator(schemaId).thenCompose(updated -> {
+            if (updated.isEmpty()) {
+                return completedFuture(null);
+            }
+            int count = previous.getIndexsCount();
+            SchemaLocator latest = updated.get().locator;
+            // Only retry an append. Another delete may have removed the locator and a writer recreated it.
+            long lastLedgerId = previous.getInfo().getPosition().getLedgerId();
+            if (count == 0 || latest.getIndexsCount() <= count
+                    || latest.getIndexAt(count - 1).getPosition().getLedgerId() != lastLedgerId) {
+                return CompletableFuture.failedFuture(conflict);
+            }
+            return deleteSchemaLedgers(schemaId, updated.get(), count);
+        });
+    }
+
+    private CompletableFuture<Long> deleteSchemaLedgers(String schemaId, LocatorEntry entry, int firstIndex) {
+        SchemaLocator locator = entry.locator;
+        List<CompletableFuture<Void>> deleteFutures = new ArrayList<>(locator.getIndexsCount() - firstIndex);
+        for (int i = firstIndex; i < locator.getIndexsCount(); i++) {
+            long ledgerId = locator.getIndexAt(i).getPosition().getLedgerId();
+            CompletableFuture<Void> deleteFuture = new CompletableFuture<>();
+            deleteFutures.add(deleteFuture);
+            bookKeeper.asyncDeleteLedger(ledgerId, (rc, ctx) -> {
+                if (rc != BKException.Code.OK) {
+                    log.warn()
+                            .attr("ledgerId", ledgerId)
+                            .attr("schemaId", schemaId)
+                            .attr("rc", rc)
+                            .log("Failed to delete ledger of");
+                }
+                deleteFuture.complete(null);
+            }, null);
+        }
+        String path = getSchemaPath(schemaId);
+        return FutureUtil.waitForAll(deleteFutures)
+                .thenCompose(__ -> store.delete(path, Optional.of(entry.version)))
+                .thenApply(__ -> -1L) // The version is only for compatibility with the current interface.
+                .exceptionally(error -> {
+                    Throwable cause = FutureUtil.unwrapCompletionException(error);
+                    if (cause instanceof MetadataStoreException.NotFoundException) {
+                        // Another caller already deleted the locator.
+                        log.debug().attr("path", path).log("No node for schema path");
+                        return null;
+                    }
+                    if (cause instanceof BadVersionException) {
+                        locatorEntryCache.invalidate(path);
+                    }
+                    throw FutureUtil.wrapToCompletionException(error);
+                });
     }
 
     @NonNull
