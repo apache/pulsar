@@ -38,6 +38,7 @@ import static org.apache.pulsar.broker.loadbalance.extensions.models.UnloadDecis
 import static org.apache.pulsar.broker.loadbalance.extensions.models.UnloadDecision.Reason.Unknown;
 import static org.apache.pulsar.broker.namespace.NamespaceService.getHeartbeatNamespace;
 import static org.apache.pulsar.broker.namespace.NamespaceService.getSLAMonitorNamespace;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
@@ -75,6 +76,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BiFunction;
 import java.util.stream.Collectors;
 import lombok.Cleanup;
 import lombok.CustomLog;
@@ -1058,6 +1060,133 @@ public class ExtensibleLoadManagerImplTest extends ExtensibleLoadManagerImplBase
         assertTrue(bundlesData.getBoundaries().contains(lowBundle));
         assertTrue(bundlesData.getBoundaries().contains(midBundle));
         assertTrue(bundlesData.getBoundaries().contains(highBundle));
+    }
+
+    @Test(timeOut = 30 * 1000)
+    public void testSplitBundleAtSeveralSpecificPositionsAdminAPI() throws Exception {
+        final String namespace = "public/testSplitBundleAtSeveralSpecificPositionsAdminAPI";
+        admin.namespaces().createNamespace(namespace, 1);
+        admin.topics().createPartitionedTopic("persistent://" + namespace + "/test-split", 2);
+
+        admin.namespaces().splitNamespaceBundle(namespace, "0x00000000_0xffffffff", true,
+                NamespaceBundleSplitAlgorithm.SPECIFIED_POSITIONS_DIVIDE,
+                List.of(0x40000000L, 0x80000000L, 0xc0000000L));
+
+        Awaitility.await()
+                .atMost(5, TimeUnit.SECONDS)
+                .untilAsserted(() -> assertEquals(admin.namespaces().getBundles(namespace).getBoundaries(),
+                        List.of("0x00000000", "0x40000000", "0x80000000", "0xc0000000", "0xffffffff")));
+    }
+
+    @DataProvider(name = "bundleSplitConcurrently")
+    public Object[][] bundleSplitConcurrently() {
+        return new Object[][]{
+                // the bundle that the first split leaves for the second one
+                {"0x40000000_0xffffffff", 0x90000000L},
+                // the last child has no entry, as after a lost last split
+                {"0x80000000_0xffffffff", 0xc0000000L},
+        };
+    }
+
+    @Test(timeOut = 30 * 1000, dataProvider = "bundleSplitConcurrently")
+    public void testSplitBundleAtSeveralSpecificPositionsAdminAPIConcurrentSplit(String bundleRange, long boundary)
+            throws Exception {
+        final String namespace = "public/testSplitBundleAtSeveralSpecificPositionsAdminAPIConcurrentSplit-"
+                + bundleRange;
+        admin.namespaces().createNamespace(namespace, 1);
+        admin.topics().createPartitionedTopic("persistent://" + namespace + "/test-split", 2);
+        // Another request splits the bundle at another boundary right before this request looks up its owner.
+        beforeOwnerLookup(namespace + "/" + bundleRange, (loadManager, bundle) -> loadManager
+                .splitNamespaceBundleAsync(bundle, NamespaceBundleSplitAlgorithm.SPECIFIED_POSITIONS_DIVIDE_FORCE_ALGO,
+                        new ArrayList<>(List.of(boundary))));
+
+        try {
+            admin.namespaces().splitNamespaceBundle(namespace, "0x00000000_0xffffffff", true,
+                    NamespaceBundleSplitAlgorithm.SPECIFIED_POSITIONS_DIVIDE, List.of(0x40000000L, 0x80000000L));
+            fail();
+        } catch (PulsarAdminException ex) {
+            assertTrue(ex.getMessage().contains(bundleRange + " is not owned by any broker"));
+        }
+        Awaitility.await()
+                .atMost(5, TimeUnit.SECONDS)
+                .untilAsserted(() -> assertTrue(admin.namespaces().getBundles(namespace).getBoundaries()
+                        .contains(String.format("0x%08x", boundary))));
+    }
+
+    @DataProvider(name = "bundleSplitConcurrentlyAtPosition")
+    public Object[][] bundleSplitConcurrentlyAtPosition() {
+        return new Object[][]{
+                // the next requested cut
+                {0x80000000L},
+                // a later requested cut
+                {0xc0000000L},
+        };
+    }
+
+    @Test(timeOut = 30 * 1000, dataProvider = "bundleSplitConcurrentlyAtPosition")
+    public void testSplitBundleAtSeveralSpecificPositionsAdminAPIConcurrentSplitAtPosition(long boundary)
+            throws Exception {
+        final String namespace = "public/testSplitBundleAtSeveralSpecificPositionsAdminAPIConcurrentSplitAtPosition-"
+                + String.format("0x%08x", boundary);
+        admin.namespaces().createNamespace(namespace, 1);
+        admin.topics().createPartitionedTopic("persistent://" + namespace + "/test-split", 2);
+        // Another request makes a requested cut right before this request looks up the owner of the bundle to cut.
+        beforeOwnerLookup(namespace + "/0x40000000_0xffffffff", (loadManager, bundle) -> loadManager
+                .splitNamespaceBundleAsync(bundle, NamespaceBundleSplitAlgorithm.SPECIFIED_POSITIONS_DIVIDE_FORCE_ALGO,
+                        new ArrayList<>(List.of(boundary))));
+
+        admin.namespaces().splitNamespaceBundle(namespace, "0x00000000_0xffffffff", true,
+                NamespaceBundleSplitAlgorithm.SPECIFIED_POSITIONS_DIVIDE,
+                List.of(0x40000000L, 0x80000000L, 0xc0000000L));
+
+        Awaitility.await()
+                .atMost(5, TimeUnit.SECONDS)
+                .untilAsserted(() -> assertEquals(admin.namespaces().getBundles(namespace).getBoundaries(),
+                        List.of("0x00000000", "0x40000000", "0x80000000", "0xc0000000", "0xffffffff")));
+    }
+
+    @Test(timeOut = 30 * 1000)
+    public void testSplitBundleAtSeveralSpecificPositionsAdminAPITransfer() throws Exception {
+        final String namespace = "public/testSplitBundleAtSeveralSpecificPositionsAdminAPITransfer";
+        admin.namespaces().createNamespace(namespace, 1);
+        admin.topics().createPartitionedTopic("persistent://" + namespace + "/test-split", 2);
+        // The bundle to cut moves to the other broker right before this request looks up its owner.
+        AtomicReference<PulsarService> dstBroker = new AtomicReference<>();
+        beforeOwnerLookup(namespace + "/0x40000000_0xffffffff", (loadManager, bundle) -> {
+            dstBroker.set(loadManager == primaryLoadManager ? pulsar2 : pulsar1);
+            return loadManager.unloadNamespaceBundleAsync(bundle, Optional.of(dstBroker.get().getBrokerId()), false, 5,
+                    TimeUnit.SECONDS);
+        });
+
+        admin.namespaces().splitNamespaceBundle(namespace, "0x00000000_0xffffffff", true,
+                NamespaceBundleSplitAlgorithm.SPECIFIED_POSITIONS_DIVIDE,
+                List.of(0x40000000L, 0x80000000L, 0xc0000000L));
+
+        Awaitility.await()
+                .atMost(5, TimeUnit.SECONDS)
+                .untilAsserted(() -> assertEquals(admin.namespaces().getBundles(namespace).getBoundaries(),
+                        List.of("0x00000000", "0x40000000", "0x80000000", "0xc0000000", "0xffffffff")));
+        assertNotNull(dstBroker.get());
+        for (String bundleRange : List.of("0x40000000_0x80000000", "0x80000000_0xc0000000", "0xc0000000_0xffffffff")) {
+            checkOwnershipState(dstBroker.get().getBrokerServiceUrl(),
+                    pulsar1.getNamespaceService().getNamespaceBundleFactory().getBundle(namespace, bundleRange));
+        }
+    }
+
+    // Runs the action once, on the broker of the split request, right before the request looks up the bundle owner.
+    private void beforeOwnerLookup(String bundle,
+            BiFunction<ExtensibleLoadManagerImpl, NamespaceBundle, CompletableFuture<Void>> action) {
+        AtomicBoolean done = new AtomicBoolean();
+        for (ExtensibleLoadManagerImpl loadManager : List.of(primaryLoadManager, secondaryLoadManager)) {
+            doAnswer(invocationOnMock -> {
+                NamespaceBundle namespaceBundle = invocationOnMock.getArgument(0);
+                if (!namespaceBundle.toString().equals(bundle) || !done.compareAndSet(false, true)) {
+                    return invocationOnMock.callRealMethod();
+                }
+                return action.apply(loadManager, namespaceBundle)
+                        .thenCompose(__ -> loadManager.getOwnerOrFailAsync(namespaceBundle));
+            }).when(loadManager).getOwnerOrFailAsync(any());
+        }
     }
 
     @Test(timeOut = 30 * 1000)
