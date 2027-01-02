@@ -69,6 +69,7 @@ import org.apache.pulsar.broker.service.PublishRateLimiterImpl;
 import org.apache.pulsar.broker.service.SystemTopicBasedTopicPoliciesService;
 import org.apache.pulsar.broker.service.Topic;
 import org.apache.pulsar.broker.service.TopicPoliciesService;
+import org.apache.pulsar.broker.service.TopicPolicyListener;
 import org.apache.pulsar.broker.service.TopicPolicyTestUtils;
 import org.apache.pulsar.broker.service.persistent.DispatchRateLimiter;
 import org.apache.pulsar.broker.service.persistent.PersistentSubscription;
@@ -323,6 +324,65 @@ public class TopicPoliciesTest extends MockedPulsarServiceBaseTest {
         //later broadcast.
         AbstractTopic loaded = (AbstractTopic) pulsar.getBrokerService().getTopic(topic, true).get().get();
         assertEquals(loaded.getHierarchyTopicPolicies().getMaxSubscriptionsPerTopic().get(), Integer.valueOf(10));
+    }
+
+    @Test
+    public void testDeletePoliciesOnLoadedTopic() throws Exception {
+        String source = BrokerTestUtil.newUniqueName("persistent://" + myNamespace + "/source");
+        String shadow = source + "-shadow";
+        admin.topics().createNonPartitionedTopic(source);
+        admin.topics().createShadowTopic(shadow, source);
+        PersistentTopic loaded = (PersistentTopic) pulsar.getBrokerService().getTopicIfExists(source)
+                .get(10, TimeUnit.SECONDS).orElseThrow();
+        var ttl = loaded.getHierarchyTopicPolicies().getMessageTTLInSeconds();
+        int inheritedTtl = ttl.get();
+        admin.topics().setShadowTopics(source, List.of(shadow));
+        admin.topicPolicies().setMessageTTL(source, 60);
+        Awaitility.await().untilAsserted(() -> {
+            Assertions.assertThat(ttl.get()).isEqualTo(60);
+            Assertions.assertThat(loaded.getShadowReplicators()).containsKey(shadow);
+            Assertions.assertThat(loaded.getShadowReplicators().get(shadow).isConnected()).isTrue();
+        });
+
+        // Register after the topic so the assertion runs after its listener has seen the deletion.
+        TopicPoliciesService service = pulsar.getTopicPoliciesService();
+        TopicName topicName = TopicName.get(source);
+        CompletableFuture<Void> deleted = new CompletableFuture<>();
+        TopicPolicyListener listener = policies -> {
+            if (policies == null) {
+                deleted.complete(null);
+            }
+        };
+        service.registerListenerAsync(topicName, listener).get(10, TimeUnit.SECONDS);
+        try {
+            admin.topicPolicies().deleteTopicPolicies(source);
+            deleted.get(10, TimeUnit.SECONDS);
+            Assertions.assertThat(admin.topicPolicies().getMessageTTL(source)).isNull();
+            Assertions.assertThat(admin.topics().getShadowTopics(source)).isNull();
+            Assertions.assertThat(ttl.get()).as("TTL on the loaded topic").isEqualTo(inheritedTtl);
+            Awaitility.await().untilAsserted(() -> Assertions.assertThat(loaded.getShadowReplicators()).isEmpty());
+        } finally {
+            service.unregisterListener(topicName, listener);
+        }
+    }
+
+    @Test
+    public void testDeleteLocalPoliciesKeepsGlobalPoliciesOnLoadedTopic() throws Exception {
+        String topic = BrokerTestUtil.newUniqueName("persistent://" + myNamespace + "/ttl");
+        admin.topics().createNonPartitionedTopic(topic);
+        Topic loaded = pulsar.getBrokerService().getTopicIfExists(topic).get(10, TimeUnit.SECONDS).orElseThrow();
+        var ttl = loaded.getHierarchyTopicPolicies().getMessageTTLInSeconds();
+        int inheritedTtl = ttl.get();
+        admin.topicPolicies(true).setMessageTTL(topic, 120);
+        Awaitility.await().untilAsserted(() -> Assertions.assertThat(ttl.get()).isEqualTo(120));
+        admin.topicPolicies().setMessageTTL(topic, 60);
+        Awaitility.await().untilAsserted(() -> Assertions.assertThat(ttl.get()).isEqualTo(60));
+
+        pulsar.getTopicPoliciesService().deleteTopicPoliciesAsync(TopicName.get(topic), true)
+                .get(10, TimeUnit.SECONDS);
+        Awaitility.await().untilAsserted(() -> Assertions.assertThat(ttl.get()).isEqualTo(120));
+        admin.topicPolicies().deleteTopicPolicies(topic);
+        Awaitility.await().untilAsserted(() -> Assertions.assertThat(ttl.get()).isEqualTo(inheritedTtl));
     }
 
     @Test

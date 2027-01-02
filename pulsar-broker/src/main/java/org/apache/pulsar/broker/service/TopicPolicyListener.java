@@ -26,5 +26,12 @@ import org.apache.pulsar.common.policies.data.TopicPolicies;
 @InterfaceAudience.LimitedPrivate
 public interface TopicPolicyListener {
 
-  void onUpdate(TopicPolicies data);
+    void onUpdate(TopicPolicies data);
+
+    /**
+     * A policy record was deleted in one scope. Preserve the null update for existing listeners.
+     */
+    default void onDelete(boolean isGlobal) {
+        onUpdate(null);
+    }
 }

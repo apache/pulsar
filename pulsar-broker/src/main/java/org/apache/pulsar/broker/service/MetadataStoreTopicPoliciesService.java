@@ -218,7 +218,7 @@ public class MetadataStoreTopicPoliciesService implements TopicPoliciesService {
         MetadataCache<TopicPolicies> cache = cache(isGlobalPolicy);
         cache.invalidate(path);
         if (notification.getType() == NotificationType.Deleted) {
-            notifyListeners(topicName.get(), null);
+            notifyListeners(topicName.get(), null, isGlobalPolicy);
             return;
         }
         cache.get(path).whenComplete((policies, error) -> {
@@ -229,19 +229,22 @@ public class MetadataStoreTopicPoliciesService implements TopicPoliciesService {
                         .log("Failed to refresh topic policies after metadata notification");
                 return;
             }
-            notifyListeners(topicName.get(),
-                    policies.map(policy -> cloneWithScope(policy, isGlobalPolicy)).orElse(null));
+            notifyListeners(topicName.get(), policies.orElse(null), isGlobalPolicy);
         });
     }
 
-    private void notifyListeners(TopicName topicName, @Nullable TopicPolicies policies) {
+    private void notifyListeners(TopicName topicName, @Nullable TopicPolicies policies, boolean isGlobalPolicy) {
         List<TopicPolicyListener> topicListeners = listeners.get(topicName);
         if (topicListeners == null) {
             return;
         }
         for (TopicPolicyListener listener : topicListeners) {
             try {
-                listener.onUpdate(policies == null ? null : policies.clone());
+                if (policies == null) {
+                    listener.onDelete(isGlobalPolicy);
+                } else {
+                    listener.onUpdate(cloneWithScope(policies, isGlobalPolicy));
+                }
             } catch (Throwable error) {
                 log.error().attr("topic", topicName).exception(error).log("Call topic policy listener error");
             }
