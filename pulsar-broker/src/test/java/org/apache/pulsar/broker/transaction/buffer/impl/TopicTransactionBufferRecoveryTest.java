@@ -20,7 +20,9 @@ package org.apache.pulsar.broker.transaction.buffer.impl;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.catchThrowable;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doCallRealMethod;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
@@ -31,6 +33,8 @@ import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNotNull;
+import io.netty.buffer.ByteBuf;
+import io.netty.buffer.ByteBufUtil;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.Set;
@@ -39,8 +43,12 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import lombok.Cleanup;
+import org.apache.bookkeeper.mledger.ManagedLedger;
+import org.apache.bookkeeper.mledger.ManagedLedgerException;
+import org.apache.bookkeeper.mledger.ManagedLedgerException.ManagedLedgerFencedException;
 import org.apache.bookkeeper.mledger.Position;
 import org.apache.bookkeeper.mledger.PositionFactory;
 import org.apache.pulsar.broker.BrokerTestUtil;
@@ -55,7 +63,10 @@ import org.apache.pulsar.client.api.PulsarClientException;
 import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.policies.data.ClusterData;
 import org.apache.pulsar.common.policies.data.TenantInfoImpl;
+import org.apache.pulsar.common.protocol.Markers;
 import org.apache.pulsar.common.protocol.schema.SchemaVersion;
+import org.apache.zookeeper.KeeperException;
+import org.apache.zookeeper.MockZooKeeper;
 import org.awaitility.Awaitility;
 import org.testng.annotations.AfterClass;
 import org.testng.annotations.BeforeClass;
@@ -161,6 +172,57 @@ public class TopicTransactionBufferRecoveryTest extends ProducerConsumerBase {
             schemaDeleteFuture.completeExceptionally(new IllegalStateException("test finished"));
             doCallRealMethod().when(pulsar).getSchemaRegistryService();
             pulsar.setTransactionBufferProvider(originalProvider);
+        }
+    }
+
+    /**
+     * Deleting the managed ledger moves its cursors past the entries left to replay, and can still fail. The buffer
+     * must not become ready then: it knows only some of the aborted transactions, and its next snapshot would replace
+     * the one the others can be recovered from.
+     */
+    @Test(timeOut = 30_000)
+    public void testRecoveryFailsWhenLedgerDeletionEndsReplayEarly() throws Exception {
+        String topicName = BrokerTestUtil.newUniqueName("persistent://public/default/tb-recovery-ledger-deletion");
+        admin.topics().createNonPartitionedTopic(topicName);
+        PersistentTopic topic = (PersistentTopic) pulsar.getBrokerService()
+                .getTopicIfExists(topicName).get(5, TimeUnit.SECONDS).orElseThrow();
+        topic.checkIfTransactionBufferRecoverCompletely().get(5, TimeUnit.SECONDS);
+        ManagedLedger ledger = topic.getManagedLedger();
+        // The replay reads 100 entries at a time, and at most one read ahead of the entry it handles.
+        int abortedTxns = 300;
+        for (int i = 0; i < abortedTxns; i++) {
+            ByteBuf marker = Markers.newTxnAbortMarker(-1L, 1L, i);
+            ledger.addEntry(ByteBufUtil.getBytes(marker));
+            marker.release();
+        }
+        ledger.openCursor("sub");
+        String cursorPath = "/managed-ledgers/" + TopicName.get(topicName).getPersistenceNamingEncoding() + "/sub";
+        mockZooKeeper.failConditional(KeeperException.Code.BADVERSION,
+                (op, path) -> op == MockZooKeeper.Op.DELETE && path.equals(cursorPath));
+
+        AtomicReference<Throwable> deletionFailure = new AtomicReference<>();
+        AtomicInteger replayedTxns = new AtomicInteger();
+        AbortedTxnProcessor processor = mock(AbortedTxnProcessor.class);
+        when(processor.recoverFromSnapshot())
+                .thenReturn(CompletableFuture.completedFuture(PositionFactory.EARLIEST));
+        when(processor.closeAsync()).thenReturn(CompletableFuture.completedFuture(null));
+        doAnswer(__ -> {
+            if (replayedTxns.incrementAndGet() == 1) {
+                deletionFailure.set(catchThrowable(ledger::delete));
+            }
+            return null;
+        }).when(processor).putAbortedTxnAndPosition(any(), any());
+
+        TopicTransactionBuffer buffer =
+                new TopicTransactionBuffer(topic, processor, AbortedTxnProcessor.SnapshotType.Single);
+        try {
+            assertThatThrownBy(() -> buffer.checkIfTBRecoverCompletely().get(10, TimeUnit.SECONDS))
+                    .hasCauseInstanceOf(ManagedLedgerFencedException.class);
+            assertThat(deletionFailure.get()).isInstanceOf(ManagedLedgerException.BadVersionException.class);
+            assertThat(replayedTxns).hasValueBetween(1, abortedTxns - 1);
+            assertThat(buffer.checkIfReady()).isFalse();
+        } finally {
+            buffer.closeAsync().get(5, TimeUnit.SECONDS);
         }
     }
 
