@@ -71,7 +71,8 @@ public class EntryFilterPolicyChangeTest extends BrokerTestBase {
             Subscription sub = pulsar.getBrokerService().getTopic(topic, false).get().get()
                     .getSubscription(subscription);
             assertNotNull(sub);
-            assertEquals(FieldUtils.readField(sub.getDispatcher(), "hasFilter", true), expected);
+            List<?> filters = (List<?>) FieldUtils.readField(sub.getDispatcher(), "entryFilters", true);
+            assertEquals(!filters.isEmpty(), expected);
         });
     }
 
