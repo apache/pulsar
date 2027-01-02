@@ -45,6 +45,7 @@ import org.apache.pulsar.client.api.v5.Transaction;
 import org.apache.pulsar.client.api.v5.async.AsyncQueueConsumer;
 import org.apache.pulsar.client.api.v5.config.DeadLetterPolicy;
 import org.apache.pulsar.client.api.v5.schema.Schema;
+import org.apache.pulsar.client.impl.ConsumerImpl;
 import org.apache.pulsar.client.impl.PulsarClientImpl;
 import org.apache.pulsar.client.impl.conf.ConsumerConfigurationData;
 import org.apache.pulsar.client.impl.v5.SegmentRouter.ActiveSegment;
@@ -288,7 +289,12 @@ final class ScalableQueueConsumer<T> implements QueueConsumerImpl<T>, DagWatchCl
             future.thenAccept(c -> {
                 // A negative ack given to a closing segment consumer can close its connection, which other producers
                 // and consumers share. Closing makes the broker redeliver the message anyway.
-                if (!closed) {
+                if (closed) {
+                    return;
+                }
+                if (c instanceof ConsumerImpl<?> segmentConsumer) {
+                    segmentConsumer.negativeAcknowledge(id.v4MessageId(), id.redeliveryCount());
+                } else {
                     c.negativeAcknowledge(id.v4MessageId());
                 }
             });

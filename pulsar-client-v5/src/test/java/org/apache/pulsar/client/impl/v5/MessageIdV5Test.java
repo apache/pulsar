@@ -92,6 +92,20 @@ public class MessageIdV5Test {
     }
 
     @Test
+    public void testRedeliveryCountIsLocalToTheDelivery() throws IOException {
+        MessageId id = v4(1, 2, 0);
+        MessageIdV5 first = new MessageIdV5(id, 7L).withParentTopic("topic://public/default/orders");
+        MessageIdV5 retry = new MessageIdV5(id, 7L, 3).withParentTopic(first.parentTopic());
+
+        assertEquals(retry.redeliveryCount(), 3);
+        assertEquals(retry, first);
+        assertEquals(retry.hashCode(), first.hashCode());
+        assertEquals(retry.compareTo(first), 0);
+        assertEquals(retry.toByteArray(), first.toByteArray());
+        assertEquals(MessageIdV5.fromByteArray(retry.toByteArray()).redeliveryCount(), 0);
+    }
+
+    @Test
     public void testEqualsIgnoresPositionVector() {
         // Position vector is diagnostic state for cumulative ack, not part of identity.
         Map<Long, MessageId> posA = Map.of(0L, v4(1, 2, 0));
