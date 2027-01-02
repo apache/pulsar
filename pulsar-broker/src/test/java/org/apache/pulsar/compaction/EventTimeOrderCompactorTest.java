@@ -144,6 +144,106 @@ public class EventTimeOrderCompactorTest extends CompactorTest {
   }
 
   @Test
+  public void testBatchedMessagesWithoutEventTimeKeepLatestValue() throws Exception {
+    String topic = BrokerTestUtil.newUniqueName("persistent://my-property/my-ns/testBatchedNoEventTime");
+
+    @Cleanup
+    Producer<String> producer = pulsarClient.newProducer(Schema.STRING)
+        .enableBatching(true)
+        .topic(topic)
+        .batchingMaxMessages(2)
+        .batchingMaxPublishDelay(1, TimeUnit.HOURS)
+        .create();
+
+    producer.newMessage().key("K").value("old").sendAsync();
+    producer.newMessage().key("K").value("new").sendAsync();
+    producer.flush();
+
+    assertCompactedValues(topic, Map.of("K", "new"));
+  }
+
+  @Test
+  public void testBatchedMessagesWithEqualEventTimeKeepLatestValue() throws Exception {
+    String topic = BrokerTestUtil.newUniqueName("persistent://my-property/my-ns/testBatchedEqualEventTime");
+
+    @Cleanup
+    Producer<String> producer = pulsarClient.newProducer(Schema.STRING)
+        .enableBatching(true)
+        .topic(topic)
+        .batchingMaxMessages(2)
+        .batchingMaxPublishDelay(1, TimeUnit.HOURS)
+        .create();
+
+    producer.newMessage().key("K").value("old").eventTime(100L).sendAsync();
+    producer.newMessage().key("K").value("new").eventTime(100L).sendAsync();
+    producer.flush();
+
+    assertCompactedValues(topic, Map.of("K", "new"));
+  }
+
+  @Test
+  public void testBatchedDeleteWithoutEventTimeRemovesKey() throws Exception {
+    String topic = BrokerTestUtil.newUniqueName("persistent://my-property/my-ns/testBatchedDeleteNoEventTime");
+
+    @Cleanup
+    Producer<String> producer = pulsarClient.newProducer(Schema.STRING)
+        .enableBatching(true)
+        .topic(topic)
+        .batchingMaxMessages(4)
+        .batchingMaxPublishDelay(1, TimeUnit.HOURS)
+        .create();
+
+    producer.newMessage().key("K").value("old").sendAsync();
+    producer.newMessage().key("A").value("a").sendAsync();
+    producer.newMessage().key("K").value(null).sendAsync();
+    producer.newMessage().key("B").value("b").sendAsync();
+    producer.flush();
+
+    assertCompactedValues(topic, Map.of("A", "a", "B", "b"));
+  }
+
+  @Test
+  public void testBatchedMessagesInSeparateBatchesWithoutEventTimeKeepLatestValue() throws Exception {
+    String topic = BrokerTestUtil.newUniqueName("persistent://my-property/my-ns/testBatchedSeparateNoEventTime");
+
+    @Cleanup
+    Producer<String> producer = pulsarClient.newProducer(Schema.STRING)
+        .enableBatching(true)
+        .topic(topic)
+        .batchingMaxMessages(2)
+        .batchingMaxPublishDelay(1, TimeUnit.HOURS)
+        .create();
+
+    producer.newMessage().key("K").value("old").sendAsync();
+    producer.newMessage().key("A").value("a").sendAsync();
+    producer.flush();
+    producer.newMessage().key("K").value("new").sendAsync();
+    producer.newMessage().key("B").value("b").sendAsync();
+    producer.flush();
+
+    assertCompactedValues(topic, Map.of("K", "new", "A", "a", "B", "b"));
+  }
+
+  private void assertCompactedValues(String topic, Map<String, String> expected) throws Exception {
+    compact(topic);
+
+    @Cleanup
+    Reader<String> reader = pulsarClient.newReader(Schema.STRING)
+        .subscriptionName("reader-test")
+        .topic(topic)
+        .readCompacted(true)
+        .startMessageId(MessageId.earliest)
+        .create();
+
+    Map<String, String> actual = new HashMap<>();
+    while (reader.hasMessageAvailable()) {
+      Message<String> message = reader.readNext(3, TimeUnit.SECONDS);
+      actual.put(message.getKey(), message.getValue());
+    }
+    Assert.assertEquals(actual, expected);
+  }
+
+  @Test
   public void testCompactWithEventTimeAddCompact() throws Exception {
     String topic = "persistent://my-property/my-ns/my-topic1";
 

@@ -110,7 +110,7 @@ public class EventTimeOrderCompactor extends AbstractTwoPhaseCompactor<Pair<Mess
         boolean newer = Optional.ofNullable(latestForKey.get(mcd.key()))
             .map(Pair::getRight)
             .map(latestEventTime -> mcd.eventTime() != null
-                && mcd.eventTime() > latestEventTime).orElse(true);
+                && mcd.eventTime() >= latestEventTime).orElse(true);
         if (newer) {
           if (mcd.payloadSize() > 0) {
             context.recordValue(mcd.key());
