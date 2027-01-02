@@ -101,6 +101,7 @@ public class CompactionReaderImplTest extends MockedPulsarServiceBaseTest {
         expected.setReadCompacted(true);
         expected.setSubscriptionMode(SubscriptionMode.Durable);
         expected.setSubscriptionInitialPosition(SubscriptionInitialPosition.Earliest);
+        expected.setAckReceiptEnabled(true);
 
         MessageIdImpl lastMessageId = (MessageIdImpl) reader.getLastMessageIdAsync().get();
         MessageIdImpl id = null;

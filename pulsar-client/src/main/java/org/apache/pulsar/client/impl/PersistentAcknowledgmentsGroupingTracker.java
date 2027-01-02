@@ -901,7 +901,8 @@ public class PersistentAcknowledgmentsGroupingTracker implements Acknowledgments
             ClientCnx cnx, long consumerId, long ledgerId,
             long entryId, BitSetRecyclable ackSet, AckType ackType,
             Map<String, Long> properties, @Nullable List<MessageIdAdv> entriesToAck) {
-        if (consumer.isAckReceiptEnabled()) {
+        // Decide by the connection that the command is written to: the consumer may have lost it in the meantime
+        if (ackReceiptEnabled && Commands.peerSupportsAckReceipt(cnx.getRemoteEndpointProtocolVersion())) {
             final long requestId = consumer.getClient().newRequestId();
             final ByteBuf cmd;
             if (entriesToAck == null) {
