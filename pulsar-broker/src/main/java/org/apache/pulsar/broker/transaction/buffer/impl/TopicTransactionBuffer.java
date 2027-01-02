@@ -126,6 +126,11 @@ public class TopicTransactionBuffer extends TopicTransactionBufferState implemen
      * that no task is queued.
      */
     private volatile boolean appendsQueued;
+    /**
+     * Set when the transaction buffer fails to recover or take its first snapshot. Later publishes fail instead of
+     * being stored past the publishes that failed with it.
+     */
+    private volatile Throwable publishFailure;
 
     private static AbortedTxnProcessor createSnapshotProcessor(PersistentTopic topic) {
         return topic.getBrokerService().getPulsar().getConfiguration().isTransactionBufferSegmentedSnapshotEnabled()
@@ -391,6 +396,10 @@ public class TopicTransactionBuffer extends TopicTransactionBufferState implemen
         long lockStart = PublishTrace.now(trace);
         synchronized (pendingAppendingTxnBufferTasks) {
             PublishTrace.finish(trace, Stage.ADMISSION_LOCK_WAIT, lockStart);
+            if (publishFailure != null) {
+                return FutureUtil.failedFuture(new BrokerServiceException.ServiceUnitNotReadyException(
+                        "Transaction buffer failed to take the first snapshot or recover", publishFailure));
+            }
             // The first snapshot is in progress, the following publish tasks will be pending.
             if (!pendingAppendingTxnBufferTasks.isEmpty()) {
                 CompletableFuture<Position> res = new CompletableFuture<>();
@@ -430,15 +439,6 @@ public class TopicTransactionBuffer extends TopicTransactionBufferState implemen
             // The non-transactional publishes that follow queue behind it.
             appendsQueued = true;
 
-            final java.util.function.Consumer<Throwable> failPendingTasks = throwable -> {
-                synchronized (pendingAppendingTxnBufferTasks) {
-                    PendingAppendTask pendingTask = null;
-                    while ((pendingTask = pendingAppendingTxnBufferTasks.poll()) != null) {
-                        pendingTask.fail(throwable);
-                    }
-                }
-            };
-
             final Runnable flushPendingTasks = () -> {
                 PendingAppendTask pendingTask = null;
                 long drainLock = System.nanoTime();
@@ -446,8 +446,8 @@ public class TopicTransactionBuffer extends TopicTransactionBufferState implemen
                     synchronized (pendingAppendingTxnBufferTasks) {
                         long lockAcquired = System.nanoTime();
                         if (checkIfClosed()) {
-                            failPendingTasks.accept(
-                                    new BrokerServiceException.ServiceUnitNotReadyException("Topic is closed"));
+                            failPendingAppends(
+                                    new BrokerServiceException.ServiceUnitNotReadyException("Topic is closed"), false);
                             return;
                         }
                         long drain = System.nanoTime();
@@ -483,7 +483,7 @@ public class TopicTransactionBuffer extends TopicTransactionBufferState implemen
                     if (pendingTask != null) {
                         pendingTask.fail(e);
                     }
-                    failPendingTasks.accept(e);
+                    failPendingAppends(e, false);
                 }
             };
 
@@ -491,7 +491,7 @@ public class TopicTransactionBuffer extends TopicTransactionBufferState implemen
             transactionBufferFuture.whenComplete((ignore1, ex1) -> {
                 if (ex1 != null) {
                     log.error().exception(ex1).log("Transaction buffer recover failed");
-                    failPendingTasks.accept(ex1);
+                    failPendingAppends(ex1, true);
                     return;
                 }
                 if (changeToFirstSnapshotting()) {
@@ -503,7 +503,7 @@ public class TopicTransactionBuffer extends TopicTransactionBufferState implemen
                             log.error()
                                     .exception(ex2)
                                     .log("Failed to take the first snapshot, flushing failed publishing requests");
-                            failPendingTasks.accept(ex2);
+                            failPendingAppends(ex2, true);
                             return;
                         }
                         log.info()
@@ -518,22 +518,40 @@ public class TopicTransactionBuffer extends TopicTransactionBufferState implemen
                     flushPendingTasks.run();
                 } else {
                     log.error("Transaction buffer recover failed");
-                    failPendingTasks.accept(new BrokerServiceException.ServiceUnitNotReadyException(
-                            "Transaction Buffer recover failed, the current state is: " + getState()));
+                    failPendingAppends(new BrokerServiceException.ServiceUnitNotReadyException(
+                            "Transaction Buffer recover failed, the current state is: " + getState()), true);
                 }
             });
             return res;
         }
     }
 
+    private void failPendingAppends(Throwable throwable, boolean markPublishFailed) {
+        synchronized (pendingAppendingTxnBufferTasks) {
+            if (markPublishFailed && publishFailure == null && !checkIfClosed()) {
+                publishFailure = throwable;
+            }
+            appendsQueued = false;
+            PendingAppendTask pendingTask;
+            while ((pendingTask = pendingAppendingTxnBufferTasks.poll()) != null) {
+                pendingTask.fail(throwable);
+            }
+        }
+    }
+
     @Override
     public void addEntryInPublishOrder(ManagedLedger ledger, ByteBuf headersAndPayload, int numberOfMessages,
                                        AsyncCallbacks.AddEntryCallback callback, Object ctx) {
-        if (appendsQueued) {
+        if (appendsQueued || publishFailure != null) {
             PublishTrace trace = PublishTrace.from(ctx);
             long lockStart = PublishTrace.now(trace);
             synchronized (pendingAppendingTxnBufferTasks) {
                 PublishTrace.finish(trace, Stage.ADMISSION_LOCK_WAIT, lockStart);
+                Throwable failure = publishFailure;
+                if (failure != null) {
+                    callback.addFailed(ManagedLedgerException.getManagedLedgerException(failure), ctx);
+                    return;
+                }
                 if (!pendingAppendingTxnBufferTasks.isEmpty()) {
                     // Transactional messages published before this one are held back, while the first snapshot is
                     // taken or the buffer recovers: the entry goes to the ledger after theirs, or fails with them.
@@ -934,12 +952,7 @@ public class TopicTransactionBuffer extends TopicTransactionBufferState implemen
             Throwable closeException =
                     new BrokerServiceException.ServiceUnitNotReadyException("Topic is closed");
             getTransactionBufferFuture().completeExceptionally(closeException);
-            synchronized (pendingAppendingTxnBufferTasks) {
-                PendingAppendTask pendingTask = null;
-                while ((pendingTask = pendingAppendingTxnBufferTasks.poll()) != null) {
-                    pendingTask.fail(closeException);
-                }
-            }
+            failPendingAppends(closeException, false);
         }
         return processorCloseFuture;
     }
