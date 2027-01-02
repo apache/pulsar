@@ -326,6 +326,50 @@ public class PersistentDispatcherSingleActiveConsumerTest extends SharedPulsarBa
     }
 
     @Test
+    public void testAddConsumerWithInvalidKeyHashRangesFails() throws Exception {
+        String topicName = newTopicName();
+        String subscription = "s-invalid-range";
+        admin.topics().createNonPartitionedTopic(topicName);
+        admin.topics().createSubscription(topicName, subscription, MessageId.earliest);
+        PersistentTopic topic = (PersistentTopic) getTopic(topicName, false).join().orElseThrow();
+        PersistentSubscription sub = topic.getSubscription(subscription);
+        var dispatcher = new PersistentDispatcherSingleActiveConsumer(sub.getCursor(),
+                CommandSubscribe.SubType.Exclusive, 0, topic, sub) {
+            boolean keyHashRangeFiltered() {
+                return isKeyHashRangeFiltered;
+            }
+        };
+        try {
+            KeySharedMeta invalidKeySharedMeta = new KeySharedMeta()
+                    .setKeySharedMode(KeySharedMode.STICKY);
+            invalidKeySharedMeta.addHashRange().setStart(0).setEnd(10);
+            invalidKeySharedMeta.addHashRange().setStart(5).setEnd(20);
+            Consumer invalidConsumer = mock(Consumer.class);
+            when(invalidConsumer.getKeySharedMeta()).thenReturn(invalidKeySharedMeta);
+
+            try {
+                dispatcher.addConsumer(invalidConsumer).get();
+                Assert.fail("Should have failed with overlapping key hash ranges");
+            } catch (ExecutionException e) {
+                Assert.assertTrue(e.getCause() instanceof BrokerServiceException.ConsumerAssignException);
+            }
+            Assert.assertTrue(dispatcher.getConsumers().isEmpty());
+            Assert.assertFalse(dispatcher.keyHashRangeFiltered());
+
+            KeySharedMeta validKeySharedMeta = new KeySharedMeta()
+                    .setKeySharedMode(KeySharedMode.STICKY);
+            validKeySharedMeta.addHashRange().setStart(0).setEnd(10);
+            Consumer validConsumer = mock(Consumer.class);
+            when(validConsumer.getKeySharedMeta()).thenReturn(validKeySharedMeta);
+            dispatcher.addConsumer(validConsumer).get();
+            Assert.assertEquals(dispatcher.getConsumers(), List.of(validConsumer));
+            Assert.assertTrue(dispatcher.keyHashRangeFiltered());
+        } finally {
+            admin.topics().delete(topicName, false);
+        }
+    }
+
+    @Test
     public void testRateLimitProgressionWithOutOfRangeInitialBacklog() throws Exception {
         String topicName = newTopicName();
         String subscription = "s-range";
