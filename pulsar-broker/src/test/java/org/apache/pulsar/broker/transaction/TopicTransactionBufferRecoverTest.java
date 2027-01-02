@@ -21,7 +21,6 @@ package org.apache.pulsar.broker.transaction;
 import static org.apache.pulsar.common.naming.SystemTopicNames.TRANSACTION_BUFFER_SNAPSHOT;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doCallRealMethod;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
@@ -42,10 +41,9 @@ import java.util.LinkedList;
 import java.util.List;
 import java.util.NavigableMap;
 import java.util.Optional;
-import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.TimeoutException;
 import lombok.Cleanup;
 import lombok.CustomLog;
 import org.apache.bookkeeper.mledger.AsyncCallbacks;
@@ -69,6 +67,7 @@ import org.apache.pulsar.broker.service.persistent.PersistentTopic;
 import org.apache.pulsar.broker.systopic.NamespaceEventsSystemTopicFactory;
 import org.apache.pulsar.broker.systopic.SystemTopicClient;
 import org.apache.pulsar.broker.transaction.buffer.AbortedTxnProcessor;
+import org.apache.pulsar.broker.transaction.buffer.TransactionBuffer;
 import org.apache.pulsar.broker.transaction.buffer.impl.SingleSnapshotAbortedTxnProcessorImpl;
 import org.apache.pulsar.broker.transaction.buffer.impl.TableView;
 import org.apache.pulsar.broker.transaction.buffer.impl.TopicTransactionBuffer;
@@ -115,6 +114,8 @@ public class TopicTransactionBufferRecoverTest extends TransactionTestBase {
     private static final int NUM_PARTITIONS = 16;
     @BeforeMethod
     protected void setup() throws Exception {
+        // The configuration is reused. Tests that need segmented snapshots enable them explicitly.
+        conf.setTransactionBufferSegmentedSnapshotEnabled(false);
         conf.getProperties().setProperty("brokerClient_operationTimeoutMs", Integer.valueOf(10 * 1000).toString());
         setUpBase(1, NUM_PARTITIONS, RECOVER_COMMIT, 0);
         admin.topics().createNonPartitionedTopic(RECOVER_ABORT);
@@ -252,79 +253,67 @@ public class TopicTransactionBufferRecoverTest extends TransactionTestBase {
 
     }
 
-    private void makeTBSnapshotReaderTimeoutIfFirstRead(TopicName topicName) throws Exception {
-        SystemTopicClient.Reader<?> mockReader = mock(SystemTopicClient.Reader.class);
-        AtomicBoolean isFirstCallOfMethodHasMoreEvents = new AtomicBoolean();
-        AtomicBoolean isFirstCallOfMethodHasReadNext = new AtomicBoolean();
-        AtomicBoolean isFirstCallOfMethodHasReadNextAsync = new AtomicBoolean();
-
-        doAnswer(invocation -> {
-            if (isFirstCallOfMethodHasMoreEvents.compareAndSet(false, true)){
-                return true;
-            } else {
-                return false;
-            }
-        }).when(mockReader).hasMoreEvents();
-
-        doAnswer(invocation -> {
-            if (isFirstCallOfMethodHasReadNext.compareAndSet(false, true)){
-                // Just stuck the thread.
-                Thread.sleep(3600 * 1000);
-            }
-            return null;
-        }).when(mockReader).readNext();
-
-        doAnswer(invocation -> {
-            CompletableFuture<Message<?>> future = new CompletableFuture<>();
-            new Thread(() -> {
-                if (isFirstCallOfMethodHasReadNextAsync.compareAndSet(false, true)){
-                    // Just stuck the thread.
-                    try {
-                        Thread.sleep(3600 * 1000);
-                    } catch (InterruptedException e) {
-                    }
-                    future.complete(null);
-                } else {
-                    future.complete(null);
-                }
-            }).start();
-            return future;
-        }).when(mockReader).readNextAsync();
-
-        when(mockReader.closeAsync()).thenReturn(CompletableFuture.completedFuture(null));
-
-        for (PulsarService pulsarService : pulsarServiceList){
-            // Init prop: lastMessageIdInBroker.
-            final SystemTopicTxnBufferSnapshotService<?> tbSnapshotService =
-                    pulsarService.getTransactionBufferSnapshotServiceFactory().getTxnBufferSnapshotService();
-            SystemTopicTxnBufferSnapshotService<?> spyTbSnapshotService = spy(tbSnapshotService);
-            doAnswer(invocation -> CompletableFuture.completedFuture(mockReader))
-                    .when(spyTbSnapshotService).createReader(topicName);
-            Field field =
-                    TransactionBufferSnapshotServiceFactory.class.getDeclaredField("txnBufferSnapshotService");
-            field.setAccessible(true);
-            field.set(pulsarService.getTransactionBufferSnapshotServiceFactory(), spyTbSnapshotService);
-        }
-    }
-
-    @Test(timeOut = 60 * 1000)
+    @Test(timeOut = 60_000)
+    @SuppressWarnings("unchecked")
     public void testTBRecoverCanRetryIfTimeoutRead() throws Exception {
-        String topicName = String.format("persistent://%s/%s", NAMESPACE1,
-                "tx_recover_" + UUID.randomUUID().toString().replaceAll("-", "_"));
+        // Snapshot readers are cached by namespace. Give this recovery its own reader and table view.
+        String namespace = TENANT + "/snapshot-timeout";
+        admin.namespaces().createNamespace(namespace);
+        TopicName topic = TopicName.get("persistent://" + namespace + "/tx-recover");
+        var pulsar = pulsarServiceList.get(0);
+        var factory = spy(pulsar.getTransactionBufferSnapshotServiceFactory());
+        var service = spy(factory.getTxnBufferSnapshotService());
+        SystemTopicClient.Reader<TransactionBufferSnapshot> reader = mock(SystemTopicClient.Reader.class);
+        when(reader.hasMoreEventsAsync()).thenReturn(CompletableFuture.completedFuture(true));
+        when(reader.readNextAsync()).thenReturn(new CompletableFuture<>());
+        when(reader.closeAsync()).thenReturn(CompletableFuture.completedFuture(null));
+        doReturn(CompletableFuture.completedFuture(reader)).doCallRealMethod().when(service).createReader(topic);
+        var view = new TableView<TransactionBufferSnapshot>(service::createReader, 2_000, pulsar.getExecutor());
+        doReturn(view).when(service).getTableView(any());
+        doReturn(service).when(factory).getTxnBufferSnapshotService();
 
-        // Make race condition of "getLastMessageId" and "compaction" to make recover can't complete.
-        makeTBSnapshotReaderTimeoutIfFirstRead(TopicName.get(topicName));
-        // Verify( Cmd-PRODUCER will wait for TB recover finished )
-        Producer<String> producer = pulsarClient.newProducer(Schema.STRING)
-                .topic(topicName)
-                .sendTimeout(0, TimeUnit.SECONDS)
-                .enableBatching(false)
-                .batchingMaxMessages(2)
-                .create();
+        // Producer creation can complete before recovery. Observe the actual buffers across the reconnect.
+        var firstBuffer = new CompletableFuture<TransactionBuffer>();
+        var nextBuffer = new CompletableFuture<TransactionBuffer>();
+        var provider = pulsar.getTransactionBufferProvider();
+        doReturn(factory).when(pulsar).getTransactionBufferSnapshotServiceFactory();
+        pulsar.setTransactionBufferProvider(originTopic -> {
+            var buffer = provider.newTransactionBuffer(originTopic);
+            if (topic.toString().equals(originTopic.getName()) && !firstBuffer.complete(buffer)) {
+                nextBuffer.complete(buffer);
+            }
+            return buffer;
+        });
+        try {
+            @Cleanup
+            Producer<String> producer = pulsarClient.newProducer(Schema.STRING)
+                    .topic(topic.toString()).enableBatching(false).create();
+            var first = firstBuffer.get(10, TimeUnit.SECONDS);
+            assertThatThrownBy(() -> first.checkIfTBRecoverCompletely().get(10, TimeUnit.SECONDS))
+                    .hasRootCauseInstanceOf(TimeoutException.class);
+            verify(reader).readNextAsync();
+            verify(reader).closeAsync();
 
-        // cleanup.
-        producer.close();
-        admin.topics().delete(topicName, false);
+            // The same producer should reconnect and trigger a fresh read after the failed topic closes.
+            var retry = nextBuffer.get(15, TimeUnit.SECONDS);
+            assertNotSame(retry, first);
+            retry.checkIfTBRecoverCompletely().get(10, TimeUnit.SECONDS);
+            verify(service, times(2)).createReader(topic);
+
+            @Cleanup
+            Consumer<String> consumer = pulsarClient.newConsumer(Schema.STRING)
+                    .topic(topic.toString()).subscriptionName(SUBSCRIPTION_NAME).subscribe();
+            Transaction txn = pulsarClient.newTransaction().build().get(10, TimeUnit.SECONDS);
+            producer.newMessage(txn).value("after-recovery").sendAsync().get(10, TimeUnit.SECONDS);
+            txn.commit().get(10, TimeUnit.SECONDS);
+            Message<String> message = consumer.receive(5, TimeUnit.SECONDS);
+            assertNotNull(message);
+            assertEquals(message.getValue(), "after-recovery");
+            consumer.acknowledge(message);
+        } finally {
+            pulsar.setTransactionBufferProvider(provider);
+            doCallRealMethod().when(pulsar).getTransactionBufferSnapshotServiceFactory();
+        }
     }
 
     private void testTakeSnapshot() throws Exception {
