@@ -135,6 +135,7 @@ public class FunctionConfigUtilsTest {
 
         // add default resources
         functionConfig.setResources(Resources.getDefaultResources());
+        functionConfig.setSubscriptionPosition(SubscriptionInitialPosition.Latest);
         // set default cleanupSubscription config
         functionConfig.setCleanupSubscription(true);
         assertEquals(
@@ -250,6 +251,36 @@ public class FunctionConfigUtilsTest {
     }
 
     @Test
+    public void testUpdateSubscriptionPosition() {
+        FunctionConfig existing = createFunctionConfig();
+        existing.setSubscriptionPosition(SubscriptionInitialPosition.Latest);
+        FunctionConfig update = FunctionConfig.builder().tenant(existing.getTenant())
+                .namespace(existing.getNamespace()).name(existing.getName()).build();
+        update.setSubscriptionPosition(SubscriptionInitialPosition.Earliest);
+        FunctionConfig merged = FunctionConfigUtils.validateUpdate(existing, update);
+        assertEquals(merged.getSubscriptionPosition(), SubscriptionInitialPosition.Earliest);
+        assertEquals(merged.getForwardSourceMessageProperty(), Boolean.FALSE);
+        update.setSubscriptionPosition(SubscriptionInitialPosition.Latest);
+        assertEquals(FunctionConfigUtils.validateUpdate(merged, update).getSubscriptionPosition(),
+                SubscriptionInitialPosition.Latest);
+    }
+
+    @Test
+    public void testUpdateForwardSourceMessageProperty() {
+        FunctionConfig existing = createFunctionConfig();
+        FunctionConfig update = FunctionConfig.builder().tenant(existing.getTenant())
+                .namespace(existing.getNamespace()).name(existing.getName()).forwardSourceMessageProperty(true).build();
+        FunctionConfig merged = FunctionConfigUtils.validateUpdate(existing, update);
+        assertEquals(merged.getForwardSourceMessageProperty(), Boolean.TRUE);
+        assertEquals(merged.getSubscriptionPosition(), SubscriptionInitialPosition.Earliest);
+        update.setForwardSourceMessageProperty(false);
+        update.setParallelism(2);
+        merged = FunctionConfigUtils.validateUpdate(merged, update);
+        assertEquals(merged.getForwardSourceMessageProperty(), Boolean.FALSE);
+        assertEquals(merged.getParallelism(), Integer.valueOf(2));
+    }
+
+    @Test
     public void testMergePulsarClientMemoryLimit() {
         FunctionConfig functionConfig = createFunctionConfig();
         functionConfig.setPulsarClientMemoryLimit(new MemoryLimit().setLimitInBytes(1024L));
@@ -304,6 +335,7 @@ public class FunctionConfigUtilsTest {
 
         // add default resources
         functionConfig.setResources(Resources.getDefaultResources());
+        functionConfig.setSubscriptionPosition(SubscriptionInitialPosition.Latest);
         // set default cleanupSubscription config
         functionConfig.setCleanupSubscription(true);
         assertEquals(
@@ -1398,15 +1430,18 @@ public class FunctionConfigUtilsTest {
         FunctionConfig existingConfig =
                 FunctionConfigUtils.convertFromDetails(FunctionConfigUtils.convert(functionConfig));
 
-        FunctionConfig mergedConfig = FunctionConfigUtils.validateUpdate(existingConfig,
-                createUpdatedFunctionConfig("batchBuilder", "KEY_BASED"));
+        // Change only the batch builder. The default fixture also explicitly sets forwarding to false.
+        FunctionConfig update = FunctionConfig.builder().tenant(existingConfig.getTenant())
+                .namespace(existingConfig.getNamespace()).name(existingConfig.getName())
+                .batchBuilder("KEY_BASED").build();
+        FunctionConfig mergedConfig = FunctionConfigUtils.validateUpdate(existingConfig, update);
         assertThat(mergedConfig).isNotEqualTo(existingConfig);
         ProducerSpec producerSpec = FunctionConfigUtils.convert(mergedConfig).getSink().getProducerSpec();
         assertThat(producerSpec.getBatchBuilder()).isEqualTo("KEY_BASED");
         assertThat(producerSpec.getMaxPendingMessages()).isEqualTo(100);
 
-        mergedConfig = FunctionConfigUtils.validateUpdate(existingConfig,
-                createUpdatedFunctionConfig("batchBuilder", "DEFAULT"));
+        update.setBatchBuilder("DEFAULT");
+        mergedConfig = FunctionConfigUtils.validateUpdate(existingConfig, update);
         assertThat(mergedConfig).isEqualTo(existingConfig);
     }
 

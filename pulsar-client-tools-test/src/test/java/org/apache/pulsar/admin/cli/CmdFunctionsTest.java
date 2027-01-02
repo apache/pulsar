@@ -843,6 +843,14 @@ public class CmdFunctionsTest {
     }
 
     @Test
+    public void testUpdateExplicitLatestPosition() throws Exception {
+        cmd.run(new String[] {"update", "--name", FN_NAME, "--jar", JAR_NAME, "--subs-position", "Latest"});
+        UpdateOptionsImpl options = new UpdateOptionsImpl();
+        options.setResetSubscriptionPosition(true);
+        verify(functions).updateFunction(any(FunctionConfig.class), anyString(), eq(options));
+    }
+
+    @Test
     public void testListFunctions() throws Exception {
         cmd.run(new String[] {
             "list",

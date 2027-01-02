@@ -24,6 +24,8 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
 import com.google.gson.Gson;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
 import jakarta.ws.rs.core.Response;
 import jakarta.ws.rs.core.StreamingOutput;
 import java.io.File;
@@ -44,6 +46,7 @@ import org.apache.pulsar.functions.proto.FunctionDetails;
 import org.apache.pulsar.functions.proto.FunctionMetaData;
 import org.apache.pulsar.functions.proto.ProcessingGuarantees;
 import org.apache.pulsar.functions.proto.SourceSpec;
+import org.apache.pulsar.functions.proto.SubscriptionPosition;
 import org.apache.pulsar.functions.utils.FunctionConfigUtils;
 import org.apache.pulsar.functions.worker.rest.api.FunctionsImplV2;
 import org.apache.pulsar.functions.worker.rest.api.v3.AbstractFunctionApiResourceTest;
@@ -84,6 +87,44 @@ public class FunctionApiV2ResourceTest extends AbstractFunctionApiResourceTest {
                                   UpdateOptionsImpl updateOptions) throws IOException {
         resource.updateFunction(tenant, namespace, functionName, uploadedInputStream, fileDetail, functionPkgUrl,
                 FunctionConfigUtils.convert(functionConfig).toJson(), authParams);
+    }
+
+    @Test
+    public void testUpdateExplicitSourceDefaults() {
+        FunctionDetails existing = mockedFunctionMetadata.getFunctionDetails();
+        existing.getSource().setSubscriptionPosition(SubscriptionPosition.EARLIEST);
+        existing.getSink().setForwardSourceMessageProperty(true);
+        mockedFunctionMetadata.setPackageLocation().setPackagePath(getPulsarApiExamplesNar().toURI().toString());
+        when(mockedManager.containsFunction(TENANT, NAMESPACE, FUNCTION)).thenReturn(true);
+        JsonObject update = JsonParser.parseString(existing.toJson()).getAsJsonObject();
+        update.getAsJsonObject("source").addProperty("subscriptionPosition", "LATEST");
+        update.getAsJsonObject("sink").addProperty("forwardSourceMessageProperty", false);
+        resource.updateFunction(TENANT, NAMESPACE, FUNCTION, null, null, null, update.toString(), null);
+
+        ArgumentCaptor<FunctionMetaData> metadata = ArgumentCaptor.forClass(FunctionMetaData.class);
+        verify(mockedManager).updateFunctionOnLeader(metadata.capture(), eq(false));
+        FunctionDetails details = metadata.getValue().getFunctionDetails();
+        assertEquals(details.getSource().getSubscriptionPosition(), SubscriptionPosition.LATEST);
+        assertEquals(details.getSink().isForwardSourceMessageProperty(), false);
+    }
+
+    @Test
+    public void testUpdateParallelismKeepsOmittedSubscriptionPosition() {
+        mockedFunctionMetadata.getFunctionDetails().getSource().setSubscriptionPosition(SubscriptionPosition.EARLIEST);
+        mockedFunctionMetadata.setPackageLocation().setPackagePath(getPulsarApiExamplesNar().toURI().toString());
+        when(mockedManager.containsFunction(TENANT, NAMESPACE, FUNCTION)).thenReturn(true);
+
+        JsonObject update = JsonParser.parseString(mockedFunctionMetadata.getFunctionDetails().toJson())
+                .getAsJsonObject();
+        update.addProperty("parallelism", PARALLELISM + 1);
+        update.getAsJsonObject("source").remove("subscriptionPosition");
+        resource.updateFunction(TENANT, NAMESPACE, FUNCTION, null, null, null, update.toString(), null);
+
+        ArgumentCaptor<FunctionMetaData> metadata = ArgumentCaptor.forClass(FunctionMetaData.class);
+        verify(mockedManager).updateFunctionOnLeader(metadata.capture(), eq(false));
+        FunctionDetails details = metadata.getValue().getFunctionDetails();
+        assertEquals(details.getParallelism(), PARALLELISM + 1);
+        assertEquals(details.getSource().getSubscriptionPosition(), SubscriptionPosition.EARLIEST);
     }
 
     @Test(dataProvider = "legacyProducerUpdates")

@@ -19,6 +19,8 @@
 package org.apache.pulsar.functions.worker.rest.api;
 
 import com.google.gson.Gson;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import jakarta.ws.rs.core.Response;
 import java.io.InputStream;
@@ -31,6 +33,7 @@ import org.apache.pulsar.broker.authentication.AuthenticationParameters;
 import org.apache.pulsar.client.api.CompressionType;
 import org.apache.pulsar.common.functions.FunctionConfig;
 import org.apache.pulsar.common.functions.FunctionState;
+import org.apache.pulsar.common.functions.UpdateOptionsImpl;
 import org.apache.pulsar.common.io.ConnectorDefinition;
 import org.apache.pulsar.common.policies.data.FunctionStatus;
 import org.apache.pulsar.common.util.RestException;
@@ -125,13 +128,32 @@ public class FunctionsImplV2 implements FunctionsV2<PulsarWorkerService> {
                                    AuthenticationParameters authParams) {
 
         FunctionDetails functionDetails = new FunctionDetails();
+        FunctionConfig functionConfig;
+        boolean hasProducerSpec;
+        JsonObject json;
+        UpdateOptionsImpl options = new UpdateOptionsImpl();
         try {
             functionDetails.parseFromJson(functionDetailsJson);
+            hasProducerSpec = functionDetails.getSink().hasProducerSpec();
+            functionConfig = FunctionConfigUtils.convertFromDetails(functionDetails);
+            json = JsonParser.parseString(functionDetailsJson).getAsJsonObject();
+            JsonElement source = json.get("source");
+            JsonElement position = source instanceof JsonObject sourceSpec ? sourceSpec.get("subscriptionPosition")
+                    : null;
+            if (position == null || position.isJsonNull()) {
+                functionConfig.setSubscriptionPosition(null);
+            } else {
+                options.setResetSubscriptionPosition(true);
+            }
+            JsonElement forwarding = json.get("sink") instanceof JsonObject sink
+                    ? sink.get("forwardSourceMessageProperty") : null;
+            if (forwarding != null && !forwarding.isJsonNull()) {
+                functionConfig.setForwardSourceMessageProperty(
+                        functionDetails.getSink().isForwardSourceMessageProperty());
+            }
         } catch (Exception e) {
             throw new RestException(Response.Status.BAD_REQUEST, e.getMessage());
         }
-        boolean hasProducerSpec = functionDetails.getSink().hasProducerSpec();
-        FunctionConfig functionConfig = FunctionConfigUtils.convertFromDetails(functionDetails);
         // V2 updates historically did not overwrite stored values with these protobuf defaults.
         if (functionConfig.getUserConfig().isEmpty() && functionConfig.getWindowConfig() == null) {
             functionConfig.setUserConfig(null);
@@ -158,8 +180,8 @@ public class FunctionsImplV2 implements FunctionsV2<PulsarWorkerService> {
             }
             if (producerConfig.getBatchingConfig() != null) {
                 // LightProto and BatchingConfig both use a primitive boolean and lose field presence.
-                var batching = JsonParser.parseString(functionDetailsJson).getAsJsonObject()
-                        .getAsJsonObject("sink").getAsJsonObject("producerSpec").getAsJsonObject("batchingSpec");
+                var batching = json.getAsJsonObject("sink").getAsJsonObject("producerSpec")
+                        .getAsJsonObject("batchingSpec");
                 preserveBatchingEnabled = !batching.has("enabled") || batching.get("enabled").isJsonNull();
                 if (!batching.has("batchingMaxPublishDelayMs")) {
                     producerConfig.getBatchingConfig().setBatchingMaxPublishDelayMs(null);
@@ -168,7 +190,7 @@ public class FunctionsImplV2 implements FunctionsV2<PulsarWorkerService> {
         }
 
         delegate.updateFunction(tenant, namespace, functionName, uploadedInputStream, fileDetail,
-                functionPkgUrl, functionConfig, authParams, null, preserveBatchingEnabled);
+                functionPkgUrl, functionConfig, authParams, options, preserveBatchingEnabled);
         return Response.ok().build();
     }
 

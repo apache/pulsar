@@ -39,6 +39,7 @@ import lombok.CustomLog;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.pulsar.broker.authentication.AuthenticationParameters;
 import org.apache.pulsar.client.admin.PulsarAdminException;
+import org.apache.pulsar.client.api.SubscriptionInitialPosition;
 import org.apache.pulsar.common.functions.FunctionConfig;
 import org.apache.pulsar.common.functions.FunctionDefinition;
 import org.apache.pulsar.common.functions.UpdateOptionsImpl;
@@ -317,6 +318,17 @@ public class FunctionsImpl extends ComponentImpl implements Functions<PulsarWork
 
         FunctionConfig existingFunctionConfig = FunctionConfigUtils
                 .convertFromDetails(existingComponent.getFunctionDetails());
+        // Older v3 clients send Latest even when the user omitted the position.
+        if (functionConfig.getSubscriptionPosition() == SubscriptionInitialPosition.Latest
+                && (updateOptions == null || !updateOptions.isResetSubscriptionPosition())) {
+            functionConfig.setSubscriptionPosition(null);
+        }
+        if (functionConfig.getForwardSourceMessageProperty() != null) {
+            boolean stored = existingComponent.getFunctionDetails().getSink().isForwardSourceMessageProperty();
+            existingFunctionConfig.setForwardSourceMessageProperty(stored);
+            functionConfig.setForwardSourceMessageProperty(functionConfig.getForwardSourceMessageProperty()
+                    && (stored || worker().getWorkerConfig().isForwardSourceMessageProperty()));
+        }
         if (preserveBatchingEnabled) {
             var existingBatching = existingFunctionConfig.getProducerConfig().getBatchingConfig();
             functionConfig.getProducerConfig().getBatchingConfig()
@@ -417,6 +429,16 @@ public class FunctionsImpl extends ComponentImpl implements Functions<PulsarWork
             });
             details.getSource().clearSkipToLatest();
             details.copyFrom(functionDetails);
+
+            // LightProto copyFrom skips Latest and false. Apply explicit resets to the merged details.
+            if (functionConfig.getSubscriptionPosition() != null) {
+                functionMetaDataObj.getFunctionDetails().getSource()
+                        .setSubscriptionPosition(functionDetails.getSource().getSubscriptionPosition());
+            }
+            if (functionConfig.getForwardSourceMessageProperty() != null) {
+                functionMetaDataObj.getFunctionDetails().getSink()
+                        .setForwardSourceMessageProperty(functionConfig.getForwardSourceMessageProperty());
+            }
 
             // update auth data if need
             if (worker().getWorkerConfig().isAuthenticationEnabled()) {

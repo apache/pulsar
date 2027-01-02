@@ -18,11 +18,13 @@
  */
 package org.apache.pulsar.functions.worker.rest.api.v3;
 
+import static org.apache.pulsar.client.api.SubscriptionInitialPosition.Latest;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
@@ -58,6 +60,7 @@ import org.apache.pulsar.functions.proto.FunctionMetaData;
 import org.apache.pulsar.functions.proto.ProcessingGuarantees;
 import org.apache.pulsar.functions.proto.ProducerSpec;
 import org.apache.pulsar.functions.proto.SourceSpec;
+import org.apache.pulsar.functions.proto.SubscriptionPosition;
 import org.apache.pulsar.functions.source.TopicSchema;
 import org.apache.pulsar.functions.utils.FunctionConfigUtils;
 import org.apache.pulsar.functions.worker.WorkerConfig;
@@ -591,6 +594,63 @@ public class FunctionApiV3ResourceTest extends AbstractFunctionApiResourceTest {
     }
 
     @Test
+    public void testLegacyLatestDefaultDoesNotResetPosition() {
+        mockedFunctionMetadata.getFunctionDetails().getSource().setSubscriptionPosition(SubscriptionPosition.EARLIEST);
+        FunctionConfig update = new FunctionConfig();
+        update.setSubscriptionPosition(Latest);
+        update.setParallelism(PARALLELISM + 1);
+        assertThat(updateAndGetSource(update).getSubscriptionPosition()).isEqualTo(SubscriptionPosition.EARLIEST);
+    }
+
+    @Test
+    public void testPreserveEnabledForwardingWhenWorkerSettingIsOff() {
+        mockedWorkerService.getWorkerConfig().setForwardSourceMessageProperty(false);
+        mockedFunctionMetadata.getFunctionDetails().getSink().setForwardSourceMessageProperty(true);
+        FunctionConfig update = new FunctionConfig();
+        update.setForwardSourceMessageProperty(true);
+        update.setParallelism(PARALLELISM + 1);
+        assertThat(updateAndGetDetails(update).getSink().isForwardSourceMessageProperty()).isTrue();
+    }
+
+    @Test
+    public void testResetFunctionSourceOptions() {
+        FunctionDetails existing = mockedFunctionMetadata.getFunctionDetails();
+        existing.getSource().setSubscriptionPosition(SubscriptionPosition.EARLIEST);
+        existing.getSink().setForwardSourceMessageProperty(true);
+        FunctionConfig update = new FunctionConfig();
+        update.setSubscriptionPosition(Latest);
+        update.setForwardSourceMessageProperty(false);
+        update.setParallelism(PARALLELISM + 1);
+
+        UpdateOptionsImpl options = new UpdateOptionsImpl();
+        options.setResetSubscriptionPosition(true);
+        FunctionDetails updated = updateAndGetDetails(update, options);
+        assertThat(updated.getSource().getSubscriptionPosition()).isEqualTo(SubscriptionPosition.LATEST);
+        assertThat(updated.getSink().isForwardSourceMessageProperty()).isFalse();
+        assertThat(updated.getParallelism()).isEqualTo(PARALLELISM + 1);
+    }
+
+    @DataProvider
+    public Object[][] unchangedForwarding() {
+        return new Object[][] {{true, false, false}, {false, true, false}, {false, true, true}};
+    }
+
+    @Test(dataProvider = "unchangedForwarding")
+    public void testUpdateWithUnchangedEffectiveForwarding(boolean workerEnabled, boolean requested, boolean stored) {
+        mockedWorkerService.getWorkerConfig().setForwardSourceMessageProperty(workerEnabled);
+        mockedFunctionMetadata.getFunctionDetails().getSink().setForwardSourceMessageProperty(stored);
+        mockedFunctionMetadata.setPackageLocation().setPackagePath(getPulsarApiExamplesNar().toURI().toString());
+        when(mockedManager.containsFunction(TENANT, NAMESPACE, FUNCTION)).thenReturn(true);
+        FunctionConfig update = new FunctionConfig();
+        update.setForwardSourceMessageProperty(requested);
+
+        assertThatThrownBy(() -> updateFunction(TENANT, NAMESPACE, FUNCTION, null, null, null, update, null, null))
+                .isInstanceOf(RestException.class)
+                .hasMessage("Update contains no change");
+        verify(mockedManager, never()).updateFunctionOnLeader(any(), eq(false));
+    }
+
+    @Test
     public void testUpdateFunctionWithOnlyBatchBuilderChange() {
         mockedFunctionMetadata.getFunctionDetails().getSink().setProducerSpec()
                 .setBatchBuilder("DEFAULT").setMaxPendingMessages(100);
@@ -698,9 +758,13 @@ public class FunctionApiV3ResourceTest extends AbstractFunctionApiResourceTest {
     }
 
     private FunctionDetails updateAndGetDetails(FunctionConfig update) {
+        return updateAndGetDetails(update, null);
+    }
+
+    private FunctionDetails updateAndGetDetails(FunctionConfig update, UpdateOptionsImpl options) {
         when(mockedManager.containsFunction(TENANT, NAMESPACE, FUNCTION)).thenReturn(true);
         mockedFunctionMetadata.setPackageLocation().setPackagePath(getPulsarApiExamplesNar().toURI().toString());
-        updateFunction(TENANT, NAMESPACE, FUNCTION, null, null, null, update, null, null);
+        updateFunction(TENANT, NAMESPACE, FUNCTION, null, null, null, update, null, options);
         ArgumentCaptor<FunctionMetaData> metadata = ArgumentCaptor.forClass(FunctionMetaData.class);
         verify(mockedManager).updateFunctionOnLeader(metadata.capture(), eq(false));
         return metadata.getValue().getFunctionDetails();

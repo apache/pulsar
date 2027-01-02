@@ -655,6 +655,7 @@ public class SchedulerManagerTest {
                 .setNamespace("namespace-1").setTenant("tenant-1").setParallelism(3);
         function2.getFunctionDetails().setSource().setCleanupSubscription(true);
         function2.setVersion(version);
+        function2.getFunctionDetails().setSink().setForwardSourceMessageProperty(true);
         functionMetaDataList.add(function1);
         functionMetaDataList.add(function2);
         doReturn(functionMetaDataList).when(functionMetaDataManager).getAllFunctionMetaData();
