@@ -47,6 +47,8 @@ public class PartitionedTopicProducerStatsRecorderImpl extends ProducerStatsReco
 
     void reset() {
         super.reset();
+        sendMsgsRateAggregate.reset();
+        sendBytesRateAggregate.reset();
         partitions = 0;
         pendingQueueSize = 0;
     }
