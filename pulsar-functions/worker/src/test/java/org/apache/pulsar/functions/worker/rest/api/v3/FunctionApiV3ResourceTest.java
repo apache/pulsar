@@ -23,6 +23,8 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
@@ -32,12 +34,16 @@ import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.fail;
 import jakarta.ws.rs.core.Response;
 import jakarta.ws.rs.core.StreamingOutput;
+import java.io.ByteArrayInputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -70,6 +76,7 @@ import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 public class FunctionApiV3ResourceTest extends AbstractFunctionApiResourceTest {
+    private static final String PACKAGE_NAME = "function://" + TENANT + "/" + NAMESPACE + "/" + FUNCTION;
     private FunctionsImpl resource;
     @Override
     protected void doSetup() {
@@ -344,6 +351,79 @@ public class FunctionApiV3ResourceTest extends AbstractFunctionApiResourceTest {
         functionConfig.setOutputSerdeClassName(OUTPUT_SERDE_CLASS_NAME);
         registerFunction(TENANT, NAMESPACE, FUNCTION, null, null, filePackageUrl, functionConfig);
 
+    }
+
+    private FunctionMetaData updatePythonFunction(String existingPackage, InputStream input, String url,
+                                                  FunctionConfig update) throws Exception {
+        when(mockedManager.containsFunction(TENANT, NAMESPACE, FUNCTION)).thenReturn(true);
+        mockedFunctionMetadata.setVersion(1);
+        mockedFunctionMetadata.getFunctionDetails().setRuntime(FunctionDetails.Runtime.PYTHON);
+        mockedFunctionMetadata.setPackageLocation().setPackagePath(existingPackage).setOriginalFileName("old.py");
+        doAnswer(invocation -> {
+            Files.writeString(Path.of(invocation.getArgument(1, String.class)), "print('old')");
+            return null;
+        }).when(mockedPackages).download(eq(existingPackage), anyString());
+
+        updateFunction(TENANT, NAMESPACE, FUNCTION, input, input == null ? null : mockedFormData, url,
+                update, null, null);
+        ArgumentCaptor<FunctionMetaData> metadata = ArgumentCaptor.forClass(FunctionMetaData.class);
+        verify(mockedManager).updateFunctionOnLeader(metadata.capture(), eq(false));
+        return metadata.getValue();
+    }
+
+    @DataProvider
+    public Object[][] existingPackages() {
+        return new Object[][] {
+                {PACKAGE_NAME + "@1", false},
+                {"file:///missing/old.py", false},
+                {"https://example.invalid/old.py", true}
+        };
+    }
+
+    @Test(dataProvider = "existingPackages")
+    public void testUpdateManagedFunctionWithReplacement(String packagePath, boolean externallyManaged)
+            throws Exception {
+        when(mockedRuntimeFactory.externallyManaged()).thenReturn(externallyManaged);
+        when(mockedFormData.getFileName()).thenReturn("new.py");
+        byte[] replacement = "print('new')".getBytes(StandardCharsets.UTF_8);
+        doAnswer(invocation -> {
+            // The worker deletes the temporary file when the update returns.
+            assertThat(Files.readAllBytes(Path.of(invocation.getArgument(2, String.class)))).isEqualTo(replacement);
+            return null;
+        }).when(mockedPackages).upload(any(), anyString(), anyString());
+
+        try (InputStream input = new ByteArrayInputStream(replacement)) {
+            FunctionMetaData updated = updatePythonFunction(packagePath, input, null, new FunctionConfig());
+            assertThat(updated.getVersion()).isEqualTo(2);
+            assertThat(updated.getPackageLocation().getPackagePath()).isEqualTo(PACKAGE_NAME + "@2");
+            assertThat(updated.getPackageLocation().getOriginalFileName()).isEqualTo("new.py");
+        }
+        verify(mockedPackages).upload(any(), eq(PACKAGE_NAME + "@2"), anyString());
+        verify(mockedPackages, never()).download(anyString(), anyString());
+    }
+
+    @Test
+    public void testUpdateManagedFunctionPrefersExplicitUrl() throws Exception {
+        String url = PACKAGE_NAME + "@7";
+        try (InputStream input = new ByteArrayInputStream("print('ignored')".getBytes(StandardCharsets.UTF_8))) {
+            FunctionMetaData updated = updatePythonFunction(PACKAGE_NAME + "@1", input, url, new FunctionConfig());
+            assertThat(updated.getPackageLocation().getPackagePath()).isEqualTo(url);
+        }
+        verify(mockedPackages).download(eq(url), anyString());
+        verify(mockedPackages, never()).upload(any(), anyString(), anyString());
+    }
+
+    @Test
+    public void testUpdateManagedFunctionConfigOnly() throws Exception {
+        FunctionConfig update = new FunctionConfig();
+        update.setParallelism(PARALLELISM + 1);
+
+        FunctionMetaData updated = updatePythonFunction(PACKAGE_NAME + "@1", null, null, update);
+        assertThat(updated.getVersion()).isEqualTo(2);
+        assertThat(updated.getFunctionDetails().getParallelism()).isEqualTo(PARALLELISM + 1);
+        assertThat(updated.getPackageLocation().getPackagePath()).isEqualTo(PACKAGE_NAME + "@1");
+        assertThat(updated.getPackageLocation().getOriginalFileName()).isEqualTo("old.py");
+        verify(mockedPackages, never()).upload(any(), anyString(), anyString());
     }
 
     @Test

@@ -428,28 +428,6 @@ public abstract class ComponentImpl implements Component<PulsarWorkerService> {
                         .attr("packagePath", packageLocationMetaDataBuilder.getPackagePath())
 
                         .log("Uploading package to");
-            } else if (functionMetaData.getPackageLocation().getPackagePath().startsWith(Utils.HTTP)
-                    || functionMetaData.getPackageLocation().getPackagePath().startsWith(Utils.FILE)) {
-                // Package URLs may not be strict URIs; keep URL(String)'s lenient parsing.
-                @SuppressWarnings("deprecation")
-                String fileName =
-                        new File(new URL(functionMetaData.getPackageLocation().getPackagePath()).toURI()).getName();
-                packageLocationMetaDataBuilder.setOriginalFileName(fileName);
-                if (isPackageManagementEnabled) {
-                    packageLocationMetaDataBuilder.setPackagePath(packageName.toString());
-                    worker().getBrokerAdmin().packages().upload(metadata,
-                            packageName.toString(), uploadedInputStreamAsFile.getAbsolutePath());
-                } else {
-                    packageLocationMetaDataBuilder.setPackagePath(createPackagePath(tenant, namespace, componentName,
-                            fileName));
-                    WorkerUtils.uploadFileToBookkeeper(packageLocationMetaDataBuilder.getPackagePath(),
-                            uploadedInputStreamAsFile, worker().getDlogNamespace());
-                }
-                log.info().attr("componentType", ComponentTypeUtils.toString(componentType))
-
-                        .attr("packagePath", packageLocationMetaDataBuilder.getPackagePath())
-
-                        .log("Uploading package to");
             } else {
                 packageLocationMetaDataBuilder.setOriginalFileName(fileDetail.getFileName());
                 if (isPackageManagementEnabled) {
@@ -474,9 +452,6 @@ public abstract class ComponentImpl implements Component<PulsarWorkerService> {
                 packageLocationMetaDataBuilder.setPackagePath("builtin://" + builtin);
             } else if (isPkgUrlProvided) {
                 packageLocationMetaDataBuilder.setPackagePath(functionPkgUrl);
-            } else if (functionMetaData.getPackageLocation().getPackagePath().startsWith(Utils.HTTP)
-                    || functionMetaData.getPackageLocation().getPackagePath().startsWith(Utils.FILE)) {
-                packageLocationMetaDataBuilder.setPackagePath(functionMetaData.getPackageLocation().getPackagePath());
             } else {
                 packageLocationMetaDataBuilder.setOriginalFileName(fileDetail.getFileName());
                 if (isPackageManagementEnabled) {
@@ -2137,6 +2112,8 @@ public abstract class ComponentImpl implements Component<PulsarWorkerService> {
         File componentPackageFile = null;
         if (isNotBlank(functionPkgUrl)) {
             componentPackageFile = getPackageFile(componentType, functionPkgUrl);
+        } else if (uploadedInputStream != null) {
+            componentPackageFile = WorkerUtils.dumpToTmpFile(uploadedInputStream);
         } else if (existingPackagePath.startsWith(Utils.FILE) || existingPackagePath.startsWith(Utils.HTTP)) {
             if (!worker().getPackageUrlValidator().isValidPackageUrl(componentType, existingPackagePath)) {
                 throw new IllegalArgumentException("Function Package url is not valid."
@@ -2151,8 +2128,6 @@ public abstract class ComponentImpl implements Component<PulsarWorkerService> {
             }
         } else if (Utils.hasPackageTypePrefix(existingPackagePath)) {
             componentPackageFile = getPackageFile(componentType, existingPackagePath);
-        } else if (uploadedInputStream != null) {
-            componentPackageFile = WorkerUtils.dumpToTmpFile(uploadedInputStream);
         } else if (!existingPackagePath.startsWith(Utils.BUILTIN)) {
             componentPackageFile = FunctionCommon.createPkgTempFile();
             componentPackageFile.deleteOnExit();
