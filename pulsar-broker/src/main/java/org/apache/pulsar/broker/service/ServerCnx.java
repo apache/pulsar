@@ -5173,6 +5173,17 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
         closeConsumer(consumer.consumerId(), assignedBrokerLookupData);
     }
 
+    @Override
+    public void closeConsumerIfRemoved(long consumerId) {
+        // Queue behind safelyRemoveConsumer even when the delete failed on the connection thread.
+        // A rejected unsubscribe leaves the consumer registered, and a new consumer can reuse its id.
+        ctx.executor().execute(() -> {
+            if (isActive && !hasConsumer(consumerId)) {
+                closeConsumer(consumerId, Optional.empty());
+            }
+        });
+    }
+
     private void closeConsumer(long consumerId, Optional<BrokerLookupData> assignedBrokerLookupData) {
         if (getRemoteEndpointProtocolVersion() >= v5.getValue()) {
             assignedBrokerLookupData.ifPresentOrElse(lookup -> {

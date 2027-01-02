@@ -108,6 +108,10 @@ public interface TransportCnx {
 
     void closeConsumer(Consumer consumer, Optional<BrokerLookupData> assignedBrokerLookupData);
 
+    /** Tell the client to reconnect if a failed unsubscribe already removed its consumer. */
+    default void closeConsumerIfRemoved(long consumerId) {
+    }
+
     boolean isPreciseDispatcherFlowControl();
 
     Promise<Void> newPromise();
