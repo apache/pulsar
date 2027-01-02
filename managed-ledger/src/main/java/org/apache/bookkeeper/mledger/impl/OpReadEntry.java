@@ -560,12 +560,12 @@ class OpReadEntry implements ReadEntriesCallback {
     }
 
     // Drop ownership before user code can re-enter. An old read only releases its own generation.
-    private void releaseRead() {
-        if (ownsRead) {
-            // The next admission acquires this slot with compareAndSet.
-            generation.reading.setRelease(false);
-            ownsRead = false;
+    private boolean releaseRead() {
+        if (!ownsRead) {
+            return true;
         }
+        ownsRead = false;
+        return generation.release();
     }
 
     private void completeNow(Object ctx) {
@@ -573,11 +573,11 @@ class OpReadEntry implements ReadEntriesCallback {
                 && !isStale()) {
             entries = cursor.filterReadEntries(entries, true);
         }
-        if (isStale()) {
+        boolean stale = isStale();
+        if (!releaseRead() || stale) {
             EntryImpl.releaseDiscarded(entries);
             entries.clear();
         }
-        releaseRead();
         try {
             callback.readEntriesComplete(entries, ctx);
         } catch (Throwable throwable) {

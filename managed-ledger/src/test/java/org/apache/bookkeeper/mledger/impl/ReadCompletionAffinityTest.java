@@ -435,6 +435,44 @@ public class ReadCompletionAffinityTest extends MockedBookKeeperTestCase {
         }
     }
 
+    @DataProvider
+    public Object[][] deletionBeforeDelivery() {
+        return new Object[][] {{true}, {false}};
+    }
+
+    @Test(dataProvider = "deletionBeforeDelivery", timeOut = 30000)
+    public void testFailedDeletionRestoresOnlyUndeliveredQueuedRead(boolean deleteFirst) throws Exception {
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open("completion-delete-" + deleteFirst,
+                defaultConfig().setReadEntriesCallbackInline(false));
+        CountDownLatch releaseWorker = new CountDownLatch(1);
+        try {
+            ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("cursor");
+            Position first = ledger.addEntry(new byte[] {1});
+            Position second = ledger.addEntry(new byte[] {2});
+            blockWorker(ledger, releaseWorker);
+            CompletableFuture<List<Position>> read = readPositions(cursor, 1);
+            assertThat(cursor.getReadPosition()).isEqualTo(second);
+            assertThat(cursor.getPendingReadOpsCount()).isZero();
+            assertThat(read).isNotDone();
+            if (!deleteFirst) {
+                releaseWorker.countDown();
+                assertThat(read.get(5, TimeUnit.SECONDS)).containsExactly(first);
+            }
+            var previous = cursor.changeStateToDeletingIfNotDeleted();
+            assertThat(cursor.reopenAfterFailedDeletion(previous)).isTrue();
+            releaseWorker.countDown();
+            if (deleteFirst) {
+                assertThat(read.get(5, TimeUnit.SECONDS)).isEmpty();
+            }
+            assertThat(readPositions(cursor, 1).get(5, TimeUnit.SECONDS))
+                    .containsExactly(deleteFirst ? first : second);
+            assertThat(cursor.getPendingReadOpsCount()).isZero();
+        } finally {
+            releaseWorker.countDown();
+            ledger.close();
+        }
+    }
+
     @Test(timeOut = 30000)
     public void testLegacyCachedReadOnLedgerWorkerQueuesAtDepthLimit() throws Exception {
         ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open("completion-legacy-depth-limit",

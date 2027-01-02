@@ -23,6 +23,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.isA;
 import static org.mockito.ArgumentMatchers.same;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doCallRealMethod;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
@@ -42,6 +43,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import lombok.Cleanup;
 import org.apache.bookkeeper.client.BKException;
 import org.apache.bookkeeper.client.api.LedgerEntries;
+import org.apache.bookkeeper.mledger.AsyncCallbacks.DeleteCallback;
 import org.apache.bookkeeper.mledger.AsyncCallbacks.ReadEntriesCallback;
 import org.apache.bookkeeper.mledger.Entry;
 import org.apache.bookkeeper.mledger.EntryReadCountHandler;
@@ -57,6 +59,8 @@ import org.apache.bookkeeper.mledger.ScanOutcome;
 import org.apache.bookkeeper.mledger.util.ManagedLedgerUtils;
 import org.apache.bookkeeper.test.MockedBookKeeperTestCase;
 import org.apache.pulsar.common.api.proto.CommandSubscribe.InitialPosition;
+import org.apache.pulsar.metadata.api.MetadataStoreException;
+import org.apache.pulsar.metadata.impl.FaultInjectionMetadataStore;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
@@ -91,6 +95,13 @@ public class ManagedCursorReadGenerationTest extends MockedBookKeeperTestCase {
     protected void cleanUpTestCase() {
         bkc.setReadHandleInterceptor(null);
         release.complete(null);
+    }
+
+    private void reopenLedger() throws Exception {
+        var config = ledger.getConfig();
+        ledger.close();
+        ledger = (ManagedLedgerImpl) factory.open("read-generation", config);
+        cursor = (ManagedCursorImpl) ledger.openCursor("cursor");
     }
 
     // Hold just the requested storage read. Later reads can finish before it, even at the same position.
@@ -132,10 +143,7 @@ public class ManagedCursorReadGenerationTest extends MockedBookKeeperTestCase {
         var delivered = read(cursor, 1).get(5, TimeUnit.SECONDS);
         cursor.markDelete(delivered.getFirst());
         // Reopening verifies the persisted cumulative ACK, including the first delivery after recovery.
-        var config = ledger.getConfig();
-        ledger.close();
-        ledger = (ManagedLedgerImpl) factory.open("read-generation", config);
-        cursor = (ManagedCursorImpl) ledger.openCursor("cursor");
+        reopenLedger();
         var resumed = read(cursor, 1).get(5, TimeUnit.SECONDS);
         assertThat(List.of(stale, delivered, resumed)).as("old callback, next delivery, first delivery after reopening")
                 .containsExactly(List.of(), List.of(first), List.of(second));
@@ -268,6 +276,75 @@ public class ManagedCursorReadGenerationTest extends MockedBookKeeperTestCase {
         assertThat(read(reader, 1).get(5, TimeUnit.SECONDS)).containsExactly(second);
     }
 
+    private void failCursorDeletion() {
+        metadataStore.failConditional(new MetadataStoreException("delete failed"), (op, path) ->
+                op == FaultInjectionMetadataStore.OperationType.DELETE && path.endsWith("/cursor"));
+        assertThatThrownBy(() -> ledger.deleteCursor(cursor.getName()))
+                .isInstanceOf(ManagedLedgerException.MetaStoreException.class);
+        assertThat(cursor.isClosed()).isFalse();
+    }
+
+    @Test(timeOut = 30000)
+    public void testFailedDeletionRestoresOnlyUndeliveredPrefix() throws Exception {
+        // Leave the first delivery unacknowledged. Rewinding the entire cursor would repeat it.
+        assertThat(read(cursor, 1).get(5, TimeUnit.SECONDS)).containsExactly(first);
+        holdReadAt(fourth);
+        var old = read(cursor, 3);
+        started.get(5, TimeUnit.SECONDS);
+        failCursorDeletion();
+
+        // The reopened cursor can deliver a new batch before the old storage operation completes.
+        assertThat(read(cursor, 1).get(5, TimeUnit.SECONDS)).containsExactly(second);
+        release.complete(null);
+        assertThat(old.get(5, TimeUnit.SECONDS)).isEmpty();
+        assertThat(read(cursor, 2).get(5, TimeUnit.SECONDS)).containsExactly(third, fourth);
+        assertThat(cursor.getPendingReadOpsCount()).isZero();
+    }
+
+    @Test(timeOut = 30000)
+    public void testFailedDeletionHonorsAckOfBufferedEntries() throws Exception {
+        // Create the cursor ledger first so the next ACK queues behind the in-flight read.
+        cursor.markDelete(first);
+        holdReadAt(fourth);
+        var old = read(cursor, 3);
+        started.get(5, TimeUnit.SECONDS);
+        var ack = ManagedLedgerUtils.markDelete(cursor, second, null);
+        assertThat(cursor.getMarkDeletedPosition()).isEqualTo(second);
+        assertThat(ack).isNotDone();
+        failCursorDeletion();
+        assertThatThrownBy(() -> ack.get(5, TimeUnit.SECONDS))
+                .hasCauseInstanceOf(ManagedLedgerException.CursorAlreadyClosedException.class);
+        assertThat(cursor.getReadPosition()).isEqualTo(third);
+        release.complete(null);
+        assertThat(old.get(5, TimeUnit.SECONDS)).isEmpty();
+        assertThat(read(cursor, 2).get(5, TimeUnit.SECONDS)).containsExactly(third, fourth);
+    }
+
+    @Test(timeOut = 30000)
+    public void testReadCompletesBeforeFailedDeletionReopensCursor() throws Exception {
+        holdReadAt(fourth);
+        var old = read(cursor, 4);
+        started.get(5, TimeUnit.SECONDS);
+        var previous = cursor.changeStateToDeletingIfNotDeleted();
+        release.complete(null);
+        assertThat(old.get(5, TimeUnit.SECONDS)).isEmpty();
+        assertThat(cursor.reopenAfterFailedDeletion(previous)).isTrue();
+        assertThat(read(cursor, 4).get(5, TimeUnit.SECONDS)).containsExactly(first, second, third, fourth);
+    }
+
+    @Test(timeOut = 30000)
+    public void testFailedDeletionReleasesDisplacedWait() throws Exception {
+        cursor.seek(fourth.getNext());
+        var waiting = waitForEntries();
+        assertThat(cursor.hasPendingReadRequest()).isTrue();
+        failCursorDeletion();
+        assertThatThrownBy(() -> waiting.get(5, TimeUnit.SECONDS))
+                .hasCauseInstanceOf(ManagedLedgerException.CursorAlreadyClosedException.class);
+        var replacement = waitForEntries();
+        Position next = ledger.addEntry(new byte[] {5});
+        assertThat(replacement.get(5, TimeUnit.SECONDS)).containsExactly(next);
+    }
+
     @Test(timeOut = 30000)
     public void testRewindDiscardsPrefixFromPreviousLedger() throws Exception {
         assertThat(fourth.getLedgerId()).isNotEqualTo(third.getLedgerId());
@@ -318,6 +395,33 @@ public class ManagedCursorReadGenerationTest extends MockedBookKeeperTestCase {
     }
 
     @Test(timeOut = 30000)
+    public void testLostLedgerSkipDoesNotAcknowledgeResetOrRecreatedSubscriptions() throws Exception {
+        ManagedCursor reset = ledger.openCursor("reset", InitialPosition.Earliest);
+        ManagedCursor original = ledger.openCursor("recreated", InitialPosition.Earliest);
+        // The ledger snapshots the destinations before advancing the source. Change two subscriptions
+        // at that boundary, leaving the original "cursor" subscription eligible to skip this ledger.
+        OpReadEntry source = mock(OpReadEntry.class);
+        doAnswer(invocation -> {
+            reset.resetCursor(second);
+            ledger.deleteCursor(original.getName());
+            ledger.openCursor(original.getName(), InitialPosition.Earliest);
+            return true;
+        }).when(source).updateReadPosition(fourth);
+
+        assertThat(ledger.skipNonRecoverableLedger(first.getLedgerId(), source, fourth)).isTrue();
+        ManagedCursor replacement = ledger.openCursor(original.getName());
+        assertThat(replacement).isNotSameAs(original);
+        assertThat(cursor.isMessageDeleted(third)).as("unchanged subscription").isTrue();
+        assertThat(reset.getMarkDeletedPosition()).isEqualTo(first);
+        assertThat(replacement.isMessageDeleted(first)).isFalse();
+
+        reopenLedger();
+        assertThat(read(cursor, 1).get(5, TimeUnit.SECONDS)).containsExactly(fourth);
+        assertThat(read(ledger.openCursor("reset"), 1).get(5, TimeUnit.SECONDS)).containsExactly(second);
+        assertThat(read(ledger.openCursor("recreated"), 1).get(5, TimeUnit.SECONDS)).containsExactly(first);
+    }
+
+    @Test(timeOut = 30000)
     public void testConcurrentAckFiltersOnlyAcknowledgedEntries() throws Exception {
         holdReadAt(first);
         var read = ManagedLedgerUtils.readEntries(cursor, 2, second)
@@ -341,6 +445,51 @@ public class ManagedCursorReadGenerationTest extends MockedBookKeeperTestCase {
         assertThat(old.get(5, TimeUnit.SECONDS)).containsExactly(second, third, fourth);
         ack.get(5, TimeUnit.SECONDS);
         assertThat(cursor.getReadPosition()).isEqualTo(fourth.getNext());
+    }
+
+    @Test(timeOut = 30000)
+    public void testIndividualAckFiltersBufferedEntryBeforeDeliveryAndAfterRecovery() throws Exception {
+        holdReadAt(fourth);
+        var old = read(cursor, 4);
+        started.get(5, TimeUnit.SECONDS);
+        DeleteCallback ack = mock(DeleteCallback.class);
+        cursor.asyncDelete(second, ack, null);
+        assertThat(cursor.isMessageDeleted(second)).isTrue();
+        release.complete(null);
+        assertThat(old.get(5, TimeUnit.SECONDS)).containsExactly(first, third, fourth);
+        verify(ack, timeout(5000)).deleteComplete(null);
+        assertThat(cursor.getPendingReadOpsCount()).isZero();
+        reopenLedger();
+        assertThat(read(cursor, 3).get(5, TimeUnit.SECONDS)).containsExactly(first, third, fourth);
+    }
+
+    @Test(timeOut = 30000)
+    public void testCloseDiscardsBufferedPrefixWithoutAcknowledgingIt() throws Exception {
+        holdReadAt(fourth);
+        var old = read(cursor, 4);
+        started.get(5, TimeUnit.SECONDS);
+        cursor.close();
+        release.complete(null);
+        assertThat(old.get(5, TimeUnit.SECONDS)).isEmpty();
+        assertThat(cursor.getPendingReadOpsCount()).isZero();
+        reopenLedger();
+        assertThat(read(cursor, 4).get(5, TimeUnit.SECONDS)).containsExactly(first, second, third, fourth);
+    }
+
+    @Test(timeOut = 30000)
+    public void testFailedDeletionDiscardsOldReplayAndAllowsRetry() throws Exception {
+        holdReadAt(first);
+        var old = replay(Set.of(first));
+        started.get(5, TimeUnit.SECONDS);
+        assertThat(cursor.getReadPosition()).isEqualTo(second);
+        failCursorDeletion();
+        release.complete(null);
+        assertThat(old.get(5, TimeUnit.SECONDS)).isEmpty();
+        // The dispatcher still owns the replay position. Retrying it must not skip the next ordinary entry.
+        assertThat(cursor.isMessageDeleted(first)).isFalse();
+        assertThat(replay(Set.of(first)).get(5, TimeUnit.SECONDS)).containsExactly(first);
+        assertThat(read(cursor, 3).get(5, TimeUnit.SECONDS)).containsExactly(second, third, fourth);
+        assertThat(cursor.getPendingReadOpsCount()).isZero();
     }
 
     @Test(timeOut = 30000)

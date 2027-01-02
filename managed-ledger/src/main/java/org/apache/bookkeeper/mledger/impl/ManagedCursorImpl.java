@@ -169,7 +169,26 @@ public class ManagedCursorImpl implements ManagedCursor {
     // Publish it AFTER the new position under the cursor write lock. Readers sample it first and validate
     // it again under that same lock at every position commit. No per-read allocation is needed.
     static final class ReadGeneration {
-        final AtomicBoolean reading = new AtomicBoolean();
+        // A storage read can advance across several ledgers before it hands a batch to its caller.
+        // The slot is idle (null), reserved, or holds the position before its first undelivered entry.
+        private static final Object RESERVED = new Object();
+        private static final Object DELETING = new Object();
+        private final AtomicReference<Object> slot = new AtomicReference<>();
+
+        boolean acquire() {
+            return slot.compareAndSet(null, RESERVED);
+        }
+
+        boolean release() {
+            return slot.getAndSet(null) != DELETING;
+        }
+
+        // Called under the cursor write lock. Either completion releases the slot first and delivers
+        // the batch, or deletion claims the position and completion discards the batch.
+        Position beginDeletion() {
+            Object pending = slot.getAndSet(DELETING);
+            return pending instanceof Position position ? position : null;
+        }
     }
 
     volatile ReadGeneration readGeneration = new ReadGeneration();
@@ -1564,7 +1583,7 @@ public class ManagedCursorImpl implements ManagedCursor {
         int limit = applyMaxSizeCap(count, maxSizeBytes);
         boolean defer = wait && (!hasMoreEntries()
                 || (maxPosition != null && maxPosition.compareTo(readPosition) < 0));
-        if (!defer && !generation.reading.compareAndSet(false, true)) {
+        if (!defer && !generation.acquire()) {
             callback.readEntriesFailed(new ManagedLedgerException.ConcurrentWaitCallbackException(), ctx);
             return;
         }
@@ -1576,7 +1595,7 @@ public class ManagedCursorImpl implements ManagedCursor {
             op.skipOnlyMessageDeleted = skipCondition == null;
         } catch (Throwable t) {
             if (!defer) {
-                generation.reading.setRelease(false);
+                generation.release();
             }
             callback.readEntriesFailed(getManagedLedgerException(t), ctx);
             return;
@@ -1742,7 +1761,7 @@ public class ManagedCursorImpl implements ManagedCursor {
         lock.readLock().lock();
         try {
             current = isCurrentRead(op.generation);
-            op.ownsRead = current && op.generation.reading.compareAndSet(false, true);
+            op.ownsRead = current && op.generation.acquire();
             registered = op.ownsRead && WAITING_READ_OP_UPDATER.compareAndSet(this, null, waitingRead);
         } finally {
             lock.readLock().unlock();
@@ -4223,6 +4242,10 @@ public class ManagedCursorImpl implements ManagedCursor {
                 return null;
             }
             kept = filterReadEntriesLocked(batch, true, readPosition);
+            if (op.ownsRead && !op.hasReadEntries() && !kept.isEmpty()) {
+                // Reuse the position before advancing. A later ledger can still be in flight at deletion.
+                op.generation.slot.setRelease(readPosition);
+            }
             Position next;
             if (last == null) {
                 // A failed range read only owns its contiguous, deliverable prefix.
@@ -4959,7 +4982,7 @@ public class ManagedCursorImpl implements ManagedCursor {
                                            boolean force, int entries, long bytes) {
         lock.writeLock().lock();
         try {
-            if (!isCurrentRead(generation) || readGeneration.reading.get()
+            if (!isCurrentRead(generation) || readGeneration.slot.get() != null
                     || !readPosition.equals(expectedReadPosition)
                     || (!force && next.compareTo(readPosition) < 0)) {
                 return false;
@@ -6132,9 +6155,17 @@ public class ManagedCursorImpl implements ManagedCursor {
     State changeStateToDeletingIfNotDeleted() {
         lock.writeLock().lock();
         try {
+            // Claim the batch before publishing Deleting, which makes callbacks discard their entries.
+            Position pending = readGeneration.beginDeletion();
             State previous = STATE_UPDATER.getAndUpdate(this,
                     current -> current == State.Deleted ? current : State.Deleting);
             if (!previous.isClosed()) {
+                // The cursor is inactive. If metadata removal fails, it resumes at the undelivered
+                // prefix without repeating previous deliveries or undoing an intervening ACK.
+                if (pending != null) {
+                    readPosition = pending.compareTo(markDeletePosition) > 0
+                            ? pending : ledger.getNextValidPosition(markDeletePosition);
+                }
                 readGeneration = new ReadGeneration();
             }
             return previous;
