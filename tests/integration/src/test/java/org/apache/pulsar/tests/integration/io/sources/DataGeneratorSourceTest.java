@@ -71,6 +71,7 @@ public class DataGeneratorSourceTest extends PulsarStandaloneTestSuite {
     public void testSourceDisableBatching() throws Exception {
         BatchingConfig config = BatchingConfig.builder()
                 .enabled(false)
+                .batchingMaxPublishDelayMs(10)
                 .build();
         testGenericRecordSource(config);
     }
@@ -207,7 +208,10 @@ public class DataGeneratorSourceTest extends PulsarStandaloneTestSuite {
         if (config == null || config.isEnabled()) {
             BatchingConfig finalConfig = config;
             if (finalConfig == null) {
-                finalConfig = BatchingConfig.builder().build();
+                finalConfig = BatchingConfig.builder()
+                        .enabled(true)
+                        .batchingMaxPublishDelayMs(10)
+                        .build();
             }
             assertTrue(functionLogs.contains(finalConfig.toString()));
         } else {

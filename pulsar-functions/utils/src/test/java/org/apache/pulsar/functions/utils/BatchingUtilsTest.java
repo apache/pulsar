@@ -19,8 +19,12 @@
 package org.apache.pulsar.functions.utils;
 
 import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertFalse;
+import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertTrue;
+import com.google.gson.Gson;
 import org.apache.pulsar.common.functions.BatchingConfig;
+import org.apache.pulsar.common.util.ObjectMapperFactory;
 import org.apache.pulsar.functions.proto.BatchingSpec;
 import org.testng.annotations.Test;
 
@@ -66,5 +70,55 @@ public class BatchingUtilsTest {
         BatchingConfig config = BatchingUtils.convertFromSpec(null);
         assertTrue(config.isEnabled());
         assertEquals(config.getBatchingMaxPublishDelayMs().intValue(), 10);
+    }
+
+    @Test
+    public void testConvertAppliesRegistrationDefaults() {
+        BatchingSpec spec = BatchingUtils.convert(BatchingConfig.builder().batchingMaxMessages(500).build());
+        assertTrue(spec.isEnabled());
+        assertEquals(spec.getBatchingMaxPublishDelayMs(), 10);
+        assertEquals(spec.getBatchingMaxMessages(), 500);
+    }
+
+    @Test
+    public void testPresenceRoundTrip() throws Exception {
+        BatchingConfig gsonConfig = new Gson().fromJson("{\"batchingMaxMessages\":500}", BatchingConfig.class);
+        assertNull(gsonConfig.getEnabled());
+        assertNull(gsonConfig.getBatchingMaxPublishDelayMs());
+        assertEquals(gsonConfig.getBatchingMaxMessages().intValue(), 500);
+        assertEquals(new Gson().toJson(gsonConfig), "{\"batchingMaxMessages\":500}");
+        assertTrue(gsonConfig.isEnabled());
+
+        BatchingConfig jacksonConfig = ObjectMapperFactory.getMapper().reader()
+                .readValue("{\"enabled\":false,\"batchingMaxPublishDelayMs\":50,\"batchingMaxMessages\":40}",
+                        BatchingConfig.class);
+        assertEquals(jacksonConfig.getEnabled(), Boolean.FALSE);
+        assertEquals(jacksonConfig.getBatchingMaxPublishDelayMs().intValue(), 50);
+        assertEquals(jacksonConfig.getBatchingMaxMessages().intValue(), 40);
+        assertEquals(jacksonConfig.isEnabled(), false);
+        assertEquals(ObjectMapperFactory.getMapper().getObjectMapper().valueToTree(jacksonConfig)
+                .get("enabled").asBoolean(), false);
+
+        BatchingConfig partialJacksonConfig = ObjectMapperFactory.getMapper().reader()
+                .readValue("{\"batchingMaxMessages\":500}", BatchingConfig.class);
+        assertNull(partialJacksonConfig.getEnabled());
+        assertNull(partialJacksonConfig.getBatchingMaxPublishDelayMs());
+        assertTrue(partialJacksonConfig.isEnabled());
+        assertFalse(ObjectMapperFactory.getMapper().getObjectMapper()
+                .valueToTree(partialJacksonConfig).has("enabled"));
+    }
+
+    @Test
+    public void testMergeKeepsOmittedFields() {
+        BatchingConfig existing = BatchingConfig.builder()
+                .enabled(false)
+                .batchingMaxPublishDelayMs(50)
+                .batchingMaxMessages(40)
+                .build();
+        BatchingConfig merged = BatchingUtils.merge(existing,
+                BatchingConfig.builder().batchingMaxMessages(500).build());
+        assertEquals(merged.getEnabled(), Boolean.FALSE);
+        assertEquals(merged.getBatchingMaxPublishDelayMs().intValue(), 50);
+        assertEquals(merged.getBatchingMaxMessages().intValue(), 500);
     }
 }

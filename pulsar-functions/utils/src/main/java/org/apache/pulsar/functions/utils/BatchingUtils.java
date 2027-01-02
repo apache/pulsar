@@ -28,10 +28,14 @@ public final class BatchingUtils {
         }
 
         BatchingSpec batchingSpec = new BatchingSpec()
-                .setEnabled(config.isEnabled());
-
-        if (config.getBatchingMaxPublishDelayMs() != null && config.getBatchingMaxPublishDelayMs() > 0) {
-            batchingSpec.setBatchingMaxPublishDelayMs(config.getBatchingMaxPublishDelayMs());
+                .setEnabled(config.getEnabled() == null || config.getEnabled());
+        Integer batchingMaxPublishDelayMs = config.getBatchingMaxPublishDelayMs();
+        if (batchingMaxPublishDelayMs == null) {
+            // Keep the registration default when the field is omitted.
+            batchingMaxPublishDelayMs = 10;
+        }
+        if (batchingMaxPublishDelayMs > 0) {
+            batchingSpec.setBatchingMaxPublishDelayMs(batchingMaxPublishDelayMs);
         }
         if (config.getRoundRobinRouterBatchingPartitionSwitchFrequency() != null
                 && config.getRoundRobinRouterBatchingPartitionSwitchFrequency() > 0) {
@@ -82,5 +86,32 @@ public final class BatchingUtils {
         }
 
         return builder.build();
+    }
+
+    /**
+     * Applies an update to the batching configuration. Fields that the update omits keep their existing values.
+     */
+    public static BatchingConfig merge(BatchingConfig existing, BatchingConfig update) {
+        if (existing == null) {
+            return update;
+        }
+        if (update == null) {
+            return existing;
+        }
+        return BatchingConfig.builder()
+                .enabled(update.getEnabled() != null ? update.getEnabled() : existing.getEnabled())
+                .batchingMaxPublishDelayMs(update.getBatchingMaxPublishDelayMs() != null
+                        ? update.getBatchingMaxPublishDelayMs() : existing.getBatchingMaxPublishDelayMs())
+                .roundRobinRouterBatchingPartitionSwitchFrequency(
+                        update.getRoundRobinRouterBatchingPartitionSwitchFrequency() != null
+                                ? update.getRoundRobinRouterBatchingPartitionSwitchFrequency()
+                                : existing.getRoundRobinRouterBatchingPartitionSwitchFrequency())
+                .batchingMaxMessages(update.getBatchingMaxMessages() != null
+                        ? update.getBatchingMaxMessages() : existing.getBatchingMaxMessages())
+                .batchingMaxBytes(update.getBatchingMaxBytes() != null
+                        ? update.getBatchingMaxBytes() : existing.getBatchingMaxBytes())
+                .batchBuilder(update.getBatchBuilder() != null
+                        ? update.getBatchBuilder() : existing.getBatchBuilder())
+                .build();
     }
 }

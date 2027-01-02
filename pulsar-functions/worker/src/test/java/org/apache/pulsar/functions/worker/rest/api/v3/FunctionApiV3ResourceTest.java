@@ -548,6 +548,26 @@ public class FunctionApiV3ResourceTest extends AbstractFunctionApiResourceTest {
     }
 
     @Test
+    public void testUpdateFunctionBatchingConfigKeepsOmittedFields() {
+        mockedFunctionMetadata.getFunctionDetails().getSink().setProducerSpec()
+                .setMaxPendingMessages(100);
+        mockedFunctionMetadata.getFunctionDetails().getSink().getProducerSpec().setBatchingSpec()
+                .setEnabled(false)
+                .setBatchingMaxPublishDelayMs(50)
+                .setBatchingMaxMessages(40);
+
+        FunctionConfig update = new FunctionConfig();
+        update.setProducerConfig(ProducerConfig.builder()
+                .batchingConfig(BatchingConfig.builder().batchingMaxMessages(500).build())
+                .build());
+        ProducerSpec producerSpec = updateAndGetDetails(update).getSink().getProducerSpec();
+        assertThat(producerSpec.getBatchingSpec().isEnabled()).isFalse();
+        assertThat(producerSpec.getBatchingSpec().getBatchingMaxPublishDelayMs()).isEqualTo(50);
+        assertThat(producerSpec.getBatchingSpec().getBatchingMaxMessages()).isEqualTo(500);
+        assertThat(producerSpec.getMaxPendingMessages()).isEqualTo(100);
+    }
+
+    @Test
     public void testUpdateFunctionResetsDefaults() {
         var details = mockedFunctionMetadata.getFunctionDetails();
         details.getSource().setCleanupSubscription(true);

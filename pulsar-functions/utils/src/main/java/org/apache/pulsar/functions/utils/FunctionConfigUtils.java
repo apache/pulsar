@@ -1206,7 +1206,8 @@ public class FunctionConfigUtils {
             mergedConfig.setCustomRuntimeOptions(newConfig.getCustomRuntimeOptions());
         }
         if (newConfig.getProducerConfig() != null) {
-            mergedConfig.setProducerConfig(newConfig.getProducerConfig());
+            mergedConfig.setProducerConfig(
+                    mergeProducerConfig(existingConfig.getProducerConfig(), newConfig.getProducerConfig()));
         }
         if (!StringUtils.isEmpty(newConfig.getBatchBuilder()) && !newConfig.getBatchBuilder()
                 .equals(getBatchBuilder(mergedConfig.getBatchBuilder(), mergedConfig.getProducerConfig()))) {
@@ -1216,6 +1217,31 @@ public class FunctionConfigUtils {
             mergedConfig.setPulsarClientMemoryLimit(newConfig.getPulsarClientMemoryLimit());
         }
         return mergedConfig;
+    }
+
+    static ProducerConfig mergeProducerConfig(ProducerConfig existing, ProducerConfig update) {
+        if (existing == null) {
+            return update;
+        }
+        if (update == null) {
+            return existing;
+        }
+        return ProducerConfig.builder()
+                .maxPendingMessages(update.getMaxPendingMessages() != null
+                        ? update.getMaxPendingMessages() : existing.getMaxPendingMessages())
+                .maxPendingMessagesAcrossPartitions(update.getMaxPendingMessagesAcrossPartitions() != null
+                        ? update.getMaxPendingMessagesAcrossPartitions()
+                        : existing.getMaxPendingMessagesAcrossPartitions())
+                .useThreadLocalProducers(update.getUseThreadLocalProducers() != null
+                        ? update.getUseThreadLocalProducers() : existing.getUseThreadLocalProducers())
+                .cryptoConfig(update.getCryptoConfig() != null
+                        ? update.getCryptoConfig() : existing.getCryptoConfig())
+                .batchBuilder(update.getBatchBuilder() != null
+                        ? update.getBatchBuilder() : existing.getBatchBuilder())
+                .compressionType(update.getCompressionType() != null
+                        ? update.getCompressionType() : existing.getCompressionType())
+                .batchingConfig(BatchingUtils.merge(existing.getBatchingConfig(), update.getBatchingConfig()))
+                .build();
     }
 
     private static boolean preservesTopicsPattern(FunctionConfig config, String topicName) {

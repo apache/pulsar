@@ -45,6 +45,7 @@ import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.core.config.Configurator;
 import org.apache.pulsar.broker.authentication.AuthenticationParameters;
 import org.apache.pulsar.client.admin.PulsarAdminException;
+import org.apache.pulsar.common.functions.BatchingConfig;
 import org.apache.pulsar.common.functions.ProducerConfig;
 import org.apache.pulsar.common.functions.UpdateOptionsImpl;
 import org.apache.pulsar.common.functions.Utils;
@@ -695,10 +696,12 @@ public class SourceApiV3ResourceTest extends AbstractFunctionsResourceTest {
         mockWorkerUtils();
         mockFunctionCommon(TENANT, NAMESPACE, source);
         mockedFunctionMetaData.getFunctionDetails().getSink().setProducerSpec()
-                .setCompressionType(CompressionType.ZSTD).setMaxPendingMessages(100);
+                .setCompressionType(CompressionType.ZSTD).setMaxPendingMessages(100)
+                .setBatchingSpec().setEnabled(true).setBatchingMaxPublishDelayMs(50);
         SourceConfig update = new SourceConfig();
         update.setProducerConfig(ProducerConfig.builder().compressionType(
-                org.apache.pulsar.client.api.CompressionType.LZ4).build());
+                org.apache.pulsar.client.api.CompressionType.LZ4)
+                .batchingConfig(BatchingConfig.builder().enabled(false).build()).build());
         resource.updateSource(TENANT, NAMESPACE, source, null, null, getPulsarIODataGenNar().toURI().toString(),
                 update, null, null);
 
@@ -707,6 +710,8 @@ public class SourceApiV3ResourceTest extends AbstractFunctionsResourceTest {
         var producer = metadata.getValue().getFunctionDetails().getSink().getProducerSpec();
         assertEquals(producer.getCompressionType(), CompressionType.LZ4);
         assertEquals(producer.getMaxPendingMessages(), 100);
+        assertThat(producer.getBatchingSpec().isEnabled()).isFalse();
+        assertThat(producer.getBatchingSpec().getBatchingMaxPublishDelayMs()).isEqualTo(50);
     }
 
     @Test
@@ -956,6 +961,39 @@ public class SourceApiV3ResourceTest extends AbstractFunctionsResourceTest {
         when(mockedManager.containsFunction(eq(TENANT), eq(NAMESPACE), eq(source))).thenReturn(true);
 
         updateDefaultSource();
+    }
+
+    @Test
+    public void testUpdateSourceBatchingConfigKeepsOmittedFields() throws Exception {
+        SourceConfig existingSourceConfig = createDefaultSourceConfig();
+        existingSourceConfig.setProducerConfig(ProducerConfig.builder()
+                .maxPendingMessages(100)
+                .batchingConfig(BatchingConfig.builder()
+                        .enabled(false)
+                        .batchingMaxPublishDelayMs(50)
+                        .batchingMaxMessages(40)
+                        .build())
+                .build());
+        this.mockedFunctionMetaData = new FunctionMetaData();
+        this.mockedFunctionMetaData.setFunctionDetails().copyFrom(SourceConfigUtils.convert(existingSourceConfig,
+                new SourceConfigUtils.ExtractedSourceDetails(null, null)));
+        this.mockedFunctionMetaData.setPackageLocation().setPackagePath(getPulsarIODataGenNar().toURI().toString());
+        when(mockedManager.getFunctionMetaData(any(), any(), any())).thenReturn(mockedFunctionMetaData);
+        when(mockedManager.containsFunction(eq(TENANT), eq(NAMESPACE), eq(source))).thenReturn(true);
+
+        SourceConfig update = new SourceConfig();
+        update.setProducerConfig(ProducerConfig.builder()
+                .batchingConfig(BatchingConfig.builder().batchingMaxMessages(500).build())
+                .build());
+        resource.updateSource(TENANT, NAMESPACE, source, null, null, null, update, null, null);
+
+        ArgumentCaptor<FunctionMetaData> metadata = ArgumentCaptor.forClass(FunctionMetaData.class);
+        verify(mockedManager).updateFunctionOnLeader(metadata.capture(), eq(false));
+        ProducerSpec producerSpec = metadata.getValue().getFunctionDetails().getSink().getProducerSpec();
+        assertThat(producerSpec.getBatchingSpec().isEnabled()).isFalse();
+        assertThat(producerSpec.getBatchingSpec().getBatchingMaxPublishDelayMs()).isEqualTo(50);
+        assertThat(producerSpec.getBatchingSpec().getBatchingMaxMessages()).isEqualTo(500);
+        assertThat(producerSpec.getMaxPendingMessages()).isEqualTo(100);
     }
 
     @Test
