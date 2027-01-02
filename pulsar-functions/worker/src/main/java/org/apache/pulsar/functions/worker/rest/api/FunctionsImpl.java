@@ -477,12 +477,9 @@ public class FunctionsImpl extends ComponentImpl implements Functions<PulsarWork
                             .exception(e).log("Failed process / / package");
                     throw new RestException(Response.Status.INTERNAL_SERVER_ERROR, e.getMessage());
                 }
-            } else {
-                packageLocationMetaData = new PackageLocationMetaData();
-                packageLocationMetaData.copyFrom(existingComponent.getPackageLocation());
+                // LightProto copyFrom merges fields, so a path-only location would retain the old upload's filename.
+                functionMetaDataObj.setPackageLocation().clear().copyFrom(packageLocationMetaData);
             }
-
-            functionMetaDataObj.setPackageLocation().copyFrom(packageLocationMetaData);
 
             updateRequest(existingComponent, functionMetaDataObj);
         } finally {
