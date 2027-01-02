@@ -44,10 +44,12 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.TreeMap;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -63,6 +65,7 @@ import org.apache.bookkeeper.mledger.impl.ManagedCursorContainerImpl;
 import org.apache.bookkeeper.mledger.impl.ManagedCursorImpl;
 import org.apache.bookkeeper.mledger.impl.ManagedLedgerImpl;
 import org.apache.bookkeeper.mledger.impl.NonDurableCursorImpl;
+import org.apache.bookkeeper.mledger.proto.ManagedLedgerInfo.LedgerInfo;
 import org.apache.commons.lang3.tuple.MutablePair;
 import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.LogManager;
@@ -798,6 +801,76 @@ public class PersistentSubscriptionTest {
         assertThat(stats.subscriptionProperties)
                 .isSameAs(live)
                 .containsEntry(bucketKey, "42");
+    }
+
+    @Test
+    public void testAsyncExpiryRecordsStartTimeForOfflineSubscription() throws Exception {
+        // The cursor in setup has acknowledged through 1:50, leaving entries 1:51 and 1:52 pending.
+        doReturn(true).when(cursorMock).isDurable();
+        doReturn(2L).when(cursorMock).getNumberOfEntriesInBacklog(false);
+        var openLedger = new LedgerInfo().setLedgerId(1).setEntries(53).setTimestamp(0);
+        doReturn(new TreeMap<>(Map.of(1L, openLedger))).when(ledgerMock).getLedgersInfo();
+        doReturn(PositionFactory.create(1, 52)).when(ledgerMock).getLastConfirmedEntry();
+        doReturn(PositionFactory.create(1, 51)).when(ledgerMock).getNextValidPosition(any());
+
+        var statisticsOptions = GetStatsOptions.builder().build();
+        var statisticsBeforeCheck = persistentSubscription.getStatsAsync(statisticsOptions).get(5, TimeUnit.SECONDS);
+        assertThat(statisticsBeforeCheck.getLastExpireTimestamp()).isZero();
+
+        int messageTimeToLiveInSeconds = 60;
+        boolean expiryCheckStarted = persistentSubscription.expireMessagesAsync(messageTimeToLiveInSeconds)
+                .get(5, TimeUnit.SECONDS);
+        assertThat(expiryCheckStarted).isTrue();
+        verify(cursorMock).asyncFindNewestMatching(any(), any(), any(), any(), any(), any(), anyBoolean());
+
+        // The mocked cursor has not completed the lookup yet.
+        var statisticsAfterStart = persistentSubscription.getStatsAsync(statisticsOptions).get(5, TimeUnit.SECONDS);
+        assertThat(statisticsAfterStart.getLastExpireTimestamp()).isPositive();
+    }
+
+    @Test
+    public void testAsyncExpiryKeepsTimestampWhenTopicIsClosing() throws Exception {
+        int messageTimeToLiveInSeconds = 60;
+        var closingTopic = spy(topic);
+        doReturn(999L).when(cursorMock).getNumberOfEntriesInBacklog(false);
+        doReturn(CompletableFuture.completedFuture(true)).when(closingTopic)
+                .isOldestMessageExpiredAsync(cursorMock, messageTimeToLiveInSeconds);
+        doReturn(true).when(closingTopic).isClosingOrDeleting();
+        var subscription = new PersistentSubscription(closingTopic, subName, cursorMock, false);
+        subscription.dispatcher = mock(Dispatcher.class);
+        doReturn(true).when(subscription.dispatcher).isConsumerConnected();
+
+        boolean expiryCheckStarted = subscription.expireMessagesAsync(messageTimeToLiveInSeconds)
+                .get(5, TimeUnit.SECONDS);
+
+        assertThat(expiryCheckStarted).isFalse();
+        verify(closingTopic).isOldestMessageExpiredAsync(cursorMock, messageTimeToLiveInSeconds);
+        verify(cursorMock, never()).asyncFindNewestMatching(any(), any(), any(), any(), any(), any(), anyBoolean());
+        var statistics = subscription.getStatsAsync(GetStatsOptions.builder().build()).get(5, TimeUnit.SECONDS);
+        assertThat(statistics.getLastExpireTimestamp()).isZero();
+    }
+
+    @Test
+    public void testAsyncExpiryReturnsFailedFutureWhenExecutorRejectsCheck() throws Exception {
+        var rejection = new RejectedExecutionException("Topic executor is shut down");
+        var rejectingExecutor = mock(ExecutorService.class);
+        doThrow(rejection).when(rejectingExecutor).execute(any(Runnable.class));
+        var topicWithRejectingExecutor = spy(topic);
+        doReturn(rejectingExecutor).when(topicWithRejectingExecutor).getOrderedExecutor();
+        var subscription = new PersistentSubscription(topicWithRejectingExecutor, subName, cursorMock, false);
+        subscription.dispatcher = mock(Dispatcher.class);
+        doReturn(true).when(subscription.dispatcher).isConsumerConnected();
+        doReturn(1000L).when(cursorMock).getNumberOfEntriesInBacklog(false);
+
+        // At 1000 entries, expiry is submitted directly without checking the oldest message first.
+        int messageTimeToLiveInSeconds = 60;
+        var expiryCheck = subscription.expireMessagesAsync(messageTimeToLiveInSeconds);
+
+        assertThat(expiryCheck).failsWithin(5, TimeUnit.SECONDS)
+                .withThrowableOfType(ExecutionException.class).havingCause().isSameAs(rejection);
+        verify(topicWithRejectingExecutor, never()).isOldestMessageExpiredAsync(cursorMock, messageTimeToLiveInSeconds);
+        var statistics = subscription.getStatsAsync(GetStatsOptions.builder().build()).get(5, TimeUnit.SECONDS);
+        assertThat(statistics.getLastExpireTimestamp()).isZero();
     }
 
     @Test

@@ -1730,14 +1730,23 @@ public class PersistentSubscription extends AbstractSubscription {
             return topic.isOldestMessageExpiredAsync(cursor, messageTTLInSeconds)
                 .thenCompose(oldestMsgExpired -> {
                     if (oldestMsgExpired) {
-                        this.lastExpireTimestamp = System.currentTimeMillis();
-                        return expiryMonitor.expireMessagesAsync(messageTTLInSeconds);
+                        return startExpiryCheckAsync(messageTTLInSeconds);
                     } else {
                         return CompletableFuture.completedFuture(false);
                     }
             });
         }
-        return expiryMonitor.expireMessagesAsync(messageTTLInSeconds);
+        return startExpiryCheckAsync(messageTTLInSeconds);
+    }
+
+    private CompletableFuture<Boolean> startExpiryCheckAsync(int messageTTLInSeconds) {
+        return FutureUtil.supplySafely(() -> expiryMonitor.expireMessagesAsync(messageTTLInSeconds))
+                .thenApply(started -> {
+                    if (started) {
+                        lastExpireTimestamp = System.currentTimeMillis();
+                    }
+                    return started;
+                });
     }
 
     @Override
