@@ -376,9 +376,9 @@ class AdminProxyHandler extends ProxyServlet {
     protected void addProxyHeaders(HttpServletRequest clientRequest, Request proxyRequest) {
         super.addProxyHeaders(clientRequest, proxyRequest);
         String user = (String) clientRequest.getAttribute(AuthenticationFilter.AuthenticatedRoleAttributeName);
-        if (user != null) {
-            proxyRequest.headers(mutable -> mutable.ensureField(new HttpField(ORIGINAL_PRINCIPAL_HEADER, user)));
-        }
+        // This header carries the role authenticated by the proxy: put replaces any existing value, and removes the
+        // header when there is no role
+        proxyRequest.headers(mutable -> mutable.put(ORIGINAL_PRINCIPAL_HEADER, user));
     }
 
     @Override

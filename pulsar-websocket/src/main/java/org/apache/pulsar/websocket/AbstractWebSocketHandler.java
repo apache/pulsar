@@ -58,7 +58,9 @@ import org.apache.pulsar.common.util.Codec;
 import org.apache.pulsar.common.util.ObjectMapperFactory;
 import org.apache.pulsar.websocket.data.ConsumerCommand;
 import org.apache.pulsar.websocket.data.WebSocketError;
+import org.eclipse.jetty.ee10.servlet.ServletContextRequest;
 import org.eclipse.jetty.ee10.websocket.server.JettyServerUpgradeResponse;
+import org.eclipse.jetty.server.HttpStream;
 import org.eclipse.jetty.websocket.api.Callback;
 import org.eclipse.jetty.websocket.api.Session;
 
@@ -215,6 +217,53 @@ public abstract class AbstractWebSocketHandler extends Session.Listener.Abstract
     private void closePingFuture() {
         if (pingFuture != null && !pingFuture.isDone()) {
             pingFuture.cancel(true);
+        }
+    }
+
+    /**
+     * Closes this handler if its upgrade request ends without a WebSocket session. To be called when the handler has
+     * been created.
+     *
+     * <p>The handler connects its producer, consumer or reader while the upgrade is still being negotiated, and the
+     * session callbacks that close it are not called when no session is opened. Jetty opens the session while it
+     * completes the stream of the request, so there won't be one if it isn't there after that.
+     */
+    void closeIfUpgradeFails() {
+        ServletContextRequest.getServletContextRequest(request).addHttpStreamWrapper(stream ->
+                // Request.addCompletionListener can't be used, since it calls the listener before the session is opened
+                new HttpStream.Wrapper(stream) {
+                    @Override
+                    public void succeeded() {
+                        try {
+                            super.succeeded();
+                        } finally {
+                            closeIfNoSession();
+                        }
+                    }
+
+                    @Override
+                    public void failed(Throwable x) {
+                        try {
+                            super.failed(x);
+                        } finally {
+                            closeIfNoSession();
+                        }
+                    }
+                });
+    }
+
+    private void closeIfNoSession() {
+        if (getSession() != null) {
+            return;
+        }
+        log.debug().attr("topic", topic).log("Closing handler for topic, no WebSocket session was opened");
+        try {
+            close();
+        } catch (Exception e) {
+            log.warn()
+                    .attr("topic", topic)
+                    .exception(e)
+                    .log("Failed to close handler for topic");
         }
     }
 

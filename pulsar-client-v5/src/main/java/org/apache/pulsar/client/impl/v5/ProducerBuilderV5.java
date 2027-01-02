@@ -21,6 +21,7 @@ package org.apache.pulsar.client.impl.v5;
 import java.time.Duration;
 import java.util.HashSet;
 import java.util.Map;
+import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import org.apache.pulsar.client.api.HashingScheme;
@@ -136,6 +137,10 @@ final class ProducerBuilderV5<T> implements ProducerBuilder<T> {
 
     @Override
     public ProducerBuilderV5<T> sendTimeout(Duration timeout) {
+        Objects.requireNonNull(timeout, "sendTimeout must not be null");
+        if (timeout.isNegative()) {
+            throw new IllegalArgumentException("sendTimeout must not be negative");
+        }
         conf.setSendTimeoutMs(V5Utils.toMillisKeepingPositive(timeout));
         return this;
     }
@@ -161,11 +166,16 @@ final class ProducerBuilderV5<T> implements ProducerBuilder<T> {
 
     @Override
     public ProducerBuilderV5<T> batchingPolicy(BatchingPolicy policy) {
+        long maxBytes = policy.maxSize().bytes();
+        if (maxBytes > Integer.MAX_VALUE) {
+            throw new IllegalArgumentException("BatchingPolicy.maxSize must be <= " + Integer.MAX_VALUE
+                    + " bytes, got " + maxBytes + " bytes");
+        }
         conf.setBatchingEnabled(policy.enabled());
         conf.setBatchingMaxPublishDelayMicros(
                 policy.maxPublishDelay().toNanos() / 1000, TimeUnit.MICROSECONDS);
         conf.setBatchingMaxMessages(policy.maxMessages());
-        conf.setBatchingMaxBytes((int) policy.maxSize().bytes());
+        conf.setBatchingMaxBytes((int) maxBytes);
         batchingPolicySet = true;
         return this;
     }

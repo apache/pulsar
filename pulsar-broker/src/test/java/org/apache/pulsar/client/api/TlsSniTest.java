@@ -26,6 +26,7 @@ import java.util.concurrent.TimeUnit;
 import lombok.Cleanup;
 import org.apache.pulsar.client.impl.auth.AuthenticationTls;
 import org.testng.annotations.BeforeMethod;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 @Test(groups = "broker-api")
@@ -38,15 +39,20 @@ public class TlsSniTest extends TlsProducerConsumerBase {
         internalSetUpForNamespace();
     }
 
+    @DataProvider
+    public Object[][] hostnameVerification() {
+        return new Object[][]{{false}, {true}};
+    }
+
     /**
      * Verify that using an IP-address in the broker service URL will work with using the SNI capabilities
      * of the client. If we try to create an {@link javax.net.ssl.SSLEngine} with a peer host that is an
-     * IP address, the peer host is ignored, see for example
+     * IP address, the peer host is not sent as SNI, see for example
      * {@link io.netty.handler.ssl.ReferenceCountedOpenSslEngine}.
-     *
+     * The broker certificate contains the IP address, so the connection also works with hostname verification enabled.
      */
-    @Test
-    public void testIpAddressInBrokerServiceUrl() throws Exception {
+    @Test(dataProvider = "hostnameVerification")
+    public void testIpAddressInBrokerServiceUrl(boolean hostnameVerification) throws Exception {
         String topicName = "persistent://my-property/my-ns/my-topic1";
 
         URI brokerServiceUrlTls = new URI(pulsar.getBrokerServiceUrlTls());
@@ -57,7 +63,7 @@ public class TlsSniTest extends TlsProducerConsumerBase {
 
         ClientBuilder clientBuilder = PulsarClient.builder().serviceUrl(brokerServiceIpAddressUrl)
                 .tlsTrustCertsFilePath(CA_CERT_FILE_PATH).allowTlsInsecureConnection(false)
-                .enableTlsHostnameVerification(false)
+                .enableTlsHostnameVerification(hostnameVerification)
                 .operationTimeout(1000, TimeUnit.MILLISECONDS);
         Map<String, String> authParams = new HashMap<>();
         authParams.put("tlsCertFile", getTlsFileForClient("admin.cert"));

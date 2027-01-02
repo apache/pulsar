@@ -44,6 +44,41 @@ public class FunctionStatsImplTest {
     }
 
     @Test
+    public void testRecalculateStatsWithMissingLatencySamples() {
+        FunctionStatsImpl stats = statsWithOneInstance();
+        // This instance processed records, but none in the last minute.
+        FunctionInstanceStatsDataImpl metrics = new FunctionInstanceStatsDataImpl();
+        metrics.setReceivedTotal(6);
+        metrics.setProcessedSuccessfullyTotal(6);
+        metrics.setAvgProcessLatency(12.0);
+        metrics.setLastInvocation(90L);
+        FunctionInstanceStatsImpl idle = new FunctionInstanceStatsImpl();
+        idle.setInstanceId(1);
+        idle.setMetrics(metrics);
+        stats.addInstance(idle);
+
+        FunctionInstanceStatsImpl unstarted = new FunctionInstanceStatsImpl();
+        unstarted.setInstanceId(2);
+        stats.addInstance(unstarted);
+
+        stats.calculateOverall();
+
+        assertThat(stats.getReceivedTotal()).isEqualTo(16);
+        assertThat(stats.getProcessedSuccessfullyTotal()).isEqualTo(13);
+        assertThat(stats.getAvgProcessLatency()).isEqualTo(10.0);
+        assertThat(stats.getOneMin().getAvgProcessLatency()).isEqualTo(4.0);
+        assertThat(stats.getLastInvocation()).isEqualTo(100L);
+
+        stats.getInstances().remove(0);
+        stats.calculateOverall();
+
+        assertThat(stats.getReceivedTotal()).isEqualTo(6);
+        assertThat(stats.getAvgProcessLatency()).isEqualTo(12.0);
+        assertThat(stats.getOneMin().getAvgProcessLatency()).isNull();
+        assertThat(stats.getLastInvocation()).isEqualTo(90L);
+    }
+
+    @Test
     public void testRecalculationAfterRemovingAllInstances() {
         FunctionStatsImpl stats = statsWithOneInstance();
         stats.calculateOverall();

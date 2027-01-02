@@ -242,6 +242,23 @@ public class MessageChunkingSharedTest extends SharedPulsarBaseTest {
     }
 
     @Test
+    public void testSeekAcknowledgesAllSkippedChunks() throws Exception {
+        String topic = newTopicName();
+        MessageIdAdv chunkedId = sendChunkedMessageBetweenOthers(topic, createChunkedMessage(4));
+        @Cleanup
+        Consumer<String> consumer = pulsarClient.newConsumer(Schema.STRING).topic(topic)
+                .subscriptionName("sub").startPaused(true).isAckReceiptEnabled(true).subscribe();
+        consumer.seek(chunkedId);
+        consumer.resume();
+
+        Message<String> last = consumer.receive(10, TimeUnit.SECONDS);
+        assertThat(last).isNotNull();
+        assertThat(last.getValue()).isEqualTo("last");
+        consumer.acknowledge(last);
+        assertThat(admin.topics().getStats(topic, true).getSubscriptions().get("sub").getMsgBacklog()).isZero();
+    }
+
+    @Test
     public void testResetCursorAfterChunkedMessage() throws Exception {
         final String topic = newTopicName();
         final MessageIdAdv chunkedId = sendChunkedMessageBetweenOthers(topic, createChunkedMessage(4));

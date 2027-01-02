@@ -35,7 +35,7 @@ public class DeviceSequenceTrackerTest {
         tracker.received(0, 1);
 
         assertThat(tracker.summary()).isEqualTo(new DeviceSequenceTracker.Summary(3, 1, 0, 0, 0, 0));
-        assertThat(tracker.summary().valid()).isTrue();
+        assertThat(tracker.summary().valid(false)).isTrue();
     }
 
     @Test
@@ -68,7 +68,7 @@ public class DeviceSequenceTrackerTest {
         assertThat(tracker.summary().duplicates()).isEqualTo(1);
         assertThat(tracker.summary().uniqueMessages()).isEqualTo(2);
         assertThat(tracker.summary().invalidMessages()).isEqualTo(1);
-        assertThat(tracker.summary().valid()).isFalse();
+        assertThat(tracker.summary().valid(false)).isFalse();
     }
 
     @Test
@@ -82,7 +82,7 @@ public class DeviceSequenceTrackerTest {
         tracker.received(0, 1);
 
         assertThat(tracker.summary()).isEqualTo(new DeviceSequenceTracker.Summary(3, 2, 0, 0, 0, 0));
-        assertThat(tracker.summary().valid()).isTrue();
+        assertThat(tracker.summary().valid(false)).isTrue();
         Path samples = Files.createTempFile("ordering-violations", ".txt");
         try {
             tracker.writeViolationSamples(samples);
@@ -124,6 +124,20 @@ public class DeviceSequenceTrackerTest {
     }
 
     @Test
+    public void tellsTheKindOfADuplicateThatCameAheadOfOthers() {
+        DeviceSequenceTracker tracker = new DeviceSequenceTracker(1, false, false);
+        tracker.received(0, 0, new MessageIdImpl(5, 0, -1), 0, "t", "x", 0, 0);
+        tracker.received(0, 2, new MessageIdImpl(5, 2, -1), 0, "t", "x", 0, 0);
+        tracker.received(0, 2, new MessageIdImpl(5, 2, -1), 0, "t", "x", 1, 0);
+        tracker.received(0, 2, new MessageIdImpl(5, 3, -1), 0, "t", "x", 0, 0);
+        // The one that closes the gap isn't the latest
+        tracker.received(0, 1, new MessageIdImpl(5, 1, -1), 0, "t", "x", 0, 0);
+        tracker.received(0, 2, new MessageIdImpl(5, 4, -1), 0, "t", "x", 0, 0);
+        assertThat(tracker.summary()).isEqualTo(new DeviceSequenceTracker.Summary(3, 3, 0, 0, 1, 2));
+        assertThat(tracker.summary().valid(true)).isFalse();
+    }
+
+    @Test
     public void tellsRedeliveredDuplicatesFromMessagesPersistedTwice() throws Exception {
         DeviceSequenceTracker tracker = new DeviceSequenceTracker(1);
         tracker.received(0, 0, new MessageIdImpl(5, 0, -1), 0, "t", "x", 0, 0);
@@ -140,11 +154,41 @@ public class DeviceSequenceTrackerTest {
         tracker.received(0, 2, new MessageIdImpl(1, 0, -1), 0, "t", "x", 0, 0);
         tracker.received(0, 2, new MessageIdImpl(368, 350, -1), 0, "t", "x", 0, 0);
         assertThat(tracker.summary().republishedDuplicates()).isEqualTo(2);
+        assertThat(tracker.summary().valid(false)).isTrue();
+        assertThat(tracker.summary().valid(true)).isFalse();
         Path samples = Files.createTempFile("republished", ".txt");
         tracker.writeRepublishedSamples(samples);
         assertThat(Files.readString(samples)).contains("device=0 sequence=0 messageId=5:7:-1")
                 .contains("redeliveryCount=2 receivedEpochMs=1791000000123");
         Files.delete(samples);
+    }
+
+    @Test
+    public void tellsTheSegmentsOfAMessagePersistedTwice() throws Exception {
+        String old = "segment://public/default/iot-0/0000-ffff-0";
+        String child = "segment://public/default/iot-0/0000-7fff-1";
+        DeviceSequenceTracker tracker = new DeviceSequenceTracker(2, false, false, true);
+        for (int device = 0; device < 2; device++) {
+            tracker.received(device, 0, new MessageIdImpl(5, device, -1), 0, old, "x", 0, 0);
+            tracker.received(device, 0, new MessageIdImpl(6, device, -1), 0, child, "x", 0, 0);
+        }
+        // Both copies redelivered
+        tracker.received(0, 0, new MessageIdImpl(5, 0, -1), 0, old, "x", 1, 0);
+        tracker.received(0, 0, new MessageIdImpl(6, 0, -1), 0, child, "x", 1, 0);
+        // A third copy, in the segment of the second one
+        tracker.received(1, 0, new MessageIdImpl(6, 9, -1), 0, child, "x", 0, 0);
+        tracker.received(1, 0, new MessageIdImpl(6, 1, -1), 0, child, "x", 1, 0);
+        // The next message, redelivered, and then persisted twice in the same segment
+        tracker.received(0, 1, new MessageIdImpl(6, 5, -1), 0, child, "x", 0, 0);
+        tracker.received(0, 1, new MessageIdImpl(6, 5, -1), 0, child, "x", 1, 0);
+        tracker.received(0, 1, new MessageIdImpl(6, 6, -1), 0, child, "x", 0, 0);
+
+        assertThat(tracker.summary()).isEqualTo(new DeviceSequenceTracker.Summary(3, 8, 0, 0, 4, 4));
+        Path file = Files.createTempFile("republished", ".csv");
+        tracker.writeRepublishedSegments(file);
+        assertThat(Files.readAllLines(file)).containsExactlyInAnyOrder("segments,copies",
+                old + " " + child + ",2", old + " " + child + " " + child + ",1", child + " " + child + ",1");
+        Files.delete(file);
     }
 
     @Test

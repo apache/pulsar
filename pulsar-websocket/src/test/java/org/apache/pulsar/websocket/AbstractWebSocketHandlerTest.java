@@ -19,7 +19,12 @@
 package org.apache.pulsar.websocket;
 
 import static com.google.common.base.Preconditions.checkArgument;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
@@ -37,9 +42,11 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Function;
 import java.util.stream.Collectors;
 import lombok.Cleanup;
 import lombok.Getter;
+import org.apache.pulsar.broker.ServiceConfiguration;
 import org.apache.pulsar.broker.authentication.AuthenticationDataSource;
 import org.apache.pulsar.client.api.CompressionType;
 import org.apache.pulsar.client.api.HashingScheme;
@@ -55,10 +62,15 @@ import org.apache.pulsar.client.impl.conf.ProducerConfigurationData;
 import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.util.Codec;
 import org.apache.pulsar.websocket.service.WebSocketProxyConfiguration;
+import org.eclipse.jetty.ee10.servlet.ServletChannel;
+import org.eclipse.jetty.ee10.servlet.ServletContextRequest;
 import org.eclipse.jetty.ee10.websocket.server.JettyServerUpgradeResponse;
 import org.eclipse.jetty.http.HttpStatus;
+import org.eclipse.jetty.server.HttpStream;
 import org.eclipse.jetty.websocket.api.Session;
 import org.mockito.Answers;
+import org.mockito.ArgumentCaptor;
+import org.mockito.InOrder;
 import org.mockito.Mock;
 import org.testng.annotations.AfterClass;
 import org.testng.annotations.Test;
@@ -408,5 +420,68 @@ public class AbstractWebSocketHandlerTest {
 
         webSocketHandler.onWebSocketError(new RuntimeException("INTERNAL_SERVER_ERROR_500"));
         assertTrue(pingFuture.isDone());
+    }
+
+    @Test
+    public void testHandlerIsClosedWhenUpgradeFails() throws Exception {
+        AbstractWebSocketHandler webSocketHandler = newHandlerForUpgrade();
+        HttpStream stream = mock(HttpStream.class);
+        RuntimeException failure = new RuntimeException("connection lost");
+
+        wrapUpgradeStream(webSocketHandler, stream).failed(failure);
+
+        InOrder inOrder = inOrder(stream, webSocketHandler);
+        inOrder.verify(stream).failed(failure);
+        inOrder.verify(webSocketHandler).close();
+    }
+
+    @Test
+    public void testHandlerIsClosedWhenUpgradeEndsWithoutSession() throws Exception {
+        AbstractWebSocketHandler webSocketHandler = newHandlerForUpgrade();
+        HttpStream stream = mock(HttpStream.class);
+
+        wrapUpgradeStream(webSocketHandler, stream).succeeded();
+
+        InOrder inOrder = inOrder(stream, webSocketHandler);
+        inOrder.verify(stream).succeeded();
+        inOrder.verify(webSocketHandler).close();
+    }
+
+    @Test
+    public void testHandlerStaysOpenWhenUpgradeOpensSession() throws Exception {
+        AbstractWebSocketHandler webSocketHandler = newHandlerForUpgrade();
+        HttpStream stream = mock(HttpStream.class);
+        // Jetty opens the session while it completes the stream
+        doAnswer(invocation -> {
+            webSocketHandler.onWebSocketOpen(mock(Session.class));
+            return null;
+        }).when(stream).succeeded();
+
+        wrapUpgradeStream(webSocketHandler, stream).succeeded();
+
+        verify(stream).succeeded();
+        verify(webSocketHandler, never()).close();
+    }
+
+    private static AbstractWebSocketHandler newHandlerForUpgrade() {
+        WebSocketService webSocketService = mock(WebSocketService.class);
+        when(webSocketService.getConfig()).thenReturn(new ServiceConfiguration());
+
+        ServletChannel servletChannel = mock(ServletChannel.class);
+        ServletContextRequest servletContextRequest = mock(ServletContextRequest.class);
+        when(servletChannel.getServletContextRequest()).thenReturn(servletContextRequest);
+        HttpServletRequest request = mock(HttpServletRequest.class);
+        when(request.getRequestURI()).thenReturn("/ws/v2/producer/persistent/my-property/my-ns/my-topic");
+        when(request.getAttribute(ServletChannel.class.getName())).thenReturn(servletChannel);
+        return spy(new WebSocketHandlerImpl(webSocketService, request, null));
+    }
+
+    private static HttpStream wrapUpgradeStream(AbstractWebSocketHandler webSocketHandler, HttpStream stream) {
+        webSocketHandler.closeIfUpgradeFails();
+        @SuppressWarnings("unchecked")
+        ArgumentCaptor<Function<HttpStream, HttpStream>> wrapper = ArgumentCaptor.forClass(Function.class);
+        verify(ServletContextRequest.getServletContextRequest(webSocketHandler.request))
+                .addHttpStreamWrapper(wrapper.capture());
+        return wrapper.getValue().apply(stream);
     }
 }

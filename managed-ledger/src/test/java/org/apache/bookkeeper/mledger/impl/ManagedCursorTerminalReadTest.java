@@ -322,6 +322,8 @@ public class ManagedCursorTerminalReadTest extends MockedBookKeeperTestCase {
         ManagedLedgerImpl ledger = spy((ManagedLedgerImpl) factory.open(name, config));
         ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("cursor", InitialPosition.Earliest);
         ledger.terminate();
+        // Termination wakes waiting cursors after its callback. Let that finish before stubbing the ledger spy.
+        CompletableFuture.runAsync(() -> { }, ledger.getExecutor()).get(5, TimeUnit.SECONDS);
         List<Runnable> checks = new ArrayList<>();
         if (delayed) {
             doAnswer(invocation -> {

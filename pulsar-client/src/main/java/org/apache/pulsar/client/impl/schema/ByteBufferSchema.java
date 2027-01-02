@@ -80,7 +80,7 @@ public class ByteBufferSchema extends AbstractSchema<ByteBuffer> {
         } else {
             int size = byteBuffer.readableBytes();
             byte[] bytes = new byte[size];
-            byteBuffer.readBytes(bytes);
+            byteBuffer.getBytes(byteBuffer.readerIndex(), bytes);
             return ByteBuffer.wrap(bytes);
         }
     }
