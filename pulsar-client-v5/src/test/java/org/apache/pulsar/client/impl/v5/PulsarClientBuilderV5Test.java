@@ -55,11 +55,13 @@ import org.apache.pulsar.client.api.v5.config.ConnectionPolicy;
 import org.apache.pulsar.client.api.v5.config.MemorySize;
 import org.apache.pulsar.client.impl.auth.v5.LegacyV4AuthenticationAdapter;
 import org.apache.pulsar.client.impl.conf.ClientConfigurationData;
+import org.apache.pulsar.common.util.Backoff;
 import org.apache.pulsar.tls.PulsarTlsFactory;
 import org.apache.pulsar.tls.TlsFactoryInitContext;
 import org.apache.pulsar.tls.TlsHandle;
 import org.apache.pulsar.tls.TlsPolicy;
 import org.apache.pulsar.tls.TlsPurpose;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 /**
@@ -158,6 +160,45 @@ public class PulsarClientBuilderV5Test {
                 "initial reconnection backoff must come from BackoffPolicy");
         assertEquals(conf.getMaxBackoffIntervalNanos(), Duration.ofSeconds(30).toNanos(),
                 "max reconnection backoff must come from BackoffPolicy");
+    }
+
+    @DataProvider
+    public Object[][] nonPositiveMaxIntervals() {
+        return new Object[][]{{Duration.ZERO}, {Duration.ofNanos(-1)}};
+    }
+
+    @Test(dataProvider = "nonPositiveMaxIntervals")
+    public void connectionBackoffRejectsNonPositiveMaxInterval(Duration maxInterval) {
+        BackoffPolicy backoff = BackoffPolicy.exponential(Duration.ofMillis(100), maxInterval);
+        assertThatThrownBy(() -> ConnectionPolicy.builder().connectionBackoff(backoff).build())
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("maxInterval");
+    }
+
+    @Test
+    public void connectionBackoffRoundsSubMillisecondMaxIntervalUpToOneMillisecond() {
+        PulsarClientBuilderV5 builder = new PulsarClientBuilderV5();
+        builder.connectionPolicy(ConnectionPolicy.builder()
+                .connectionBackoff(BackoffPolicy.exponential(Duration.ofMillis(100), Duration.ofNanos(1)))
+                .build());
+
+        ClientConfigurationData conf = builder.getConfForTesting();
+        Backoff backoff = Backoff.builder()
+                .initialDelay(Duration.ofNanos(conf.getInitialBackoffIntervalNanos()))
+                .maxBackoff(Duration.ofNanos(conf.getMaxBackoffIntervalNanos()))
+                .jitterPercent(0)
+                .build();
+        assertThat(backoff.next()).isEqualTo(Duration.ofMillis(1));
+    }
+
+    @Test
+    public void connectionBackoffPreservesMaxIntervalAboveOneMillisecond() {
+        PulsarClientBuilderV5 builder = new PulsarClientBuilderV5();
+        Duration maxInterval = Duration.ofNanos(1_500_000);
+        builder.connectionPolicy(ConnectionPolicy.builder()
+                .connectionBackoff(BackoffPolicy.exponential(Duration.ofMillis(1), maxInterval))
+                .build());
+        assertThat(builder.getConfForTesting().getMaxBackoffIntervalNanos()).isEqualTo(maxInterval.toNanos());
     }
 
     @Test
@@ -771,6 +812,30 @@ public class PulsarClientBuilderV5Test {
         @Override
         public void close() {
         }
+    }
+
+    @Test
+    public void testPositiveConnectionPolicyDurationsBelowOneUnitStayEnabled() {
+        PulsarClientBuilderV5 builder = new PulsarClientBuilderV5();
+        builder.connectionPolicy(ConnectionPolicy.builder()
+                .connectionTimeout(Duration.ofNanos(500_000))
+                .keepAliveInterval(Duration.ofMillis(500))
+                .connectionMaxIdleTime(Duration.ofMillis(500))
+                .build());
+
+        ClientConfigurationData conf = builder.getConfForTesting();
+        assertThat(conf.getConnectionTimeoutMs()).as("connection timeout in ms").isEqualTo(1);
+        assertThat(conf.getKeepAliveIntervalSeconds()).as("keep-alive interval in seconds").isEqualTo(1);
+        assertThat(conf.getConnectionMaxIdleSeconds()).as("max idle time in seconds").isEqualTo(1);
+
+        builder.connectionPolicy(ConnectionPolicy.builder()
+                .connectionTimeout(Duration.ZERO)
+                .keepAliveInterval(Duration.ZERO)
+                .connectionMaxIdleTime(Duration.ZERO)
+                .build());
+        assertThat(conf.getConnectionTimeoutMs()).as("explicit zero connection timeout").isZero();
+        assertThat(conf.getKeepAliveIntervalSeconds()).as("explicit zero keep-alive interval").isZero();
+        assertThat(conf.getConnectionMaxIdleSeconds()).as("explicit zero max idle time").isZero();
     }
 
     @Test

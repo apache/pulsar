@@ -65,7 +65,7 @@ public class DagWatchSession implements ScalableTopicResources.MetadataPathListe
 
     /** Initial segment count for an auto-created scalable topic. */
     private static final int AUTO_CREATE_INITIAL_SEGMENTS = 1;
-    /** Backoff between the attempts to reload the layout after a change, while they fail. */
+    /** Backoff between attempts to reload the layout after a change or reconnection. */
     private static final Duration RELOAD_RETRY_INITIAL_DELAY = Duration.ofSeconds(1);
     private static final Duration RELOAD_RETRY_MAX_DELAY = Duration.ofMinutes(1);
 
@@ -93,9 +93,9 @@ public class DagWatchSession implements ScalableTopicResources.MetadataPathListe
     private final AtomicBoolean initialResponseCompleted = new AtomicBoolean();
     private final AtomicBoolean layoutWritten = new AtomicBoolean();
     /**
-     * Id of the reload started by the latest change notification. Only that reload may push its layout
-     * or be retried: an earlier one may have read an older record, and the client applies whatever
-     * layout it gets last.
+     * Id of the reload started by the latest change notification or reconnection. Only that reload
+     * may push its layout or be retried. An earlier one may have read an older record, and the
+     * client applies whatever layout it gets last.
      */
     private final AtomicLong latestReloadId = new AtomicLong();
     /**
@@ -327,6 +327,21 @@ public class DagWatchSession implements ScalableTopicResources.MetadataPathListe
             return;
         }
         // Metadata changed — reload and push update
+        reload();
+    }
+
+    /**
+     * The topic may have changed while the metadata store was disconnected, and no event will tell:
+     * reload the layout and push it, as for a change.
+     */
+    @Override
+    public void onReconnected() {
+        if (!closed) {
+            reload();
+        }
+    }
+
+    private void reload() {
         long reloadId;
         synchronized (latestReloadId) {
             reloadId = latestReloadId.incrementAndGet();
@@ -354,9 +369,8 @@ public class DagWatchSession implements ScalableTopicResources.MetadataPathListe
     }
 
     /**
-     * Nothing else reads the record again unless it changes once more, so giving up on a failed reload
-     * would leave the client with the old layout: retry it, backing off, until it succeeds, a later
-     * notification replaces it, or the session is closed.
+     * There may be no further change or reconnection to trigger a reload. Retry with backoff until
+     * the reload succeeds, a newer reload replaces it, or the session is closed.
      */
     private void retryReload(long reloadId, Backoff retryBackoff, Throwable ex) {
         synchronized (latestReloadId) {
@@ -365,7 +379,7 @@ public class DagWatchSession implements ScalableTopicResources.MetadataPathListe
             }
             long retryDelayMs = retryBackoff.next().toMillis();
             log.warn().attr("retryDelayMs", retryDelayMs).exceptionMessage(ex)
-                    .log("Failed to reload the scalable topic layout after a change, retrying");
+                    .log("Failed to reload the scalable topic layout, retrying");
             scheduledRetry = brokerService.getPulsar().getExecutor().schedule(() -> {
                 // Cancelling the retry doesn't stop it once it has started.
                 if (isPendingReload(reloadId)) {
