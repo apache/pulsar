@@ -112,8 +112,8 @@ public interface TableView<T> extends Closeable {
     CompletableFuture<Void> closeAsync();
 
     /**
-     * Refresh the table view with the latest data in the topic, ensuring that all subsequent reads are based on
-     * the refreshed data.
+     * On a persistent topic, refresh the table view with the latest data so that all subsequent reads are based
+     * on the refreshed data.
      *
      * Example usage:
      *
@@ -134,12 +134,18 @@ public interface TableView<T> extends Closeable {
      *
      * Both y=2 or y=3 are possible. Therefore, different readers may receive different values,
      * but all values will be equal to or newer than the data refreshed from the last call to the refresh method.
+     *
+     * <p>On a non-persistent topic, the future completes immediately without waiting for messages in flight.
+     * There is no guarantee that the table view has processed all messages published before this call.
      */
     CompletableFuture<Void> refreshAsync();
 
     /**
-     * Refresh the table view with the latest data in the topic, ensuring that all subsequent reads are based on
-     * the refreshed data.
+     * On a persistent topic, refresh the table view with the latest data so that all subsequent reads are based
+     * on the refreshed data.
+     *
+     * <p>On a non-persistent topic, this method returns immediately without waiting for messages in flight.
+     * There is no guarantee that the table view has processed all messages published before this call.
      *
      * @throws PulsarClientException if there is any error refreshing the table view.
      */

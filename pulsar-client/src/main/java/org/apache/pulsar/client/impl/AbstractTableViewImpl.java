@@ -402,6 +402,11 @@ abstract class AbstractTableViewImpl<T, V> implements TableView<V> {
             completableFuture.completeExceptionally(stopped);
             return completableFuture;
         }
+        if (!isPersistentTopic) {
+            // Non-persistent topics have no stored position to catch up to.
+            completableFuture.complete(null);
+            return completableFuture;
+        }
         reader.thenCompose(reader -> getLastMessageIdOfNonEmptyTopics(reader).thenAccept(lastMessageIds -> {
             Throwable stoppedMeanwhile = stopCause.get();
             if (stoppedMeanwhile != null) {
