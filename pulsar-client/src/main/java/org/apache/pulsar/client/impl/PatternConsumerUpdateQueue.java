@@ -27,11 +27,12 @@ import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import org.apache.commons.lang3.tuple.Pair;
 import org.apache.pulsar.common.api.proto.CommandWatchTopicListSuccess;
+import org.apache.pulsar.common.util.FutureUtil;
 
 /**
  * Used to make all tasks that will modify subscriptions will be executed one by one, and skip the unnecessary updating.
  *
- * So far, four three scenarios that will modify subscriptions:
+ * Scenarios that modify subscriptions:
  * 1. When start pattern consumer.
  * 2. After topic list watcher reconnected, it will call {@link PatternMultiTopicsConsumerImpl#recheckTopicsChange()}.
  *    this scenario only exists in the version >= 2.11 (both client-version and broker version are >= 2.11).
@@ -40,10 +41,7 @@ import org.apache.pulsar.common.api.proto.CommandWatchTopicListSuccess;
  * 4. The topics change events will trigger a
  *    {@code PatternMultiTopicsConsumerImpl#topicsChangeListener#onTopicsRemoved(Collection)} or
  *    {@code PatternMultiTopicsConsumerImpl#topicsChangeListener#onTopicsAdded(Collection)}.
- *
- * When you are using this client connect to the broker whose version >= 2.11, there are three scenarios: [1, 2, 4].
- * When you are using this client connect to the broker whose version < 2.11, there is only one scenario: [3] and all
- *   the event will run in the same thread.
+ * 5. A subscribed child closes after an unrecoverable reconnect failure.
  */
 @SuppressFBWarnings("EI_EXPOSE_REP2")
 public class PatternConsumerUpdateQueue {
@@ -191,6 +189,10 @@ public class PatternConsumerUpdateQueue {
             recheckTaskInQueue = true;
         }
 
+        triggerIfIdle();
+    }
+
+    synchronized void triggerIfIdle() {
         // If no task is in-progress, trigger a task execution.
         if (taskInProgress == null) {
             triggerNextTask();
@@ -200,6 +202,20 @@ public class PatternConsumerUpdateQueue {
     synchronized void triggerNextTask() {
         if (closed) {
             return;
+        }
+
+        // Initial subscriptions must finish before we detach any children, even if the queue is idle.
+        if (pendingTasks.peek() != InitTask.INSTANCE) {
+            var children = patternConsumer.drainClosedChildren();
+            if (!children.isEmpty()) {
+                // Register the removal before closing schemas, which can reenter the queue.
+                CompletableFuture<Void> cleanup = new CompletableFuture<>();
+                taskInProgress = Pair.of(UpdateSubscriptionType.TOPICS_CHANGED, cleanup);
+                trackTask("Remove closed children", cleanup);
+                FutureUtil.completeAfter(cleanup,
+                        FutureUtil.supplySafely(() -> patternConsumer.removeClosedChildren(children)));
+                return;
+            }
         }
 
         final UpdateTask task = pendingTasks.poll();
@@ -283,6 +299,10 @@ public class PatternConsumerUpdateQueue {
                     .log("Pattern consumer starting task");
         // Trigger next pending task.
         taskInProgress = Pair.of(task.type, newTaskFuture);
+        trackTask(task, newTaskFuture);
+    }
+
+    private void trackTask(Object task, CompletableFuture<Void> newTaskFuture) {
         newTaskFuture.thenAccept(ignore -> {
                 log.debug().attr("finished", task)
                         .log("Pattern consumer task finished");

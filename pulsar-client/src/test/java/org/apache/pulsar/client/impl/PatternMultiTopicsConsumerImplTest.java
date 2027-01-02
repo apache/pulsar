@@ -684,7 +684,7 @@ public class PatternMultiTopicsConsumerImplTest {
         TopicsPattern topicsPattern =
                 TopicsPatternFactory.create("persistent://tenant/namespace/.*", TopicsPattern.RegexImplementation.JDK);
         ConsumerConfigurationData<byte[]> consumerConfData = createConsumerConfigurationData();
-        consumerConfData.setAckTimeoutMillis(1000);
+        consumerConfData.setAckTimeoutMillis(60_000);
 
         PatternMultiTopicsConsumerImpl<byte[]> consumer =
                 createPatternMultiTopicsConsumer(consumerConfData, topicsPattern);
@@ -693,26 +693,39 @@ public class PatternMultiTopicsConsumerImplTest {
 
         ConsumerImpl<byte[]> partitionConsumer0 = (ConsumerImpl<byte[]>) mock(ConsumerImpl.class);
         ConsumerImpl<byte[]> partitionConsumer1 = (ConsumerImpl<byte[]>) mock(ConsumerImpl.class);
-        when(partitionConsumer0.closeAsync()).thenReturn(CompletableFuture.completedFuture(null));
-        when(partitionConsumer1.closeAsync()).thenReturn(CompletableFuture.completedFuture(null));
+        when(partitionConsumer0.getTopic()).thenReturn(partition0);
+        when(partitionConsumer1.getTopic()).thenReturn(partition1);
+        when(partitionConsumer1.closeAsync(false)).thenReturn(CompletableFuture.completedFuture(null));
         consumer.consumers.put(partition0, partitionConsumer0);
         consumer.consumers.put(partition1, partitionConsumer1);
+        consumer.allTopicPartitionsNumber.set(2);
+        consumer.pausedConsumers.add(partitionConsumer0);
 
         TopicMessageIdImpl removedTopicMessageId = new TopicMessageIdImpl(partition0, new MessageIdImpl(1, 1, 0));
+        TopicMessageIdImpl siblingMessageId = new TopicMessageIdImpl(partition1, new MessageIdImpl(1, 1, 1));
         TopicMessageIdImpl otherTopicMessageId =
                 new TopicMessageIdImpl(otherTopicPartition, new MessageIdImpl(2, 2, 0));
         consumer.getUnAckedMessageTracker().add(removedTopicMessageId);
+        consumer.getUnAckedMessageTracker().add(siblingMessageId);
         consumer.getUnAckedMessageTracker().add(otherTopicMessageId);
+        assertThat(consumer.getUnAckedMessageTracker().size()).isEqualTo(3);
+
+        consumer.onChildClosed(partitionConsumer0);
+        assertThat(consumer.pausedConsumers).isEmpty();
+        assertThat(consumer.allTopicPartitionsNumber.get()).isEqualTo(1);
+        assertThat(consumer.partitionedTopics).containsEntry(partitionedTopic, 2);
         assertThat(consumer.getUnAckedMessageTracker().size()).isEqualTo(2);
+        assertThat(consumer.getUnAckedMessageTracker().remove(removedTopicMessageId)).isFalse();
 
         consumer.topicsChangeListener.onTopicsRemoved(Arrays.asList(partition0, partition1)).join();
 
         assertThat(consumer.partitionedTopics.containsKey(partitionedTopic)).isFalse();
+        assertThat(consumer.allTopicPartitionsNumber.get()).isZero();
         assertThat(consumer.consumers).doesNotContainKeys(partition0, partition1);
         assertThat(consumer.getUnAckedMessageTracker().size()).isEqualTo(1);
         assertThat(consumer.getUnAckedMessageTracker().remove(otherTopicMessageId)).isTrue();
-        verify(partitionConsumer0).closeAsync();
-        verify(partitionConsumer1).closeAsync();
+        verify(partitionConsumer0, never()).closeAsync(false);
+        verify(partitionConsumer1).closeAsync(false);
     }
 
     @Test
@@ -727,7 +740,8 @@ public class PatternMultiTopicsConsumerImplTest {
         PatternMultiTopicsConsumerImpl<byte[]> consumer = createPatternMultiTopicsConsumer(conf, pattern);
 
         ConsumerImpl<byte[]> child = mock(ConsumerImpl.class);
-        when(child.closeAsync()).thenReturn(CompletableFuture.completedFuture(null));
+        when(child.getTopic()).thenReturn(topic);
+        when(child.closeAsync(false)).thenReturn(CompletableFuture.completedFuture(null));
         consumer.consumers.put(topic, child);
         UnAckedMessageTracker tracker = consumer.getUnAckedMessageTracker();
         try {

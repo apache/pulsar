@@ -208,6 +208,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
     private final int partitionIndex;
     private final boolean hasParentConsumer;
     private final boolean parentConsumerHasListener;
+    private final PatternMultiTopicsConsumerImpl<T> patternParent;
 
     private final AcknowledgmentsGroupingTracker acknowledgmentsGroupingTracker;
     private final NegativeAcksTracker negativeAcksTracker;
@@ -343,7 +344,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                                                long startMessageRollbackDurationInSec) {
         return newConsumerImpl(client, topic, conf, executorProvider, partitionIndex, hasParentConsumer,
                 parentConsumerHasListener, subscribeFuture, startMessageId, schema, interceptors,
-                createTopicIfDoesNotExist, startMessageRollbackDurationInSec, null);
+                createTopicIfDoesNotExist, startMessageRollbackDurationInSec, null, null);
     }
 
     static <T> ConsumerImpl<T> newConsumerImpl(PulsarClientImpl client,
@@ -359,18 +360,19 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                                                ConsumerInterceptors<T> interceptors,
                                                boolean createTopicIfDoesNotExist,
                                                long startMessageRollbackDurationInSec,
-                                               String parentConsumerInstanceId) {
+                                               String parentConsumerInstanceId,
+                                               PatternMultiTopicsConsumerImpl<T> patternParent) {
         if (conf.getReceiverQueueSize() == 0) {
             return new ZeroQueueConsumerImpl<>(client, topic, conf, executorProvider, partitionIndex, hasParentConsumer,
                     subscribeFuture,
                     startMessageId, schema, interceptors,
-                    createTopicIfDoesNotExist, parentConsumerInstanceId);
+                    createTopicIfDoesNotExist, parentConsumerInstanceId, patternParent);
         } else {
             return new ConsumerImpl<>(client, topic, conf, executorProvider, partitionIndex, hasParentConsumer,
                     parentConsumerHasListener,
                     subscribeFuture, startMessageId,
                     startMessageRollbackDurationInSec /* rollback time in sec to start msgId */,
-                    schema, interceptors, createTopicIfDoesNotExist, parentConsumerInstanceId);
+                    schema, interceptors, createTopicIfDoesNotExist, parentConsumerInstanceId, patternParent);
         }
     }
 
@@ -393,8 +395,20 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                            long startMessageRollbackDurationInSec, Schema<T> schema,
                            ConsumerInterceptors<T> interceptors,
                            boolean createTopicIfDoesNotExist, String parentConsumerInstanceId) {
+        this(client, topic, conf, executorProvider, partitionIndex, hasParentConsumer, parentConsumerHasListener,
+                subscribeFuture, startMessageId, startMessageRollbackDurationInSec, schema, interceptors,
+                createTopicIfDoesNotExist, parentConsumerInstanceId, null);
+    }
+
+    ConsumerImpl(PulsarClientImpl client, String topic, ConsumerConfigurationData<T> conf,
+                 ExecutorProvider executorProvider, int partitionIndex, boolean hasParentConsumer,
+                 boolean parentConsumerHasListener, CompletableFuture<Consumer<T>> subscribeFuture,
+                 MessageId startMessageId, long startMessageRollbackDurationInSec, Schema<T> schema,
+                 ConsumerInterceptors<T> interceptors, boolean createTopicIfDoesNotExist,
+                 String parentConsumerInstanceId, PatternMultiTopicsConsumerImpl<T> patternParent) {
         super(client, topic, conf, conf.getReceiverQueueSize(), executorProvider, subscribeFuture, schema,
                 interceptors, parentConsumerInstanceId);
+        this.patternParent = patternParent;
         this.consumerId = client.newConsumerId();
         this.log = LOG.with()
                 .attr("topic", topic)
@@ -1414,7 +1428,13 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         // future as well; otherwise callers waiting on it (e.g. RawReader.create() / subscribeAsync())
         // would hang forever. This is a no-op when the subscribe future has already completed.
         subscribeFuture.completeExceptionally(t);
-        closeAsync().whenComplete((__, ex) -> {
+        // Initial failures are handled by the subscription attempt. Only a previously subscribed child
+        // can leave a stale entry after reconnecting. The parent owns its potentially shared schema.
+        CompletableFuture<Void> closing = patternParent == null ? closeAsync() : closeAsync(false);
+        closing.whenComplete((__, ex) -> {
+            if (patternParent != null && !subscribeFuture.isCompletedExceptionally()) {
+                patternParent.onChildClosed(this);
+            }
             if (ex == null) {
                 fail(t);
                 return;

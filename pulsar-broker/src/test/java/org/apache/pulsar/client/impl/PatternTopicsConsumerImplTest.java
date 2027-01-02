@@ -1060,6 +1060,74 @@ public class PatternTopicsConsumerImplTest extends SharedPulsarBaseTest {
         producer3.close();
     }
 
+    @DataProvider
+    public Object[][] recreatedTopics() {
+        return new Object[][] {{0, false}, {1, false}, {2, false}, {1, true}};
+    }
+
+    @Test(dataProvider = "recreatedTopics", timeOut = testTimeout)
+    public void testRediscoverRecreatedTopic(int partitions, boolean watch) throws Exception {
+        if (!watch) {
+            disableBrokerSidePatternEvaluation();
+        }
+        String topic = newTopicName();
+        String deleted = partitions == 0 ? topic : topic + "-partition-0";
+        if (partitions == 0) {
+            admin.topics().createNonPartitionedTopic(topic);
+        } else {
+            admin.topics().createPartitionedTopic(topic, partitions);
+        }
+        @Cleanup
+        var consumer = (PatternMultiTopicsConsumerImpl<String>) client.newConsumer(Schema.STRING)
+                .topicsPattern(Pattern.compile(topic)).subscriptionName("sub")
+                .patternAutoDiscoveryPeriod(1, TimeUnit.HOURS).subscribe();
+        Awaitility.await().until(() -> consumer.getWatcherFuture().isDone()
+                && consumer.getRecheckPatternTimeout() != null);
+        assertThat(consumer.getWatcherFuture().isCompletedExceptionally()).isEqualTo(!watch);
+        ConsumerImpl<String> original = consumer.consumers.get(deleted);
+        ConsumerImpl<String> sibling = consumer.consumers.get(topic + "-partition-1");
+        try (Producer<String> producer = client.newProducer(Schema.STRING).topic(deleted).create()) {
+            producer.send("before");
+            Message<String> message = consumer.receive(5, TimeUnit.SECONDS);
+            assertThat(message).isNotNull();
+            assertThat(message.getValue()).isEqualTo("before");
+            consumer.acknowledge(message);
+        }
+        CompletableFuture<Message<String>> pending = consumer.receiveAsync();
+        admin.topics().delete(deleted, true);
+        Awaitility.await().until(() -> original.getState() == HandlerState.State.Closed);
+        assertThat(admin.topics().getList(getNamespace())).doesNotContain(deleted);
+
+        // Recreate the same name before the first poll, so the broker's topic list looks unchanged.
+        if (partitions == 0) {
+            admin.topics().createNonPartitionedTopic(topic);
+        } else {
+            admin.topics().createMissedPartitions(topic);
+        }
+        if (watch) {
+            Awaitility.await().until(() -> consumer.consumers.containsKey(deleted) && consumer.isConnected());
+        } else {
+            var timeout = consumer.getRecheckPatternTimeout();
+            consumer.run(timeout);
+            Awaitility.await().until(() -> consumer.getRecheckPatternTimeout() != timeout);
+        }
+        assertThat(consumer.consumers.get(deleted)).isNotNull().isNotSameAs(original);
+        assertThat(consumer.allTopicPartitionsNumber.get()).isEqualTo(Math.max(1, partitions));
+        if (partitions > 1) {
+            assertThat(consumer.consumers.get(topic + "-partition-1")).isSameAs(sibling);
+        }
+        try (Producer<String> producer = client.newProducer(Schema.STRING).topic(deleted).create()) {
+            producer.send("after");
+            assertThat(pending.get(5, TimeUnit.SECONDS).getValue()).isEqualTo("after");
+        }
+        if (partitions > 1) {
+            // A partition added back to a live group must not recreate itself on its next reconnect.
+            admin.topics().delete(deleted, true);
+            Awaitility.await().untilAsserted(() -> assertThat(consumer.getConsumers()).containsExactly(sibling));
+            assertThat(admin.topics().getList(getNamespace())).doesNotContain(deleted);
+        }
+    }
+
     @Test
     public void testTopicDeletion() throws Exception {
         String baseTopicName = "persistent://" + getNamespace() + "/pattern-topic-" + System.currentTimeMillis();
