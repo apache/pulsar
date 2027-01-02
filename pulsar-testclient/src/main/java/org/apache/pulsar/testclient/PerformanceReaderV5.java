@@ -72,7 +72,7 @@ public class PerformanceReaderV5
 
     @Override
     protected int messageSize(Message<byte[]> msg) {
-        return msg.value().length;
+        return msg.size();
     }
 
     @Override

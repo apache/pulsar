@@ -276,6 +276,22 @@ public class PerformanceV4CommandsTest extends MockedPulsarServiceBaseTest {
         stop(thread);
     }
 
+    @Test(timeOut = 120000)
+    public void testReadV4Tombstone() throws Exception {
+        String topic = testTopic + UUID.randomUUID();
+        @Cleanup
+        Producer<byte[]> producer = pulsarClient.newProducer().topic(topic).create();
+        producer.newMessage().value(null).send();
+
+        Thread thread = runCommand(new PerformanceReader(),
+                "%s -u %s -n 1 -m earliest", topic, pulsar.getBrokerServiceUrl());
+
+        assertThat(exitLatch.await(60, TimeUnit.SECONDS))
+                .as("read must count a tombstone message")
+                .isTrue();
+        stop(thread);
+    }
+
     /**
      * The {@code lid:eid} start message id is a v4-reader capability that the V5 client rejects,
      * because the V5 CheckpointConsumer has no equivalent.
