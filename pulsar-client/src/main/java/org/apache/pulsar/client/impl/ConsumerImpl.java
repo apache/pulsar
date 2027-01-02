@@ -1953,6 +1953,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         final AtomicInteger skippedMessages = new AtomicInteger(0);
         final AtomicInteger deliveredMessages = new AtomicInteger(0);
         final BitSet deliveredIndexes = new BitSet();
+        final ClientCnx deliveryCnx = cnx();
         int chargedPermits = 0;
         int permitsToReturn = 0;
         try {
@@ -1966,10 +1967,11 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                     // Read before executeNotifyCallback because a pooled message can be released and recycled once
                     // handed off to the pinned executor.
                     MessageId deliveredMessageId = msgImpl.getMessageId();
-                    if (deliveredMessageId instanceof BatchMessageIdImpl
-                            && acknowledgmentsGroupingTracker.isDuplicate(deliveredMessageId)) {
+                    if (deliveredMessageId instanceof BatchMessageIdImpl batchMessageId
+                            && acknowledgmentsGroupingTracker.isDuplicate(batchMessageId)) {
                         msgImpl.release();
                         skippedMessages.incrementAndGet();
+                        acknowledgeDuplicateStart(messageId, deliveryCnx, batchMessageId.getBatchIndex(), sharedAckSet);
                         return;
                     }
                     executeNotifyCallback(msgImpl);

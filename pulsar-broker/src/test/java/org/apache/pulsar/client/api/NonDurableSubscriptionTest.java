@@ -628,14 +628,15 @@ public class NonDurableSubscriptionTest extends SharedPulsarBaseTest {
     @DataProvider
     public static Object[][] batchingAndRecreation() {
         // batching, recreate the subscription by unloading the topic (true) or by reconnecting the consumer (false),
-        // payload processor
+        // payload processor, inclusive start with cumulative acknowledgments
         return new Object[][] {
-                {false, true, null},
-                {true, true, null},
-                {false, false, null},
-                {true, false, null},
-                {false, true, MessagePayloadProcessor.DEFAULT},
-                {true, true, MessagePayloadProcessor.DEFAULT},
+                {false, true, null, false},
+                {true, true, null, false},
+                {false, false, null, false},
+                {true, false, null, false},
+                {false, true, MessagePayloadProcessor.DEFAULT, false},
+                {true, true, MessagePayloadProcessor.DEFAULT, false},
+                {true, true, MessagePayloadProcessor.DEFAULT, true},
         };
     }
 
@@ -647,8 +648,8 @@ public class NonDurableSubscriptionTest extends SharedPulsarBaseTest {
 
     @Test(dataProvider = "batchingAndRecreation")
     public void testBacklogAfterNonDurableSubscriptionIsRecreated(boolean batching, boolean unload,
-                                                                  MessagePayloadProcessor payloadProcessor)
-            throws Exception {
+                                                                  MessagePayloadProcessor payloadProcessor,
+                                                                  boolean inclusiveStart) throws Exception {
         String topicName = newTopicName();
         String subName = "non-durable-sub";
         // a client of its own: the test closes its consumer's connection
@@ -657,10 +658,14 @@ public class NonDurableSubscriptionTest extends SharedPulsarBaseTest {
         @Cleanup
         Producer<String> producer = client.newProducer(Schema.STRING).topic(topicName).enableBatching(batching)
                 .batchingMaxMessages(5).batchingMaxPublishDelay(1, TimeUnit.HOURS).create();
-        @Cleanup
-        Consumer<String> consumer = client.newConsumer(Schema.STRING).topic(topicName).subscriptionName(subName)
+        ConsumerBuilder<String> builder = client.newConsumer(Schema.STRING).topic(topicName).subscriptionName(subName)
                 .subscriptionMode(SubscriptionMode.NonDurable).messagePayloadProcessor(payloadProcessor)
-                .subscriptionInitialPosition(SubscriptionInitialPosition.Earliest).subscribe();
+                .subscriptionInitialPosition(SubscriptionInitialPosition.Earliest);
+        if (inclusiveStart) {
+            builder.startMessageIdInclusive();
+        }
+        @Cleanup
+        Consumer<String> consumer = builder.subscribe();
         for (int i = 0; i < 10; i++) {
             producer.sendAsync("message" + i);
         }
@@ -668,7 +673,11 @@ public class NonDurableSubscriptionTest extends SharedPulsarBaseTest {
         for (int i = 0; i < 10; i++) {
             Message<String> message = consumer.receive(10, TimeUnit.SECONDS);
             assertThat(message).as("message %d", i).isNotNull();
-            consumer.acknowledge(message);
+            if (inclusiveStart) {
+                consumer.acknowledgeCumulative(message);
+            } else {
+                consumer.acknowledge(message);
+            }
         }
         awaitBacklog(topicName, subName, 0);
 
