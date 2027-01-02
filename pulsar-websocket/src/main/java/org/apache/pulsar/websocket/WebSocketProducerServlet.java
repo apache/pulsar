@@ -41,6 +41,7 @@ public class WebSocketProducerServlet extends JettyWebSocketServlet {
         }
         factory.setCreator((request, response) -> {
             ProducerHandler producerHandler = new ProducerHandler(service, request.getHttpServletRequest(), response);
+            producerHandler.closeIfUpgradeFails();
             return producerHandler.isAllowConnect() && response.getStatusCode() < 400 ? producerHandler : null;
         });
     }

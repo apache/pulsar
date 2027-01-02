@@ -31,7 +31,7 @@ import java.util.function.Predicate;
 final class BatchReceiver<T> {
     /** Where the messages come from. */
     interface Source<T> {
-        /** Waits for a message. */
+        /** Waits for a message, and returns null when no more come. */
         T receive() throws Exception;
 
         /** Waits for a message up to the timeout, and returns null without one. */
@@ -58,7 +58,7 @@ final class BatchReceiver<T> {
         this.nanoTime = nanoTime;
     }
 
-    /** The next batch, which has at least one message. */
+    /** The next batch, which is only empty when no more messages come. */
     List<T> next() throws Exception {
         List<T> batch = new ArrayList<>();
         long deadline = 0;
@@ -66,6 +66,9 @@ final class BatchReceiver<T> {
             T message;
             if (batch.isEmpty()) {
                 message = source.receive();
+                if (message == null) {
+                    break;
+                }
             } else {
                 long remaining = deadline - nanoTime.getAsLong();
                 message = remaining > 0 ? source.receive(Duration.ofNanos(remaining)) : null;
