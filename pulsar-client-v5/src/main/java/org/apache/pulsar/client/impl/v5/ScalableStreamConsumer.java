@@ -78,7 +78,7 @@ import org.apache.pulsar.common.util.FutureUtil;
  * it came from.
  */
 final class ScalableStreamConsumer<T>
-        implements StreamConsumer<T>, ScalableConsumerClient.AssignmentChangeListener {
+        implements StreamConsumer<T>, ScalableConsumerClient.AssignmentChangeListener, PulsarClientV5.TrackedConsumer {
 
     private static final Logger LOG = Logger.get(ScalableStreamConsumer.class);
     private final Logger log;
@@ -329,6 +329,7 @@ final class ScalableStreamConsumer<T>
         ScalableStreamConsumer<T> consumer = new ScalableStreamConsumer<>(
                 client, v5Schema, consumerConf, session, topicName, messageSink);
         consumer.latestAssignment = initialAssignment;
+        client.registerConsumer(consumer);
         return consumer.subscribeInitialWithRetry(initialAssignment)
                 .thenApply(__ -> {
                     if (!publish.test(consumer)) {
@@ -650,7 +651,8 @@ final class ScalableStreamConsumer<T>
         return receiveQueue.receiveMultiAsync(maxNumMessages, timeout);
     }
 
-    CompletableFuture<Void> closeAsync() {
+    @Override
+    public CompletableFuture<Void> closeAsync() {
         closed = true;
         receiveQueue.close();
         session.close();
@@ -682,6 +684,7 @@ final class ScalableStreamConsumer<T>
                     lastCumulativeAcked.clear();
                     cumulativeAckWatermark.clear();
                     pendingTransactionalAcks.clear();
+                    client.deregisterConsumer(this);
                 })
                 .exceptionallyCompose(V5ExceptionMappings::failWithV5Exception);
     }

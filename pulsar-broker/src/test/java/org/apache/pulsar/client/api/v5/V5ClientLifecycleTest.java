@@ -18,13 +18,27 @@
  */
 package org.apache.pulsar.client.api.v5;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertTrue;
 import java.lang.reflect.Field;
 import java.time.Duration;
+import java.util.LinkedHashMap;
+import java.util.Map;
+import java.util.concurrent.Callable;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Future;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.TimeUnit;
+import java.util.function.Supplier;
 import org.apache.pulsar.client.api.v5.config.TransactionPolicy;
+import org.apache.pulsar.client.api.v5.schema.Schema;
 import org.apache.pulsar.client.impl.PulsarClientImpl;
+import org.assertj.core.api.SoftAssertions;
+import org.awaitility.Awaitility;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 /**
@@ -80,6 +94,99 @@ public class V5ClientLifecycleTest extends V5ClientBaseTest {
                 "freshly opened transaction must be in OPEN state");
         // Clean up — abort to leave no dangling txn on the broker.
         txn.abort();
+    }
+
+    @DataProvider(name = "consumersAndCloses")
+    public Object[][] consumersAndCloses() {
+        return new Object[][]{
+                {"queue", "close"},
+                {"namespaceQueue", "close"},
+                {"stream", "close"},
+                {"namespaceStream", "close"},
+                {"checkpoint", "close"},
+                {"stream", "closeAsync"},
+                {"stream", "shutdown"},
+        };
+    }
+
+    /** Closing the client must end the pending receives of its consumers, as closing the consumer does. */
+    @Test(dataProvider = "consumersAndCloses")
+    public void testClosingClientFailsPendingReceives(String consumerType, String closeMethod) throws Exception {
+        String topic = newScalableTopic(1);
+        PulsarClient client = newV5Client();
+        ReceiveCalls consumer = subscribe(client, consumerType, topic);
+
+        Map<String, Future<?>> receives = new LinkedHashMap<>();
+        consumer.asyncReceives().forEach((name, receive) -> receives.put(name, receive.get()));
+        FutureTask<Message<String>> blockingReceive = new FutureTask<>(consumer.blockingReceive());
+        receives.put("receive()", blockingReceive);
+        Thread receiver = new Thread(blockingReceive, "blocked-receiver");
+        receiver.setDaemon(true);
+        receiver.start();
+        try {
+            Awaitility.await().until(() -> receiver.getState() == Thread.State.WAITING);
+
+            switch (closeMethod) {
+                case "close" -> client.close();
+                case "closeAsync" -> client.closeAsync().get(10, TimeUnit.SECONDS);
+                case "shutdown" -> client.shutdown();
+                default -> throw new IllegalArgumentException(closeMethod);
+            }
+
+            SoftAssertions.assertSoftly(softly -> receives.forEach((name, receive) ->
+                    softly.assertThat(receive).as(name).failsWithin(Duration.ofSeconds(10))
+                            .withThrowableOfType(ExecutionException.class)
+                            .withCauseInstanceOf(PulsarClientException.AlreadyClosedException.class)));
+
+            // The consumer is closed: receiving again fails, and closing it again does nothing.
+            assertThat(consumer.asyncReceives().get("async receive()").get()).failsWithin(Duration.ofSeconds(10))
+                    .withThrowableOfType(ExecutionException.class)
+                    .withCauseInstanceOf(PulsarClientException.AlreadyClosedException.class);
+            assertThat(consumer.close().get()).succeedsWithin(Duration.ofSeconds(10));
+        } finally {
+            receiver.interrupt();
+        }
+    }
+
+    /** The receive methods and the close of a consumer, whatever its type. */
+    private record ReceiveCalls(Callable<Message<String>> blockingReceive,
+                                Map<String, Supplier<CompletableFuture<?>>> asyncReceives,
+                                Supplier<CompletableFuture<Void>> close) {
+    }
+
+    private ReceiveCalls subscribe(PulsarClient client, String consumerType, String topic) throws Exception {
+        Duration timeout = Duration.ofMinutes(5);
+        switch (consumerType) {
+            case "queue", "namespaceQueue" -> {
+                QueueConsumerBuilder<String> builder = client.newQueueConsumer(Schema.string()).subscriptionName("sub");
+                QueueConsumer<String> consumer = (consumerType.equals("queue")
+                        ? builder.topic(topic) : builder.namespace(getNamespace())).subscribe();
+                return new ReceiveCalls(consumer::receive,
+                        Map.of("async receive()", () -> consumer.async().receive()),
+                        () -> consumer.async().close());
+            }
+            case "stream", "namespaceStream" -> {
+                StreamConsumerBuilder<String> builder =
+                        client.newStreamConsumer(Schema.string()).subscriptionName("sub");
+                StreamConsumer<String> consumer = (consumerType.equals("stream")
+                        ? builder.topic(topic) : builder.namespace(getNamespace())).subscribe();
+                return new ReceiveCalls(consumer::receive,
+                        Map.of("async receive()", () -> consumer.async().receive(),
+                                "async receive(timeout)", () -> consumer.async().receive(timeout),
+                                "async receiveMulti()", () -> consumer.async().receiveMulti(10, timeout)),
+                        () -> consumer.async().close());
+            }
+            case "checkpoint" -> {
+                CheckpointConsumer<String> consumer = client.newCheckpointConsumer(Schema.string())
+                        .topic(topic).startPosition(Checkpoint.earliest()).create();
+                return new ReceiveCalls(consumer::receive,
+                        Map.of("async receive()", () -> consumer.async().receive(),
+                                "async receive(timeout)", () -> consumer.async().receive(timeout),
+                                "async receiveMulti()", () -> consumer.async().receiveMulti(10, timeout)),
+                        () -> consumer.async().close());
+            }
+            default -> throw new IllegalArgumentException(consumerType);
+        }
     }
 
     // --- Helpers ---

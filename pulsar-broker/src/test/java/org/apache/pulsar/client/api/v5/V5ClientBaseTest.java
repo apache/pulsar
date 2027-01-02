@@ -18,10 +18,12 @@
  */
 package org.apache.pulsar.client.api.v5;
 
+import java.lang.reflect.Field;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
 import org.apache.pulsar.broker.service.SharedPulsarBaseTest;
+import org.apache.pulsar.client.impl.PulsarClientImpl;
 import org.testng.annotations.AfterClass;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeClass;
@@ -80,6 +82,17 @@ public abstract class V5ClientBaseTest extends SharedPulsarBaseTest {
                 .serviceUrl(getBrokerServiceUrl())
                 .build();
         return track(client);
+    }
+
+    /**
+     * Make the broker see the members of a client's consumer groups as disconnected, by closing only the
+     * v4 client underneath. Closing the V5 client closes its consumers too, and these leave their groups
+     * at once, without a grace period.
+     */
+    protected static void disconnect(PulsarClient client) throws Exception {
+        Field v4Client = client.getClass().getDeclaredField("v4Client");
+        v4Client.setAccessible(true);
+        ((PulsarClientImpl) v4Client.get(client)).close();
     }
 
     /**
