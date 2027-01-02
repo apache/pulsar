@@ -656,6 +656,17 @@ public class AdminApiTest extends MockedPulsarServiceBaseTest {
 
         // verify value is updated
         assertEquals(pulsar.getConfiguration().getLoadBalancerSheddingIntervalMinutes(), 10);
+
+        // verify non-positive values are rejected
+        for (String invalidValue : new String[]{"0", "-1"}) {
+            try {
+                admin.brokers().updateDynamicConfiguration("loadBalancerSheddingIntervalMinutes", invalidValue);
+                fail("Should have rejected " + invalidValue);
+            } catch (PreconditionFailedException e) {
+                assertTrue(e.getMessage().contains("loadBalancerSheddingIntervalMinutes"));
+            }
+        }
+        assertEquals(pulsar.getConfiguration().getLoadBalancerSheddingIntervalMinutes(), 10);
     }
 
     @Test

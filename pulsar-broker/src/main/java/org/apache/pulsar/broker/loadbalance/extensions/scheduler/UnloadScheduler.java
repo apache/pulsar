@@ -195,7 +195,7 @@ public class UnloadScheduler implements LoadManagerScheduler {
     public void start() {
         if (this.task == null) {
             long loadSheddingInterval = TimeUnit.MINUTES
-                    .toMillis(conf.getLoadBalancerSheddingIntervalMinutes());
+                    .toMillis(Math.max(1, conf.getLoadBalancerSheddingIntervalMinutes()));
             this.task = loadManagerExecutor.scheduleAtFixedRate(
                     this::execute, loadSheddingInterval, loadSheddingInterval, TimeUnit.MILLISECONDS);
         }
