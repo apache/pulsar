@@ -43,7 +43,8 @@ import org.openjdk.jmh.annotations.Warmup;
 
 /**
  * Encodes a cursor checkpoint with only the last message of each batch still unacknowledged.
- * Both paths reuse a warmed PositionInfo and include serialization, excluding cursor locking and storage.
+ * Both paths reuse a warmed {@link PositionInfo} and serialize all batch indexes without truncation.
+ * The benchmark excludes truncation checks, cursor locking and storage I/O.
  */
 @State(Scope.Thread)
 @BenchmarkMode(Mode.AverageTime)

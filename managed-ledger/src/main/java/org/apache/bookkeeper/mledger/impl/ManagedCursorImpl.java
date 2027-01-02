@@ -5258,11 +5258,12 @@ public class ManagedCursorImpl implements ManagedCursor {
         }
     }
 
+    // Any ConcurrentNavigableMap passed here must be batchDeletedIndexes or a tail view of it.
     private boolean exceedsBatchIndexLimit(Map<Position, BitSet> indexes, int limit) {
         if (indexes == batchDeletedIndexes || !(indexes instanceof ConcurrentNavigableMap<?, ?>)) {
             return indexes.size() > limit;
         }
-        // A skip-list tail view has no constant-time size. Check the parent before walking at most limit keys.
+        // Use the parent's size as an upper bound to avoid traversing the tail view when the parent fits.
         if (batchDeletedIndexes.size() <= limit) {
             return false;
         }
