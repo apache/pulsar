@@ -66,8 +66,11 @@ import org.apache.pulsar.client.api.PulsarClientException;
 import org.apache.pulsar.client.api.Schema;
 import org.apache.pulsar.client.api.SubscriptionInitialPosition;
 import org.apache.pulsar.common.naming.TopicName;
+import org.apache.pulsar.common.policies.data.AuthAction;
 import org.apache.pulsar.common.policies.data.AutoTopicCreationOverride;
+import org.apache.pulsar.common.policies.data.RetentionPolicies;
 import org.apache.pulsar.metadata.api.Stat;
+import org.assertj.core.api.ThrowableAssert.ThrowingCallable;
 import org.awaitility.Awaitility;
 import org.testng.Assert;
 import org.testng.annotations.AfterClass;
@@ -240,6 +243,72 @@ public class ShadowTopicTest extends BrokerTestBase {
                 (PersistentTopic) pulsar.getBrokerService().getTopicIfExists(shadowTopicPartition).get().get();
         Assert.assertTrue(brokerShadowTopic.getManagedLedger() instanceof ShadowManagedLedgerImpl);
         Assert.assertEquals(brokerShadowTopic.getShadowSourceTopic().get().toString(), sourceTopicPartition);
+    }
+
+    @Test
+    public void testDeleteUnloadedShadowSource() throws Exception {
+        String namespace = BrokerTestUtil.newUniqueName("prop/shadow-delete");
+        admin.namespaces().createNamespace(namespace);
+        admin.namespaces().setRetention(namespace, new RetentionPolicies(-1, -1));
+        String source = "persistent://" + namespace + "/source";
+        String shadow = source + "-shadow";
+        admin.topics().createNonPartitionedTopic(source);
+        admin.topics().createShadowTopic(shadow, source);
+        admin.topics().setShadowTopics(source, Lists.newArrayList(shadow));
+        awaitUntilShadowReplicatorReady(source, shadow);
+        try (Producer<String> producer = pulsarClient.newProducer(Schema.STRING).topic(source).create()) {
+            producer.send("retained");
+        }
+
+        assertShadowSourceDeleteRejected(() -> admin.topics().delete(source));
+        admin.topics().unload(source);
+        assertThat(pulsar.getBrokerService().getTopicReference(source)).isEmpty();
+        assertShadowSourceDeleteRejected(() -> admin.topics().delete(source));
+        assertThat(admin.topics().getShadowTopics(source)).containsExactly(shadow);
+
+        admin.topics().unload(shadow);
+        try (Consumer<String> consumer = pulsarClient.newConsumer(Schema.STRING).topic(shadow)
+                .subscriptionName("sub")
+                .subscriptionInitialPosition(SubscriptionInitialPosition.Earliest).subscribe()) {
+            assertThat(consumer.receive(10, TimeUnit.SECONDS)).isNotNull()
+                    .extracting(Message::getValue).isEqualTo("retained");
+        }
+        admin.topics().delete(source, true);
+    }
+
+    @Test(dataProvider = "trueFalse")
+    public void testDeleteUnloadedShadowSourcePartitions(boolean unloadBoth) throws Exception {
+        String source = newTopicName();
+        String shadow = source + "-shadow";
+        String first = TopicName.get(source).getPartition(0).toString();
+        TopicName second = TopicName.get(source).getPartition(1);
+        admin.topics().createPartitionedTopic(source, 2);
+        admin.topics().createShadowTopic(shadow, source);
+        admin.topics().setShadowTopics(source, Lists.newArrayList(shadow));
+        admin.topics().grantPermission(source, "reader", Set.of(AuthAction.consume));
+        awaitUntilShadowReplicatorReady(first, shadow);
+        awaitUntilShadowReplicatorReady(second.toString(), shadow);
+        if (unloadBoth) {
+            admin.topics().unload(first);
+        }
+        admin.topics().unload(second.toString());
+        assertThat(pulsar.getBrokerService().getTopicReference(first).isEmpty()).isEqualTo(unloadBoth);
+        assertThat(pulsar.getBrokerService().getTopicReference(second.toString())).isEmpty();
+
+        assertShadowSourceDeleteRejected(() -> admin.topics().deletePartitionedTopic(source));
+        assertThat(admin.topics().getPartitionedTopicMetadata(source).partitions).isEqualTo(2);
+        assertThat(pulsar.getDefaultManagedLedgerFactory().asyncExists(second.getPersistenceNamingEncoding())
+                .get(10, TimeUnit.SECONDS)).isTrue();
+        assertThat(admin.topics().getPermissions(source)).containsEntry("reader", Set.of(AuthAction.consume));
+        assertThat(admin.topics().getShadowTopics(source)).containsExactly(shadow);
+        assertShadowSourceDeleteRejected(() -> admin.topics().delete(second.toString()));
+        admin.topics().deletePartitionedTopic(source, true);
+    }
+
+    private static void assertShadowSourceDeleteRejected(ThrowingCallable delete) {
+        assertThatThrownBy(delete)
+                .isInstanceOfSatisfying(PulsarAdminException.class, e -> assertThat(e.getStatusCode()).isEqualTo(422))
+                .hasMessageContaining("is replicated to shadow topics");
     }
 
     @Test
