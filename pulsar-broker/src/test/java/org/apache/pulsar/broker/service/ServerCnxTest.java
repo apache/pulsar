@@ -2971,6 +2971,54 @@ public class ServerCnxTest {
         verify(cnx).notifyConsumerClosed(consumer);
     }
 
+    @DataProvider
+    public Object[][] closeBeforeQueueing() {
+        return new Object[][] {{false}, {true}};
+    }
+
+    @Test(timeOut = 30000, dataProvider = "closeBeforeQueueing")
+    public void testCloseWaitingExclusiveProducerAllowsNewSharedProducer(boolean closeBeforeQueueing) throws Exception {
+        resetChannel();
+        setChannelConnected();
+
+        channel.writeInbound(Commands.newProducer(successTopicName, 1, 1, "shared", Map.of(), false));
+        assertThat(getResponse()).isInstanceOf(CommandProducerSuccess.class);
+
+        // The ownership check in addProducer can finish after the client has closed the producer.
+        CompletableFuture<Void> ownershipCheck = new CompletableFuture<>();
+        if (closeBeforeQueueing) {
+            doReturn(ownershipCheck).when(brokerService).checkTopicNsOwnership(successTopicName);
+        }
+        channel.writeInbound(Commands.newProducer(successTopicName, 2, 2, "waiting", false, Map.of(), null,
+                0, false, ProducerAccessMode.WaitForExclusive, Optional.empty(), false));
+        if (closeBeforeQueueing) {
+            Awaitility.await().until(() -> {
+                channel.runPendingTasks();
+                return ownershipCheck.getNumberOfDependents() > 0;
+            });
+        } else {
+            assertThat(getResponse()).isInstanceOfSatisfying(CommandProducerSuccess.class,
+                    response -> assertThat(response.isProducerReady()).isFalse());
+        }
+
+        channel.writeInbound(Commands.newCloseProducer(2, 3));
+        assertThat(getResponse()).isInstanceOf(CommandSuccess.class);
+        if (closeBeforeQueueing) {
+            ownershipCheck.complete(null);
+            channel.runPendingTasks();
+        }
+        AbstractTopic topic = (AbstractTopic) brokerService.getTopicReference(successTopicName).orElseThrow();
+        assertThat(topic.getWaitingProducersCount()).as("Waiters after CloseProducer was acknowledged").isZero();
+
+        // Keep the first shared producer and the connection open throughout.
+        channel.writeInbound(Commands.newProducer(successTopicName, 3, 4, "another-shared", Map.of(), false));
+        assertThat(getResponse()).isInstanceOfSatisfying(CommandProducerSuccess.class, response -> {
+            assertThat(response.getRequestId()).isEqualTo(4);
+            assertThat(response.isProducerReady()).isTrue();
+        });
+        channel.finish();
+    }
+
     @Test(timeOut = 30000)
     public void testExclusiveProducerDisconnectedDuringEpochWriteReleasesOwnership() throws Exception {
         resetChannel();

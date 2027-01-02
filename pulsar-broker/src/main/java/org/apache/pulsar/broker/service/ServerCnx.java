@@ -249,8 +249,6 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
     private boolean defaultBinding;
     private final Map<Long, Long> recentlyClosedProducers;
     private final ConcurrentLongHashMap<CompletableFuture<Producer>> producers;
-    /** Producers under creation (including WaitForExclusive while not yet completed on this connection). */
-    private final ConcurrentLongHashMap<Producer> producersUnderCreation;
     private final ConcurrentLongHashMap<CompletableFuture<Consumer>> consumers;
     // Confined to the channel event loop. A consumer notification can itself trigger a write.
     private boolean notifyingConsumersWritable;
@@ -404,10 +402,6 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
                 .expectedItems(8)
                 .concurrencyLevel(1)
                 .build();
-        this.producersUnderCreation = ConcurrentLongHashMap.<Producer>newBuilder()
-                .expectedItems(8)
-                .concurrencyLevel(1)
-                .build();
         this.consumers = ConcurrentLongHashMap.<CompletableFuture<Consumer>>newBuilder()
                 .expectedItems(8)
                 .concurrencyLevel(1)
@@ -524,22 +518,11 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
         }
 
         // Connection is gone, close the producers immediately
-        producers.forEach((producerId, producerFuture) -> {
+        producers.forEach((__, producerFuture) -> {
             // prevent race conditions in completing producers
-            if (!producerFuture.isDone()) {
-                // Read before completing: whenComplete drops producersUnderCreation on the same thread.
-                Producer pending = producersUnderCreation.get(producerId);
-                if (producerFuture.completeExceptionally(new IllegalStateException("Connection closed."))) {
-                    // Only dequeue a producer still waiting for exclusive access. If admission is already in flight
-                    // (e.g. the topic epoch write), its completion path sees the inactive connection and cleans up;
-                    // closing here would make that cleanup a no-op and leave a stale exclusive owner.
-                    if (pending != null && pending.getTopic() instanceof AbstractTopic abstractTopic) {
-                        abstractTopic.removeWaitingExclusiveProducer(pending,
-                                new IllegalStateException("Producer connection closed while waiting for exclusive "
-                                        + "access"));
-                    }
-                    return;
-                }
+            if (!producerFuture.isDone()
+                    && producerFuture.completeExceptionally(new IllegalStateException("Connection closed."))) {
+                return;
             }
             if (producerFuture.isDone() && !producerFuture.isCompletedExceptionally()) {
                 producerFuture.getNow(null).closeNow(true);
@@ -3172,8 +3155,15 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
                 getPrincipal(), isEncrypted, metadata, schemaVersion, epoch,
                 userProvidedProducerName, producerAccessMode, topicEpoch, supportsPartialProducer,
                 isAutoProduceBytes, requiresSchemaVersion);
-        producersUnderCreation.put(producerId, producer);
-        producerFuture.whenComplete((__, ___) -> producersUnderCreation.remove(producerId, producer));
+        if (producerAccessMode == ProducerAccessMode.WaitForExclusive && topic instanceof AbstractTopic abstractTopic) {
+            // Both CloseProducer and a disconnect fail the creation future. The ownership check may still be
+            // pending, so remove the waiter once queued. Admission handles cleanup if promotion already started.
+            producerFuture.whenComplete((__, error) -> {
+                if (error != null) {
+                    producerQueuedFuture.thenRun(() -> abstractTopic.removeWaitingExclusiveProducer(producer, error));
+                }
+            });
+        }
 
         topic.addProducer(producer, producerQueuedFuture).thenAcceptAsync(newTopicEpoch -> {
             if (isActive()) {
@@ -3230,7 +3220,8 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
                             return null;
                         }, ctx.executor());
                 return null;
-            } else if (cause instanceof BrokerServiceException.ProducerFencedException) {
+            } else if (cause instanceof BrokerServiceException.ProducerFencedException
+                    || (producerQueuedFuture.isDone() && producerFuture.isCompletedExceptionally())) {
                 log.debug()
                         .attr("topic", topicName)
                         .attr("producerId", producerId)
@@ -3255,7 +3246,7 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
         producerQueuedFuture.thenRunAsync(() -> {
             // If the producer is queued waiting, we will get an immediate notification
             // that we need to pass to client
-            if (isActive()) {
+            if (isActive() && !producerFuture.isDone()) {
                 log.info()
                         .attr("producer", producer)
                         .log("Producer is waiting in queue");
