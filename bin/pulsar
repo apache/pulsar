@@ -66,6 +66,7 @@ where command is one of:
     initialize-namespace     namespace initialization
     compact-topic       Run compaction against a topic
     zookeeper-shell     Open a ZK shell client
+    metadata            Read and modify the content of a metadata store
     broker-tool         CLI to operate a specific broker
     tokens              Utility to create authentication tokens
     version             Get the current version of pulsar
@@ -404,6 +405,12 @@ if [[ "$BK_METADATA_OPTIONS" != "none" ]]; then
   OPTS="$OPTS $BK_METADATA_OPTIONS"
 fi
 
+if [ $COMMAND == "metadata" ]; then
+  # The log level is prepended so that PULSAR_LOG_LEVEL and PULSAR_EXTRA_OPTS, which come later, override it.
+  OPTS="-Dpulsar.log.level=warn -Dpulsar.log.root.level=warn $OPTS"
+  # The caller's directory, to resolve relative files against it after the cd below.
+  METADATA_WORKING_DIR="$(pwd)"
+fi
 #Change to PULSAR_HOME to support relative paths
 cd "$PULSAR_HOME"
 if [ $COMMAND == "broker" ]; then
@@ -451,6 +458,8 @@ elif [ $COMMAND == "initialize-namespace" ]; then
     exec $JAVA $OPTS org.apache.pulsar.PulsarInitialNamespaceSetup "$@"
 elif [ $COMMAND == "zookeeper-shell" ]; then
     exec $JAVA $OPTS org.apache.zookeeper.ZooKeeperMain "$@"
+elif [ $COMMAND == "metadata" ]; then
+    exec $JAVA $OPTS "-Dpulsar.metadata.working.dir=$METADATA_WORKING_DIR" org.apache.pulsar.broker.tools.MetadataTool "$@"
 elif [ $COMMAND == "broker-tool" ]; then
     exec $JAVA $OPTS org.apache.pulsar.broker.tools.BrokerTool "$@"
 elif [ $COMMAND == "compact-topic" ]; then
