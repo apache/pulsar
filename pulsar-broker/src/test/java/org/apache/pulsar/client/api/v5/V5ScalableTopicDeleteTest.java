@@ -18,12 +18,14 @@
  */
 package org.apache.pulsar.client.api.v5;
 
+import static java.util.concurrent.CompletableFuture.failedFuture;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import java.time.Duration;
 import java.util.concurrent.TimeUnit;
 import lombok.Cleanup;
 import org.apache.pulsar.broker.resources.ScalableTopicResources;
+import org.apache.pulsar.client.admin.PulsarAdminException;
 import org.apache.pulsar.client.api.v5.schema.Schema;
 import org.apache.pulsar.client.impl.ClientCnx;
 import org.apache.pulsar.client.impl.PulsarClientImpl;
@@ -60,6 +62,46 @@ public class V5ScalableTopicDeleteTest extends V5ClientBaseTest {
                     assertThat(resources.getStore().exists(resources.topicPath(tn)).get())
                             .as("record of the deleted topic").isFalse();
                 });
+    }
+
+    @Test
+    public void busySegmentPreventsDeletion() throws Exception {
+        String topic = newScalableTopic(2);
+        @Cleanup
+        Producer<String> producer = v5Client.newProducer(Schema.string()).topic(topic).create();
+        producer.newMessage().key("key").value("before").send();
+
+        assertThatThrownBy(() -> admin.scalableTopics().deleteScalableTopic(topic, false))
+                .isInstanceOf(PulsarAdminException.PreconditionFailedException.class);
+        assertThat(scalableTopicResources().getScalableTopicMetadataAsync(TopicName.get(topic), true)
+                .get().orElseThrow().isDeleted()).isFalse();
+        producer.newMessage().key("key").value("after").send();
+        admin.scalableTopics().deleteScalableTopic(topic, true);
+    }
+
+    @Test
+    public void retryAfterPartialSegmentDeletion() throws Exception {
+        String topic = newScalableTopic(2);
+        var segments = admin.scalableTopics().getStats(topic).getLayout().getSegments();
+        String first = segments.get(0L).getName();
+        String second = segments.get(1L).getName();
+        var broker = getPulsar().getBrokerService();
+        var original = broker.getTopics().put(second,
+                failedFuture(new IllegalStateException("Failed to load segment")));
+        try {
+            assertThatThrownBy(() -> admin.scalableTopics().deleteScalableTopic(topic, true))
+                    .isInstanceOf(PulsarAdminException.class);
+            assertThat(scalableTopicResources().getScalableTopicMetadataAsync(TopicName.get(topic), true)
+                    .get().orElseThrow().isDeleted()).isTrue();
+            assertThat(broker.getTopicIfExists(first).get()).isEmpty();
+            assertThat(broker.isAllowAutoTopicCreationAsync(first).get()).isFalse();
+        } finally {
+            broker.getTopics().put(second, original);
+        }
+
+        admin.scalableTopics().deleteScalableTopic(topic, false);
+        assertThat(broker.getTopicIfExists(second).get()).isEmpty();
+        admin.scalableTopics().createScalableTopic(topic, 2);
     }
 
     @Test
