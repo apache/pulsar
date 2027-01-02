@@ -79,8 +79,10 @@ public class PersistencePolicies implements Cloneable {
 
     @Override
     public int hashCode() {
+        // Match equals(), which treats -0.0 and 0.0 as equal.
+        double normalizedRate = managedLedgerMaxMarkDeleteRate == 0.0d ? 0.0d : managedLedgerMaxMarkDeleteRate;
         return Objects.hash(bookkeeperEnsemble, bookkeeperWriteQuorum,
-                bookkeeperAckQuorum, managedLedgerMaxMarkDeleteRate, managedLedgerStorageClassName);
+                bookkeeperAckQuorum, normalizedRate, managedLedgerStorageClassName);
     }
     @Override
     public boolean equals(Object obj) {
