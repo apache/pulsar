@@ -172,13 +172,11 @@ public class GeoReplicationProducerImpl extends ProducerImpl{
             }
         }
 
-        // Case-1: repeatedly publish. Source message was exactly resend by the Replicator after a cursor rewind.
-        //   - The first time: Replicator --M1--> producer --> ...
-        //   - Cursor rewind.
-        //   - The second time: Replicator --M1--> producer --> ...
-        if (pendingLId != null && pendingEId != null
-                && (pendingLId < lastPersistedSourceLedgerId || (pendingLId.longValue() == lastPersistedSourceLedgerId
-                  && pendingEId.longValue() <= lastPersistedSourceEntryId))) {
+        // A cursor rewind can put a rejected entry behind later entries that were persisted. Receipts
+        // are individual, so even a retry below the highest persisted position needs its own receipt.
+        boolean advancesPosition = sourceLId > lastPersistedSourceLedgerId
+                || (sourceLId == lastPersistedSourceLedgerId && sourceEId > lastPersistedSourceEntryId);
+        if (pendingLId != null && pendingEId != null && sourceLId == pendingLId && sourceEId == pendingEId) {
             if (MessageImpl.SchemaState.Broken.equals(op.msg.getSchemaState())) {
                 log.error()
                         .attr("sourceLedgerId", sourceLId).attr("sourceEntryId", sourceEId)
@@ -190,49 +188,32 @@ public class GeoReplicationProducerImpl extends ProducerImpl{
                                 + " cluster, please modify the schema compatibility for the remote cluster");
                 return;
             }
-                log.debug()
-                        .attr("sourceLedgerId", sourceLId).attr("sourceEntryId", sourceEId)
-                        .attr("pendingLedgerId", pendingLId).attr("pendingEntryId", pendingEId)
-                        .attr("persistedSourceLedgerId", lastPersistedSourceLedgerId)
-                        .attr("persistedSourceEntryId", lastPersistedSourceEntryId)
-                        .log("Received msg send receipt, pending send is repeated due to repl cursor rewind");
-            removeAndApplyCallback(op, sourceLId, sourceEId, targetLId, targetEid, false);
-            ackReceived(cnx, sourceLId, sourceEId, targetLId, targetEid);
-            return;
-        }
-
-        // Case-2: repeatedly publish. Send command was executed again by the producer after a reconnect.
-        //  - Replicator --M1--> producer --> ...
-        //  - The first time: producer call Send-Command-1.
-        //  - Producer reconnect.
-        //  - The second time: producer call Send-Command-1.
-        if (sourceLId < lastPersistedSourceLedgerId
-                || (sourceLId == lastPersistedSourceLedgerId  && sourceEId <= lastPersistedSourceEntryId)) {
-                log.debug()
-                        .attr("entry", sourceLId)
-                        .attr("sourceEId", sourceEId)
-                        .attr("lastPersistedSourceLedgerId", lastPersistedSourceLedgerId)
-                        .attr("lastPersistedSourceEntryId", lastPersistedSourceEntryId)
-                        .log("Received repeated msg send receipt");
-            return;
-        }
-
-        // Case-3, which is expected.
-        if (pendingLId != null && pendingEId != null && sourceLId == pendingLId.longValue()
-                && sourceEId == pendingEId.longValue()) {
-                log.debug()
-                        .attr("entry", sourceLId)
-                        .attr("sourceEId", sourceEId)
-                        .attr("targetLId", targetLId)
-                        .attr("targetEid", targetEid)
-                        .log("Received expected msg send receipt");
-            lastPersistedSourceLedgerId = sourceLId;
-            lastPersistedSourceEntryId = sourceEId;
+            log.debug()
+                    .attr("entry", sourceLId)
+                    .attr("sourceEId", sourceEId)
+                    .attr("targetLId", targetLId)
+                    .attr("targetEid", targetEid)
+                    .log("Received expected msg send receipt");
+            if (advancesPosition) {
+                lastPersistedSourceLedgerId = sourceLId;
+                lastPersistedSourceEntryId = sourceEId;
+            }
             removeAndApplyCallback(op, sourceLId, sourceEId, targetLId, targetEid, false);
             return;
         }
 
-        // Case-4: Received an out-of-order msg send receipt, and the first item in pending queue is a marker.
+        // A reconnect can produce another receipt for an entry that is no longer pending.
+        if (!advancesPosition) {
+            log.debug()
+                    .attr("entry", sourceLId)
+                    .attr("sourceEId", sourceEId)
+                    .attr("lastPersistedSourceLedgerId", lastPersistedSourceLedgerId)
+                    .attr("lastPersistedSourceEntryId", lastPersistedSourceEntryId)
+                    .log("Received repeated msg send receipt");
+            return;
+        }
+
+        // Received an out-of-order msg send receipt, and the first item in pending queue is a marker.
         if (op.msg.getMessageBuilder().hasMarkerType()
                 && Markers.isReplicationMarker(op.msg.getMessageBuilder().getMarkerType())) {
             log.warn()
@@ -250,9 +231,7 @@ public class GeoReplicationProducerImpl extends ProducerImpl{
             return;
         }
 
-        // Case-5: Unexpected
-        //   5-1: got null source cluster's entry position, which is unexpected.
-        //   5-2: unknown error, which is unexpected.
+        // The source position is missing or the receipt is out of order.
         log.error()
                 .attr("sourceLedgerId", sourceLId).attr("sourceEntryId", sourceEId)
                 .attr("targetLedgerId", targetLId).attr("targetEntryId", targetEid)
