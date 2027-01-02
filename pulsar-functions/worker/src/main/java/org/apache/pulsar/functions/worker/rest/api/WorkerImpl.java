@@ -201,6 +201,9 @@ public class WorkerImpl implements Workers<PulsarWorkerService> {
                 FunctionInstanceStatsImpl functionInstanceStats =
                         WorkerUtils.getFunctionInstanceStats(fullyQualifiedInstanceName, functionRuntimeInfo,
                                 functionRuntimeInfo.getFunctionInstance().getInstanceId());
+                if (functionInstanceStats.getMetrics() == null) {
+                    continue;
+                }
                 WorkerFunctionInstanceStats workerFunctionInstanceStats = new WorkerFunctionInstanceStats();
                 workerFunctionInstanceStats.setName(fullyQualifiedInstanceName);
                 workerFunctionInstanceStats.setMetrics(functionInstanceStats.getMetrics());

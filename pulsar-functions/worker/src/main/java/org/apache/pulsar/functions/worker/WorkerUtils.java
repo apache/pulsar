@@ -30,6 +30,7 @@ import java.io.OutputStream;
 import java.net.URI;
 import java.nio.file.Files;
 import java.util.Map;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.function.Supplier;
@@ -478,14 +479,15 @@ public final class WorkerUtils {
                     functionInstanceStatsData.setUserMetrics(statsDataMap);
 
                     functionInstanceStats.setMetrics(functionInstanceStatsData);
-                } catch (InterruptedException | ExecutionException e) {
+                } catch (InterruptedException | ExecutionException | CancellationException e) {
                     log.warn().attr("instance", fullyQualifiedInstanceName)
                         .attr("instanceId", instanceId)
                         .exception(e)
                         .log("Failed to collect metrics for function instance");
-                    if (functionRuntimeSpawner.getRuntimeFactory().externallyManaged()) {
-                        functionInstanceStats.setMetrics(null);
+                    if (e instanceof InterruptedException) {
+                        Thread.currentThread().interrupt();
                     }
+                    functionInstanceStats.setMetrics(null);
                 }
             }
         }
