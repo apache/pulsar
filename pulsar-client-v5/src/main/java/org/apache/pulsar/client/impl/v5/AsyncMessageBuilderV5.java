@@ -56,7 +56,7 @@ final class AsyncMessageBuilderV5<T> implements AsyncMessageBuilder<T> {
         // and dependents of a completing future fire in unspecified order — so flush()
         // could return before the caller's future is done.
         return producer.sendInternalAsync(
-                key, value, properties, eventTime, sequenceId,
+                key, value, properties == null ? null : new HashMap<>(properties), eventTime, sequenceId,
                 deliverAfter, deliverAt, replicationClusters, txn);
     }
 
