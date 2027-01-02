@@ -2760,4 +2760,264 @@ public class ProducerImplTest {
         assertEquals(pendingQueue.size(), 0, "pending messages must still be failed when the event loop is down");
         assertEquals(cmd.refCnt(), 0, "the cmd must be released inline when the event loop rejects the task");
     }
+
+    @Test
+    public void testAckReceivedDuplicateBehindPendingMessage() throws Exception {
+        MemoryLimitController memory = new MemoryLimitController(1024 * 1024);
+        ProducerConfigurationData conf = new ProducerConfigurationData();
+        conf.setBatchingEnabled(false);
+        conf.setMaxPendingMessages(10);
+        conf.setProducerName("dup-behind-pending-test");
+        PulsarClientImpl client = mockedPulsarClient();
+        when(client.getMemoryLimitController()).thenReturn(memory);
+        when(client.getClientClock()).thenReturn(Clock.systemUTC());
+        ProducerImpl<byte[]> producer = constructProducer(client, conf);
+        producer.setState(HandlerState.State.Ready);
+
+        Channel channel = mock(Channel.class);
+        ClientCnx cnx = mock(ClientCnx.class);
+        when(cnx.channel()).thenReturn(channel);
+
+        try {
+            CompletableFuture<MessageId> initial = producer.newMessage().sequenceId(10L).value(new byte[16])
+                    .sendAsync();
+            producer.ackReceived(cnx, 10L, -1L, 1L, 0L);
+            assertThat(initial).isCompletedWithValue(new MessageIdImpl(1L, 0L, 0));
+
+            CompletableFuture<MessageId> pending = producer.newMessage().sequenceId(11L).value(new byte[32])
+                    .sendAsync();
+            CompletableFuture<MessageId> duplicate = producer.newMessage().sequenceId(5L).value(new byte[24])
+                    .sendAsync();
+            CompletableFuture<MessageId> later = producer.newMessage().sequenceId(12L).value(new byte[16])
+                    .sendAsync();
+            assertThat(producer.pendingMessages).hasSize(3);
+            assertThat(producer.availableSendPermitsForTesting()).isEqualTo(7);
+            assertThat(memory.currentUsage()).isEqualTo(72L);
+
+            producer.ackReceived(cnx, 5L, -1L, -1L, -1L);
+
+            assertThat(duplicate).as("duplicate must complete when broker sends its (-1, -1) receipt")
+                    .isCompletedWithValue(new MessageIdImpl(-1L, -1L, 0));
+            assertThat(pending).as("earlier pending message must stay pending").isNotDone();
+            assertThat(later).as("later pending message must stay pending").isNotDone();
+            assertThat(producer.pendingMessages).hasSize(2);
+            assertThat(producer.pendingMessages.messagesCount()).isEqualTo(2);
+            assertThat(producer.availableSendPermitsForTesting()).isEqualTo(8);
+            assertThat(memory.currentUsage()).isEqualTo(48L);
+            assertThat(producer.getLastSequenceId()).isEqualTo(10L);
+            verify(channel, never()).close();
+
+            producer.ackReceived(cnx, 11L, -1L, 1L, 1L);
+            producer.ackReceived(cnx, 12L, -1L, 1L, 2L);
+            assertThat(pending).isCompletedWithValue(new MessageIdImpl(1L, 1L, 0));
+            assertThat(later).isCompletedWithValue(new MessageIdImpl(1L, 2L, 0));
+            assertThat(producer.pendingMessages).isEmpty();
+            assertThat(producer.availableSendPermitsForTesting()).isEqualTo(10);
+            assertThat(memory.currentUsage()).isZero();
+            assertThat(producer.getLastSequenceId()).isEqualTo(12L);
+            verify(channel, never()).close();
+        } finally {
+            producer.failPendingMessages(null, new PulsarClientException("test cleanup"));
+        }
+    }
+
+    @Test
+    public void testAckReceivedDuplicateBatchBehindPendingMessage() {
+        MemoryLimitController memory = new MemoryLimitController(1024 * 1024);
+        ProducerConfigurationData conf = new ProducerConfigurationData();
+        conf.setBatchingEnabled(true);
+        conf.setMaxPendingMessages(10);
+        conf.setProducerName("dup-batch-behind-pending-test");
+        PulsarClientImpl client = mockedPulsarClient();
+        when(client.getMemoryLimitController()).thenReturn(memory);
+        when(client.getClientClock()).thenReturn(Clock.systemUTC());
+        ProducerImpl<byte[]> producer = constructProducer(client, conf);
+        producer.setState(HandlerState.State.Ready);
+
+        Channel channel = mock(Channel.class);
+        ClientCnx cnx = mock(ClientCnx.class);
+        when(cnx.channel()).thenReturn(channel);
+
+        SendCallback pendingCb = mock(SendCallback.class);
+        SendCallback dupBatchCb = mock(SendCallback.class);
+        SendCallback laterCb = mock(SendCallback.class);
+
+        MessageImpl<byte[]> pendingMsg = newMessage(new byte[32]);
+        MessageImpl<byte[]> dup1 = newMessage(new byte[16]);
+        MessageImpl<byte[]> dup2 = newMessage(new byte[20]);
+        MessageImpl<byte[]> laterMsg = newMessage(new byte[12]);
+
+        OpSendMsg pendingOp = OpSendMsg.create(LatencyHistogram.NOOP, List.of(pendingMsg), null,
+                11L, 12L, pendingCb, 0);
+        pendingOp.numMessagesInBatch = 2;
+        OpSendMsg dupBatchOp = OpSendMsg.create(LatencyHistogram.NOOP, List.of(dup1, dup2), null,
+                5L, 6L, dupBatchCb, 0);
+        dupBatchOp.numMessagesInBatch = 2;
+        OpSendMsg laterOp = OpSendMsg.create(LatencyHistogram.NOOP, List.of(laterMsg), null,
+                13L, laterCb, 0);
+        laterOp.numMessagesInBatch = 1;
+
+        assertThat(producer.getSemaphore().orElseThrow().tryAcquire(5)).isTrue();
+        memory.forceReserveMemory(pendingOp.uncompressedSize + dupBatchOp.uncompressedSize + laterOp.uncompressedSize);
+        producer.pendingMessages.add(pendingOp);
+        producer.pendingMessages.add(dupBatchOp);
+        producer.pendingMessages.add(laterOp);
+
+        try {
+            // A mismatched highestSequenceId must not match the non-head duplicate batch.
+            producer.ackReceived(cnx, 5L, 99L, -1L, -1L);
+            assertThat(producer.pendingMessages).containsExactly(pendingOp, dupBatchOp, laterOp);
+            verify(dupBatchCb, never()).sendComplete(any(), any());
+            verify(channel, never()).close();
+
+            producer.ackReceived(cnx, 5L, 6L, -1L, -1L);
+
+            assertThat(producer.pendingMessages).containsExactly(pendingOp, laterOp);
+            assertThat(producer.pendingMessages.messagesCount()).isEqualTo(3);
+            assertThat(producer.availableSendPermitsForTesting()).isEqualTo(7);
+            assertThat(memory.currentUsage()).isEqualTo(pendingOp.uncompressedSize + laterOp.uncompressedSize);
+            verify(dupBatchCb).sendComplete(any(), any());
+            verify(pendingCb, never()).sendComplete(any(), any());
+            verify(laterCb, never()).sendComplete(any(), any());
+            assertThat(dup1.getMessageId()).isEqualTo(new BatchMessageIdImpl(-1L, -1L, 0, 0));
+            assertThat(dup2.getMessageId()).isEqualTo(new BatchMessageIdImpl(-1L, -1L, 0, 1));
+            verify(channel, never()).close();
+
+            producer.ackReceived(cnx, 11L, 12L, 1L, 1L);
+            producer.ackReceived(cnx, 13L, -1L, 1L, 2L);
+            assertThat(producer.pendingMessages).isEmpty();
+            assertThat(producer.availableSendPermitsForTesting()).isEqualTo(10);
+            assertThat(memory.currentUsage()).isZero();
+            verify(channel, never()).close();
+        } finally {
+            producer.failPendingMessages(null, new PulsarClientException("test cleanup"));
+            ReferenceCountUtil.safeRelease(pendingMsg.getDataBuffer());
+            ReferenceCountUtil.safeRelease(dup1.getDataBuffer());
+            ReferenceCountUtil.safeRelease(dup2.getDataBuffer());
+            ReferenceCountUtil.safeRelease(laterMsg.getDataBuffer());
+        }
+    }
+
+    @Test
+    public void testAckReceivedDuplicateBehindChunkedDuplicate() {
+        MemoryLimitController memory = new MemoryLimitController(1024 * 1024);
+        ProducerConfigurationData conf = new ProducerConfigurationData();
+        conf.setBatchingEnabled(false);
+        conf.setChunkingEnabled(true);
+        conf.setMaxPendingMessages(10);
+        conf.setProducerName("dup-behind-chunked-test");
+        PulsarClientImpl client = mockedPulsarClient();
+        when(client.getMemoryLimitController()).thenReturn(memory);
+        when(client.getClientClock()).thenReturn(Clock.systemUTC());
+        ProducerImpl<byte[]> producer = constructProducer(client, conf);
+        producer.setState(HandlerState.State.Ready);
+        producer.getConnectionHandler().setMaxMessageSize(1024);
+
+        Channel channel = mock(Channel.class);
+        ClientCnx cnx = mock(ClientCnx.class);
+        when(cnx.channel()).thenReturn(channel);
+
+        try {
+            // Unanswered sequence 11, followed by two chunks for duplicate sequence 5 and single duplicate sequence 6.
+            CompletableFuture<MessageId> pending11 = producer.newMessage().sequenceId(11L).value(new byte[16])
+                    .sendAsync();
+            CompletableFuture<MessageId> chunked = producer.newMessage().sequenceId(5L).value(new byte[1500])
+                    .sendAsync();
+            CompletableFuture<MessageId> laterDuplicate = producer.newMessage().sequenceId(6L).value(new byte[16])
+                    .sendAsync();
+            assertThat(producer.pendingMessages).hasSize(4);
+
+            // Last chunk 1 gets an immediate (-1, -1) receipt while sequence 11 and chunk 0 are still writing.
+            // FIFO matching removes chunk 0 first, so the chunked message does not complete early.
+            producer.ackReceived(cnx, 5L, -1L, -1L, -1L);
+            assertThat(chunked).isNotDone();
+            assertThat(pending11).isNotDone();
+            assertThat(producer.pendingMessages).hasSize(3);
+
+            // Sequence 11 completes, leaving chunk 1 (sequence 5) at head ahead of sequence 6.
+            producer.ackReceived(cnx, 11L, -1L, 1L, 0L);
+            assertThat(pending11).isCompletedWithValue(new MessageIdImpl(1L, 0L, 0));
+            assertThat(producer.pendingMessages).hasSize(2);
+
+            // Duplicate receipt for sequence 6 (> head sequence 5) arrives before chunk 0's persisted receipt.
+            producer.ackReceived(cnx, 6L, -1L, -1L, -1L);
+            assertThat(laterDuplicate).isCompletedWithValue(new MessageIdImpl(-1L, -1L, 0));
+            assertThat(chunked).isNotDone();
+            assertThat(producer.pendingMessages).hasSize(1);
+            verify(channel, never()).close();
+
+            // Chunk 0's persisted receipt finally completes the chunked send with both chunk message IDs set.
+            producer.ackReceived(cnx, 5L, -1L, 1L, 1L);
+            assertThat(chunked).isCompletedWithValue(
+                    new ChunkMessageIdImpl(new MessageIdImpl(-1L, -1L, 0), new MessageIdImpl(1L, 1L, 0)));
+            assertThat(producer.pendingMessages).isEmpty();
+            assertThat(producer.availableSendPermitsForTesting()).isEqualTo(10);
+            assertThat(memory.currentUsage()).isZero();
+            verify(channel, never()).close();
+        } finally {
+            producer.failPendingMessages(null, new PulsarClientException("test cleanup"));
+        }
+    }
+
+    @Test
+    public void testAckReceivedKeepsOutOfOrderSafeguards() {
+        MemoryLimitController memory = new MemoryLimitController(1024 * 1024);
+        ProducerConfigurationData conf = new ProducerConfigurationData();
+        conf.setBatchingEnabled(false);
+        conf.setMaxPendingMessages(10);
+        conf.setProducerName("ack-safeguards-test");
+        PulsarClientImpl client = mockedPulsarClient();
+        when(client.getMemoryLimitController()).thenReturn(memory);
+        when(client.getClientClock()).thenReturn(Clock.systemUTC());
+        ProducerImpl<byte[]> producer = constructProducer(client, conf);
+        producer.setState(HandlerState.State.Ready);
+
+        Channel channel = mock(Channel.class);
+        ClientCnx cnx = mock(ClientCnx.class);
+        when(cnx.channel()).thenReturn(channel);
+
+        try {
+            CompletableFuture<MessageId> pending11 = producer.newMessage().sequenceId(11L).value(new byte[16])
+                    .sendAsync();
+            CompletableFuture<MessageId> pending5 = producer.newMessage().sequenceId(5L).value(new byte[16])
+                    .sendAsync();
+            CompletableFuture<MessageId> pending12 = producer.newMessage().sequenceId(12L).value(new byte[16])
+                    .sendAsync();
+
+            // A late persisted receipt for an earlier timed-out send with sequence 5 must not prematurely complete
+            // the newer queued message with sequence 5 or close the connection.
+            producer.ackReceived(cnx, 5L, -1L, 1L, 0L);
+            assertThat(pending5).isNotDone();
+            assertThat(producer.pendingMessages).hasSize(3);
+            verify(channel, never()).close();
+
+            // A late (-1, -1) receipt for a sequence not in pendingMessages is ignored as timed out.
+            producer.ackReceived(cnx, 4L, -1L, -1L, -1L);
+            assertThat(producer.pendingMessages).hasSize(3);
+            verify(channel, never()).close();
+
+            // A persisted receipt for a later sequence ID while an earlier message is unanswered still closes the
+            // connection so the missing message is re-transmitted.
+            producer.ackReceived(cnx, 12L, -1L, 1L, 2L);
+            assertThat(pending12).isNotDone();
+            assertThat(producer.pendingMessages).hasSize(3);
+            verify(channel).close();
+
+            // An unknown higher sequence ID still closes the connection even with (-1, -1).
+            Channel channel2 = mock(Channel.class);
+            when(cnx.channel()).thenReturn(channel2);
+            producer.ackReceived(cnx, 99L, -1L, -1L, -1L);
+            verify(channel2).close();
+
+            // A mismatched highestSequenceId on the head still closes the connection.
+            Channel channel3 = mock(Channel.class);
+            when(cnx.channel()).thenReturn(channel3);
+            producer.ackReceived(cnx, 11L, 99L, -1L, -1L);
+            verify(channel3).close();
+
+            assertThat(pending11).isNotDone();
+        } finally {
+            producer.failPendingMessages(null, new PulsarClientException("test cleanup"));
+        }
+    }
 }

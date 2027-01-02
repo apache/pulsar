@@ -1624,34 +1624,43 @@ public class ProducerImpl<T> extends ProducerBase<T> implements TimerTask, Conne
                 return;
             }
 
-            if (sequenceId > op.sequenceId) {
-                log.warn()
-                        .attr("expectedSequenceId", op.sequenceId)
-                        .attr("expectedHighestSequenceId", op.highestSequenceId)
-                        .attr("gotSequenceId", sequenceId)
-                        .attr("gotHighestSequenceId", highestSequenceId)
-                        .attr("queueSize", pendingMessages.messagesCount())
-                        .log("Got ack for msg with unexpected sequence id");
-                // Force connection closing so that messages can be re-transmitted in a new connection
-                cnx.channel().close();
-                return;
-            } else if (sequenceId < op.sequenceId) {
-                // Ignoring the ack since it's referring to a message that has already timed out.
+            if (matchesSendReceipt(op, sequenceId, highestSequenceId)) {
+                // Message was persisted correctly
                 log.debug()
-                        .attr("expectedSequenceId", op.sequenceId)
-                        .attr("expectedHighestSequenceId", op.highestSequenceId)
-                        .attr("gotSequenceId", sequenceId)
-                        .attr("gotHighestSequenceId", highestSequenceId)
-                        .log("Got ack for timed out msg");
-                return;
+                        .attr("sequenceId", sequenceId).log("Received ack for msg");
+                pendingMessages.remove();
+                releaseSemaphoreForSendOp(op);
             } else {
-                // Add check `sequenceId >= highestSequenceId` for backward compatibility.
-                if (sequenceId >= highestSequenceId || highestSequenceId == op.highestSequenceId) {
-                    // Message was persisted correctly
+                // A deduplicated or dropped message receives an immediate (-1, -1) receipt that can overtake
+                // earlier pending writes, so search the rest of pendingMessages before treating it as out of order.
+                OpSendMsg matched = (ledgerId == -1 && entryId == -1)
+                        ? removeMatchingPendingMessage(sequenceId, highestSequenceId)
+                        : null;
+                if (matched != null) {
+                    op = matched;
                     log.debug()
                             .attr("sequenceId", sequenceId).log("Received ack for msg");
-                    pendingMessages.remove();
                     releaseSemaphoreForSendOp(op);
+                } else if (sequenceId > op.sequenceId) {
+                    log.warn()
+                            .attr("expectedSequenceId", op.sequenceId)
+                            .attr("expectedHighestSequenceId", op.highestSequenceId)
+                            .attr("gotSequenceId", sequenceId)
+                            .attr("gotHighestSequenceId", highestSequenceId)
+                            .attr("queueSize", pendingMessages.messagesCount())
+                            .log("Got ack for msg with unexpected sequence id");
+                    // Force connection closing so that messages can be re-transmitted in a new connection
+                    cnx.channel().close();
+                    return;
+                } else if (sequenceId < op.sequenceId) {
+                    // Ignoring the ack since it's referring to a message that has already timed out.
+                    log.debug()
+                            .attr("expectedSequenceId", op.sequenceId)
+                            .attr("expectedHighestSequenceId", op.highestSequenceId)
+                            .attr("gotSequenceId", sequenceId)
+                            .attr("gotHighestSequenceId", highestSequenceId)
+                            .log("Got ack for timed out msg");
+                    return;
                 } else {
                     log.warn()
                             .attr("expectedSequenceId", op.sequenceId)
@@ -1694,6 +1703,28 @@ public class ProducerImpl<T> extends ProducerBase<T> implements TimerTask, Conne
             }
         }
         releaseOpCmdAndRecycle(op);
+    }
+
+    private static boolean matchesSendReceipt(OpSendMsg op, long sequenceId, long highestSequenceId) {
+        // Add check `sequenceId >= highestSequenceId` for backward compatibility.
+        return op.sequenceId == sequenceId
+                && (sequenceId >= highestSequenceId || highestSequenceId == op.highestSequenceId);
+    }
+
+    private OpSendMsg removeMatchingPendingMessage(long sequenceId, long highestSequenceId) {
+        Iterator<OpSendMsg> iterator = pendingMessages.iterator();
+        // The caller already checked the queue head.
+        if (iterator.hasNext()) {
+            iterator.next();
+        }
+        while (iterator.hasNext()) {
+            OpSendMsg candidate = iterator.next();
+            if (matchesSendReceipt(candidate, sequenceId, highestSequenceId)) {
+                iterator.remove();
+                return candidate;
+            }
+        }
+        return null;
     }
 
     protected long getHighestSequenceId(OpSendMsg op) {
