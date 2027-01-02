@@ -493,6 +493,8 @@ public class TransferShedder implements NamespaceUnloadStrategy {
                 }
 
                 int remainingTopBundles = maxBrokerTopBundlesLoadData.size();
+                double bestNetOffload = 0;
+                List<UnloadDecision> pendingDecisions = new ArrayList<>();
                 Set<String> sheddingExcludedNamespaces = conf.getLoadBalancerSheddingExcludedNamespaces();
                 for (var e : maxBrokerTopBundlesLoadData) {
                     String bundle = e.bundleName();
@@ -608,12 +610,12 @@ public class TransferShedder implements NamespaceUnloadStrategy {
                                 if (debugMode) {
                                     log.info().attr("bundle", minToMaxUnload.serviceUnit())
                                             .attr("broker", minToMaxUnload.sourceBroker())
-                                            .log("Decided to gain bundle from min broker");
+                                            .log("Considering bundle from min broker");
                                 }
                                 var decision = new UnloadDecision();
                                 decision.setUnload(minToMaxUnload);
                                 decision.succeed(reason);
-                                decisionCache.add(decision);
+                                pendingDecisions.add(decision);
                             });
                             if (debugMode) {
                                 log.info(String.format(
@@ -629,24 +631,32 @@ public class TransferShedder implements NamespaceUnloadStrategy {
                     var decision = new UnloadDecision();
                     decision.setUnload(unload);
                     decision.succeed(reason);
-                    decisionCache.add(decision);
+                    pendingDecisions.add(decision);
                     trafficMarkedToOffload += maxBrokerBundleThroughput;
                     remainingTopBundles--;
 
+                    // A swap can reduce net offload at first but make room for another bundle.
+                    // Keep both directions pending until the plan improves on stopping before the swap.
+                    double netOffload = trafficMarkedToOffload - trafficMarkedToGain;
+                    if (netOffload > bestNetOffload) {
+                        decisionCache.addAll(pendingDecisions);
+                        pendingDecisions.clear();
+                        bestNetOffload = netOffload;
+                    }
+
                     if (debugMode) {
-                        log.info(String.format("Decided to unload bundle:%s, throughput:%.2f KByte/s."
+                        log.info(String.format("Considering unloading bundle:%s, throughput:%.2f KByte/s."
                                         + " The traffic marked to unload:%.2f - gain:%.2f = %.2f KByte/s."
                                         + " Target:%.2f KByte/s.",
                                 bundle, maxBrokerBundleThroughput / KB,
                                 trafficMarkedToOffload / KB,
                                 trafficMarkedToGain / KB,
-                                (trafficMarkedToOffload - trafficMarkedToGain) / KB,
+                                netOffload / KB,
                                 offloadThroughput / KB));
                     }
                 }
-                if (trafficMarkedToOffload > 0) {
-                    var adjustedOffload =
-                            (trafficMarkedToOffload - trafficMarkedToGain) * maxLoad / maxBrokerThroughput;
+                if (bestNetOffload > 0) {
+                    var adjustedOffload = bestNetOffload * maxLoad / maxBrokerThroughput;
                     stats.offload(maxLoad, minLoad, adjustedOffload);
                     if (debugMode) {
                         log.info(
