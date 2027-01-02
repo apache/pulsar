@@ -423,10 +423,12 @@ public class PersistentSubscription extends AbstractSubscription {
             dispatcher.removeConsumer(consumer);
         }
 
-        // preserve accumulative stats form removed consumer
-        ConsumerStatsImpl stats = consumer.getStats();
-        bytesOutFromRemovedConsumers.add(stats.bytesOutCounter);
-        msgOutFromRemovedConsumer.add(stats.msgOutCounter);
+        // The broker and the client can both close the same consumer. Count its traffic only once.
+        boolean firstClose = consumer.releaseUsageCount();
+        if (firstClose) {
+            bytesOutFromRemovedConsumers.add(consumer.getBytesOutCounter());
+            msgOutFromRemovedConsumer.add(consumer.getMsgOutCounter());
+        }
 
         if (dispatcher != null && dispatcher.getConsumers().isEmpty()) {
             // The consumers that a fenced subscription disconnects, when it is closed or reset, are expected back
@@ -487,9 +489,7 @@ public class PersistentSubscription extends AbstractSubscription {
             }
         }
 
-        // invalid consumer remove will throw an exception
-        // decrement usage is triggered only for valid consumer close
-        if (consumer.releaseUsageCount()) {
+        if (firstClose) {
             topic.decrementUsageCount();
         }
         log.debug()
