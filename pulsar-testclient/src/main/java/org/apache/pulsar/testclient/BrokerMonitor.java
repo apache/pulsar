@@ -21,6 +21,7 @@ package org.apache.pulsar.testclient;
 import static org.apache.pulsar.broker.loadbalance.extensions.ExtensibleLoadManagerImpl.BROKER_LOAD_DATA_STORE_TOPIC;
 import static org.apache.pulsar.broker.resources.LoadBalanceResources.BROKER_TIME_AVERAGE_BASE_PATH;
 import com.fasterxml.jackson.databind.ObjectReader;
+import com.google.common.annotations.VisibleForTesting;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -140,7 +141,8 @@ public class BrokerMonitor extends CmdBase {
     }
 
     // Prints out the global load data.
-    private void printGlobalData() {
+    @VisibleForTesting
+    void printGlobalData() {
         synchronized (loadData) {
             // 1 header row, 1 total row, and loadData.size() rows for brokers.
             Object[][] rows = new Object[loadData.size() + 2][];
@@ -190,15 +192,15 @@ public class BrokerMonitor extends CmdBase {
                         throw new RuntimeException(x);
                     }
                     messageThroughput = (localData.getMsgThroughputIn() + localData.getMsgThroughputOut()) / 1024;
-                    maxUsage = localData.getMaxResourceUsage();
+                    maxUsage = localData.getMaxResourceUsage() * 100;
                 } else {
                     throw new AssertionError("Unreachable code");
                 }
 
                 rows[i][1] = numBundles;
                 rows[i][2] = messageRate;
-                rows[i][3] = messageThroughput;
-                rows[i][4] = longTermMessageRate;
+                rows[i][3] = longTermMessageRate;
+                rows[i][4] = messageThroughput;
                 rows[i][5] = maxUsage;
 
                 totalBundles += numBundles;
@@ -275,10 +277,10 @@ public class BrokerMonitor extends CmdBase {
     }
 
     // This watcher prints tabular data for a broker after its ZNode is updated.
-    private class BrokerDataWatcher implements Watcher {
+    class BrokerDataWatcher implements Watcher {
         private final ZooKeeper zkClient;
 
-        private BrokerDataWatcher(final ZooKeeper zkClient) {
+        BrokerDataWatcher(final ZooKeeper zkClient) {
             this.zkClient = zkClient;
         }
 
@@ -334,7 +336,8 @@ public class BrokerMonitor extends CmdBase {
         }
 
         // Print the load report in a tabular form for a broker running SimpleLoadManagerImpl.
-        private synchronized void printLoadReport(final String broker, final LoadReport loadReport) {
+        @VisibleForTesting
+        synchronized void printLoadReport(final String broker, final LoadReport loadReport) {
             loadData.put(broker, loadReport);
 
             // Initialize the constant rows.
@@ -382,10 +385,10 @@ public class BrokerMonitor extends CmdBase {
             initRow(rows[5], allocatedCpuUsage, allocatedMemoryUsage, null, allocatedBandwidthInUsage,
                     allocatedBandwidthOutUsage, maxAllocatedUsage);
 
-            // Raw message row.
+            // Raw message row. NIC usage is in Kbit/s; convert it to bytes/s before formatting as KB/s.
             rows[7] = new Object[RAW_MESSAGE_ROW.length];
-            initMessageRow(rows[7], loadReport.getMsgRateIn(), loadReport.getMsgRateOut(), bandwidthIn.usage,
-                    bandwidthOut.usage);
+            initMessageRow(rows[7], loadReport.getMsgRateIn(), loadReport.getMsgRateOut(), bandwidthIn.usage * 125,
+                    bandwidthOut.usage * 125);
 
             // Allocated message row.
             rows[9] = new Object[ALLOC_MESSAGE_ROW.length];
@@ -397,7 +400,8 @@ public class BrokerMonitor extends CmdBase {
         }
 
         // Print the broker data in a tabular form for a broker using ModularLoadManagerImpl.
-        private synchronized void printBrokerData(final String broker, final LocalBrokerData localBrokerData,
+        @VisibleForTesting
+        synchronized void printBrokerData(final String broker, final LocalBrokerData localBrokerData,
                                                   final TimeAverageBrokerData timeAverageData) {
             loadData.put(broker, localBrokerData);
 
