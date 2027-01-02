@@ -18,15 +18,22 @@
  */
 package org.apache.pulsar.functions.runtime.thread;
 
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.mock;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertSame;
 import static org.testng.Assert.assertTrue;
+import com.google.common.io.MoreFiles;
+import com.google.common.io.RecursiveDeleteOption;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.LockSupport;
+import java.util.zip.ZipException;
 import lombok.Cleanup;
 import org.apache.pulsar.client.api.PulsarClient;
 import org.apache.pulsar.functions.api.Context;
@@ -35,6 +42,9 @@ import org.apache.pulsar.functions.api.Record;
 import org.apache.pulsar.functions.instance.InstanceCache;
 import org.apache.pulsar.functions.instance.InstanceConfig;
 import org.apache.pulsar.functions.proto.FunctionDetails;
+import org.apache.pulsar.functions.proto.MetricsData;
+import org.apache.pulsar.functions.runtime.RuntimeSpawner;
+import org.apache.pulsar.functions.secretsprovider.ClearTextSecretsProvider;
 import org.apache.pulsar.functions.utils.functioncache.FunctionCacheManager;
 import org.apache.pulsar.io.core.Sink;
 import org.apache.pulsar.io.core.SinkContext;
@@ -48,6 +58,26 @@ public class ThreadRuntimeTest {
     @AfterClass(alwaysRun = true)
     public void cleanupInstanceCache() {
         InstanceCache.shutdown();
+    }
+
+    @Test
+    public void testGetMetricsAfterPackageLoadFailure() throws Exception {
+        InstanceConfig config = new InstanceConfig();
+        config.setFunctionId("test-function");
+        config.setFunctionDetails(new FunctionDetails().setTenant("public").setNamespace("default")
+                .setName("test-function").setComponentType(FunctionDetails.ComponentType.FUNCTION));
+        Path dir = Files.createTempDirectory("thread-runtime");
+        Path jar = dir.resolve("invalid.jar");
+        try (ThreadRuntimeFactory factory = new ThreadRuntimeFactory("test", "pulsar://localhost:6650",
+                null, null, null, new ClearTextSecretsProvider(), null, dir.toString(), null, false, null,
+                Optional.empty());
+             RuntimeSpawner spawner = new RuntimeSpawner(config, jar.toString(), null, null, null, factory, 0)) {
+            Files.writeString(jar, "not a jar");
+            assertThatThrownBy(spawner::start).isInstanceOf(ZipException.class);
+            assertThat(spawner.getRuntime().getMetrics(0).get(5, TimeUnit.SECONDS)).isEqualTo(new MetricsData());
+        } finally {
+            MoreFiles.deleteRecursively(dir, RecursiveDeleteOption.ALLOW_INSECURE);
+        }
     }
 
     /**

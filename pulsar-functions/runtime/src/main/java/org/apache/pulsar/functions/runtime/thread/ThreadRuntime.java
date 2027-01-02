@@ -307,7 +307,8 @@ public class ThreadRuntime implements Runtime {
 
     @Override
     public CompletableFuture<MetricsData> getMetrics(int instanceId) {
-        return CompletableFuture.completedFuture(javaInstanceRunnable.getMetrics());
+        JavaInstanceRunnable runnable = javaInstanceRunnable;
+        return CompletableFuture.completedFuture(runnable == null ? new MetricsData() : runnable.getMetrics());
     }
 
     @Override
