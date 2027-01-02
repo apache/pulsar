@@ -54,7 +54,6 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutionException;
@@ -501,18 +500,16 @@ public class PulsarService implements AutoCloseable, ShutdownService {
         try {
             closeAsync().get();
         } catch (ExecutionException e) {
-            Throwable cause = e.getCause();
-            if (cause instanceof PulsarServerException) {
-                throw (PulsarServerException) cause;
-            } else if (getConfiguration().getBrokerShutdownTimeoutMs() == 0
-                    && (cause instanceof TimeoutException || cause instanceof CancellationException)) {
-                    log.debug()
-                            .exception(cause)
-                            .log("Shutdown timeout ignored when timeout is 0, which is primarily used in tests to"
-                                    + " forcefully shutdown the broker");
-                            } else {
-                throw new PulsarServerException(cause);
+            Throwable cause = FutureUtil.unwrapCompletionException(e);
+            if ((cause instanceof TimeoutException || cause instanceof CancellationException)
+                    && getConfiguration().getBrokerShutdownTimeoutMs() == 0) {
+                log.debug()
+                        .exception(e)
+                        .log("Shutdown timeout ignored when timeout is 0, which is primarily used in tests to"
+                                + " forcefully shutdown the broker");
+                return;
             }
+            throw PulsarServerException.from(cause);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         }
@@ -817,15 +814,7 @@ public class PulsarService implements AutoCloseable, ShutdownService {
             });
             return closeFuture;
         } catch (Exception e) {
-            PulsarServerException pse;
-            if (e instanceof CompletionException && e.getCause() instanceof MetadataStoreException) {
-                pse = new PulsarServerException(MetadataStoreException.unwrap(e));
-            } else if (e.getCause() instanceof CompletionException
-                    && e.getCause().getCause() instanceof MetadataStoreException) {
-                pse = new PulsarServerException(MetadataStoreException.unwrap(e.getCause()));
-            } else {
-                pse = new PulsarServerException(e);
-            }
+            PulsarServerException pse = PulsarServerException.from(e);
             // Unloading keeps the load manager alive when another broker is available. Stop it before
             // shutting down the shared client resources, without replacing the original shutdown failure.
             if (state == State.Closing && !loadManagerStopAttempted) {
@@ -834,7 +823,9 @@ public class PulsarService implements AutoCloseable, ShutdownService {
                     try {
                         loadManager.stop();
                     } catch (Exception stopException) {
-                        pse.addSuppressed(stopException);
+                        if (pse != stopException) {
+                            pse.addSuppressed(stopException);
+                        }
                     }
                 }
             }
@@ -1827,7 +1818,7 @@ public class PulsarService implements AutoCloseable, ShutdownService {
         offloadStorageCheck.whenComplete((ignored, error) -> {
             if (error != null && !(FutureUtil.unwrapCompletionException(error) instanceof CancellationException)) {
                 log.error().attr("driver", offloadPolicies.getManagedLedgerOffloadDriver())
-                        .exception(FutureUtil.unwrapCompletionException(error))
+                        .exception(error)
                         .log("Failed to validate offload storage at startup");
             }
         });

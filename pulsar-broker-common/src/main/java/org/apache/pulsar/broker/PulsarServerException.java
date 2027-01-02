@@ -20,6 +20,7 @@ package org.apache.pulsar.broker;
 
 import java.io.IOException;
 import java.util.concurrent.CompletionException;
+import org.apache.pulsar.common.util.FutureUtil;
 
 public class PulsarServerException extends IOException {
     private static final long serialVersionUID = 1;
@@ -47,14 +48,11 @@ public class PulsarServerException extends IOException {
     }
 
     public static PulsarServerException from(Throwable throwable) {
-        if (throwable instanceof CompletionException) {
-            return from(throwable.getCause());
-        }
-        if (throwable instanceof PulsarServerException pulsarServerException) {
+        Throwable cause = FutureUtil.unwrapCompletionException(throwable);
+        if (cause instanceof PulsarServerException pulsarServerException) {
             return pulsarServerException;
-        } else {
-            return new PulsarServerException(throwable);
         }
+        return new PulsarServerException(cause);
     }
 
     // Wrap this checked exception into a specific unchecked exception

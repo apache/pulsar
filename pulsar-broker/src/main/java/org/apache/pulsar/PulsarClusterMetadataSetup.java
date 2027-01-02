@@ -19,6 +19,7 @@
 package org.apache.pulsar;
 
 import static org.apache.pulsar.common.policies.data.PoliciesUtil.getBundles;
+import com.google.common.annotations.VisibleForTesting;
 import java.io.IOException;
 import java.util.Collections;
 import java.util.Optional;
@@ -45,6 +46,7 @@ import org.apache.pulsar.common.partition.PartitionedTopicMetadata;
 import org.apache.pulsar.common.policies.data.ClusterData;
 import org.apache.pulsar.common.policies.data.Policies;
 import org.apache.pulsar.common.policies.data.TenantInfoImpl;
+import org.apache.pulsar.common.util.FutureUtil;
 import org.apache.pulsar.docs.tools.CmdGenerateDocs;
 import org.apache.pulsar.functions.worker.WorkerUtils;
 import org.apache.pulsar.metadata.api.MetadataStore;
@@ -216,12 +218,13 @@ public class PulsarClusterMetadataSetup {
     /**
      * A wrapper for creating a persistent node using store.put(), ignoring the exception if the node already exists.
      */
-    private static void createMetadataNode(MetadataStore store, String path, byte[] data)
+    @VisibleForTesting
+    static void createMetadataNode(MetadataStore store, String path, byte[] data)
             throws InterruptedException, ExecutionException {
         try {
             store.put(path, data, Optional.of(-1L)).get();
         } catch (ExecutionException e) {
-            if (!(e.getCause() instanceof MetadataStoreException.BadVersionException)) {
+            if (!(FutureUtil.unwrapCompletionException(e) instanceof MetadataStoreException.BadVersionException)) {
                 throw e;
             }
             // Ignore

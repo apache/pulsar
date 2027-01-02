@@ -18,17 +18,71 @@
  */
 package org.apache.pulsar;
 
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertTrue;
 import java.io.ByteArrayOutputStream;
 import java.io.PrintStream;
 import java.lang.reflect.Field;
 import java.util.Arrays;
+import java.util.Optional;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
 import lombok.CustomLog;
+import org.apache.pulsar.metadata.api.MetadataStore;
+import org.apache.pulsar.metadata.api.MetadataStoreConfig;
+import org.apache.pulsar.metadata.api.MetadataStoreException;
+import org.apache.pulsar.metadata.impl.LocalMemoryMetadataStore;
 import org.testng.annotations.Test;
 import picocli.CommandLine.Option;
 
 @CustomLog
 public class PulsarClusterMetadataSetupTest {
+    @Test(timeOut = 10_000)
+    public void testCreateMetadataNodePreservesExistingData() throws Exception {
+        try (var metadataStore = new LocalMemoryMetadataStore("memory:local", MetadataStoreConfig.builder().build())) {
+            String nodePath = "/bookies";
+            byte[] existingNodeData = {1};
+            byte[] replacementNodeData = {2};
+            PulsarClusterMetadataSetup.createMetadataNode(metadataStore, nodePath, existingNodeData);
+
+            PulsarClusterMetadataSetup.createMetadataNode(metadataStore, nodePath, replacementNodeData);
+
+            assertThat(metadataStore.get(nodePath).get(5, TimeUnit.SECONDS).orElseThrow().getValue())
+                    .isEqualTo(existingNodeData);
+        }
+    }
+
+    @Test(timeOut = 10_000)
+    public void testCreateMetadataNodeIgnoresWrappedBadVersionException() throws Exception {
+        var metadataStore = mock(MetadataStore.class);
+        String nodePath = "/bookies";
+        byte[] nodeData = {1};
+        // Simulate forwarding a previous get() failure so createMetadataNode's get() adds a second wrapper.
+        var wrappedBadVersionException =
+                new ExecutionException(new MetadataStoreException.BadVersionException(nodePath));
+        when(metadataStore.put(nodePath, nodeData, Optional.of(-1L)))
+                .thenReturn(CompletableFuture.failedFuture(wrappedBadVersionException));
+
+        PulsarClusterMetadataSetup.createMetadataNode(metadataStore, nodePath, nodeData);
+
+        verify(metadataStore).put(nodePath, nodeData, Optional.of(-1L));
+    }
+
+    @Test(timeOut = 10_000)
+    public void testCreateMetadataNodePropagatesInvalidPath() throws Exception {
+        try (var metadataStore = new LocalMemoryMetadataStore("memory:local", MetadataStoreConfig.builder().build())) {
+            assertThatThrownBy(() -> PulsarClusterMetadataSetup.createMetadataNode(
+                    metadataStore, "relative", new byte[0]))
+                    .isInstanceOf(ExecutionException.class)
+                    .hasCauseInstanceOf(MetadataStoreException.InvalidPathException.class);
+        }
+    }
+
     @Test
     public void testMainGenerateDocs() throws Exception {
         PrintStream oldStream = System.out;

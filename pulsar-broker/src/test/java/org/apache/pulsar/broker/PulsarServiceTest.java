@@ -48,8 +48,10 @@ import java.util.Optional;
 import java.util.Properties;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -348,7 +350,8 @@ public class PulsarServiceTest extends MockedPulsarServiceBaseTest {
             assertThat(event.getLevel()).isEqualTo(Level.ERROR);
             assertThat(event.getMessage().getFormattedMessage())
                     .contains("Failed to validate offload storage at startup");
-            assertThat(event.getThrown()).isSameAs(failure);
+            assertThat(event.getThrown()).isInstanceOf(CompletionException.class)
+                    .cause().isSameAs(failure);
         }));
         verify(offloader).checkStorageAsync(Duration.ofSeconds(30));
     }
@@ -806,6 +809,33 @@ public class PulsarServiceTest extends MockedPulsarServiceBaseTest {
             assertThat(store.getSessionListenerCount()).as("session listeners after closing broker %d", i)
                     .isEqualTo(sessionListenerCount);
         }
+    }
+
+    @Test(timeOut = 60_000)
+    public void testCloseAsyncReportsLeaderReadFailure() throws Exception {
+        @Cleanup LocalMemoryMetadataStore metadataStore =
+                new LocalMemoryMetadataStore("memory:local", MetadataStoreConfig.builder().build());
+        var faultInjectionStore = new FaultInjectionMetadataStore(metadataStore);
+        @Cleanup PulsarTestContext testContext = PulsarTestContext.builder()
+                .localMetadataStore(faultInjectionStore)
+                .configurationMetadataStore(metadataStore)
+                .configCustomizer(brokerConfiguration ->
+                        brokerConfiguration.setLoadManagerClassName(ModularLoadManagerImpl.class.getName()))
+                .build();
+        PulsarService pulsarService = testContext.getPulsarService();
+        Awaitility.await().until(() -> pulsarService.getLeaderElectionService().isLeader());
+        // Closing the election reads the node to check that it still belongs to this broker.
+        var leaderReadFailure = new MetadataStoreException("Failed to read leader node");
+        faultInjectionStore.failConditional(leaderReadFailure,
+                (operation, path) -> operation == OperationType.GET && "/loadbalance/leader".equals(path));
+
+        CompletableFuture<Void> serviceCloseFuture = pulsarService.closeAsync();
+        assertThatThrownBy(() -> serviceCloseFuture.get(10, TimeUnit.SECONDS))
+                .isInstanceOf(ExecutionException.class)
+                .cause().isInstanceOf(PulsarServerException.class)
+                .cause().as("failure reading the leader node during shutdown")
+                .isSameAs(leaderReadFailure);
+        Awaitility.await().until(() -> pulsarService.getIoEventLoopGroup().isShuttingDown());
     }
 
     @DataProvider
