@@ -19,6 +19,7 @@
 package org.apache.pulsar.broker.loadbalance;
 
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.stream.Collectors;
 import org.apache.pulsar.broker.namespace.NamespaceService;
@@ -63,9 +64,16 @@ public class LoadData {
     }
 
     public Map<String, BundleData> getBundleDataForLoadShedding() {
+        return getBundleDataForLoadShedding(Set.of());
+    }
+
+    public Map<String, BundleData> getBundleDataForLoadShedding(Set<String> excludedNamespaces) {
         return bundleData.entrySet().stream()
-                .filter(e -> !NamespaceService.isSLAOrHeartbeatNamespace(
-                        NamespaceBundle.getBundleNamespace(e.getKey())))
+                .filter(e -> {
+                    String namespace = NamespaceBundle.getBundleNamespace(e.getKey());
+                    return !excludedNamespaces.contains(namespace)
+                            && !NamespaceService.isSLAOrHeartbeatNamespace(namespace);
+                })
                 .collect(Collectors.toMap(Map.Entry::getKey, Map.Entry::getValue));
     }
 

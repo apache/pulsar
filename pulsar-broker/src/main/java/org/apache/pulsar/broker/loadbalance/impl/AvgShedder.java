@@ -77,6 +77,7 @@ public class AvgShedder implements LoadSheddingStrategy, ModularLoadManagerStrat
         final int hitCountHighThreshold = conf.getLoadBalancerAvgShedderHitCountHighThreshold();
         final int hitCountLowThreshold = conf.getLoadBalancerAvgShedderHitCountLowThreshold();
         final int maxUnloadBundleNum = conf.getMaxUnloadBundleNumPerShedding();
+        final Set<String> excludedNamespaces = conf.getLoadBalancerSheddingExcludedNamespaces();
         log.debug().attr("highThreshold", highThreshold).attr("lowThreshold", lowThreshold)
                 .attr("hitCountHighThreshold", hitCountHighThreshold)
                 .attr("hitCountLowThreshold", hitCountLowThreshold).attr("minMsgThreshold", minMsgThreshold)
@@ -127,7 +128,7 @@ public class AvgShedder implements LoadSheddingStrategy, ModularLoadManagerStrat
 
             // select bundle for unloading.
             selectBundleForUnloading(loadData, overloadedBroker, underloadedBroker, minThroughputThreshold,
-                    minMsgThreshold, maxUnloadPercentage, maxUnloadBundleNum, selectedBundlesCache);
+                    minMsgThreshold, maxUnloadPercentage, maxUnloadBundleNum, excludedNamespaces, selectedBundlesCache);
         }
         return selectedBundlesCache;
     }
@@ -135,6 +136,7 @@ public class AvgShedder implements LoadSheddingStrategy, ModularLoadManagerStrat
     private void selectBundleForUnloading(LoadData loadData, String overloadedBroker, String underloadedBroker,
                                           double minThroughputThreshold, double minMsgThreshold,
                                           double maxUnloadPercentage, int maxUnloadBundleNum,
+                                          Set<String> excludedNamespaces,
                                           Multimap<String, String> selectedBundlesCache) {
         // calculate how much throughput to unload.
         LocalBrokerData minLocalBrokerData = loadData.getBrokerData().get(underloadedBroker).getLocalData();
@@ -187,7 +189,7 @@ public class AvgShedder implements LoadSheddingStrategy, ModularLoadManagerStrat
                 maxMsgRate, brokerScoreMap.get(underloadedBroker), minThroughput, minMsgRate,
                 isMsgRateToOffload, trafficMarkedToOffload);
 
-        loadData.getBundleDataForLoadShedding().entrySet().stream().filter(e ->
+        loadData.getBundleDataForLoadShedding(excludedNamespaces).entrySet().stream().filter(e ->
                 maxLocalBrokerData.getBundles().contains(e.getKey())
         ).filter(e ->
                 !loadData.getRecentlyUnloadedBundles().containsKey(e.getKey())

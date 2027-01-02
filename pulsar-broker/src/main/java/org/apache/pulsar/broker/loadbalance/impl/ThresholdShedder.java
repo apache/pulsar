@@ -63,7 +63,7 @@ public class ThresholdShedder implements LoadSheddingStrategy {
                                                                          final ServiceConfiguration conf) {
         selectedBundlesCache.clear();
         final double threshold = conf.getLoadBalancerBrokerThresholdShedderPercentage() / 100.0;
-        final Map<String, Long> recentlyUnloadedBundles = loadData.getRecentlyUnloadedBundles();
+        final Set<String> excludedNamespaces = conf.getLoadBalancerSheddingExcludedNamespaces();
         final double minThroughputThreshold = conf.getLoadBalancerBundleUnloadMinThroughputThreshold() * MB;
 
         final double avgUsage = getBrokerAvgUsage(loadData, conf.getLoadBalancerHistoryResourcePercentage(), conf);
@@ -105,7 +105,7 @@ public class ThresholdShedder implements LoadSheddingStrategy {
                     (brokerCurrentThroughput - minimumThroughputToOffload) / MB, localData.printResourceUsage());
 
             if (localData.getBundles().size() > 1) {
-                filterAndSelectBundle(loadData, recentlyUnloadedBundles, broker, localData, minimumThroughputToOffload);
+                filterAndSelectBundle(loadData, excludedNamespaces, broker, localData, minimumThroughputToOffload);
             } else if (localData.getBundles().size() == 1) {
                 log.warn()
                         .attr("bundle", localData.getBundles().iterator().next())
@@ -122,11 +122,12 @@ public class ThresholdShedder implements LoadSheddingStrategy {
         return selectedBundlesCache;
     }
 
-    private void filterAndSelectBundle(LoadData loadData, Map<String, Long> recentlyUnloadedBundles, String broker,
+    private void filterAndSelectBundle(LoadData loadData, Set<String> excludedNamespaces, String broker,
                                        LocalBrokerData localData, double minimumThroughputToOffload) {
+        final Map<String, Long> recentlyUnloadedBundles = loadData.getRecentlyUnloadedBundles();
         MutableDouble trafficMarkedToOffload = new MutableDouble(0);
         MutableBoolean atLeastOneBundleSelected = new MutableBoolean(false);
-        loadData.getBundleDataForLoadShedding().entrySet().stream()
+        loadData.getBundleDataForLoadShedding(excludedNamespaces).entrySet().stream()
                 .map((e) -> {
                     String bundle = e.getKey();
                     BundleData bundleData = e.getValue();
@@ -209,7 +210,7 @@ public class ThresholdShedder implements LoadSheddingStrategy {
                             + "minimumThroughputThreshold MByte/s, skipping bundle unload");
             return;
         }
-        filterAndSelectBundle(loadData, loadData.getRecentlyUnloadedBundles(), maxUsageBroker, localData,
+        filterAndSelectBundle(loadData, conf.getLoadBalancerSheddingExcludedNamespaces(), maxUsageBroker, localData,
                 minimumThroughputToOffload);
     }
 
