@@ -29,6 +29,7 @@ import static org.mockito.Mockito.when;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -42,6 +43,7 @@ import org.apache.pulsar.client.api.TableView;
 import org.apache.pulsar.client.api.TableViewMessageMapper;
 import org.apache.pulsar.client.api.TopicMessageId;
 import org.apache.pulsar.client.impl.conf.ClientConfigurationData;
+import org.apache.pulsar.common.api.EncryptionContext;
 import org.apache.pulsar.common.util.FutureUtil;
 import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.Test;
@@ -80,6 +82,20 @@ public class MappedTableViewImplTest {
         return new TopicMessageIdImpl(TOPIC, new MessageIdImpl(1, entryId, -1));
     }
 
+    private static TopicMessageId batchMessageId(long entryId, int batchIndex) {
+        return new TopicMessageIdImpl(TOPIC, new BatchMessageIdImpl(1, entryId, -1, batchIndex));
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Message<String> encryptedBatchMessage(String key, String value, long entryId, int batchSize) {
+        Message<String> message = message(key, value, messageId(entryId));
+        EncryptionContext encryptionContext = new EncryptionContext();
+        encryptionContext.setEncrypted(true);
+        encryptionContext.setBatchSize(Optional.of(batchSize));
+        when(message.getEncryptionCtx()).thenReturn(Optional.of(encryptionContext));
+        return message;
+    }
+
     @SuppressWarnings("unchecked")
     private static Message<String> message(String key, String value, TopicMessageId messageId) {
         Message<String> message = mock(Message.class);
@@ -98,6 +114,37 @@ public class MappedTableViewImplTest {
             throw new IOException("boom");
         }
         return message.getValue().toUpperCase();
+    }
+
+    @Test(timeOut = 10_000)
+    public void testRefreshCompletesWithLastUndecryptableEncryptedBatch() throws Exception {
+        CompletableFuture<Message<String>> first = new CompletableFuture<>();
+        when(reader.readNextAsync()).thenReturn(first).thenReturn(new CompletableFuture<>());
+
+        TableView<String> tableView = new MappedTableViewImpl<>(client, Schema.STRING, conf, Message::getValue)
+                .start().get(5, TimeUnit.SECONDS);
+        lastMessageIds.set(List.of(batchMessageId(0, 9)));
+        first.complete(encryptedBatchMessage("key", "value", 0, 10));
+        assertThat(tableView.get("key")).isEqualTo("value");
+
+        assertThat(tableView.refreshAsync()).as("refresh does not wait for another message").isDone();
+        tableView.close();
+    }
+
+    @Test(timeOut = 10_000)
+    public void testPendingRefreshCompletesWhenUndecryptableEncryptedBatchArrives() throws Exception {
+        CompletableFuture<Message<String>> first = new CompletableFuture<>();
+        when(reader.readNextAsync()).thenReturn(first).thenReturn(new CompletableFuture<>());
+
+        TableView<String> tableView = new MappedTableViewImpl<>(client, Schema.STRING, conf, Message::getValue)
+                .start().get(5, TimeUnit.SECONDS);
+        lastMessageIds.set(List.of(batchMessageId(0, 9)));
+        CompletableFuture<Void> refresh = tableView.refreshAsync();
+        assertThat(refresh).isNotDone();
+
+        first.complete(encryptedBatchMessage("key", "value", 0, 10));
+        assertThat(refresh).as("pending refresh completes when the last batch is handled").isDone();
+        tableView.close();
     }
 
     @Test(timeOut = 10_000)
