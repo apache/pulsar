@@ -98,6 +98,7 @@ import org.apache.pulsar.broker.service.persistent.PersistentSubscription;
 import org.apache.pulsar.broker.service.persistent.PersistentTopic;
 import org.apache.pulsar.broker.service.persistent.SystemTopic;
 import org.apache.pulsar.client.admin.LongRunningProcessStatus;
+import org.apache.pulsar.client.admin.PulsarAdminException;
 import org.apache.pulsar.client.api.CompressionType;
 import org.apache.pulsar.client.api.Consumer;
 import org.apache.pulsar.client.api.ConsumerBuilder;
@@ -3853,6 +3854,79 @@ public class CompactionTest extends MockedPulsarServiceBaseTest {
         // A redelivery rewinds the cursor to the mark-delete position
         consumer.redeliverUnacknowledgedMessages();
         assertEquals(receiveUntilMarker(consumer, Schema.STRING, "marker"), List.of());
+    }
+
+    private AutoCloseable overrideCompactionService(PersistentTopic topic, TopicCompactionService service) {
+        var topics = pulsar.getBrokerService().getTopics();
+        var topicSpy = spyWithoutRecordingInvocations(topic);
+        Mockito.doReturn(service).when(topicSpy).getTopicCompactionService();
+        var original = topics.put(topic.getName(), CompletableFuture.completedFuture(Optional.of(topicSpy)));
+        return () -> topics.put(topic.getName(), original);
+    }
+
+    @Test
+    public void testTimestampLookupDuringCompactionToEmptyLedger() throws Exception {
+        String topic = newUniqueName("persistent://my-tenant/my-ns/compacted-timestamp");
+        try (var producer = pulsarClient.newProducer().topic(topic).enableBatching(false).create()) {
+            MessageId first = producer.newMessage().key("k").value(new byte[]{1}).send();
+            compact(topic);
+            var persistentTopic = (PersistentTopic) pulsar.getBrokerService().getTopicReference(topic).orElseThrow();
+            var service = (PulsarTopicCompactionService) persistentTopic.getTopicCompactionService();
+            long timestamp = service.getLastMessagePosition().get(5, TimeUnit.SECONDS).publishTime() - 1;
+            assertThat(timestamp).isPositive();
+            assertThat(admin.topics().getMessageIdByTimestamp(topic, timestamp)).isEqualTo(first);
+
+            // Hold back the first read's result until the tombstone has replaced the snapshot.
+            var delayed = spyWithoutRecordingInvocations(service);
+            var lastRead = new CompletableFuture<MessagePosition>();
+            var resume = new CompletableFuture<Void>();
+            doAnswer(invocation -> service.getLastMessagePosition().thenCompose(last -> {
+                lastRead.complete(last);
+                return resume.thenApply(ignored -> last);
+            })).when(delayed).getLastMessagePosition();
+            CompletableFuture<MessageId> lookup;
+            try {
+                try (var ignored = overrideCompactionService(persistentTopic, delayed)) {
+                    lookup = admin.topics().getMessageIdByTimestampAsync(topic, timestamp);
+                    assertThat(lastRead.get(5, TimeUnit.SECONDS).publishTime()).isGreaterThan(timestamp);
+                }
+                producer.newMessage().key("k").value(null).send();
+                long replacement = compact(topic);
+                var ledger = service.getCompactedTopic().getCompactedTopicContext().orElseThrow().getLedger();
+                assertThat(ledger.getId()).isEqualTo(replacement);
+                assertThat(ledger.getLastAddConfirmed()).isEqualTo(-1);
+            } finally {
+                resume.complete(null);
+            }
+            assertThat(lookup.get(5, TimeUnit.SECONDS)).isEqualTo(first);
+        }
+    }
+
+    @Test
+    public void testCompactedTimestampLookupMissAndReadFailure() throws Exception {
+        String topic = newUniqueName("persistent://my-tenant/my-ns/compacted-timestamp-miss");
+        try (var producer = pulsarClient.newProducer().topic(topic).enableBatching(false).create()) {
+            producer.newMessage().key("k").value(new byte[]{1}).send();
+            compact(topic);
+            var persistentTopic = (PersistentTopic) pulsar.getBrokerService().getTopicReference(topic).orElseThrow();
+            var service = persistentTopic.getTopicCompactionService();
+            long publishTime = service.getLastMessagePosition().get(5, TimeUnit.SECONDS).publishTime();
+            var failing = spyWithoutRecordingInvocations(service);
+            doAnswer(invocation -> {
+                var bookKeeper = pulsarTestContext.getMockBookKeeper();
+                // Reserve the failure for the compacted search, after the last entry was read successfully.
+                synchronized (bookKeeper) {
+                    bookKeeper.failNow(BKException.Code.ReadException);
+                    return invocation.callRealMethod();
+                }
+            }).when(failing).findEntryByPublishTime(publishTime - 1);
+            try (var ignored = overrideCompactionService(persistentTopic, failing)) {
+                assertThatThrownBy(() -> admin.topics().getMessageIdByTimestamp(topic, publishTime - 1))
+                        .isInstanceOf(PulsarAdminException.ServerSideErrorException.class)
+                        .hasMessageContaining(BKException.getMessage(BKException.Code.ReadException));
+            }
+            assertThat(service.findEntryByPublishTime(publishTime + 1).get(5, TimeUnit.SECONDS)).isNull();
+        }
     }
 
     @Test(timeOut = 60000)
