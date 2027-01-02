@@ -98,7 +98,7 @@ public class PulsarCluster {
         return new PulsarCluster(spec, network, csContainer, false);
     }
 
-    // The image of the cluster's ZooKeeper, configuration store, bookies, brokers and proxy
+    // The image for metadata initialization, ZooKeeper, the configuration store, bookies, brokers and proxy
     private static String clusterImage(PulsarClusterSpec spec) {
         return spec.clusterImage != null ? spec.clusterImage : PulsarContainer.DEFAULT_IMAGE_NAME;
     }
@@ -456,7 +456,8 @@ public class PulsarCluster {
                     clusterName,
                     metadataStoreUrl,
                     configurationMetadataStoreUrl,
-                    appendClusterName("pulsar-broker-0")
+                    appendClusterName("pulsar-broker-0"),
+                    clusterImage(spec)
             );
             init.initialize();
         }

@@ -130,9 +130,9 @@ val skipDockerBuild = providers.gradleProperty("inttest.skipDockerBuild")
     .map { it.isEmpty() || it.toBoolean() }
     .getOrElse(false)
 val ideaActive = providers.systemProperty("idea.active").map { it.toBoolean() }.getOrElse(false)
-// When `--tests` is passed on the CLI, let TestNG discover tests directly from the classpath
-// instead of restricting discovery to the suite XML — unless -PintegrationTestSuiteFile was
-// set explicitly, in which case the user-selected suite still wins.
+// With `--tests`, let TestNG discover tests directly from the classpath unless
+// -PintegrationTestSuiteFile is set explicitly. In that case, `--tests` filters
+// the tests within the selected suite.
 val hasCliTestsFilter = gradle.startParameter.taskRequests
     .flatMap { it.args }
     .any { it == "--tests" }
@@ -143,6 +143,15 @@ val hasCliTestsFilter = gradle.startParameter.taskRequests
 fun Test.configureIntegrationTestDefaults(defaultProfiledComponents: String = "") {
     testClassesDirs = sourceSets.test.get().output.classesDirs
     classpath = sourceSets.test.get().runtimeClasspath
+
+    // The upgrade group builds the baseline separately. Keep image overrides visible to the configuration cache.
+    val upgradeImages = mapOf(
+        "PULSAR_LAST_RELEASE_IMAGE_NAME" to providers.environmentVariable("PULSAR_LAST_RELEASE_IMAGE_NAME")
+            .getOrElse("$dockerOrganization/java-test-image:old-${libs.versions.pulsar.upgrade.baseline.get()}"),
+        "PULSAR_UPGRADE_TEST_IMAGE_NAME" to providers.environmentVariable("PULSAR_UPGRADE_TEST_IMAGE_NAME").orNull,
+    ).filterValues { it != null }
+    environment(upgradeImages)
+    inputs.properties(upgradeImages)
 
     systemProperty("currentVersion", project.version.toString())
     systemProperty("buildDirectory", layout.buildDirectory.get().asFile.absolutePath)

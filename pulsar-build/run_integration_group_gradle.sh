@@ -90,7 +90,14 @@ test_group_metrics() {
 }
 
 test_group_upgrade() {
-  gradle_integration_test -PintegrationTestSuiteFile=pulsar-upgrade.xml "$@"
+  if [[ -z "${PULSAR_LAST_RELEASE_IMAGE_NAME+x}" ]]; then
+    local arg docker_args=()
+    for arg in "$@"; do
+      [[ "$arg" == -Pdocker.* ]] && docker_args+=("$arg")
+    done
+    ./gradlew :tests:java-test-image:dockerBuildOldImage "${docker_args[@]}"
+  fi
+  gradle_integration_test --rerun -PintegrationTestSuiteFile=pulsar-upgrade.xml "$@"
 }
 
 test_group_pulsar_k8s() {

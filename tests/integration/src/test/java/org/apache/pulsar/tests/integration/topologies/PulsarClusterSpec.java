@@ -133,16 +133,8 @@ public class PulsarClusterSpec {
     GenericContainer<?> dataContainer = null;
 
     /**
-     * Pulsar Test Image Name.
-     *
-     * @return the version of the pulsar test image to use
-     */
-    @Default
-    String pulsarTestImage = PulsarContainer.DEFAULT_IMAGE_NAME;
-
-    /**
-     * The image of the cluster's ZooKeeper, configuration store, bookies, brokers and proxy, such as a test image
-     * built on an earlier Pulsar release to compare it with this revision. Unset means
+     * The image for metadata initialization, ZooKeeper, the configuration store, bookies, brokers and proxy, such as
+     * a test image built on an earlier Pulsar release to compare it with this revision. Unset means
      * {@link PulsarContainer#DEFAULT_IMAGE_NAME}. Function workers and other containers keep that image.
      */
     String clusterImage;

@@ -19,11 +19,14 @@
 package org.apache.pulsar.tests.integration.upgrade;
 
 import static java.util.stream.Collectors.joining;
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.testng.Assert.assertEquals;
-import com.github.dockerjava.api.model.Bind;
+import com.github.dockerjava.api.model.Volume;
+import com.github.zafarkhaja.semver.Version;
 import java.util.stream.Stream;
 import lombok.Cleanup;
 import lombok.CustomLog;
+import org.apache.pulsar.client.admin.PulsarAdmin;
 import org.apache.pulsar.client.api.Consumer;
 import org.apache.pulsar.client.api.Message;
 import org.apache.pulsar.client.api.MessageId;
@@ -37,6 +40,7 @@ import org.apache.pulsar.tests.integration.topologies.PulsarClusterSpec;
 import org.apache.pulsar.tests.integration.topologies.PulsarClusterTestBase;
 import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.containers.Network;
+import org.testcontainers.containers.wait.strategy.Wait;
 import org.testng.annotations.Test;
 
 /**
@@ -51,6 +55,9 @@ public class PulsarUpgradeDowngradeTest extends PulsarClusterTestBase {
     }
 
     private void testUpgradeDowngrade(String imageOld, String imageNew) throws Exception {
+        assertThat(imageOld).as("PULSAR_LAST_RELEASE_IMAGE_NAME").isNotBlank();
+        assertThat(imageNew).as("Upgrade image").isNotBlank().isNotEqualTo(imageOld);
+
         final String clusterName = Stream.of(this.getClass().getSimpleName(), randomName(5))
                 .filter(s -> !s.isEmpty())
                 .collect(joining("-"));
@@ -59,36 +66,27 @@ public class PulsarUpgradeDowngradeTest extends PulsarClusterTestBase {
         @Cleanup
         Network network = Network.newNetwork();
         @Cleanup
-        GenericContainer<?> alpine = new GenericContainer<>(PulsarContainer.ALPINE_IMAGE_NAME)
-                .withExposedPorts(80)
-                .withNetwork(network)
-                .withNetworkAliases("shared-storage")
-                .withEnv("MAGIC_NUMBER", "42")
-                .withCreateContainerCmdModifier(createContainerCmd -> createContainerCmd
-                    .getHostConfig()
-                    .withBinds(Bind.parse("/pulsar/data:/pulsar/data")))
-                .withCommand("/bin/sh", "-c",
-                        "mkdir -p /pulsar/data && "
-                                + "chmod -R ug+rwx /pulsar/data && "
-                                + "chown -R 10000:0 /pulsar/data && "
-                                + "rm -rf /pulsar/data/* && "
-                                + "while true; do echo \"$MAGIC_NUMBER\" | nc -l -p 80; done");
-        alpine.start();
+        GenericContainer<?> storage = new GenericContainer<>(PulsarContainer.ALPINE_IMAGE_NAME)
+                .withCreateContainerCmdModifier(cmd -> cmd.withVolumes(new Volume("/pulsar/data")))
+                .withCommand("sh", "-c", "chown 10000:0 /pulsar/data && chmod 775 /pulsar/data"
+                        + " && echo ready && tail -f /dev/null")
+                .waitingFor(Wait.forLogMessage(".*ready\n", 1));
+        storage.start();
 
         PulsarClusterSpec specOld = PulsarClusterSpec.builder()
                 .numBookies(2)
                 .numBrokers(1)
                 .clusterName(clusterName)
-                .dataContainer(alpine)
-                .pulsarTestImage(imageOld)
+                .dataContainer(storage)
+                .clusterImage(imageOld)
                 .build();
 
         PulsarClusterSpec specNew = PulsarClusterSpec.builder()
                 .numBookies(2)
                 .numBrokers(1)
                 .clusterName(clusterName)
-                .dataContainer(alpine)
-                .pulsarTestImage(imageNew)
+                .dataContainer(storage)
+                .clusterImage(imageNew)
                 .build();
 
         log.info()
@@ -98,11 +96,12 @@ public class PulsarUpgradeDowngradeTest extends PulsarClusterTestBase {
                 .attr("using", imageOld)
                 .log("Setting up OLD cluster with bookies, brokers using");
 
-        pulsarCluster = PulsarCluster.forSpec(specNew, network);
+        pulsarCluster = PulsarCluster.forSpec(specOld, network);
         pulsarCluster.closeNetworkOnExit = false;
-        pulsarCluster.start(true);
-
+        Version originalBrokerVersion;
         try {
+            pulsarCluster.start(true);
+            originalBrokerVersion = getBrokerVersion();
             log.info("setting retention");
             pulsarCluster.runAdminCommandOnAnyBroker("namespaces",
                 "set-retention", "--size", "100M", "--time", "100m", "public/default");
@@ -121,9 +120,11 @@ public class PulsarUpgradeDowngradeTest extends PulsarClusterTestBase {
 
         pulsarCluster = PulsarCluster.forSpec(specNew, network);
         pulsarCluster.closeNetworkOnExit = false;
-        pulsarCluster.start(false);
-
         try {
+            pulsarCluster.start(false);
+            assertThat(getBrokerVersion()).as("Upgraded broker version")
+                    .usingComparator(Version.INCREMENT_ORDER)
+                    .isGreaterThan(originalBrokerVersion);
             publishAndConsume(topicName, pulsarCluster.getPlainTextServiceUrl(), 10, 20);
         } finally {
             pulsarCluster.stop();
@@ -138,14 +139,12 @@ public class PulsarUpgradeDowngradeTest extends PulsarClusterTestBase {
 
         pulsarCluster = PulsarCluster.forSpec(specOld, network);
         pulsarCluster.closeNetworkOnExit = false;
-        pulsarCluster.start(false);
-
         try {
+            pulsarCluster.start(false);
+            assertThat(getBrokerVersion()).as("Rolled-back broker version").isEqualTo(originalBrokerVersion);
             publishAndConsume(topicName, pulsarCluster.getPlainTextServiceUrl(), 10, 30);
         } finally {
             pulsarCluster.stop();
-            alpine.stop();
-            network.close();
         }
     }
 
@@ -183,6 +182,14 @@ public class PulsarUpgradeDowngradeTest extends PulsarClusterTestBase {
             Message<String> m = consumer.receive();
             log.info().attr("message", m.getValue()).log("Received message");
             assertEquals("smoke-message-" + i, m.getValue());
+        }
+    }
+
+    private Version getBrokerVersion() throws Exception {
+        try (PulsarAdmin admin = PulsarAdmin.builder()
+                .serviceHttpUrl(pulsarCluster.getBroker(0).getHttpServiceUrl())
+                .build()) {
+            return Version.parse(admin.brokers().getVersion());
         }
     }
 }
