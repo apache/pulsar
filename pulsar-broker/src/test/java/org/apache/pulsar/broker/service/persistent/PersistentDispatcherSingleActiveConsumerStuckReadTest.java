@@ -1058,13 +1058,13 @@ public class PersistentDispatcherSingleActiveConsumerStuckReadTest extends Mocke
 
     @DataProvider
     public Object[][] backlogChanges() {
-        return new Object[][] {{"skip"}, {"expire"}, {"clear"}};
+        return new Object[][] {{"skip", false}, {"expire", false}, {"clear", false}, {"skip", true}};
     }
 
     @Test(groups = "broker", dataProvider = "backlogChanges", timeOut = 60000)
-    public void testBacklogChangeDuringFirstCompactedRead(String operation) throws Exception {
+    public void testBacklogChangeDuringFirstCompactedRead(String operation, boolean retry) throws Exception {
         TopicCompactionService service = ownMock(mock(TopicCompactionService.class));
-        buildFixture("first-compacted-backlog-" + operation, 10, 0, service, true);
+        buildFixture("first-compacted-backlog-" + operation + retry, 10, 0, service, true);
         doReturn(1).when(consumer).getAvailablePermits();
         doReturn(true).when(consumer).readCompacted();
         doReturn(MessageId.earliest).when(consumer).getStartMessageId();
@@ -1076,8 +1076,12 @@ public class PersistentDispatcherSingleActiveConsumerStuckReadTest extends Mocke
                 PositionFactory.create(oldLedger, 2), first, last);
         var release = new CompletableFuture<Void>();
         var started = new CompletableFuture<Void>();
+        AtomicBoolean failOnce = new AtomicBoolean(retry);
         doReturn(CompletableFuture.completedFuture(last)).when(service).getLastCompactedPosition();
         doAnswer(call -> {
+            if (failOnce.getAndSet(false)) {
+                return CompletableFuture.failedFuture(new IllegalStateException("Retry the first snapshot read"));
+            }
             Position from = call.getArgument(0);
             Position item = snapshot.stream().filter(p -> p.compareTo(from) >= 0).findFirst().orElseThrow();
             started.complete(null);
@@ -1087,6 +1091,12 @@ public class PersistentDispatcherSingleActiveConsumerStuckReadTest extends Mocke
 
         connect(consumer);
         try {
+            if (retry) {
+                awaitBoardHasAtLeast(1);
+                Assert.assertTrue(dispatcherExecutor.runOne());
+                awaitBoardHasAtLeast(1);
+                Assert.assertTrue(dispatcherExecutor.runOne());
+            }
             started.get(5, TimeUnit.SECONDS);
             switch (operation) {
                 case "skip" -> subscription.skipMessages(1).get(5, TimeUnit.SECONDS);

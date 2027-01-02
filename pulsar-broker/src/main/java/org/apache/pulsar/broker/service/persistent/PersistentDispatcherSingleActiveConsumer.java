@@ -231,13 +231,15 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
             }
             return;
         }
-        if (initialSnapshotMark != null && entries.isEmpty() && originalLedgerReadPosition == null
-                && cursor.getMarkDeletedPosition().compareTo(initialSnapshotMark) > 0) {
-            // A skip or backlog clear can move the cursor while the first snapshot batch is in flight.
-            // The rejected batch delivered nothing. Retry from earliest, including keys in trimmed ledgers.
-            firstReadMarkDeletePosition = null;
-            readMoreEntries(currentConsumer);
-            return;
+        if (initialSnapshotMark != null) {
+            if (entries.isEmpty() && originalLedgerReadPosition == null
+                    && cursor.getMarkDeletedPosition().compareTo(initialSnapshotMark) > 0) {
+                // A skip or backlog clear displaced the first snapshot batch. Retry from earliest
+                // so the Reader still sees keys that only exist in the compacted ledger.
+                readMoreEntries(currentConsumer);
+                return;
+            }
+            firstReadMarkDeletePosition = initialSnapshotMark;
         }
         isFirstRead = false;
         if (originalLedgerReadPosition != null) {
@@ -519,35 +521,26 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
                 final var epoch = compacted ? DEFAULT_CONSUMER_EPOCH : consumer.getConsumerEpoch();
                 final CompletableFuture<List<Entry>> entriesFuture;
                 final AtomicReference<Position> originalLedgerRead = compacted ? new AtomicReference<>() : null;
-                final boolean initialRead = firstReadMarkDeletePosition == null;
-                final Position initialSnapshotMark;
-                if (isFirstRead) {
-                    Position markDeletePosition = cursor.getMarkDeletedPosition();
-                    if (initialRead) {
-                        firstReadMarkDeletePosition = markDeletePosition;
-                    } else if (!firstReadMarkDeletePosition.equals(markDeletePosition)) {
-                        // The position can move after the rewind, while the consumer has no permits. A repeated first
-                        // read would then deliver acknowledged messages again.
-                        isFirstRead = false;
-                    }
+                Position markDeletePosition = isFirstRead ? cursor.getMarkDeletedPosition() : null;
+                if (isFirstRead && firstReadMarkDeletePosition != null
+                        && !firstReadMarkDeletePosition.equals(markDeletePosition)) {
+                    // The position can move after the rewind, while the consumer has no permits. A repeated first
+                    // read would then deliver acknowledged messages again.
+                    isFirstRead = false;
+                }
+                boolean readFromEarliest = compacted && isFirstRead && shouldReadFromEarliest(consumer);
+                // Only commit a Reader's initial mark when its first snapshot batch is accepted. A failed
+                // attempt must leave the retry eligible to read the full snapshot.
+                final Position initialSnapshotMark = readFromEarliest && !cursor.isDurable()
+                        && firstReadMarkDeletePosition == null ? markDeletePosition : null;
+                if (isFirstRead && firstReadMarkDeletePosition == null && initialSnapshotMark == null) {
+                    firstReadMarkDeletePosition = markDeletePosition;
                 }
                 if (compacted) {
-                    // A rejected or concurrent rollback can leave a time position on a reused subscription.
-                    boolean resetByTimestamp = isFirstRead && cursor instanceof NonDurableCursorImpl reader
-                            && reader.isResetByTimestamp()
-                            && (consumer.isRollbackRequested()
-                                || reader.wasResetFor(consumer.cnx(), consumer.consumerId()));
-                    boolean readFromEarliest = isFirstRead && !resetByTimestamp
-                            && MessageId.earliest.equals(consumer.getStartMessageId())
-                            && (!cursor.isDurable() || cursor.getName().equals(Compactor.COMPACTION_SUBSCRIPTION)
-                            || isInitialMarkDeletePosition(cursor));
-                    initialSnapshotMark = initialRead && readFromEarliest && !cursor.isDurable()
-                            ? firstReadMarkDeletePosition : null;
                     entriesFuture = CompactedTopicUtils.asyncReadCompactedEntries(topic.getTopicCompactionService(),
                             cursor, messagesToRead, bytesToRead, topic.getMaxReadPosition(), readFromEarliest, true,
                             originalLedgerReadPosition, originalLedgerRead::set, generation);
                 } else {
-                    initialSnapshotMark = null;
                     // The continuation below dispatches to our executor. With inline read completion enabled,
                     // cache hits skip the managed-ledger executor handoff and its unrelated publishing work.
                     entriesFuture = CursorReadGuard.readEntries(cursor, generation, messagesToRead, bytesToRead,
@@ -584,6 +577,15 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
             }
             readMoreEntries(current);
         }
+    }
+
+    private boolean shouldReadFromEarliest(Consumer consumer) {
+        // A rejected or concurrent rollback can leave a time position on a reused subscription.
+        boolean resetByTimestamp = cursor instanceof NonDurableCursorImpl reader && reader.isResetByTimestamp()
+                && (consumer.isRollbackRequested() || reader.wasResetFor(consumer.cnx(), consumer.consumerId()));
+        return !resetByTimestamp && MessageId.earliest.equals(consumer.getStartMessageId())
+                && (!cursor.isDurable() || cursor.getName().equals(Compactor.COMPACTION_SUBSCRIPTION)
+                || isInitialMarkDeletePosition(cursor));
     }
 
     private boolean isInitialMarkDeletePosition(ManagedCursor cursor) {
