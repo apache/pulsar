@@ -208,9 +208,8 @@ public class PackagesImpl extends ComponentResource implements Packages {
 
     @Override
     public CompletableFuture<List<String>> listPackageVersionsAsync(String packageName) {
-        PackageName name = PackageName.get(packageName);
-        WebTarget path = packages.path(String.format("%s/%s/%s/%s",
-            name.getPkgType().toString(), name.getTenant(), name.getNamespace(), name.getName()));
+        String restPath = PackageName.get(packageName).toRestPath();
+        WebTarget path = packages.path(restPath.substring(0, restPath.lastIndexOf('/')));
         return asyncGetRequest(path, new FutureCallback<List<String>>(){});
     }
 

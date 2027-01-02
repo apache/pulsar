@@ -23,6 +23,7 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
@@ -255,6 +256,28 @@ public class PackagesManagementImplTest {
         Assert.assertEquals(metaPath, "function/public/default/test/v1/meta");
         dataPath = impl.packagePath(pn);
         Assert.assertEquals(dataPath, "function/public/default/test/v1/tmp");
+    }
+
+    @Test
+    public void testListPackagesWithEscapedPathSegments() throws Exception {
+        List<String> packageNames = List.of("a b", "a%b", "a<b", "a+b");
+        for (String name : packageNames) {
+            PackageName packageName = PackageName.get("function", "tenant", "ns", name, "1.0");
+            packagesManagement.upload(packageName, PackageMetadata.builder().description(name).build(),
+                    new ByteArrayInputStream("test".getBytes(StandardCharsets.UTF_8))).get();
+            Assert.assertEquals(packagesManagement.list(packageName).get(), List.of("1.0"));
+            Assert.assertEquals(packagesManagement.getMeta(packageName).get().getDescription(), name);
+        }
+        List<String> listedPackageNames = packagesManagement.list(PackageType.FUNCTION, "tenant", "ns").get();
+        Assert.assertEquals(listedPackageNames.size(), packageNames.size());
+        Assert.assertTrue(listedPackageNames.containsAll(packageNames),
+                "Expected unescaped package names but got " + listedPackageNames);
+
+        PackageName escapedSegments = PackageName.get("function", "tenant 1%", "ns<2", "a<b", "v 1%2<");
+        packagesManagement.upload(escapedSegments, PackageMetadata.builder().description("escaped").build(),
+                new ByteArrayInputStream("test".getBytes(StandardCharsets.UTF_8))).get();
+        Assert.assertEquals(packagesManagement.list(escapedSegments).get(), List.of("v 1%2<"));
+        Assert.assertEquals(packagesManagement.list(PackageType.FUNCTION, "tenant 1%", "ns<2").get(), List.of("a<b"));
     }
 
     @Test
