@@ -21,22 +21,27 @@ package org.apache.pulsar.websocket;
 import static org.mockito.Mockito.any;
 import static org.mockito.Mockito.anyInt;
 import static org.mockito.Mockito.anyString;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
+import com.fasterxml.jackson.databind.JsonNode;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.util.Base64;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
+import org.apache.pulsar.broker.ServiceConfiguration;
 import org.apache.pulsar.client.api.Message;
 import org.apache.pulsar.client.api.MessageId;
 import org.apache.pulsar.client.api.PulsarClient;
@@ -45,11 +50,16 @@ import org.apache.pulsar.client.api.Reader;
 import org.apache.pulsar.client.api.ReaderBuilder;
 import org.apache.pulsar.client.api.TopicMessageId;
 import org.apache.pulsar.client.impl.ConsumerImpl;
+import org.apache.pulsar.client.impl.MessageIdImpl;
 import org.apache.pulsar.client.impl.MultiTopicsConsumerImpl;
 import org.apache.pulsar.client.impl.MultiTopicsReaderImpl;
 import org.apache.pulsar.client.impl.ReaderImpl;
 import org.apache.pulsar.common.api.proto.MessageIdData;
+import org.apache.pulsar.common.util.ObjectMapperFactory;
 import org.eclipse.jetty.ee10.websocket.server.JettyServerUpgradeResponse;
+import org.eclipse.jetty.websocket.api.Callback;
+import org.eclipse.jetty.websocket.api.Session;
+import org.mockito.ArgumentCaptor;
 import org.testng.Assert;
 import org.testng.annotations.Test;
 
@@ -248,6 +258,90 @@ public class ReaderHandlerTest {
         verify(servletUpgradeResponse, times(1)).sendError(anyInt(), anyString());
     }
 
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void testNullValueMessageIsDeliveredAndReadContinues() throws Exception {
+        WebSocketService wss = mock(WebSocketService.class);
+        PulsarClient mockedClient = mock(PulsarClient.class);
+        when(wss.getPulsarClient()).thenReturn(mockedClient);
+        when(wss.getConfig()).thenReturn(new ServiceConfiguration());
+        when(wss.isAuthenticationEnabled()).thenReturn(false);
+        when(wss.isAuthorizationEnabled()).thenReturn(false);
+        when(wss.addReader(any())).thenReturn(true);
+        ScheduledExecutorService executor = mock(ScheduledExecutorService.class);
+        doAnswer(invocation -> {
+            invocation.<Runnable>getArgument(0).run();
+            return null;
+        }).when(executor).execute(any(Runnable.class));
+        when(wss.getExecutor()).thenReturn(executor);
+
+        ReaderBuilder<byte[]> mockedReaderBuilder = mock(ReaderBuilder.class);
+        when(mockedClient.newReader()).thenReturn(mockedReaderBuilder);
+        when(mockedReaderBuilder.topic(any())).thenReturn(mockedReaderBuilder);
+        when(mockedReaderBuilder.startMessageId(any())).thenReturn(mockedReaderBuilder);
+        when(mockedReaderBuilder.receiverQueueSize(anyInt())).thenReturn(mockedReaderBuilder);
+        ReaderImpl<byte[]> mockedReader = mock(ReaderImpl.class);
+        when(mockedReaderBuilder.create()).thenReturn(mockedReader);
+        ConsumerImpl<byte[]> consumer = mock(ConsumerImpl.class);
+        when(consumer.getSubscription()).thenReturn("sub");
+        when(mockedReader.getConsumer()).thenReturn(consumer);
+        when(mockedReader.getTopic()).thenReturn("persistent://my-property/my-ns/my-topic");
+
+        Message<byte[]> tombstone = mockMessage(1, null);
+        Message<byte[]> emptyPayload = mockMessage(2, new byte[0]);
+        Message<byte[]> normal = mockMessage(3, "ok".getBytes(StandardCharsets.UTF_8));
+        when(mockedReader.readNextAsync()).thenReturn(
+                CompletableFuture.completedFuture(tombstone),
+                CompletableFuture.completedFuture(emptyPayload),
+                CompletableFuture.completedFuture(normal),
+                new CompletableFuture<>());
+
+        HttpServletRequest request = mock(HttpServletRequest.class);
+        when(request.getRequestURI()).thenReturn("/ws/v2/reader/persistent/my-property/my-ns/my-topic");
+        when(request.getParameterMap()).thenReturn(new HashMap<>());
+        JettyServerUpgradeResponse servletUpgradeResponse = mock(JettyServerUpgradeResponse.class);
+        ReaderHandler readerHandler = new ReaderHandler(wss, request, servletUpgradeResponse);
+
+        Session session = mock(Session.class);
+        doAnswer(invocation -> {
+            invocation.<Callback>getArgument(1).succeed();
+            return null;
+        }).when(session).sendText(anyString(), any(Callback.class));
+        readerHandler.onWebSocketOpen(session);
+
+        ArgumentCaptor<String> sent = ArgumentCaptor.forClass(String.class);
+        verify(session, times(3)).sendText(sent.capture(), any(Callback.class));
+        verify(mockedReader, times(4)).readNextAsync();
+
+        JsonNode tombstoneJson = ObjectMapperFactory.getMapper().getObjectMapper()
+                .readTree(sent.getAllValues().get(0));
+        Assert.assertFalse(tombstoneJson.has("payload"));
+        Assert.assertTrue(tombstoneJson.get("nullValue").asBoolean());
+
+        JsonNode emptyJson = ObjectMapperFactory.getMapper().getObjectMapper()
+                .readTree(sent.getAllValues().get(1));
+        Assert.assertEquals(emptyJson.get("payload").asText(), "");
+        Assert.assertFalse(emptyJson.has("nullValue"));
+
+        JsonNode normalJson = ObjectMapperFactory.getMapper().getObjectMapper()
+                .readTree(sent.getAllValues().get(2));
+        Assert.assertEquals(normalJson.get("payload").asText(),
+                Base64.getEncoder().encodeToString("ok".getBytes(StandardCharsets.UTF_8)));
+        Assert.assertFalse(normalJson.has("nullValue"));
+
+        Assert.assertEquals(readerHandler.getAndResetNumMsgsDelivered(), 3L);
+        Assert.assertEquals(readerHandler.getAndResetNumBytesDelivered(), 2L);
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Message<byte[]> mockMessage(long entryId, byte[] data) {
+        Message<byte[]> msg = mock(Message.class);
+        when(msg.getMessageId()).thenReturn(new MessageIdImpl(1, entryId, -1));
+        when(msg.getData()).thenReturn(data);
+        when(msg.size()).thenReturn(data == null ? 0 : data.length);
+        return msg;
+    }
 
     static class IllegalReader implements Reader<byte[]> {
 

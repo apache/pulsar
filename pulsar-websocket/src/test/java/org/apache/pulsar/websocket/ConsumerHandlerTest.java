@@ -31,8 +31,10 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
+import com.fasterxml.jackson.databind.JsonNode;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
+import java.nio.charset.StandardCharsets;
 import java.util.Base64;
 import java.util.HashMap;
 import java.util.Map;
@@ -54,10 +56,12 @@ import org.apache.pulsar.client.impl.MessageIdImpl;
 import org.apache.pulsar.client.impl.ProducerBuilderImpl;
 import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.policies.data.TopicOperation;
+import org.apache.pulsar.common.util.ObjectMapperFactory;
 import org.apache.pulsar.websocket.data.WebSocketError;
 import org.eclipse.jetty.ee10.websocket.server.JettyServerUpgradeResponse;
 import org.eclipse.jetty.websocket.api.Callback;
 import org.eclipse.jetty.websocket.api.Session;
+import org.mockito.ArgumentCaptor;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
@@ -334,6 +338,68 @@ public class ConsumerHandlerTest {
                 eq(WebSocketError.FailedToDeserializeFromJSON.getDescription()), any(Callback.class));
         verify(fixture.consumer, never()).acknowledgeAsync(any(MessageId.class));
         verify(fixture.consumer, never()).negativeAcknowledge(any(MessageId.class));
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void testNullValueMessageIsDeliveredAndReceiveContinues() throws Exception {
+        Fixture fixture = new Fixture(false);
+        ScheduledExecutorService executor = mock(ScheduledExecutorService.class);
+        doAnswer(invocation -> {
+            invocation.<Runnable>getArgument(0).run();
+            return null;
+        }).when(executor).execute(any(Runnable.class));
+        when(fixture.service.getExecutor()).thenReturn(executor);
+
+        Message<byte[]> tombstone = mockMessage(1, null);
+        Message<byte[]> emptyPayload = mockMessage(2, new byte[0]);
+        Message<byte[]> normal = mockMessage(3, "ok".getBytes(StandardCharsets.UTF_8));
+        when(fixture.consumer.receiveAsync()).thenReturn(
+                CompletableFuture.completedFuture(tombstone),
+                CompletableFuture.completedFuture(emptyPayload),
+                CompletableFuture.completedFuture(normal),
+                new CompletableFuture<>());
+
+        Session session = mock(Session.class);
+        doAnswer(invocation -> {
+            invocation.<Callback>getArgument(1).succeed();
+            return null;
+        }).when(session).sendText(anyString(), any(Callback.class));
+
+        ConsumerHandler handler = fixture.create(new HashMap<>(), false);
+        handler.onWebSocketOpen(session);
+
+        ArgumentCaptor<String> sent = ArgumentCaptor.forClass(String.class);
+        verify(session, times(3)).sendText(sent.capture(), any(Callback.class));
+        verify(fixture.consumer, times(4)).receiveAsync();
+
+        JsonNode tombstoneJson = ObjectMapperFactory.getMapper().getObjectMapper()
+                .readTree(sent.getAllValues().get(0));
+        assertThat(tombstoneJson.has("payload")).isFalse();
+        assertThat(tombstoneJson.get("nullValue").asBoolean()).isTrue();
+
+        JsonNode emptyJson = ObjectMapperFactory.getMapper().getObjectMapper()
+                .readTree(sent.getAllValues().get(1));
+        assertThat(emptyJson.get("payload").asText()).isEmpty();
+        assertThat(emptyJson.has("nullValue")).isFalse();
+
+        JsonNode normalJson = ObjectMapperFactory.getMapper().getObjectMapper()
+                .readTree(sent.getAllValues().get(2));
+        assertThat(normalJson.get("payload").asText())
+                .isEqualTo(Base64.getEncoder().encodeToString("ok".getBytes(StandardCharsets.UTF_8)));
+        assertThat(normalJson.has("nullValue")).isFalse();
+
+        assertThat(handler.getAndResetNumMsgsDelivered()).isEqualTo(3);
+        assertThat(handler.getAndResetNumBytesDelivered()).isEqualTo(2);
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Message<byte[]> mockMessage(long entryId, byte[] data) {
+        Message<byte[]> msg = mock(Message.class);
+        when(msg.getMessageId()).thenReturn(new MessageIdImpl(1, entryId, -1));
+        when(msg.getData()).thenReturn(data);
+        when(msg.size()).thenReturn(data == null ? 0 : data.length);
+        return msg;
     }
 
     private static String messageId(long entryId) {
