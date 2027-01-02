@@ -517,9 +517,16 @@ public class PatternMultiTopicsConsumerImpl<T> extends MultiTopicsConsumerImpl<T
         if (state == State.Closing || state == State.Closed) {
             return super.unsubscribeAsync(force);
         }
-        // Like closeAsync(), stop the discovery of topics first: otherwise the recheck timer, the watcher and the
-        // update queue keep running after the unsubscribe and may subscribe new topics to an unsubscribed consumer.
-        return stopTopicDiscovery().thenCompose(__ -> super.unsubscribeAsync(force));
+        // Drain the current update before unsubscribing, but keep discovery events queued until we know
+        // whether the broker accepted the unsubscribe.
+        return updateTaskQueue.pauseAndWaitForTheRunningTask()
+                .thenCompose(__ -> super.unsubscribeAsync(force))
+                .whenComplete((__, error) -> {
+                    if (error != null && getState() == State.Ready) {
+                        updateTaskQueue.resume();
+                    }
+                })
+                .thenCompose(__ -> stopTopicDiscovery()).copy();
     }
 
     @Override

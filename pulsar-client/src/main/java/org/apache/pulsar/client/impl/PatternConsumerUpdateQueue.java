@@ -136,6 +136,7 @@ public class PatternConsumerUpdateQueue {
 
     private volatile long lastRecheckTaskStartingTimestamp = 0;
 
+    private boolean paused;
     private boolean closed;
 
     public PatternConsumerUpdateQueue(PatternMultiTopicsConsumerImpl<?> patternConsumer) {
@@ -198,7 +199,8 @@ public class PatternConsumerUpdateQueue {
     }
 
     synchronized void triggerNextTask() {
-        if (closed) {
+        if (closed || paused) {
+            taskInProgress = null;
             return;
         }
 
@@ -317,6 +319,18 @@ public class PatternConsumerUpdateQueue {
 
     public synchronized CompletableFuture<Void> cancelAllAndWaitForTheRunningTask() {
         this.closed = true;
+        return pauseAndWaitForTheRunningTask();
+    }
+
+    synchronized void resume() {
+        paused = false;
+        if (taskInProgress == null) {
+            triggerNextTask();
+        }
+    }
+
+    synchronized CompletableFuture<Void> pauseAndWaitForTheRunningTask() {
+        paused = true;
         if (taskInProgress == null) {
             return CompletableFuture.completedFuture(null);
         }
