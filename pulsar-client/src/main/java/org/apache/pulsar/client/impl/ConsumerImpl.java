@@ -234,7 +234,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
 
     private final long startMessageRollbackDurationInSec;
 
-    private volatile boolean hasReachedEndOfTopic;
+    private final AtomicLong endOfTopicEpoch = new AtomicLong(-1);
 
     private final MessageCrypto<?, ?> msgCrypto;
 
@@ -3991,6 +3991,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
 
         final boolean originalHasSoughtByTimestamp = hasSoughtByTimestamp;
         hasSoughtByTimestamp = byTimestamp;
+        long seekEpoch = connectionHandler.getEpoch();
         cnx.sendRequestWithId(seek, requestId).thenRun(() -> {
             log.info().attr("seekBy", seekBy)
                     .log("Successfully reset subscription to");
@@ -3998,6 +3999,8 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
 
             lastDequeuedMessageId = MessageId.earliest;
 
+            // The broker may report the end again after we resubscribe but before it replies to the seek.
+            endOfTopicEpoch.updateAndGet(epoch -> epoch <= seekEpoch ? -1 : epoch);
             seekCount.incrementAndGet();
             clearIncomingMessagesOnSeek();
             CompletableFuture<Void> future = null;
@@ -4412,7 +4415,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
 
     void setTerminated() {
         log.info("Consumer has reached the end of topic");
-        hasReachedEndOfTopic = true;
+        endOfTopicEpoch.set(connectionHandler.getEpoch());
         if (listener != null) {
             // Propagate notification to listener
             listener.reachedEndOfTopic(this);
@@ -4421,7 +4424,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
 
     @Override
     public boolean hasReachedEndOfTopic() {
-        return hasReachedEndOfTopic;
+        return endOfTopicEpoch.get() >= 0;
     }
 
     @Override

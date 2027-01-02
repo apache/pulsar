@@ -1540,6 +1540,27 @@ public class ConsumerImplTest {
     }
 
     @Test
+    public void testSeekPreservesEndOfTopicReportedAfterResubscribe() {
+        ClientCnx cnx = mock(ClientCnx.class);
+        CompletableFuture<ProducerResponse> response = new CompletableFuture<>();
+        doAnswer(invocation -> {
+            invocation.<ByteBuf>getArgument(0).release();
+            return response;
+        }).when(cnx).sendRequestWithId(any(ByteBuf.class), anyLong());
+        consumer.setClientCnx(cnx);
+        CompletableFuture<Void> seek = consumer.seekAsync(1L);
+        assertThat(seek).isNotDone();
+
+        // Resubscribing on the same pooled connection starts a new epoch before the seek response arrives.
+        consumer.setClientCnx(cnx);
+        consumer.setTerminated();
+        response.complete(null);
+
+        assertThat(seek).isCompleted();
+        assertThat(consumer.hasReachedEndOfTopic()).isTrue();
+    }
+
+    @Test
     public void testSeekRetriesWhenConnectionDetachesBeforeStateChanges() {
         ConsumerImpl<byte[]> seekingConsumer = spy(consumer);
         ScheduledExecutorService scheduler = mock(ScheduledExecutorService.class);
