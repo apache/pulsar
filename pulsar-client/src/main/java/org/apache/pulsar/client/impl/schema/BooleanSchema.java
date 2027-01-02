@@ -32,10 +32,7 @@ public class BooleanSchema extends AbstractSchema<Boolean> {
     private static final SchemaInfo SCHEMA_INFO;
 
     static {
-        SCHEMA_INFO = SchemaInfoImpl.builder()
-                .name("Boolean")
-                .type(SchemaType.BOOLEAN)
-                .schema(new byte[0]).build();
+        SCHEMA_INFO = ImmutableSchemaInfo.of("Boolean", SchemaType.BOOLEAN);
         INSTANCE = new BooleanSchema();
     }
 

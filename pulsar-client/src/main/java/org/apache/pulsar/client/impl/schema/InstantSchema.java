@@ -33,10 +33,7 @@ public class InstantSchema extends AbstractSchema<Instant> {
    private static final SchemaInfo SCHEMA_INFO;
 
    static {
-       SCHEMA_INFO = SchemaInfoImpl.builder()
-             .name("Instant")
-             .type(SchemaType.INSTANT)
-             .schema(new byte[0]).build();
+       SCHEMA_INFO = ImmutableSchemaInfo.of("Instant", SchemaType.INSTANT);
        INSTANCE = new InstantSchema();
    }
 

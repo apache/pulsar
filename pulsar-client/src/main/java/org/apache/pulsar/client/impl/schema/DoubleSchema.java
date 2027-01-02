@@ -32,10 +32,7 @@ public class DoubleSchema extends AbstractSchema<Double> {
     private static final SchemaInfo SCHEMA_INFO;
 
     static {
-        SCHEMA_INFO = SchemaInfoImpl.builder()
-            .name("Double")
-            .type(SchemaType.DOUBLE)
-            .schema(new byte[0]).build();
+        SCHEMA_INFO = ImmutableSchemaInfo.of("Double", SchemaType.DOUBLE);
         INSTANCE = new DoubleSchema();
     }
 

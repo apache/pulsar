@@ -33,10 +33,7 @@ public class ByteBufSchema extends AbstractSchema<ByteBuf> {
     private static final SchemaInfo SCHEMA_INFO;
 
     static {
-        SCHEMA_INFO = SchemaInfoImpl.builder()
-            .name("ByteBuf")
-            .type(SchemaType.BYTES)
-            .schema(new byte[0]).build();
+        SCHEMA_INFO = ImmutableSchemaInfo.of("ByteBuf", SchemaType.BYTES);
         INSTANCE = new ByteBufSchema();
     }
 

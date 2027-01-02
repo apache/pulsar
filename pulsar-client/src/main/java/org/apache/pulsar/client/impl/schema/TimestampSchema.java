@@ -32,10 +32,7 @@ public class TimestampSchema extends AbstractSchema<Timestamp> {
    private static final SchemaInfo SCHEMA_INFO;
 
    static {
-       SCHEMA_INFO = SchemaInfoImpl.builder()
-             .name("Timestamp")
-             .type(SchemaType.TIMESTAMP)
-             .schema(new byte[0]).build();
+       SCHEMA_INFO = ImmutableSchemaInfo.of("Timestamp", SchemaType.TIMESTAMP);
        INSTANCE = new TimestampSchema();
    }
 

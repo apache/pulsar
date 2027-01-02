@@ -32,10 +32,7 @@ public class ByteSchema extends AbstractSchema<Byte> {
     private static final SchemaInfo SCHEMA_INFO;
 
     static {
-        SCHEMA_INFO = SchemaInfoImpl.builder()
-            .name("INT8")
-            .type(SchemaType.INT8)
-            .schema(new byte[0]).build();
+        SCHEMA_INFO = ImmutableSchemaInfo.of("INT8", SchemaType.INT8);
         INSTANCE = new ByteSchema();
     }
 

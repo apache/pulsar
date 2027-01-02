@@ -36,10 +36,7 @@ public class LocalDateTimeSchema extends AbstractSchema<LocalDateTime> {
    public static final String DELIMITER = ":";
 
    static {
-       SCHEMA_INFO = SchemaInfoImpl.builder()
-             .name("LocalDateTime")
-             .type(SchemaType.LOCAL_DATE_TIME)
-             .schema(new byte[0]).build();
+       SCHEMA_INFO = ImmutableSchemaInfo.of("LocalDateTime", SchemaType.LOCAL_DATE_TIME);
        INSTANCE = new LocalDateTimeSchema();
    }
 

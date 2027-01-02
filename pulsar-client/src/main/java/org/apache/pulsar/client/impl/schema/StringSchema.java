@@ -43,10 +43,7 @@ public class StringSchema extends AbstractSchema<String> {
         // Ensure the ordering of the static initialization
         CHARSET_KEY = "__charset";
         DEFAULT_CHARSET = StandardCharsets.UTF_8;
-        DEFAULT_SCHEMA_INFO = SchemaInfoImpl.builder()
-                .name("String")
-                .type(SchemaType.STRING)
-                .schema(new byte[0]).build();
+        DEFAULT_SCHEMA_INFO = ImmutableSchemaInfo.of("String", SchemaType.STRING);
 
         UTF8 = new StringSchema(StandardCharsets.UTF_8);
     }

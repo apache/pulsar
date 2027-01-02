@@ -32,10 +32,7 @@ public class IntSchema extends AbstractSchema<Integer> {
     private static final SchemaInfo SCHEMA_INFO;
 
     static {
-        SCHEMA_INFO = SchemaInfoImpl.builder()
-            .name("INT32")
-            .type(SchemaType.INT32)
-            .schema(new byte[0]).build();
+        SCHEMA_INFO = ImmutableSchemaInfo.of("INT32", SchemaType.INT32);
         INSTANCE = new IntSchema();
     }
 

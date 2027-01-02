@@ -32,10 +32,7 @@ public class TimeSchema extends AbstractSchema<Time> {
    private static final SchemaInfo SCHEMA_INFO;
 
    static {
-       SCHEMA_INFO = SchemaInfoImpl.builder()
-             .name("Time")
-             .type(SchemaType.TIME)
-             .schema(new byte[0]).build();
+       SCHEMA_INFO = ImmutableSchemaInfo.of("Time", SchemaType.TIME);
        INSTANCE = new TimeSchema();
    }
 
