@@ -556,9 +556,7 @@ public class ClustersBase extends AdminResource {
                         return namespaceIsolationPolicies().deleteIsolationDataAsync(cluster);
                     }
                     return CompletableFuture.completedFuture(null);
-                }).thenCompose(unused -> clusterResources()
-                        .getFailureDomainResources().deleteFailureDomainsAsync(cluster)
-                        .thenCompose(__ -> clusterResources().deleteClusterAsync(cluster)));
+                }).thenCompose(__ -> clusterResources().deleteClusterAsync(cluster));
     }
 
     @GET
