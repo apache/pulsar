@@ -668,6 +668,21 @@ public class PulsarServiceTest extends MockedPulsarServiceBaseTest {
         } finally {
             pulsarService.close();
         }
+
+        // A large retention time must not overflow when compared with the backlog quota limit
+        config.setDefaultRetentionSizeInMB(5);
+        config.setDefaultRetentionTimeInMinutes(52_560_000);
+        config.setBacklogQuotaDefaultLimitSecond(4 * 60);
+
+        pulsarService = new PulsarService(config);
+
+        try {
+            pulsarService.start();
+        } catch (Exception e) {
+            assertFalse(e.getCause() instanceof IllegalArgumentException);
+        } finally {
+            pulsarService.close();
+        }
     }
 
     @Test

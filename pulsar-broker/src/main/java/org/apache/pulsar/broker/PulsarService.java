@@ -980,12 +980,12 @@ public class PulsarService implements AutoCloseable, ShutdownService {
 
             if (config.getDefaultRetentionTimeInMinutes() > 0
                     && config.getBacklogQuotaDefaultLimitSecond() > 0
-                    && config.getBacklogQuotaDefaultLimitSecond() >= config.getDefaultRetentionTimeInMinutes() * 60) {
+                    && config.getBacklogQuotaDefaultLimitSecond() >= config.getDefaultRetentionTimeInMinutes() * 60L) {
                 throw new IllegalArgumentException(String.format("The retention time must > the backlog quota limit "
                                 + "time, but the configured backlog quota limit time duration is %d, "
                                 + "the retention time duration is %d",
                         config.getBacklogQuotaDefaultLimitSecond(),
-                        config.getDefaultRetentionTimeInMinutes() * 60));
+                        config.getDefaultRetentionTimeInMinutes() * 60L));
             }
 
             if (config.isBrokerDeleteInactiveTopicsEnabled() && config.isBrokerCloseInactiveTopicsEnabled()) {

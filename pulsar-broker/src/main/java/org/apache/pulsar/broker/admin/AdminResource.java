@@ -434,7 +434,7 @@ public abstract class AdminResource extends PulsarWebResource {
         }
         // time based quota is in second
         if (retention.getRetentionTimeInMinutes() > 0
-                && quota.getLimitTime() >= retention.getRetentionTimeInMinutes() * 60) {
+                && quota.getLimitTime() >= retention.getRetentionTimeInMinutes() * 60L) {
             return false;
         }
         return true;
