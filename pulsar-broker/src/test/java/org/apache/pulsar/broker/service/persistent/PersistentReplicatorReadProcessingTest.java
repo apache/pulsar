@@ -348,6 +348,51 @@ public class PersistentReplicatorReadProcessingTest {
     }
 
     @Test
+    public void testDrainedTerminatedTopicDoesNotRetryReads() throws Exception {
+        TestReplicatorFixture fixture = newTestReplicatorFixture();
+        TestPersistentReplicator replicator = fixture.replicator;
+        when(fixture.cursor.hasMoreEntries()).thenReturn(false);
+        List<ReadRequest> requests = fixture.captureReadRequests();
+
+        replicator.readMoreEntries();
+        ReadRequest read = requests.get(0);
+        read.callback.readEntriesFailed(new ManagedLedgerException.NoMoreEntriesToReadException("Topic was terminated"),
+                read.context);
+
+        assertThat(fixture.scheduledWork).as("read retries after the last entry").isEmpty();
+        assertThat(replicator.internalStats().lastReadFailure()).isNull();
+        assertThat(replicator.internalStats().inFlightTasks()).isEmpty();
+        assertThat(replicator.getState()).isEqualTo(State.Started);
+
+        // A late ACK must not restart the loop, but a rewind can make entries readable again.
+        replicator.readMoreEntries();
+        assertThat(requests).hasSize(1);
+        when(fixture.cursor.hasMoreEntries()).thenReturn(true);
+        replicator.beforeTerminateOrCursorRewinding(
+                PersistentReplicator.ReasonOfWaitForCursorRewinding.Failed_Publishing);
+        replicator.doRewindCursor(true);
+        verify(fixture.cursor).rewind();
+        assertThat(requests).hasSize(2);
+    }
+
+    @Test
+    public void testFinalAddBecomesReadableBeforeTerminalReadCallback() throws Exception {
+        TestReplicatorFixture fixture = newTestReplicatorFixture();
+        List<ReadRequest> requests = fixture.captureReadRequests();
+
+        fixture.replicator.readMoreEntries();
+        ReadRequest read = requests.get(0);
+        // The cursor already observed the end of the topic, but the last add completed before its callback.
+        when(fixture.cursor.hasMoreEntries()).thenReturn(true);
+        read.callback.readEntriesFailed(new ManagedLedgerException.NoMoreEntriesToReadException("Topic was terminated"),
+                read.context);
+
+        assertThat(requests).hasSize(2);
+        assertThat(fixture.scheduledWork).isEmpty();
+        assertThat(fixture.replicator.internalStats().lastReadFailure()).isNull();
+    }
+
+    @Test
     public void testReadFailureWaitsForTimerButNewReadDemandCanResumeImmediately() throws Exception {
         TestReplicatorFixture fixture = newTestReplicatorFixture();
         TestPersistentReplicator replicator = fixture.replicator;
@@ -1222,6 +1267,15 @@ public class PersistentReplicatorReadProcessingTest {
             this.executor = executor;
             this.queuedWork = queuedWork;
             this.scheduledWork = scheduledWork;
+        }
+
+        private List<ReadRequest> captureReadRequests() {
+            List<ReadRequest> requests = new ArrayList<>();
+            doAnswer(invocation -> {
+                requests.add(new ReadRequest(invocation.getArgument(2), invocation.getArgument(3)));
+                return null;
+            }).when(cursor).asyncReadEntriesOrWait(anyInt(), anyLong(), any(), any(), any());
+            return requests;
         }
 
         private void runQueuedWork() {
