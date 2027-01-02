@@ -119,6 +119,7 @@ import org.apache.pulsar.common.api.proto.CommandAck;
 import org.apache.pulsar.common.api.proto.CommandAck.AckType;
 import org.apache.pulsar.common.api.proto.CommandAck.ValidationError;
 import org.apache.pulsar.common.api.proto.CommandCloseConsumer;
+import org.apache.pulsar.common.api.proto.CommandGetLastMessageIdResponse;
 import org.apache.pulsar.common.api.proto.CommandMessage;
 import org.apache.pulsar.common.api.proto.CommandSubscribe;
 import org.apache.pulsar.common.api.proto.CompressionType;
@@ -1503,6 +1504,23 @@ public class ConsumerImplTest {
         createConsumer(consumerConf2);
 
         assertThat(consumer.getPriorityLevel()).isEqualTo(1);
+    }
+
+    @Test
+    public void testCompactionWithoutBrokerMarkDeletePosition() throws Exception {
+        ClientCnx cnx = ClientTestFixtures.mockClientCnx();
+        doReturn(Commands.getCurrentProtocolVersion()).when(cnx).getRemoteEndpointProtocolVersion();
+        var response = new CommandGetLastMessageIdResponse();
+        response.setLastMessageId().setLedgerId(-1).setEntryId(-1);
+        doAnswer(invocation -> {
+            invocation.getArgument(0, ByteBuf.class).release();
+            return CompletableFuture.completedFuture(response);
+        }).when(cnx).sendGetLastMessageId(any(ByteBuf.class), anyLong());
+        consumer.setClientCnx(cnx);
+
+        assertThat(consumer.hasMessageAvailableForCompactionAsync().get(5, TimeUnit.SECONDS)).isFalse();
+        response.getLastMessageId().setLedgerId(1).setEntryId(0).setPartition(2).setBatchIndex(3);
+        assertThat(consumer.hasMessageAvailableForCompactionAsync().get(5, TimeUnit.SECONDS)).isTrue();
     }
 
     @Test

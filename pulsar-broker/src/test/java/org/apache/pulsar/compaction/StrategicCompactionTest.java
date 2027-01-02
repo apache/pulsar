@@ -307,6 +307,20 @@ public class StrategicCompactionTest extends MockedPulsarServiceBaseTest {
         return compactedLedger.get();
     }
 
+    @Test(timeOut = 30000)
+    public void testSkipCompactionWhenStrategyDroppedLastMessage() throws Exception {
+        String topic = "persistent://my-property/my-ns/older-last-" + UUID.randomUUID();
+        var order = new NumericOrderCompactionStrategy();
+        sendWithKey(topic, "key", 2);
+        sendWithKey(topic, "key", 1);
+        long ledgerId = compactor.compact(topic, order).get();
+        Awaitility.await().untilAsserted(() -> assertThat(getCompactionCursor(topic).getProperties())
+                .containsEntry(Compactor.COMPACTED_TOPIC_LEDGER_PROPERTY, ledgerId));
+
+        assertThat(compactor.compact(topic, order).get()).isEqualTo(-1L);
+        assertThat(admin.topics().getInternalStats(topic, false).compactedLedger.ledgerId).isEqualTo(ledgerId);
+    }
+
     @Test(timeOut = 60000)
     public void testReplacedLedgersAreDeletedAfterFailedMarkDeletes() throws Exception {
         String topic = "persistent://my-property/my-ns/replaced-ledgers-" + UUID.randomUUID();

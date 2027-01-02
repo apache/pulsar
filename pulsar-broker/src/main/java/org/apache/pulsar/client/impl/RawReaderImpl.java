@@ -18,6 +18,7 @@
  */
 package org.apache.pulsar.client.impl;
 
+import static org.apache.pulsar.compaction.Compactor.COMPACTION_SUBSCRIPTION;
 import io.netty.buffer.ByteBuf;
 import java.util.ArrayList;
 import java.util.List;
@@ -84,6 +85,9 @@ public class RawReaderImpl implements RawReader {
 
     @Override
     public CompletableFuture<Boolean> hasMessageAvailableAsync() {
+        if (COMPACTION_SUBSCRIPTION.equals(consumer.getSubscription())) {
+            return consumer.hasMessageAvailableForCompactionAsync();
+        }
         return consumer.hasMessageAvailableAsync();
     }
 

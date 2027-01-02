@@ -113,7 +113,7 @@ public class StrategicTwoPhaseCompactor extends PublishingOrderCompactor {
                         return phaseOne(reader, strategy)
                                 .thenCompose((result) -> phaseTwo(result, reader, bk, batchMessageContainer));
                     } else {
-                        log.info().attr("topic", reader.getTopic()).log("Skip compaction of the empty topic");
+                        log.info().attr("topic", reader.getTopic()).log("No entries to compact");
                         return CompletableFuture.completedFuture(-1L);
                     }
                 });

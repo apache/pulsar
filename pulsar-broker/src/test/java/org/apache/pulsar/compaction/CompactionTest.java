@@ -88,6 +88,7 @@ import org.apache.bookkeeper.mledger.proto.ManagedCursorInfo;
 import org.apache.commons.lang3.mutable.MutableLong;
 import org.apache.commons.lang3.reflect.FieldUtils;
 import org.apache.commons.lang3.tuple.Pair;
+import org.apache.pulsar.broker.ServiceConfiguration;
 import org.apache.pulsar.broker.auth.MockedPulsarServiceBaseTest;
 import org.apache.pulsar.broker.intercept.MockBrokerInterceptor;
 import org.apache.pulsar.broker.namespace.NamespaceService;
@@ -2074,6 +2075,57 @@ public class CompactionTest extends MockedPulsarServiceBaseTest {
                 assertEquals(new String(message5.getData()), "my-message-4");
             }
         }
+    }
+
+    @Test(dataProvider = "trueFalse", timeOut = 30000)
+    public void testCompactionWithoutNewMessages(boolean unload) throws Exception {
+        String topic = newUniqueName("persistent://my-tenant/my-ns/compaction-rerun");
+        try (Producer<String> producer = pulsarClient.newProducer(Schema.STRING).topic(topic)
+                .enableBatching(false).create()) {
+            producer.newMessage().key("K1").value("v1").send();
+            producer.newMessage().key("K2").value("v2").send();
+            if (!unload) {
+                producer.newMessage().key("K2").value(null).send();
+            }
+        }
+        long ledgerId = compact(topic);
+        assertThat(ledgerId).isNotNegative();
+        if (unload) {
+            admin.topics().unload(topic);
+        }
+
+        // The last readable entry precedes the cursor after a trailing delete or a ledger rollover.
+        assertThat(compact(topic)).isEqualTo(-1L);
+        assertThat(compact(topic)).isEqualTo(-1L);
+        assertThat(admin.topics().getInternalStats(topic, false).compactedLedger.ledgerId).isEqualTo(ledgerId);
+        try (Consumer<String> consumer = pulsarClient.newConsumer(Schema.STRING).topic(topic)
+                .subscriptionName("check").subscriptionInitialPosition(SubscriptionInitialPosition.Earliest)
+                .readCompacted(true).subscribe()) {
+            assertThat(receiveUntilMarker(consumer, Schema.STRING, "end")).extracting(Message::getKey)
+                    .containsExactlyElementsOf(unload ? List.of("K1", "K2") : List.of("K1"));
+        }
+        // The marker is new input for the next run.
+        assertThat(compact(topic)).isNotNegative().isNotEqualTo(ledgerId);
+    }
+
+    @Test(timeOut = 30000)
+    public void testRecompactAtSamePosition() throws Exception {
+        String topic = newUniqueName("persistent://my-tenant/my-ns/recompact");
+        try (Producer<String> producer = pulsarClient.newProducer(Schema.STRING).topic(topic)
+                .enableBatching(false).create()) {
+            producer.send("no-key");
+            producer.newMessage().key("K1").value("v1").send();
+        }
+        var config = new ServiceConfiguration();
+        config.setTopicCompactionRetainNullKey(true);
+        var first = new PublishingOrderCompactor(config, pulsarClient, bk, compactionScheduler);
+        long original = first.compact(topic).get();
+        assertThat(admin.topics().getInternalStats(topic, false).compactedLedger.entries).isEqualTo(2);
+        config.setTopicCompactionRetainNullKey(false);
+        var second = new PublishingOrderCompactor(config, pulsarClient, bk, compactionScheduler);
+        long replaced = second.compact(topic).get();
+        assertThat(replaced).isNotNegative().isNotEqualTo(original);
+        assertThat(admin.topics().getInternalStats(topic, false).compactedLedger.entries).isEqualTo(1);
     }
 
     @DataProvider(name = "lastDeletedBatching")
