@@ -18,6 +18,11 @@
  */
 package org.apache.pulsar.client.impl.v5;
 
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.timeout;
+import static org.mockito.Mockito.verify;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.expectThrows;
 import java.time.Duration;
@@ -36,6 +41,7 @@ import org.apache.pulsar.client.api.v5.PulsarClientException;
 import org.apache.pulsar.client.api.v5.V5ClientBaseTest;
 import org.apache.pulsar.client.api.v5.config.BatchingPolicy;
 import org.apache.pulsar.client.api.v5.config.ConnectionPolicy;
+import org.apache.pulsar.client.api.v5.config.ProducerAccessMode;
 import org.apache.pulsar.client.api.v5.schema.Schema;
 import org.apache.pulsar.client.impl.PulsarClientImpl;
 import org.awaitility.Awaitility;
@@ -62,6 +68,30 @@ public class V5ProducerClosingCompletionTest extends V5ClientBaseTest {
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         }
+    }
+
+    @Test
+    public void closingTheClientFailsBothWaitingExclusiveCreates() throws Exception {
+        String topic = newScalableTopic(1);
+        @Cleanup
+        Producer<byte[]> incumbent = v5Client.newProducer(Schema.bytes())
+                .topic(topic).accessMode(ProducerAccessMode.EXCLUSIVE).create();
+
+        var client = spy((PulsarClientV5) newClientWithOneCallbackThread());
+        var builder = client.newProducer(Schema.bytes()).topic(topic).accessMode(ProducerAccessMode.WAIT_FOR_EXCLUSIVE);
+        var first = builder.createAsync();
+        verify(client, timeout(10_000)).registerProducer(any());
+        var second = builder.createAsync();
+        verify(client, timeout(10_000).times(2)).registerProducer(any());
+        // Both initial layout callbacks run on the single I/O thread. Let the second callback
+        // finish starting its attach before closing the client, while the first still has to wait.
+        client.v4Client().eventLoopGroup().next().submit(() -> { }).get(10, TimeUnit.SECONDS);
+        assertThat(first).isNotDone();
+        assertThat(second).isNotDone();
+
+        client.closeAsync().get(10, TimeUnit.SECONDS);
+        assertThat(first).as("first exclusive create after close").isCompletedExceptionally();
+        assertThat(second).as("second exclusive create after close").isCompletedExceptionally();
     }
 
     @Test

@@ -55,6 +55,7 @@ import org.apache.pulsar.client.api.EncodeData;
 import org.apache.pulsar.client.api.HashingScheme;
 import org.apache.pulsar.client.api.MessageId;
 import org.apache.pulsar.client.api.Producer;
+import org.apache.pulsar.client.api.ProducerAccessMode;
 import org.apache.pulsar.client.api.PulsarClientException.AlreadyClosedException;
 import org.apache.pulsar.client.api.PulsarClientException.NotFoundException;
 import org.apache.pulsar.client.api.PulsarClientException.ProducerFencedException;
@@ -730,6 +731,44 @@ public class ScalableTopicProducerOrderingTest {
     }
 
     @Test
+    public void exclusiveCreateAwaitsAnExistingClaimEvenWhenTheDispatchExecutorIsBusy() {
+        var creation = new CompletableFuture<Producer<String>>();
+        doAnswer(__ -> creation).when(v4).createSegmentProducerAsync(any(), any());
+        create(L1, 30_000, ProducerAccessMode.WaitForExclusive);
+        dispatchExecutor.paused = true;
+
+        // A layout update reaches the producer before the builder starts the initial attach.
+        applyLayout(MERGED, L1);
+        int claimsAfterMerge = producer.segmentProducersCreated.get();
+        var attached = producer.eagerAttachInitialAsync();
+        assertThat(attached).isNotDone();
+        creation.complete(segmentProducer(5));
+
+        assertThat(claimsAfterMerge).isEqualTo(1);
+        assertThat(attached).isCompleted();
+        assertThat(producer.segmentProducersCreated.get()).isEqualTo(1);
+    }
+
+    @Test
+    public void closingTheClientFailsAnExclusiveCreateRegisteredDuringShutdown() {
+        var v4Closed = new CompletableFuture<Void>();
+        when(v4.closeAsync()).thenReturn(v4Closed);
+        create(L0, 30_000, ProducerAccessMode.WaitForExclusive);
+
+        // The initial layout callback has constructed the producer, but close visits the
+        // registered producers before the callback can register this one.
+        var closing = client.closeAsync();
+        assertThat(closing).isNotDone();
+        client.registerProducer(producer);
+        var attached = producer.eagerAttachInitialAsync();
+        v4Closed.complete(null);
+
+        assertThat(closing).isCompleted();
+        assertClosedFailure(attached);
+        verify(v4, never()).createSegmentProducerAsync(any(), any());
+    }
+
+    @Test
     public void closingTheClientDoesNotWaitForASegmentProducerThatIsNotCreatedYet() {
         // The segment producer waits for exclusive access, which another client holds.
         var creation = new CompletableFuture<Producer<String>>();
@@ -1123,9 +1162,9 @@ public class ScalableTopicProducerOrderingTest {
         assertThat(memory.currentUsage()).isZero();
     }
 
-    private static void assertClosedFailure(CompletableFuture<org.apache.pulsar.client.api.v5.MessageId> send) {
+    private static void assertClosedFailure(CompletableFuture<?> result) {
         Class<?> alreadyClosed = org.apache.pulsar.client.api.v5.PulsarClientException.AlreadyClosedException.class;
-        assertThat(send).failsWithin(0, TimeUnit.SECONDS).withThrowableThat()
+        assertThat(result).failsWithin(0, TimeUnit.SECONDS).withThrowableThat()
                 .havingCause().isInstanceOf(alreadyClosed);
     }
 
@@ -1139,6 +1178,10 @@ public class ScalableTopicProducerOrderingTest {
     }
 
     private void create(ClientSegmentLayout initial, long sendTimeoutMs) {
+        create(initial, sendTimeoutMs, ProducerAccessMode.Shared);
+    }
+
+    private void create(ClientSegmentLayout initial, long sendTimeoutMs, ProducerAccessMode accessMode) {
         DagWatchClient watch = mock(DagWatchClient.class);
         when(watch.topicName()).thenReturn(TOPIC);
         doAnswer(invocation -> {
@@ -1147,6 +1190,7 @@ public class ScalableTopicProducerOrderingTest {
         }).when(watch).setListener(any());
         ProducerConfigurationData conf = new ProducerConfigurationData();
         conf.setTopicName(TOPIC.toString());
+        conf.setAccessMode(accessMode);
         conf.setSendTimeoutMs(sendTimeoutMs);
         dispatchExecutor.testThread = Thread.currentThread();
         producer = new ScalableTopicProducer<>(client, Schema.string(), conf, watch, initial);
