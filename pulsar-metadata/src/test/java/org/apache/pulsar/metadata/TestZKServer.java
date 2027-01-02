@@ -58,6 +58,7 @@ public class TestZKServer implements AutoCloseable {
     private final Set<Socket> proxiedSockets = ConcurrentHashMap.newKeySet();
     // The running server's own address, or null while it is stopped; guarded by this
     private InetSocketAddress serverAddress;
+    private boolean proxyPaused;
     private ZooKeeperServerEmbedded zooKeeperServerEmbedded;
 
     public TestZKServer() throws Exception {
@@ -120,7 +121,7 @@ public class TestZKServer implements AutoCloseable {
 
     // Registered under the lock that stop() takes, so no connection to a stopping server outlives stop()
     private synchronized Socket connectToServer(Socket client) {
-        if (serverAddress == null) {
+        if (serverAddress == null || proxyPaused) {
             return null;
         }
         Socket server = new Socket();
@@ -238,6 +239,18 @@ public class TestZKServer implements AutoCloseable {
 
     public String getConnectionString() {
         return "localhost:" + proxyServerSocket.getLocalPort();
+    }
+
+    public synchronized String getDirectConnectionString() {
+        return "localhost:" + serverAddress.getPort();
+    }
+
+    /** Disconnect proxied clients while clients connected directly can still write to the server. */
+    public synchronized void setProxyPaused(boolean paused) {
+        proxyPaused = paused;
+        if (paused) {
+            proxiedSockets.forEach(TestZKServer::closeQuietly);
+        }
     }
 
     public static boolean waitForServerUp(String hp, long timeout) {
