@@ -826,10 +826,11 @@ public class RangeEntryCacheImplTest {
     public void testPartialCachingWithLastRangeInCache() {
         Entry entry = EntryImpl.create(1, 98, Unpooled.EMPTY_BUFFER);
         rangeEntryCache.insert(entry);
-        EntryImpl.create(1, 99, Unpooled.EMPTY_BUFFER);
+        entry = EntryImpl.create(1, 99, Unpooled.EMPTY_BUFFER);
         rangeEntryCache.insert(entry);
         performReadAndValidateResult();
         verify(pendingReadsManager, times(1)).readEntries(any(), eq(0L), eq(97L), anyLong(), any(), any(), any());
+        verify(pendingReadsManager, never()).readEntries(any(), eq(99L), eq(99L), anyLong(), any(), any(), any());
     }
 
     @Test
