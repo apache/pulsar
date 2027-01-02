@@ -18,6 +18,7 @@
  */
 package org.apache.pulsar.broker.resourcegroup;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
@@ -29,15 +30,18 @@ import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertTrue;
+import java.lang.management.ManagementFactory;
 import java.util.Collections;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Delayed;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
@@ -232,6 +236,54 @@ public class ResourceGroupConcurrencyTest {
                     .until(() -> registrations.get(ns) != null);
             assertEquals(registrations.get(ns).resourceGroupName, "rg-new");
             listener.close();
+        } finally {
+            executor.shutdownNow();
+        }
+    }
+
+    @Test(timeOut = 30000)
+    public void testRegisterDuringLastUnregisterKeepsUsageTransportRegistered() throws Exception {
+        MetadataStore metadataStore = mock(MetadataStore.class);
+        when(metadataStore.registerCancellableListener(any())).thenReturn(() -> { });
+        ScheduledExecutorService executor = Executors.newSingleThreadScheduledExecutor();
+        PulsarService pulsar = mockPulsarService(executor, mockPulsarResources(metadataStore));
+        ResourceUsageTransportManager transport = mock(ResourceUsageTransportManager.class);
+        when(pulsar.getResourceUsageTransportManager()).thenReturn(transport);
+        Set<Object> handlers = ConcurrentHashMap.newKeySet();
+        doAnswer(call -> handlers.add(call.getArgument(0))).when(transport).registerResourceUsagePublisher(any());
+        doAnswer(call -> handlers.add(call.getArgument(0))).when(transport).registerResourceUsageConsumer(any());
+        doAnswer(call -> handlers.remove(call.getArgument(0))).when(transport).unregisterResourceUsagePublisher(any());
+
+        try (ResourceGroupService service = new ResourceGroupService(pulsar)) {
+            // Finish the initial load of the empty group list before creating the test group.
+            executor.submit(() -> { }).get(5, TimeUnit.SECONDS);
+            NamespaceName first = NamespaceName.get("test-tenant/first");
+            NamespaceName second = NamespaceName.get("test-tenant/second");
+            service.resourceGroupCreate("rg", new org.apache.pulsar.common.policies.data.ResourceGroup());
+            service.registerNameSpace("rg", first);
+            ResourceGroup group = service.getNamespaceResourceGroup(first);
+            assertThat(handlers).containsExactlyInAnyOrder(group.ruPublisher, group.ruConsumer);
+
+            FutureTask<Void> register = new FutureTask<>(() -> {
+                service.registerNameSpace("rg", second);
+                return null;
+            });
+            doAnswer(call -> {
+                // Let the new registration finish or block behind the last removal before removing either handler.
+                Thread removing = Thread.currentThread();
+                Thread joining = new Thread(register, "register-second-namespace");
+                joining.start();
+                Awaitility.await().atMost(5, TimeUnit.SECONDS).until(() -> {
+                    var info = ManagementFactory.getThreadMXBean().getThreadInfo(joining.threadId());
+                    return register.isDone() || (info != null && info.getLockOwnerId() == removing.threadId());
+                });
+                return handlers.remove(call.getArgument(0));
+            }).when(transport).unregisterResourceUsageConsumer(any());
+
+            service.unRegisterNameSpace("rg", first);
+            register.get(5, TimeUnit.SECONDS);
+            assertThat(service.getNamespaceResourceGroup(second)).isSameAs(group);
+            assertThat(handlers).containsExactlyInAnyOrder(group.ruPublisher, group.ruConsumer);
         } finally {
             executor.shutdownNow();
         }
