@@ -147,6 +147,7 @@ public class SinkConfigUtils {
         }
         if (sinkConfig.getInputSpecs() != null) {
             sinkConfig.getInputSpecs().forEach((topic, spec) -> {
+                ValidatorUtils.validateInputSpec("inputSpecs", topic, spec);
                 ConsumerSpec bldr = sourceSpec.putInputSpecs(topic)
                         .setIsRegexPattern(spec.isRegexPattern() || topic.equals(sinkConfig.getTopicsPattern()));
                 if (StringUtils.isNotBlank(spec.getSchemaType())) {
@@ -541,7 +542,9 @@ public class SinkConfigUtils {
         // topicsPattern does not need checks
 
         if (sinkConfig.getInputSpecs() != null) {
-            for (ConsumerConfig consumerSpec : sinkConfig.getInputSpecs().values()) {
+            for (var entry : sinkConfig.getInputSpecs().entrySet()) {
+                ConsumerConfig consumerSpec = entry.getValue();
+                ValidatorUtils.validateInputSpec("inputSpecs", entry.getKey(), consumerSpec);
                 // Only one is set
                 if (!isEmpty(consumerSpec.getSerdeClassName()) && !isEmpty(consumerSpec.getSchemaType())) {
                     throw new IllegalArgumentException("Only one of serdeClassName or schemaType should be set");
@@ -689,6 +692,7 @@ public class SinkConfigUtils {
         if (!newConfig.getInputSpecs().isEmpty()) {
             SinkConfig finalMergedConfig = mergedConfig;
             newConfig.getInputSpecs().forEach((topicName, consumerConfig) -> {
+                ValidatorUtils.validateInputSpec("inputSpecs", topicName, consumerConfig);
                 if (!existingConfig.getInputSpecs().containsKey(topicName)) {
                     throw new IllegalArgumentException("Input Topics cannot be altered");
                 }

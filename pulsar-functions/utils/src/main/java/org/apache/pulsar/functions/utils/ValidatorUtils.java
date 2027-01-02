@@ -27,6 +27,7 @@ import net.bytebuddy.pool.TypePool;
 import org.apache.pulsar.client.api.CryptoKeyReader;
 import org.apache.pulsar.client.api.MessagePayloadProcessor;
 import org.apache.pulsar.client.api.Schema;
+import org.apache.pulsar.common.functions.ConsumerConfig;
 import org.apache.pulsar.common.functions.CryptoConfig;
 import org.apache.pulsar.common.functions.MessagePayloadProcessorConfig;
 import org.apache.pulsar.common.schema.SchemaType;
@@ -35,6 +36,30 @@ import org.apache.pulsar.functions.api.SerDe;
 @CustomLog
 public class ValidatorUtils {
     private static final String DEFAULT_SERDE = "org.apache.pulsar.functions.api.utils.DefaultSerDe";
+
+    static void validateInputValue(String field, String topic, Object value) {
+        if (value == null) {
+            throw new IllegalArgumentException(field + "[" + topic + "] cannot be null");
+        }
+    }
+
+    static void validateInputSpec(String field, String topic, ConsumerConfig spec) {
+        validateInputValue(field, topic, spec);
+        validateInputProperties(field, topic, "schemaProperties", spec.getSchemaProperties());
+        validateInputProperties(field, topic, "consumerProperties", spec.getConsumerProperties());
+    }
+
+    private static void validateInputProperties(String field, String topic, String name,
+                                                Map<String, String> properties) {
+        if (properties == null) {
+            return;
+        }
+        properties.forEach((key, value) -> {
+            if (value == null) {
+                throw new IllegalArgumentException(field + "[" + topic + "]." + name + "[" + key + "] cannot be null");
+            }
+        });
+    }
 
     public static void validateSchema(String schemaType, TypeDefinition typeArg, TypePool typePool,
                                       boolean input) {

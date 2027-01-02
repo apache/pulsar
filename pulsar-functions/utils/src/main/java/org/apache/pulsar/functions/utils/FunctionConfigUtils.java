@@ -122,6 +122,7 @@ public class FunctionConfigUtils {
         }
         if (functionConfig.getCustomSerdeInputs() != null) {
             functionConfig.getCustomSerdeInputs().forEach((topicName, serdeClassName) -> {
+                ValidatorUtils.validateInputValue("customSerdeInputs", topicName, serdeClassName);
                 sourceSpec.putInputSpecs(topicName)
                         .setSerdeClassName(serdeClassName)
                         .setIsRegexPattern(topicName.equals(functionConfig.getTopicsPattern()));
@@ -130,7 +131,7 @@ public class FunctionConfigUtils {
         if (functionConfig.getCustomSchemaInputs() != null) {
             functionConfig.getCustomSchemaInputs().forEach((topicName, conf) -> {
                 try {
-                    ConsumerConfig consumerConfig = OBJECT_MAPPER.readValue(conf, ConsumerConfig.class);
+                    ConsumerConfig consumerConfig = readCustomSchemaInput(topicName, conf);
                     ConsumerSpec cs = sourceSpec.putInputSpecs(topicName)
                             .setSchemaType(consumerConfig.getSchemaType())
                             .setIsRegexPattern(topicName.equals(functionConfig.getTopicsPattern()));
@@ -148,6 +149,7 @@ public class FunctionConfigUtils {
         }
         if (functionConfig.getInputSpecs() != null) {
             functionConfig.getInputSpecs().forEach((topicName, consumerConf) -> {
+                ValidatorUtils.validateInputSpec("inputSpecs", topicName, consumerConf);
                 ConsumerSpec bldr = sourceSpec.putInputSpecs(topicName)
                         .setIsRegexPattern(consumerConf.isRegexPattern()
                                 || topicName.equals(functionConfig.getTopicsPattern()));
@@ -710,6 +712,7 @@ public class FunctionConfigUtils {
         // implements SerDe class
         if (functionConfig.getCustomSerdeInputs() != null) {
             functionConfig.getCustomSerdeInputs().forEach((topicName, inputSerializer) -> {
+                ValidatorUtils.validateInputValue("customSerdeInputs", topicName, inputSerializer);
                 ValidatorUtils.validateSerde(inputSerializer, typeArgs[0], validatableFunctionPackage.getTypePool(),
                         true);
             });
@@ -721,7 +724,7 @@ public class FunctionConfigUtils {
             functionConfig.getCustomSchemaInputs().forEach((topicName, conf) -> {
                 ConsumerConfig consumerConfig;
                 try {
-                    consumerConfig = OBJECT_MAPPER.readValue(conf, ConsumerConfig.class);
+                    consumerConfig = readCustomSchemaInput(topicName, conf);
                 } catch (JsonProcessingException e) {
                     throw new IllegalArgumentException(
                             String.format("Topic %s has an incorrect schema Info", topicName));
@@ -736,6 +739,7 @@ public class FunctionConfigUtils {
 
         if (functionConfig.getInputSpecs() != null) {
             functionConfig.getInputSpecs().forEach((topicName, conf) -> {
+                ValidatorUtils.validateInputSpec("inputSpecs", topicName, conf);
                 // Need to make sure that one and only one of schema/serde is set
                 if (!isEmpty(conf.getSchemaType()) && !isEmpty(conf.getSerdeClassName())) {
                     throw new IllegalArgumentException(
@@ -980,6 +984,7 @@ public class FunctionConfigUtils {
 
         if (functionConfig.getInputSpecs() != null) {
             functionConfig.getInputSpecs().forEach((topicName, conf) -> {
+                ValidatorUtils.validateInputSpec("inputSpecs", topicName, conf);
                 // receiver queue size should be >= 0
                 if (conf.getReceiverQueueSize() != null && conf.getReceiverQueueSize() < 0) {
                     throw new IllegalArgumentException(
@@ -1100,6 +1105,7 @@ public class FunctionConfigUtils {
             // toBuilder() shares the map with the existing config used to detect changes.
             mergedConfig.setInputSpecs(new HashMap<>(mergedConfig.getInputSpecs()));
             inputSpecs.forEach((topicName, consumerConfig) -> {
+                ValidatorUtils.validateInputSpec("inputSpecs", topicName, consumerConfig);
                 ConsumerConfig existing = mergedConfig.getInputSpecs().get(topicName);
                 if (existing == null) {
                     throw new IllegalArgumentException("Input Topics cannot be altered");
@@ -1233,6 +1239,16 @@ public class FunctionConfigUtils {
         return producerConfig != null ? producerConfig.getBatchBuilder() : null;
     }
 
+    private static ConsumerConfig readCustomSchemaInput(String topicName, String conf) throws JsonProcessingException {
+        ConsumerConfig parsed = conf == null ? null : OBJECT_MAPPER.readValue(conf, ConsumerConfig.class);
+        ValidatorUtils.validateInputSpec("customSchemaInputs", topicName, parsed);
+        if (parsed.getSchemaType() == null) {
+            throw new IllegalArgumentException(String.format(
+                    "Topic %s has an incorrect schema Info: schemaType is missing in customSchemaInputs", topicName));
+        }
+        return parsed;
+    }
+
     /**
      * Parses a custom schema input of an update: either the JSON-encoded {@link ConsumerConfig} that registration
      * takes, or a plain schema type or class name.
@@ -1244,15 +1260,10 @@ public class FunctionConfigUtils {
         }
         ConsumerConfig parsed;
         try {
-            parsed = OBJECT_MAPPER.readValue(value, ConsumerConfig.class);
+            parsed = readCustomSchemaInput(topicName, value);
         } catch (JsonProcessingException e) {
             throw new IllegalArgumentException(
                     String.format("Topic %s has an incorrect schema Info", topicName), e);
-        }
-        // Registration rejects a missing schema type too, but accepts an empty one
-        if (parsed.getSchemaType() == null) {
-            throw new IllegalArgumentException(
-                    String.format("Topic %s has an incorrect schema Info: schemaType is missing", topicName));
         }
         // Keep only the settings that registration takes from a custom schema input
         ConsumerConfig consumerConfig =

@@ -450,6 +450,66 @@ public class FunctionConfigUtilsTest {
     }
 
     @DataProvider
+    public static Object[][] nullInputValues() {
+        Map<String, String> properties = Collections.singletonMap("key", null);
+        return new Object[][] {
+                {null, "inputSpecs[test-input]"},
+                {ConsumerConfig.builder().schemaProperties(properties).build(),
+                        "inputSpecs[test-input].schemaProperties[key]"},
+                {ConsumerConfig.builder().consumerProperties(properties).build(),
+                        "inputSpecs[test-input].consumerProperties[key]"},
+        };
+    }
+
+    @Test(dataProvider = "nullInputValues")
+    public void testNullInputValues(ConsumerConfig spec, String path) {
+        FunctionConfig config = createFunctionConfig();
+        config.getInputSpecs().put("test-input", spec);
+        String message = path + " cannot be null";
+        assertThatThrownBy(() -> FunctionConfigUtils.convert(config))
+                .isInstanceOf(IllegalArgumentException.class).hasMessage(message);
+        assertThatThrownBy(() -> FunctionConfigUtils.doCommonChecks(config))
+                .isInstanceOf(IllegalArgumentException.class).hasMessage(message);
+        FunctionConfig existing = createFunctionConfig();
+        existing.getInputSpecs().put("test-input", new ConsumerConfig());
+        assertThatThrownBy(() -> FunctionConfigUtils.validateUpdate(existing, config))
+                .isInstanceOf(IllegalArgumentException.class).hasMessage(message);
+    }
+
+    @Test
+    public void testNullCustomInputs() {
+        FunctionConfig config = createFunctionConfig();
+        config.setInputSpecs(null);
+        config.setCustomSerdeInputs(Collections.singletonMap("test-input", null));
+        assertThatThrownBy(() -> FunctionConfigUtils.convert(config))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("customSerdeInputs[test-input] cannot be null");
+
+        config.setCustomSerdeInputs(null);
+        config.setCustomSchemaInputs(Collections.singletonMap("test-input", null));
+        assertThatThrownBy(() -> FunctionConfigUtils.convert(config))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("customSchemaInputs[test-input] cannot be null");
+    }
+
+    @Test
+    public void testNullCustomSchemaProperties() {
+        FunctionConfig existing = createFunctionConfig();
+        existing.getInputSpecs().put("test-input", new ConsumerConfig());
+        FunctionConfig config = createFunctionConfig();
+        config.setInputSpecs(null);
+        for (String field : Arrays.asList("schemaProperties", "consumerProperties")) {
+            config.setCustomSchemaInputs(Map.of("test-input",
+                    "{\"schemaType\":\"STRING\",\"" + field + "\":{\"key\":null}}"));
+            String message = "customSchemaInputs[test-input]." + field + "[key] cannot be null";
+            assertThatThrownBy(() -> FunctionConfigUtils.convert(config))
+                    .isInstanceOf(IllegalArgumentException.class).hasMessage(message);
+            assertThatThrownBy(() -> FunctionConfigUtils.validateUpdate(existing, config))
+                    .isInstanceOf(IllegalArgumentException.class).hasMessage(message);
+        }
+    }
+
+    @DataProvider
     public Object[][] customSchemaInputs() {
         ConsumerConfig string = ConsumerConfig.builder().schemaType("STRING").receiverQueueSize(5).build();
         return new Object[][] {
