@@ -27,7 +27,6 @@ import java.io.Closeable;
 import java.io.IOException;
 import java.net.SocketAddress;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.ExecutionException;
 import javax.naming.AuthenticationException;
 import javax.net.ssl.SSLSession;
 import lombok.Builder;
@@ -193,14 +192,11 @@ public interface AuthenticationProvider extends Closeable {
             request.setAttribute(AuthenticatedRoleAttributeName, role);
             request.setAttribute(AuthenticatedDataAttributeName, authenticationState.getAuthDataSource());
             return true;
-        } catch (AuthenticationException e) {
-            throw e;
         } catch (Exception e) {
-            if (e instanceof ExecutionException && e.getCause() instanceof AuthenticationException) {
-                throw (AuthenticationException) e.getCause();
-            } else {
-                throw new AuthenticationException("Failed to authentication http request");
+            if (FutureUtil.unwrapCompletionException(e) instanceof AuthenticationException authError) {
+                throw authError;
             }
+            throw new AuthenticationException("Failed to authentication http request");
         }
     }
 }

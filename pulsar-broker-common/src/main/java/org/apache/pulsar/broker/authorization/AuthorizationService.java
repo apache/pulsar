@@ -51,6 +51,7 @@ import org.apache.pulsar.common.policies.data.PolicyOperation;
 import org.apache.pulsar.common.policies.data.TenantInfo;
 import org.apache.pulsar.common.policies.data.TenantOperation;
 import org.apache.pulsar.common.policies.data.TopicOperation;
+import org.apache.pulsar.common.util.FutureUtil;
 import org.apache.pulsar.common.util.RestException;
 import org.apache.pulsar.metadata.api.MetadataStoreException;
 
@@ -685,14 +686,16 @@ public class AuthorizationService {
                                         String originalRole,
                                         String role,
                                         AuthenticationDataSource authData) throws Exception {
+        return awaitAuthorizationResult(allowTenantOperationAsync(tenantName, operation, originalRole, role, authData));
+    }
+
+    private Boolean awaitAuthorizationResult(CompletableFuture<Boolean> result) throws TimeoutException {
         try {
-            return allowTenantOperationAsync(
-                    tenantName, operation, originalRole, role, authData).get(
-                            conf.getMetadataStoreOperationTimeoutSeconds(), SECONDS);
+            return result.get(conf.getMetadataStoreOperationTimeoutSeconds(), SECONDS);
         } catch (InterruptedException e) {
             throw new RestException(e);
         } catch (ExecutionException e) {
-            throw new RestException(e.getCause());
+            throw new RestException(FutureUtil.unwrapCompletionException(e));
         }
     }
 
@@ -817,15 +820,8 @@ public class AuthorizationService {
                                                  String originalRole,
                                                  String role,
                                                  AuthenticationDataSource authData) throws Exception {
-        try {
-            return allowNamespacePolicyOperationAsync(
-                    namespaceName, policy, operation, originalRole, role, authData).get(
-                            conf.getMetadataStoreOperationTimeoutSeconds(), SECONDS);
-        } catch (InterruptedException e) {
-            throw new RestException(e);
-        } catch (ExecutionException e) {
-            throw new RestException(e.getCause());
-        }
+        return awaitAuthorizationResult(allowNamespacePolicyOperationAsync(
+                namespaceName, policy, operation, originalRole, role, authData));
     }
 
     /**
@@ -881,15 +877,8 @@ public class AuthorizationService {
                                              String originalRole,
                                              String role,
                                              AuthenticationDataSource authData) throws Exception {
-        try {
-            return allowTopicPolicyOperationAsync(
-                    topicName, policy, operation, originalRole, role, authData).get(
-                            conf.getMetadataStoreOperationTimeoutSeconds(), SECONDS);
-        } catch (InterruptedException e) {
-            throw new RestException(e);
-        } catch (ExecutionException e) {
-            throw new RestException(e.getCause());
-        }
+        return awaitAuthorizationResult(allowTopicPolicyOperationAsync(
+                topicName, policy, operation, originalRole, role, authData));
     }
 
     /**
@@ -1017,14 +1006,7 @@ public class AuthorizationService {
                                        String originalRole,
                                        String role,
                                        AuthenticationDataSource authData) throws Exception {
-        try {
-            return allowTopicOperationAsync(topicName, operation, originalRole, role, authData).get(
-                    conf.getMetadataStoreOperationTimeoutSeconds(), SECONDS);
-        } catch (InterruptedException e) {
-            throw new RestException(e);
-        } catch (ExecutionException e) {
-            throw new RestException(e.getCause());
-        }
+        return awaitAuthorizationResult(allowTopicOperationAsync(topicName, operation, originalRole, role, authData));
     }
 
     public CompletableFuture<Void> removePermissionsAsync(TopicName topicName) {

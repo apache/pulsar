@@ -19,17 +19,21 @@
 package org.apache.pulsar.broker.authorization;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.CALLS_REAL_METHODS;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.testng.AssertJUnit.assertFalse;
 import static org.testng.AssertJUnit.assertTrue;
+import jakarta.ws.rs.core.Response;
 import java.io.IOException;
 import java.util.HashSet;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
+import lombok.Cleanup;
 import org.apache.pulsar.broker.PulsarServerException;
 import org.apache.pulsar.broker.ServiceConfiguration;
 import org.apache.pulsar.broker.authentication.AuthenticationDataForwarded;
@@ -43,12 +47,18 @@ import org.apache.pulsar.common.naming.NamespaceName;
 import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.policies.data.BrokerOperation;
 import org.apache.pulsar.common.policies.data.ClusterOperation;
+import org.apache.pulsar.common.policies.data.ErrorData;
 import org.apache.pulsar.common.policies.data.NamespaceOperation;
 import org.apache.pulsar.common.policies.data.PolicyName;
 import org.apache.pulsar.common.policies.data.PolicyOperation;
 import org.apache.pulsar.common.policies.data.TenantInfo;
 import org.apache.pulsar.common.policies.data.TenantOperation;
 import org.apache.pulsar.common.policies.data.TopicOperation;
+import org.apache.pulsar.common.util.RestException;
+import org.apache.pulsar.metadata.api.MetadataCache;
+import org.apache.pulsar.metadata.api.MetadataStoreConfig;
+import org.apache.pulsar.metadata.api.MetadataStoreFactory;
+import org.assertj.core.api.ThrowingConsumer;
 import org.testng.annotations.BeforeClass;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
@@ -185,6 +195,60 @@ public class AuthorizationServiceTest {
             assertTrue(actual);
         } else {
             assertFalse(actual);
+        }
+    }
+
+    static class WrappedFailureProvider extends PulsarAuthorizationProvider {
+        @Override
+        public CompletableFuture<Boolean> validateTenantAdminAccess(String tenantName, String role,
+                                                                     AuthenticationDataSource authData) {
+            // Model a provider forwarding a downstream Future.get() failure with its ExecutionException.
+            return super.validateTenantAdminAccess(tenantName, role, authData)
+                    .exceptionallyCompose(error -> CompletableFuture.failedFuture(new ExecutionException(error)));
+        }
+    }
+
+    @DataProvider
+    @SuppressWarnings("deprecation")
+    public Object[][] syncAuthorizationOperations() {
+        NamespaceName namespace = NamespaceName.get("missing/ns");
+        TopicName topic = TopicName.get("persistent://missing/ns/topic");
+        return new Object[][]{
+                {"tenant", (ThrowingConsumer<AuthorizationService>) service ->
+                        service.allowTenantOperation("missing", TenantOperation.DELETE_NAMESPACE, null, "role", null)},
+                {"namespace policy", (ThrowingConsumer<AuthorizationService>) service ->
+                        service.allowNamespacePolicyOperation(namespace, PolicyName.ALL, PolicyOperation.READ,
+                                null, "role", null)},
+                {"topic policy", (ThrowingConsumer<AuthorizationService>) service ->
+                        service.allowTopicPolicyOperation(topic, PolicyName.ALL, PolicyOperation.READ,
+                                null, "role", null)},
+                {"topic", (ThrowingConsumer<AuthorizationService>) service ->
+                        service.allowTopicOperation(topic, TopicOperation.LOOKUP, null, "role", null)}
+        };
+    }
+
+    @Test(dataProvider = "syncAuthorizationOperations")
+    public void testSyncAuthorizationPreservesWrappedRestException(
+            String operation, ThrowingConsumer<AuthorizationService> check) throws Exception {
+        ServiceConfiguration config = new ServiceConfiguration();
+        config.setAuthorizationEnabled(true);
+        config.setAuthorizationProvider(WrappedFailureProvider.class.getName());
+        config.setMetadataStoreOperationTimeoutSeconds(5);
+        try (var store = MetadataStoreFactory.create("memory:local", MetadataStoreConfig.builder().build())) {
+            TenantResources tenants = new TenantResources(store, 5);
+            @Cleanup MetadataCache<?> cache = tenants.getCache();
+            PulsarResources resources = mock(PulsarResources.class);
+            when(resources.getTenantResources()).thenReturn(tenants);
+            AuthorizationService service = new AuthorizationService(config, resources);
+
+            assertThatThrownBy(() -> check.accept(service))
+                    .as(operation)
+                    .isInstanceOfSatisfying(RestException.class, error -> {
+                        Response response = error.getResponse();
+                        assertThat(response.getStatus()).isEqualTo(Response.Status.NOT_FOUND.getStatusCode());
+                        assertThat(response.getEntity()).isInstanceOfSatisfying(ErrorData.class,
+                                data -> assertThat(data.reason).isEqualTo("Tenant does not exist"));
+                    });
         }
     }
 
