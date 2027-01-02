@@ -21,6 +21,7 @@ package org.apache.bookkeeper.mledger.impl;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNull;
+import static org.testng.Assert.assertSame;
 import static org.testng.Assert.assertTrue;
 import com.google.common.collect.BoundType;
 import com.google.common.collect.Range;
@@ -462,6 +463,24 @@ public class PositionRangeSetTest {
         set.addOpenClosed(1, 80, 1, 120);
         assertEquals(set.lastRange(), range);
         assertEquals(set.size(), 3);
+    }
+
+    @Test
+    public void testReleaseCachedStringOnMutation() {
+        PositionRangeSet set = newSet();
+        set.addIfAbsent(1, 1);
+        set.addIfAbsent(1, 3);
+        String snapshot = set.toString();
+        assertEquals(snapshot, "[(1:0..1:1],(1:2..1:3]]");
+        assertSame(set.toString(), snapshot);
+
+        // Inspect the cache before another stats request can refresh it.
+        set.removeAtMost(1, 1);
+        assertNull(set.getCachedToString());
+        assertEquals(set.toString(), "[(1:2..1:3]]");
+        set.clear();
+        assertNull(set.getCachedToString());
+        assertEquals(set.toString(), "[]");
     }
 
     @Test
