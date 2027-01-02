@@ -5189,12 +5189,13 @@ public class PersistentTopics extends PersistentTopicsBase {
             @Parameter(description = "Specify topic name", required = true)
             @PathParam("topic") @Encoded String encodedTopic,
             @QueryParam("applied") @DefaultValue("false") boolean applied,
+            @QueryParam("isGlobal") @DefaultValue("false") boolean isGlobal,
             @Parameter(description = "Whether leader broker redirected this call to this broker. For internal use.")
             @QueryParam("authoritative") @DefaultValue("false") boolean authoritative) {
         validateTopicName(tenant, namespace, encodedTopic);
         validateTopicPolicyOperationAsync(topicName, PolicyName.SCHEMA_COMPATIBILITY_STRATEGY, PolicyOperation.READ)
                 .thenCompose(__ -> preValidation(authoritative))
-                .thenCompose(__-> internalGetSchemaCompatibilityStrategy(applied))
+                .thenCompose(__ -> internalGetSchemaCompatibilityStrategy(applied, isGlobal))
                 .thenAccept(asyncResponse::resume)
                 .exceptionally(ex -> {
                     handleTopicPolicyException("getSchemaCompatibilityStrategy", ex, asyncResponse);
@@ -5220,6 +5221,7 @@ public class PersistentTopics extends PersistentTopicsBase {
             @PathParam("namespace") String namespace,
             @Parameter(description = "Specify topic name", required = true)
             @PathParam("topic") @Encoded String encodedTopic,
+            @QueryParam("isGlobal") @DefaultValue("false") boolean isGlobal,
             @Parameter(description = "Whether leader broker redirected this call to this broker. For internal use.")
             @QueryParam("authoritative") @DefaultValue("false") boolean authoritative,
             @RequestBody(description = "Strategy used to check the compatibility of new schema")
@@ -5227,7 +5229,7 @@ public class PersistentTopics extends PersistentTopicsBase {
         validateTopicName(tenant, namespace, encodedTopic);
         validateTopicPolicyOperationAsync(topicName, PolicyName.SCHEMA_COMPATIBILITY_STRATEGY, PolicyOperation.WRITE)
                 .thenCompose(__ -> preValidation(authoritative))
-                .thenCompose(__ -> internalSetSchemaCompatibilityStrategy(strategy))
+                .thenCompose(__ -> internalSetSchemaCompatibilityStrategy(strategy, isGlobal))
                 .thenRun(() -> {
                     log.info()
                             .attr("tenant", tenant)
@@ -5260,6 +5262,7 @@ public class PersistentTopics extends PersistentTopicsBase {
             @PathParam("namespace") String namespace,
             @Parameter(description = "Specify topic name", required = true)
             @PathParam("topic") @Encoded String encodedTopic,
+            @QueryParam("isGlobal") @DefaultValue("false") boolean isGlobal,
             @Parameter(description = "Whether leader broker redirected this call to this broker. For internal use.")
             @QueryParam("authoritative") @DefaultValue("false") boolean authoritative,
             @RequestBody(description = "Strategy used to check the compatibility of new schema")
@@ -5267,7 +5270,7 @@ public class PersistentTopics extends PersistentTopicsBase {
         validateTopicName(tenant, namespace, encodedTopic);
         validateTopicPolicyOperationAsync(topicName, PolicyName.SCHEMA_COMPATIBILITY_STRATEGY, PolicyOperation.WRITE)
                 .thenCompose(__ -> preValidation(authoritative))
-                .thenCompose(__ -> internalSetSchemaCompatibilityStrategy(null))
+                .thenCompose(__ -> internalSetSchemaCompatibilityStrategy(null, isGlobal))
                 .thenRun(() -> {
                     log.info()
                             .attr("tenant", tenant)

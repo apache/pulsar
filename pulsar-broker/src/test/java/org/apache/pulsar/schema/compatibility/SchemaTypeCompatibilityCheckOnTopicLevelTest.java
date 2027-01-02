@@ -52,6 +52,30 @@ public class SchemaTypeCompatibilityCheckOnTopicLevelTest extends SharedPulsarBa
     }
 
     @Test
+    public void testGlobalSchemaCompatibilityStrategy() throws PulsarAdminException {
+        String topic = newTopicName();
+        admin.topics().createNonPartitionedTopic(topic);
+        var global = admin.topicPolicies(true);
+        var local = admin.topicPolicies(false);
+
+        global.setSchemaCompatibilityStrategy(topic, SchemaCompatibilityStrategy.BACKWARD);
+        Awaitility.await().untilAsserted(() -> assertEquals(
+                global.getSchemaCompatibilityStrategy(topic, false), SchemaCompatibilityStrategy.BACKWARD));
+        assertNull(local.getSchemaCompatibilityStrategy(topic, false));
+        assertEquals(local.getSchemaCompatibilityStrategy(topic, true), SchemaCompatibilityStrategy.BACKWARD);
+
+        local.setSchemaCompatibilityStrategy(topic, SchemaCompatibilityStrategy.FORWARD);
+        Awaitility.await().untilAsserted(() -> assertEquals(
+                local.getSchemaCompatibilityStrategy(topic, false), SchemaCompatibilityStrategy.FORWARD));
+        assertEquals(global.getSchemaCompatibilityStrategy(topic, false), SchemaCompatibilityStrategy.BACKWARD);
+        assertEquals(global.getSchemaCompatibilityStrategy(topic, true), SchemaCompatibilityStrategy.FORWARD);
+
+        global.removeSchemaCompatibilityStrategy(topic);
+        Awaitility.await().untilAsserted(() -> assertNull(global.getSchemaCompatibilityStrategy(topic, false)));
+        assertEquals(local.getSchemaCompatibilityStrategy(topic, false), SchemaCompatibilityStrategy.FORWARD);
+    }
+
+    @Test
     public void testSetAlwaysInCompatibleStrategyOnTopicLevelAndCheckAlwaysInCompatible()
             throws PulsarClientException, PulsarServerException, PulsarAdminException {
         String topicName = TopicName.get(

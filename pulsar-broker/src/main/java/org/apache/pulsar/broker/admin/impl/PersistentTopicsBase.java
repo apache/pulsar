@@ -6130,28 +6130,20 @@ public class PersistentTopicsBase extends AdminResource {
                 });
     }
 
-    protected CompletableFuture<SchemaCompatibilityStrategy> internalGetSchemaCompatibilityStrategy(boolean applied) {
+    protected CompletableFuture<SchemaCompatibilityStrategy> internalGetSchemaCompatibilityStrategy(
+            boolean applied, boolean isGlobal) {
         if (applied) {
             return getSchemaCompatibilityStrategyAsync();
-    }
-        // For non-applied, get specific (global or local depends on default which is local)
-        return getTopicPoliciesAsyncWithRetry(topicName).thenApply(op -> {
-            if (!op.isPresent()) {
-                return null;
-            }
-            SchemaCompatibilityStrategy strategy = op.get().getSchemaCompatibilityStrategy();
-            return SchemaCompatibilityStrategy.isUndefined(strategy) ? null : strategy;
-        });
+        }
+        return getTopicSchemaCompatibilityStrategyAsync(false, isGlobal).thenApply(strategy -> strategy.orElse(null));
     }
 
     protected CompletableFuture<Void> internalSetSchemaCompatibilityStrategy(
-            SchemaCompatibilityStrategy strategyToSet) {
+            SchemaCompatibilityStrategy strategyToSet, boolean isGlobal) {
+        boolean remove = SchemaCompatibilityStrategy.isUndefined(strategyToSet);
         return pulsar().getTopicPoliciesService()
-                .updateTopicPoliciesAsync(topicName, false, strategyToSet == SchemaCompatibilityStrategy.UNDEFINED,
-                        policies -> {
-                            policies.setSchemaCompatibilityStrategy(
-                                    strategyToSet == SchemaCompatibilityStrategy.UNDEFINED ? null : strategyToSet);
-                        });
+                .updateTopicPoliciesAsync(topicName, isGlobal, remove,
+                        policies -> policies.setSchemaCompatibilityStrategy(remove ? null : strategyToSet));
     }
 
     protected CompletableFuture<Boolean> internalGetSchemaValidationEnforced(boolean applied) {
