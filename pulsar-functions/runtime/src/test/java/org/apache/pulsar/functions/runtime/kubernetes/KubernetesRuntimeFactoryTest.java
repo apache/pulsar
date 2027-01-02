@@ -18,6 +18,7 @@
  */
 package org.apache.pulsar.functions.runtime.kubernetes;
 
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doNothing;
@@ -34,6 +35,8 @@ import java.lang.reflect.Type;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Timer;
+import java.util.TimerTask;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.pulsar.broker.authentication.AuthenticationDataSource;
 import org.apache.pulsar.common.functions.Resources;
@@ -539,6 +542,26 @@ public class KubernetesRuntimeFactoryTest {
 
        assertEquals(kubernetesRuntimeFactory.getPulsarDockerImageName(), "test_dockerImage2");
        assertEquals(kubernetesRuntimeFactory.getImagePullPolicy(), "test_imagePullPolicy2");
+    }
+
+    @Test
+    public void testCloseCancelsChangeConfigMapTimer() throws Exception {
+        factory = new KubernetesRuntimeFactory();
+        factory.setK8Uri("http://localhost:8001");
+        factory.setChangeConfigMap("changeMap");
+        factory.setupClient();
+        Timer timer = factory.getChangeConfigMapTimer();
+
+        factory.close();
+
+        TimerTask task = new TimerTask() {
+            @Override
+            public void run() {
+            }
+        };
+        assertThatThrownBy(() -> timer.schedule(task, 0))
+                .as("a cancelled timer accepts no more tasks")
+                .isInstanceOf(IllegalStateException.class);
     }
 
     @SuppressWarnings("unchecked")

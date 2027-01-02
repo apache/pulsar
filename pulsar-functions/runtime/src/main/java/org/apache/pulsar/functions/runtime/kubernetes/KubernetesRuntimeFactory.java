@@ -357,6 +357,10 @@ public class KubernetesRuntimeFactory implements RuntimeFactory {
 
     @Override
     public void close() {
+        if (changeConfigMapTimer != null) {
+            changeConfigMapTimer.cancel();
+            changeConfigMapTimer = null;
+        }
     }
 
     @Override
