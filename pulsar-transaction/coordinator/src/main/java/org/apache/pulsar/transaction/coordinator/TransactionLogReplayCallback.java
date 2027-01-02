@@ -32,6 +32,15 @@ public interface TransactionLogReplayCallback {
     void replayComplete();
 
     /**
+     * Transaction log replay failed callback. The replay has stopped before the end of the log, and neither
+     * {@link #replayComplete()} nor {@link #handleMetadataEntry} is called anymore.
+     *
+     * @param exception the failure that stopped the replay
+     */
+    default void replayFailed(Throwable exception) {
+    }
+
+    /**
      * Handle metadata entry.
      *
      * @param position the transaction operation position
