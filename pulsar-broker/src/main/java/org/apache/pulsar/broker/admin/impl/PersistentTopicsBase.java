@@ -1683,12 +1683,19 @@ public class PersistentTopicsBase extends AdminResource {
                 });
     }
 
+    private CompletableFuture<Topic> getTopicForStatsAsync(TopicName topicName) {
+        // getTopicReferenceAsync may list the namespace to explain a missing partition, which requires GET_TOPICS.
+        return pulsar().getBrokerService().getTopicIfExists(topicName.toString())
+                .thenApply(topic -> topic.orElseThrow(() -> new RestException(Status.NOT_FOUND,
+                        getTopicNotFoundErrorMessage(topicName.toString()))));
+    }
+
     protected CompletableFuture<? extends TopicStats> internalGetStatsAsync(boolean authoritative,
                                                                             GetStatsOptions getStatsOptions) {
         return validateTopicOperationAsync(topicName, TopicOperation.GET_STATS)
         .thenCompose(__ -> validateGlobalNamespaceOwnershipAsync(namespaceName))
         .thenCompose(__ -> validateTopicOwnershipAsync(topicName, authoritative))
-        .thenCompose(__ -> getTopicReferenceAsync(topicName))
+        .thenCompose(__ -> getTopicForStatsAsync(topicName))
         .thenCompose(topic -> topic.asyncGetStats(getStatsOptions));
     }
 
@@ -1703,7 +1710,7 @@ public class PersistentTopicsBase extends AdminResource {
             }
             return CompletableFuture.completedFuture(null);
         })
-        .thenCompose(__ -> getTopicReferenceAsync(topicName))
+        .thenCompose(__ -> getTopicForStatsAsync(topicName))
         .thenCompose(topic -> topic.getInternalStats(metadata));
     }
 
@@ -1897,14 +1904,7 @@ public class PersistentTopicsBase extends AdminResource {
                         .isServiceUnitOwnedAsync(partition)
                         .thenCompose(owned -> {
                             if (owned) {
-                                // Not getTopicReferenceAsync: to explain why a partition is missing, it lists the
-                                // topics of the namespace, which the caller may not be allowed to do.
-                                return pulsar().getBrokerService().getTopicIfExists(partition.toString())
-                                        .thenCompose(topic -> topic
-                                                .map(CompletableFuture::completedFuture)
-                                                .orElseGet(() -> FutureUtil.failedFuture(
-                                                        new RestException(Status.NOT_FOUND,
-                                                                getTopicNotFoundErrorMessage(partition.toString())))))
+                                return getTopicForStatsAsync(partition)
                                         .thenCompose(ref -> ref.asyncGetStats(getStatsOptions))
                                         .thenApply(s -> (TopicStats) s);
                             } else {
