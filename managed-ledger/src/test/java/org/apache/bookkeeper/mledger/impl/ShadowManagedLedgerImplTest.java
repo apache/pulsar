@@ -358,6 +358,11 @@ public class ShadowManagedLedgerImplTest extends MockedBookKeeperTestCase {
         config.setProperties(Map.of(ManagedLedgerConfig.PROPERTY_SOURCE_TOPIC_KEY, "source_topic"));
         ShadowManagedLedgerImpl shadow =
                 (ShadowManagedLedgerImpl) shadowFactory.open("shadow_delete_trim_failure", config);
+        // The metadata callback completes open before queuing finishLoad on the ledger executor.
+        // Wait for it to queue finishLoad and for finishLoad to run before delete fences the shadow.
+        shadowFactory.getScheduledExecutor().chooseThread(shadow.getName())
+                .submit(() -> null).get(5, TimeUnit.SECONDS);
+        awaitExecutorTasks(shadow);
 
         CompletableFuture<Stat> write = new CompletableFuture<>();
         doReturn(write).doCallRealMethod().when(store)
