@@ -19,8 +19,8 @@
 package org.apache.pulsar.broker.service.scalable;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -42,6 +42,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Queue;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import org.apache.pulsar.broker.PulsarService;
 import org.apache.pulsar.broker.lookup.LookupResult;
@@ -110,7 +111,7 @@ public class DagWatchSessionLookupCompatibilityTest {
     }
 
     @Test
-    public void asynchronousLookupFailureDoesNotRetryOrSuppressLaterUpdates() {
+    public void asynchronousLookupFailureIsRetriedUnlessALaterUpdateReplacesIt() {
         try (Fixture fixture = new Fixture()) {
             when(fixture.namespace.getBrokerServiceUrlAsync(eq(SegmentTopicName.fromParent(TOPIC, LEFT, 1)), any()))
                     .thenReturn(CompletableFuture.failedFuture(new IllegalStateException("lookup failed")));
@@ -121,22 +122,29 @@ public class DagWatchSessionLookupCompatibilityTest {
             fixture.assertBuilds(1);
             verify(fixture.resources, never()).deregisterPathListener(any());
 
+            fixture.retries.remove().run();
+            fixture.assertBuilds(2);
+            assertThat(fixture.writes).isEmpty();
+
             when(fixture.namespace.getBrokerServiceUrlAsync(eq(SegmentTopicName.fromParent(TOPIC, LEFT, 1)), any()))
                     .thenReturn(CompletableFuture.completedFuture(Optional.of(fixture.lookup)));
             fixture.notifyChange();
             fixture.writes.remove().setSuccess();
-            fixture.assertBuilds(2);
+            fixture.assertBuilds(3);
+            fixture.retries.remove().run();
+            fixture.assertBuilds(3);
             verify(fixture.ctx).writeAndFlush(any());
             verify(fixture.resources, never()).deregisterPathListener(any());
         }
     }
 
     @Test
-    public void synchronousBuildFailureStillEscapesWithoutAdditionalWork() {
+    public void synchronousBuildFailureIsRetriedWithoutAdditionalWork() {
         try (Fixture fixture = new Fixture()) {
-            var failure = new IllegalStateException("synchronous lookup failure");
-            when(fixture.namespace.getBrokerServiceUrlAsync(any(), any())).thenThrow(failure);
-            assertThatThrownBy(() -> fixture.session.onMetadataChanged(METADATA)).isSameAs(failure);
+            when(fixture.namespace.getBrokerServiceUrlAsync(any(), any()))
+                    .thenThrow(new IllegalStateException("synchronous lookup failure"));
+            fixture.notifyChange();
+            assertThat(fixture.retries).hasSize(1);
             verify(fixture.namespace).getBrokerServiceUrlAsync(any(), any());
             verify(fixture.store, never()).get(any());
             verify(fixture.ctx, never()).writeAndFlush(any());
@@ -152,6 +160,7 @@ public class DagWatchSessionLookupCompatibilityTest {
         private final MetadataStore store = mock(MetadataStore.class);
         private final ChannelHandlerContext ctx = mock(ChannelHandlerContext.class);
         private final Queue<ChannelPromise> writes = new ArrayDeque<>();
+        private final Queue<Runnable> retries = new ArrayDeque<>();
         private final PrometheusRegistry registry = new PrometheusRegistry();
         private final InMemoryMetricReader reader = InMemoryMetricReader.create();
         private final SdkMeterProvider provider = SdkMeterProvider.builder().registerMetricReader(reader).build();
@@ -166,6 +175,12 @@ public class DagWatchSessionLookupCompatibilityTest {
             ServerCnx cnx = mock(ServerCnx.class);
             when(broker.getPulsar()).thenReturn(pulsar);
             when(pulsar.getNamespaceService()).thenReturn(namespace);
+            ScheduledExecutorService executor = mock(ScheduledExecutorService.class);
+            when(pulsar.getExecutor()).thenReturn(executor);
+            when(executor.schedule(any(Runnable.class), anyLong(), any())).thenAnswer(invocation -> {
+                retries.add(invocation.getArgument(0));
+                return null;
+            });
             when(broker.getScalableTopicMetrics()).thenReturn(metrics);
             when(cnx.ctx()).thenReturn(ctx);
             when(resources.topicPath(TOPIC)).thenReturn(PATH);
