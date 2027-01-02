@@ -29,6 +29,7 @@ import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
+import static org.testng.Assert.assertThrows;
 import static org.testng.Assert.assertTrue;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -37,6 +38,7 @@ import java.util.List;
 import java.util.NavigableMap;
 import java.util.Random;
 import java.util.TreeMap;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 public class PendingAcksMapTest {
@@ -620,6 +622,85 @@ public class PendingAcksMapTest {
         verify(removeHandler).handleRemoving(consumer, 1L, 1L, 123, false);
         verify(removeHandler).handleRemoving(consumer, 1L, 2L, 124, false);
         verify(removeHandler).endBatch();
+    }
+
+    @DataProvider
+    public Object[] closeOnDrain() {
+        return new Object[]{false, true};
+    }
+
+    @Test(dataProvider = "closeOnDrain")
+    public void drain_NotifiesOnceWhenProcessorRemovesCurrentEntry(boolean close) {
+        Consumer consumer = createMockConsumer("consumer1");
+        var removeHandler = mock(PendingAcksMap.PendingAcksRemoveHandler.class);
+        var map = new PendingAcksMap(consumer, () -> null, () -> removeHandler);
+        map.addPendingAckIfAllowed(1L, 1L, 1, 123);
+        PendingAcksMap.PendingAcksConsumer processor =
+                (ledger, entry, count, hash) -> assertTrue(map.remove(ledger, entry));
+
+        if (close) {
+            map.forEachAndClose(processor);
+        } else {
+            map.forEachAndClear(processor);
+        }
+
+        assertEquals(map.size(), 0);
+        verify(removeHandler).startBatch();
+        verify(removeHandler).handleRemoving(consumer, 1L, 1L, 123, close);
+        verify(removeHandler).endBatch();
+        verifyNoMoreInteractions(removeHandler);
+        assertEquals(map.addPendingAckIfAllowed(1L, 2L, 1, 124), !close);
+    }
+
+    @Test
+    public void forEachAndClear_ReportsTheEntriesLeftAfterProcessorChanges() {
+        Consumer consumer = createMockConsumer("consumer1");
+        var removeHandler = mock(PendingAcksMap.PendingAcksRemoveHandler.class);
+        var map = new PendingAcksMap(consumer, () -> null, () -> removeHandler);
+        map.addPendingAckIfAllowed(1L, 1L, 1, 123);
+        map.addPendingAckIfAllowed(1L, 2L, 1, 124);
+        map.addPendingAckIfAllowed(1L, 3L, 1, 125);
+
+        map.forEachAndClear((ledger, entry, count, hash) -> {
+            if (entry == 2L) {
+                assertTrue(map.remove(ledger, 1L));
+                assertTrue(map.remove(ledger, 3L));
+                assertTrue(map.addPendingAckIfAllowed(ledger, entry, count, 456));
+            }
+        });
+
+        assertEquals(map.size(), 0);
+        verify(removeHandler).startBatch();
+        verify(removeHandler).handleRemoving(consumer, 1L, 1L, 123, false);
+        verify(removeHandler).handleRemoving(consumer, 1L, 3L, 125, false);
+        verify(removeHandler).handleRemoving(consumer, 1L, 2L, 456, false);
+        verify(removeHandler).endBatch();
+        verifyNoMoreInteractions(removeHandler);
+    }
+
+    @Test
+    public void forEachAndClose_DoesNotReportRetainedEntriesWhenProcessorFails() {
+        Consumer consumer = createMockConsumer("consumer1");
+        var removeHandler = mock(PendingAcksMap.PendingAcksRemoveHandler.class);
+        var map = new PendingAcksMap(consumer, () -> null, () -> removeHandler);
+        map.addPendingAckIfAllowed(1L, 1L, 1, 123);
+        map.addPendingAckIfAllowed(1L, 2L, 1, 124);
+
+        assertThrows(IllegalStateException.class, () -> map.forEachAndClose((ledger, entry, count, hash) -> {
+            if (entry == 2L) {
+                throw new IllegalStateException("failing processor");
+            }
+        }));
+        assertEquals(map.size(), 2);
+        assertFalse(map.addPendingAckIfAllowed(1L, 3L, 1, 125));
+        verify(removeHandler).startBatch();
+        verify(removeHandler).endBatch();
+        verifyNoMoreInteractions(removeHandler);
+
+        map.forEachAndClear((ledger, entry, count, hash) -> {});
+        assertEquals(map.size(), 0);
+        verify(removeHandler).handleRemoving(consumer, 1L, 1L, 123, true);
+        verify(removeHandler).handleRemoving(consumer, 1L, 2L, 124, true);
     }
 
     @Test
