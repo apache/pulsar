@@ -136,18 +136,17 @@ public class MetaStoreImpl implements MetaStore, Consumer<Notification> {
                         if (createIfMissing) {
                             log.info().attr("path", path).log("Creating managed ledger path");
 
-                            store.put(path, new byte[0], Optional.of(-1L))
-                                    .thenAccept(stat -> {
-                                        ManagedLedgerInfo ledgerBuilder = new ManagedLedgerInfo();
-                                        if (properties != null) {
-                                            properties.forEach((k, v) -> {
-                                                ledgerBuilder.addProperty()
-                                                        .setKey(k)
-                                                        .setValue(v);
-                                            });
-                                        }
-                                        callback.operationComplete(ledgerBuilder, stat);
-                                    }).exceptionally(ex -> {
+                            ManagedLedgerInfo ledgerBuilder = new ManagedLedgerInfo();
+                            if (properties != null) {
+                                properties.forEach((k, v) -> {
+                                    ledgerBuilder.addProperty()
+                                            .setKey(k)
+                                            .setValue(v);
+                                });
+                            }
+                            store.put(path, compressLedgerInfo(ledgerBuilder), Optional.of(-1L))
+                                    .thenAccept(stat -> callback.operationComplete(ledgerBuilder, stat))
+                                    .exceptionally(ex -> {
                                         if (FutureUtil.unwrapCompletionException(ex)
                                                 instanceof MetadataStoreException.BadVersionException) {
                                             // The z-node was created concurrently after the read above returned
