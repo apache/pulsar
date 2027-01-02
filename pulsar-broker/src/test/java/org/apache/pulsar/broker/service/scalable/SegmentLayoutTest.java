@@ -131,6 +131,22 @@ public class SegmentLayoutTest {
     }
 
     @Test
+    public void testSplitAndMergeUnknownSegmentThrowSegmentNotFound() {
+        ScalableTopicMetadata metadata = ScalableTopicController.createInitialMetadata(2, 4, Map.of());
+        SegmentLayout layout = SegmentLayout.fromMetadata(metadata);
+
+        assertThrows(SegmentNotFoundException.class, () -> layout.splitSegment(99, 0L));
+        try {
+            layout.mergeSegments(0, 99, 0L);
+            org.testng.Assert.fail("expected SegmentNotFoundException");
+        } catch (SegmentNotFoundException e) {
+            assertTrue(e.getMessage().contains("0"));
+            assertTrue(e.getMessage().contains("99"));
+        }
+        assertThrows(SegmentNotFoundException.class, () -> layout.mergeSegments(99, 0, 0L));
+    }
+
+    @Test
     public void testMergeSegments() {
         // Start with 2 segments, split seg-0, then merge the children back
         ScalableTopicMetadata metadata = ScalableTopicController.createInitialMetadata(2, 4, Map.of());
