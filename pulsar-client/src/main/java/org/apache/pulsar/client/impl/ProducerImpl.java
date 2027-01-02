@@ -618,7 +618,8 @@ public class ProducerImpl<T> extends ProducerBase<T> implements TimerTask, Conne
 
                 // validate msg-size (For batching this will be check at the batch completion size)
                 int compressedSize = compressedPayload.readableBytes();
-                if (compressedSize > getMaxMessageSize() && !isChunkingEnabled()) {
+                int maxMessageSize = getMaxMessageSizeForSizeCheck();
+                if (compressedSize > maxMessageSize && !isChunkingEnabled()) {
                     compressedPayload.release();
                     String compressedStr = conf.getCompressionType() != CompressionType.NONE
                             ? ("compressed (" + conf.getCompressionType() + ")")
@@ -628,7 +629,7 @@ public class ProducerImpl<T> extends ProducerBase<T> implements TimerTask, Conne
                                     format("The producer %s of the topic %s sends a %s message with %d bytes that "
                                                     + "exceeds %d bytes",
                                             producerName, topic, compressedStr, compressedSize,
-                                            getMaxMessageSize()));
+                                            maxMessageSize));
                     completeCallbackAndReleaseSemaphore(uncompressedSize, callback, invalidMessageException);
                     return;
                 }
@@ -3281,10 +3282,11 @@ public class ProducerImpl<T> extends ProducerBase<T> implements TimerTask, Conne
     private PulsarClientException.InvalidMessageException getMessageSizeError(OpSendMsg op) {
         if (op.msg != null && !isChunkingEnabled()) {
             int messageSize = op.getMessageHeaderAndPayloadSize();
-            if (messageSize > getMaxMessageSize()) {
+            int maxMessageSize = getMaxMessageSizeForSizeCheck();
+            if (messageSize > maxMessageSize) {
                 return new PulsarClientException.InvalidMessageException(
                         format("The producer %s of the topic %s sends a message with %d bytes that exceeds %d bytes",
-                                producerName, topic, messageSize, getMaxMessageSize()),
+                                producerName, topic, messageSize, maxMessageSize),
                         op.sequenceId);
             }
         }
@@ -3293,6 +3295,17 @@ public class ProducerImpl<T> extends ProducerBase<T> implements TimerTask, Conne
 
     private int getMaxMessageSize() {
         return getConnectionHandler().getMaxMessageSize();
+    }
+
+    private int getMaxMessageSizeForSizeCheck() {
+        int maxMessageSize = getMaxMessageSize();
+        if (conf.isReplProducer()) {
+            // A replication producer resends entries that the source cluster already accepted. Chunking and the
+            // source position property added by the replicator can push those entries above maxMessageSize, while
+            // the broker accepts frames up to MESSAGE_SIZE_FRAME_PADDING larger.
+            return maxMessageSize + Commands.MESSAGE_SIZE_FRAME_PADDING;
+        }
+        return maxMessageSize;
     }
 
     /**
