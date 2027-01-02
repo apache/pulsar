@@ -275,7 +275,14 @@ public class ConcurrentOpenLongPairRangeSet<T extends Comparable<T>> implements 
 
     @Override
     public void build(Map<Long, long[]> internalRange) {
-        internalRange.forEach((id, ranges) -> rangeBitSetMap.put(id, valueOf(ranges)));
+        internalRange.forEach((id, ranges) -> {
+            BitSet bitset = valueOf(ranges);
+            if (bitset.isEmpty()) {
+                rangeBitSetMap.remove(id);
+            } else {
+                rangeBitSetMap.put(id, bitset);
+            }
+        });
         updatedAfterCachedForSize = true;
         updatedAfterCachedForToString = true;
     }

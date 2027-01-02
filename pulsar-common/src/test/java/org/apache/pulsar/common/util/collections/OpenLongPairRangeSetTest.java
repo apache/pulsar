@@ -489,6 +489,31 @@ public class OpenLongPairRangeSetTest {
         assertEquals(set.size(), 2);
     }
 
+    @Test(dataProvider = "longPairRangeSets")
+    public void testBuildIgnoresEmptyBitmaps(LongPairRangeSet<LongPair> set) {
+        set.build(Map.of(1L, new long[0], 2L, new long[]{2L, 0L}, 3L, new long[]{0L}));
+
+        assertOnlyRange(set, Range.openClosed(new LongPair(2, 0), new LongPair(2, 1)));
+        assertEquals(set.toRanges(Integer.MAX_VALUE).keySet(), Set.of(2L));
+    }
+
+    @Test(dataProvider = "longPairRangeSets")
+    public void testBuildRemovesOnlyKeysWithEmptyBitmaps(LongPairRangeSet<LongPair> set) {
+        set.addOpenClosed(1, 0, 1, 1);
+        set.addOpenClosed(2, 0, 2, 1);
+
+        set.build(Map.of(1L, new long[0]));
+        assertOnlyRange(set, Range.openClosed(new LongPair(2, 0), new LongPair(2, 1)));
+
+        set.build(Map.of(2L, new long[]{0L, 0L}));
+        assertTrue(set.isEmpty());
+        assertTrue(set.asRanges().isEmpty());
+        assertEquals(set.size(), 0);
+        assertNull(set.firstRange());
+        assertNull(set.lastRange());
+        assertNull(set.span());
+    }
+
     @Test
     public void testBuildInvalidatesCaches() {
         assertBuildInvalidatesCaches(new OpenLongPairRangeSet<>(CONSUMER));

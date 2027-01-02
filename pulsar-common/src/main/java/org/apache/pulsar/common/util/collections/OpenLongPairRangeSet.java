@@ -275,7 +275,11 @@ public class OpenLongPairRangeSet<T extends Comparable<T>> implements LongPairRa
         internalRange.forEach((id, ranges) -> {
             BitSet bitset = createNewBitSet();
             bitset.or(valueOf(ranges));
-            rangeBitSetMap.put(id, bitset);
+            if (bitset.isEmpty()) {
+                rangeBitSetMap.remove(id);
+            } else {
+                rangeBitSetMap.put(id, bitset);
+            }
         });
         updatedAfterCachedForSize = true;
         updatedAfterCachedForToString = true;
