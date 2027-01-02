@@ -825,8 +825,11 @@ public class FunctionConfigUtils {
             throw new IllegalArgumentException("Windowing is not supported in Go function yet");
         }
 
-        if (functionConfig.getMaxMessageRetries() != null && functionConfig.getMaxMessageRetries() >= 0) {
-            throw new IllegalArgumentException("Message retries not yet supported in Go function");
+        // The Go instance can't tell zero from an unset value, so it would ignore it. Python rejects zero, too.
+        // A negative value leaves retries unset, as it does on the Java path.
+        if (functionConfig.getMaxMessageRetries() != null && functionConfig.getMaxMessageRetries() == 0) {
+            throw new IllegalArgumentException("maxMessageRetries must be at least 1 in Go function; the Go "
+                    + "instance cannot distinguish 0 from an unset value");
         }
     }
 
