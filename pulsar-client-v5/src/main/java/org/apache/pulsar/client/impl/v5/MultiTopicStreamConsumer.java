@@ -223,6 +223,13 @@ final class MultiTopicStreamConsumer<T> implements StreamConsumer<T> {
                         client, v5Schema, perTopicConf(topicName), session,
                         topicName, initialAssignment, sink,
                         sc -> !closed && state.consumer.complete(sc)))
+                .whenComplete((consumer, ex) -> {
+                    if (ex != null) {
+                        // The broker may still register a timed-out subscribe. Unsubscribe even if
+                        // the namespace consumer has closed or the topic has left the matching set.
+                        session.close();
+                    }
+                })
                 .thenAccept(sc -> {
                     if (state.attachedConsumer() == sc) {
                         log.info().attr("topic", topicName).log("Per-topic stream consumer attached");
