@@ -294,16 +294,15 @@ public class PatternMultiTopicsConsumerImpl<T> extends MultiTopicsConsumerImpl<T
             newTopics = getTopicsResult.filterTopics(topicsPattern).getNonPartitionedOrPartitionTopics();
         }
 
-        final List<CompletableFuture<?>> listenersCallback = new ArrayList<>(2);
         Set<String> topicsAdded = TopicList.minus(newTopics, oldTopics);
         Set<String> topicsRemoved = TopicList.minus(oldTopics, newTopics);
         LOG.debug().attr("subscription", subscriptionForLog)
                 .attr("topicsAdded", topicsAdded)
                 .attr("topicsRemoved", topicsRemoved)
                 .log("Pattern consumer rechecking topics");
-        listenersCallback.add(topicsChangedListener.onTopicsAdded(topicsAdded));
-        listenersCallback.add(topicsChangedListener.onTopicsRemoved(topicsRemoved));
-        return FutureUtil.waitForAll(Collections.unmodifiableList(listenersCallback));
+        CompletableFuture<Void> additions = topicsChangedListener.onTopicsAdded(topicsAdded);
+        CompletableFuture<Void> removals = topicsChangedListener.onTopicsRemoved(topicsRemoved, additions);
+        return CompletableFuture.allOf(additions, removals);
     }
 
     public TopicsPattern getPattern() {
@@ -316,7 +315,14 @@ public class PatternMultiTopicsConsumerImpl<T> extends MultiTopicsConsumerImpl<T
          * {@link MultiTopicsConsumerImpl}.
          * @param removedTopics topic names removed(contains the partition suffix).
          */
-        CompletableFuture<Void> onTopicsRemoved(Collection<String> removedTopics);
+        default CompletableFuture<Void> onTopicsRemoved(Collection<String> removedTopics) {
+            return onTopicsRemoved(removedTopics, CompletableFuture.completedFuture(null));
+        }
+
+        /**
+         * Close removed consumers and wait for additions from the same refresh before discarding partition counts.
+         */
+        CompletableFuture<Void> onTopicsRemoved(Collection<String> removedTopics, CompletableFuture<Void> additions);
 
         /***
          * subscribe and create a list of new {@link ConsumerImpl}, added them to the
@@ -332,13 +338,15 @@ public class PatternMultiTopicsConsumerImpl<T> extends MultiTopicsConsumerImpl<T
          * {@inheritDoc}
          */
         @Override
-        public CompletableFuture<Void> onTopicsRemoved(Collection<String> removedTopics) {
+        public CompletableFuture<Void> onTopicsRemoved(Collection<String> removedTopics,
+                                                       CompletableFuture<Void> additions) {
             if (removedTopics.isEmpty()) {
                 return CompletableFuture.completedFuture(null);
             }
 
             // Unsubscribe and remove consumers in memory.
-            List<CompletableFuture<Void>> unsubscribeList = new ArrayList<>(removedTopics.size());
+            List<CompletableFuture<Void>> pendingChanges = new ArrayList<>(removedTopics.size() + 1);
+            pendingChanges.add(additions);
             Set<String> partialRemoved = new HashSet<>(removedTopics.size());
             Set<String> partialRemovedForLog = new HashSet<>(removedTopics.size());
             for (String tp : removedTopics) {
@@ -357,7 +365,7 @@ public class PatternMultiTopicsConsumerImpl<T> extends MultiTopicsConsumerImpl<T
                             unsubscribeFuture.complete(null);
                         }
                     });
-                    unsubscribeList.add(unsubscribeFuture);
+                    pendingChanges.add(unsubscribeFuture);
                     partialRemoved.add(topicName.getPartitionedTopicName());
                     partialRemovedForLog.add(topicName.toString());
                 }
@@ -365,8 +373,9 @@ public class PatternMultiTopicsConsumerImpl<T> extends MultiTopicsConsumerImpl<T
             log.debug().attr("topics", partialRemovedForLog)
                     .log("Pattern consumer remove topics");
 
-            // Remove partitioned topics in memory.
-            return FutureUtil.waitForAll(unsubscribeList).handle((__, ex) -> {
+            // A new partition may still be fetching its schema when the last old partition closes.
+            // It needs the partition count to calculate its share of the receiver queue.
+            return FutureUtil.waitForAll(pendingChanges).handle((__, ex) -> {
                 List<String> removedPartitionedTopicsForLog = new ArrayList<>();
                 for (String groupedTopicRemoved : partialRemoved) {
                     Integer partitions = partitionedTopics.get(groupedTopicRemoved);
@@ -422,6 +431,10 @@ public class PatternMultiTopicsConsumerImpl<T> extends MultiTopicsConsumerImpl<T
             for (String tp : addedTopics) {
                 TopicName topicName = TopicName.get(tp);
                 groupedTopics.add(topicName.getPartitionedTopicName());
+                // Count all the added partitions before subscribing to the first one: the receiver queue size of
+                // each of them depends on the number of partitions.
+                partitionedTopics.computeIfPresent(topicName.getPartitionedTopicName(),
+                        (__, partitions) -> Math.max(partitions, topicName.getPartitionIndex() + 1));
             }
             for (String tp : addedTopics) {
                 TopicName topicName = TopicName.get(tp);
@@ -438,11 +451,6 @@ public class PatternMultiTopicsConsumerImpl<T> extends MultiTopicsConsumerImpl<T
                                         + " partitioned topic with the same"
                                         + " name already exists");
                     } else {
-                        if (topicName.getPartitionIndex() + 1
-                                > partitionedTopics.get(topicName.getPartitionedTopicName())) {
-                            partitionedTopics.put(topicName.getPartitionedTopicName(),
-                                    topicName.getPartitionIndex() + 1);
-                        }
                         expendPartitionsForLog.add(topicName.toString());
                         CompletableFuture<Void> consumerFuture = subscribeAsync(topicName.toString(),
                                 PartitionedTopicMetadata.NON_PARTITIONED);
