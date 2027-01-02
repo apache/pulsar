@@ -22,6 +22,7 @@ import static org.apache.pulsar.broker.BrokerTestUtil.spyWithClassAndConstructor
 import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
@@ -60,6 +61,7 @@ import org.apache.pulsar.broker.loadbalance.impl.SimpleLoadCalculatorImpl;
 import org.apache.pulsar.broker.loadbalance.impl.SimpleLoadManagerImpl;
 import org.apache.pulsar.broker.loadbalance.impl.SimpleResourceUnit;
 import org.apache.pulsar.client.admin.BrokerStats;
+import org.apache.pulsar.client.admin.Namespaces;
 import org.apache.pulsar.client.admin.PulsarAdmin;
 import org.apache.pulsar.client.admin.PulsarAdminException;
 import org.apache.pulsar.common.naming.NamespaceBundle;
@@ -466,6 +468,79 @@ public class SimpleLoadManagerImplTest extends TestRetrySupport {
 
         loadManager.doLoadShedding();
         verify(loadManager, atLeastOnce()).doLoadShedding();
+    }
+
+    @Test
+    public void testDoLoadSheddingSelectsBusyBundle() throws Exception {
+        SimpleLoadManagerImpl loadManager = stopWithBrokers(
+                spyWithClassAndConstructorArgsRecordingInvocations(SimpleLoadManagerImpl.class, pulsar1));
+        PulsarAdmin admin = mock(PulsarAdmin.class);
+        Namespaces namespaces = mock(Namespaces.class);
+        doReturn(namespaces).when(admin).namespaces();
+        PulsarService pulsarSpy = spy(pulsar1);
+        doReturn(admin).when(pulsarSpy).getAdminClient();
+        setObjectField(SimpleLoadManagerImpl.class, loadManager, "pulsar", pulsarSpy);
+
+        PulsarResourceDescription rd = new PulsarResourceDescription();
+        rd.put("memory", new ResourceUsage(1024, 4096));
+        rd.put("cpu", new ResourceUsage(10, 100));
+        rd.put("bandwidthIn", new ResourceUsage(250 * 1024, 1024 * 1024));
+        rd.put("bandwidthOut", new ResourceUsage(550 * 1024, 1024 * 1024));
+
+        ResourceUnit ru1 = new SimpleResourceUnit("pulsar-broker1.com:8080", rd);
+        ResourceUnit ru2 = new SimpleResourceUnit("pulsar-broker2.com:8080", rd);
+        Set<ResourceUnit> rus = new HashSet<>();
+        rus.add(ru1);
+        rus.add(ru2);
+        LoadRanker lr = new ResourceAvailabilityRanker();
+        AtomicReference<Map<Long, Set<ResourceUnit>>> sortedRankingsInstance = new AtomicReference<>(new HashMap<>());
+        sortedRankingsInstance.get().put(lr.getRank(rd), rus);
+        setObjectField(SimpleLoadManagerImpl.class, loadManager, "sortedRankings", sortedRankingsInstance);
+
+        SystemResourceUsage systemResource = new SystemResourceUsage();
+        systemResource.setBandwidthIn(new ResourceUsage(90, 100));
+        systemResource.setMemory(new ResourceUsage(95, 100));
+        Map<String, NamespaceBundleStats> stats = new HashMap<>();
+        NamespaceBundleStats idleStats = new NamespaceBundleStats();
+        idleStats.topics = 1000;
+        idleStats.producerCount = 100;
+        idleStats.consumerCount = 100;
+        NamespaceBundleStats smallBusyStats = new NamespaceBundleStats();
+        smallBusyStats.topics = 10;
+        smallBusyStats.producerCount = 5;
+        smallBusyStats.consumerCount = 5;
+        smallBusyStats.msgThroughputIn = 1024;
+        NamespaceBundleStats busyStats = new NamespaceBundleStats();
+        busyStats.topics = 10;
+        busyStats.producerCount = 5;
+        busyStats.consumerCount = 5;
+        busyStats.msgThroughputIn = 40 * 1024 * 1024;
+        busyStats.msgThroughputOut = 40 * 1024 * 1024;
+        String idleBundle = "property/namespace1/0x00000000_0xFFFFFFFF";
+        String smallBusyBundle = "property/namespace2/0x00000000_0xFFFFFFFF";
+        String busyBundle = "property/namespace3/0x00000000_0xFFFFFFFF";
+        stats.put(idleBundle, idleStats);
+        stats.put(smallBusyBundle, smallBusyStats);
+        stats.put(busyBundle, busyStats);
+
+        Map<ResourceUnit, org.apache.pulsar.policies.data.loadbalancer.LoadReport> loadReports = new HashMap<>();
+        org.apache.pulsar.policies.data.loadbalancer.LoadReport loadReport1 =
+                new org.apache.pulsar.policies.data.loadbalancer.LoadReport();
+        loadReport1.setSystemResourceUsage(systemResource);
+        loadReport1.setBundleStats(stats);
+        org.apache.pulsar.policies.data.loadbalancer.LoadReport loadReport2 =
+                new org.apache.pulsar.policies.data.loadbalancer.LoadReport();
+        loadReport2.setSystemResourceUsage(new SystemResourceUsage());
+        loadReport2.setBundleStats(stats);
+        loadReports.put(ru1, loadReport1);
+        loadReports.put(ru2, loadReport2);
+        setObjectField(SimpleLoadManagerImpl.class, loadManager, "currentLoadReports", loadReports);
+
+        loadManager.doLoadShedding();
+
+        verify(namespaces, times(1)).unloadNamespaceBundle("property/namespace3", "0x00000000_0xFFFFFFFF");
+        verify(namespaces, never()).unloadNamespaceBundle("property/namespace1", "0x00000000_0xFFFFFFFF");
+        verify(namespaces, never()).unloadNamespaceBundle("property/namespace2", "0x00000000_0xFFFFFFFF");
     }
 
     // Test that bundles belonging to the same namespace are evenly distributed.
