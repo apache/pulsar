@@ -451,6 +451,7 @@ public class LookupResultTest {
                 .type(LookupResult.Type.RedirectUrl)
                 .httpUrl(WEB_URL)
                 .brokerServiceListenerName("external")
+                .brokerServiceListenerNameRequested(true)
                 .build();
 
         URI request = URI.create("http://original-host:1234/lookup/v2/topic/persistent/p/d/t");
@@ -460,6 +461,44 @@ public class LookupResultTest {
         String query = redirect.getQuery();
         assertNotNull(query);
         assertTrue(query.contains("listenerName=external"), "query=" + query);
+    }
+
+    @Test
+    public void testToLookupRedirectUriDoesNotInjectInferredWebServiceListener() {
+        BrokerLookupData lookupData = newBrokerLookupData(singleListener());
+        LookupOptions options = LookupOptions.builder()
+                .webServiceAdvertisedListenerName(LISTENER_NAME)
+                .build();
+
+        LookupResult result = LookupResult.create(lookupData, options, true);
+        assertTrue(result.isRedirect());
+        assertEquals(result.getLookupData().getHttpUrl(), LISTENER_HTTP_URL);
+
+        URI request = URI.create("http://original-host:1234/lookup/v2/topic/persistent/p/d/t");
+        URI redirect = result.toLookupRedirectUri(request);
+
+        assertFalse(redirect.getQuery() != null && redirect.getQuery().contains("listenerName="),
+                "query=" + redirect.getQuery());
+        assertEquals(redirect.getHost(), "gateway");
+        assertEquals(redirect.getPort(), 8000);
+    }
+
+    @Test
+    public void testToLookupRedirectUriInjectsExplicitAdvertisedListener() {
+        BrokerLookupData lookupData = newBrokerLookupData(singleListener());
+        LookupOptions options = LookupOptions.builder()
+                .advertisedListenerName(LISTENER_NAME)
+                .build();
+
+        LookupResult result = LookupResult.create(lookupData, options, true);
+        assertTrue(result.isRedirect());
+
+        URI request = URI.create("http://original-host:1234/lookup/v2/topic/persistent/p/d/t");
+        URI redirect = result.toLookupRedirectUri(request);
+
+        String query = redirect.getQuery();
+        assertNotNull(query);
+        assertTrue(query.contains("listenerName=" + LISTENER_NAME), "query=" + query);
     }
 
     @Test
