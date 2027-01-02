@@ -271,7 +271,8 @@ public class MessageImpl<T> implements TraceableMessage, Message<T> {
         long ledgerId = Long.parseLong(data[0]);
         long entryId = Long.parseLong(data[1]);
         if (data.length == 3) {
-            this.messageId = new BatchMessageIdImpl(ledgerId, entryId, -1, Integer.parseInt(data[2]));
+            int batchSize = msgMetadata.hasNumMessagesInBatch() ? msgMetadata.getNumMessagesInBatch() : 0;
+            this.messageId = new BatchMessageIdImpl(ledgerId, entryId, -1, Integer.parseInt(data[2]), batchSize, null);
         } else {
             this.messageId = new MessageIdImpl(ledgerId, entryId, -1);
         }

@@ -1585,6 +1585,7 @@ public class TopicsImpl extends BaseResource implements Topics {
                                                              BrokerEntryMetadata brokerEntryMetadata) {
         List<Message<byte[]>> ret = new ArrayList<>();
         int batchSize = Integer.parseInt(properties.get(BATCH_HEADER));
+        msgMetadataBuilder.setNumMessagesInBatch(batchSize);
         // The batch carries the first message's keys for routing. Other messages may have no keys.
         msgMetadataBuilder.clearPartitionKey().clearPartitionKeyB64Encoded().clearOrderingKey();
         ByteBuf buf = Unpooled.wrappedBuffer(data);
