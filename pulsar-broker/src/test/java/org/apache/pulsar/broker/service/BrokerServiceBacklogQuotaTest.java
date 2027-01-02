@@ -26,20 +26,28 @@ import static org.apache.pulsar.compaction.Compactor.COMPACTION_SUBSCRIPTION;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import io.prometheus.metrics.core.metrics.Histogram;
+import java.time.Clock;
+import java.time.Instant;
+import java.time.ZoneOffset;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.TreeMap;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.RejectedExecutionException;
 import org.apache.bookkeeper.mledger.ManagedCursor;
 import org.apache.bookkeeper.mledger.ManagedLedger;
+import org.apache.bookkeeper.mledger.ManagedLedgerConfig;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
 import org.apache.bookkeeper.mledger.PositionFactory;
+import org.apache.bookkeeper.mledger.proto.ManagedLedgerInfo.LedgerInfo;
 import org.apache.bookkeeper.mledger.util.MockClock;
 import org.apache.pulsar.broker.service.persistent.PersistentMessageExpiryMonitor;
 import org.apache.pulsar.broker.service.persistent.PersistentSubscription;
@@ -146,6 +154,94 @@ public class BrokerServiceBacklogQuotaTest {
             ageRead.completeExceptionally(failure);
             assertThat(check).failsWithin(5, SECONDS)
                     .withThrowableOfType(ExecutionException.class).havingCause().isSameAs(failure);
+        }
+    }
+
+    @DataProvider
+    public Object[][] producerSizePolicies() {
+        return new Object[][] {
+                {BacklogQuota.RetentionPolicy.producer_exception},
+                {BacklogQuota.RetentionPolicy.producer_request_hold}
+        };
+    }
+
+    private static PersistentTopic topicOverSizeQuota(Producer producer, BacklogQuota.RetentionPolicy sizePolicy,
+                                                       BacklogQuota.RetentionPolicy agePolicy) {
+        PersistentTopic topic = mock(PersistentTopic.class);
+        when(topic.isSizeBacklogExceeded()).thenReturn(true);
+        when(topic.getBacklogQuota(destination_storage)).thenReturn(BacklogQuota.builder()
+                .limitSize(1500).retentionPolicy(sizePolicy).build());
+        when(topic.getBacklogQuota(message_age)).thenReturn(BacklogQuota.builder()
+                .limitTime(60).retentionPolicy(agePolicy).build());
+        when(topic.getManagedLedger()).thenReturn(mock(ManagedLedger.class));
+        when(topic.getPersistentTopicMetrics()).thenReturn(new PersistentTopicMetrics());
+        when(topic.getProducers()).thenReturn(Map.of("producer", producer));
+        when(producer.disconnect()).thenReturn(CompletableFuture.completedFuture(null));
+        when(topic.updateOldPositionInfo()).thenReturn(CompletableFuture.completedFuture(null));
+        when(topic.checkTimeBacklogExceeded(false)).thenReturn(CompletableFuture.completedFuture(true));
+        return topic;
+    }
+
+    @Test(dataProvider = "producerSizePolicies")
+    public void testAgeEvictionRunsAfterProducerSizePolicy(BacklogQuota.RetentionPolicy sizePolicy)
+            throws Exception {
+        try (PulsarTestContext context = PulsarTestContext.builderForNonStartableContext().build()) {
+            context.getConfig().setPreciseTimeBasedBacklogQuotaCheck(true);
+            Producer producer = mock(Producer.class);
+            PersistentTopic topic = topicOverSizeQuota(producer, sizePolicy,
+                    BacklogQuota.RetentionPolicy.consumer_backlog_eviction);
+            var subscription = mock(PersistentSubscription.class);
+            var expiryMonitor = mock(PersistentMessageExpiryMonitor.class);
+            when(topic.getSubscriptions()).thenReturn(Map.of("sub", subscription));
+            when(subscription.getExpiryMonitor()).thenReturn(expiryMonitor);
+
+            context.getBrokerService().checkBacklogQuota(topic).get(5, SECONDS);
+
+            var order = inOrder(producer, expiryMonitor);
+            order.verify(producer).disconnect();
+            order.verify(expiryMonitor).expireMessages(54);
+        }
+    }
+
+    @Test(dataProvider = "producerSizePolicies")
+    public void testAgeEvictionSkipsExpiredLedgerAfterProducerSizePolicy(BacklogQuota.RetentionPolicy sizePolicy)
+            throws Exception {
+        try (PulsarTestContext context = PulsarTestContext.builderForNonStartableContext().build()) {
+            Producer producer = mock(Producer.class);
+            PersistentTopic topic = topicOverSizeQuota(producer, sizePolicy,
+                    BacklogQuota.RetentionPolicy.consumer_backlog_eviction);
+            ManagedLedger ledger = topic.getManagedLedger();
+            ManagedCursor cursor = mock(ManagedCursor.class);
+            var clock = Clock.fixed(Instant.ofEpochSecond(120), ZoneOffset.UTC);
+            var closed = new LedgerInfo().setLedgerId(1).setTimestamp(SECONDS.toMillis(1));
+            var open = new LedgerInfo().setLedgerId(2).setTimestamp(0);
+            var nextPosition = PositionFactory.create(2, -1);
+            when(ledger.getConfig()).thenReturn(new ManagedLedgerConfig().setClock(clock));
+            when(ledger.getSlowestConsumer()).thenReturn(cursor);
+            when(ledger.getLedgersInfo()).thenReturn(new TreeMap<>(Map.of(1L, closed, 2L, open)));
+            when(ledger.getLedgerInfo(1)).thenReturn(CompletableFuture.completedFuture(closed));
+            when(ledger.getLedgerInfo(2)).thenReturn(CompletableFuture.completedFuture(open));
+            when(cursor.getName()).thenReturn("sub");
+            when(cursor.getMarkDeletedPosition()).thenReturn(PositionFactory.create(1, -1), nextPosition);
+
+            context.getBrokerService().checkBacklogQuota(topic).get(5, SECONDS);
+
+            var order = inOrder(producer, cursor);
+            order.verify(producer).disconnect();
+            order.verify(cursor).markDelete(nextPosition, null);
+        }
+    }
+
+    @Test(dataProvider = "producerSizePolicies")
+    public void testProducerPoliciesDisconnectOnlyOnce(BacklogQuota.RetentionPolicy policy) throws Exception {
+        try (PulsarTestContext context = PulsarTestContext.builderForNonStartableContext().build()) {
+            Producer producer = mock(Producer.class);
+            PersistentTopic topic = topicOverSizeQuota(producer, policy, policy);
+
+            context.getBrokerService().checkBacklogQuota(topic).get(5, SECONDS);
+
+            verify(producer).disconnect();
+            verify(topic, never()).checkTimeBacklogExceeded(false);
         }
     }
 

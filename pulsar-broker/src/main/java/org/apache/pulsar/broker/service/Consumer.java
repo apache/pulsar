@@ -172,6 +172,9 @@ public class Consumer {
     private static final double avgPercent = 0.9;
     private final String clientAddress; // IP address only, no port number included
     private final MessageId startMessageId;
+    @Getter
+    @Setter
+    private boolean rollbackRequested;
     private final boolean isAcknowledgmentAtBatchIndexLevelEnabled;
 
     @Getter

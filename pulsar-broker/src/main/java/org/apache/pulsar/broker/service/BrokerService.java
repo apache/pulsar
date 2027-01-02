@@ -57,6 +57,8 @@ import java.io.IOException;
 import java.lang.reflect.Field;
 import java.net.InetSocketAddress;
 import java.net.SocketAddress;
+import java.net.URI;
+import java.nio.charset.StandardCharsets;
 import java.time.Clock;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -83,6 +85,7 @@ import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.concurrent.locks.ReadWriteLock;
@@ -95,6 +98,8 @@ import lombok.AccessLevel;
 import lombok.CustomLog;
 import lombok.Getter;
 import lombok.Setter;
+import org.apache.bookkeeper.client.BKException;
+import org.apache.bookkeeper.client.BookKeeper;
 import org.apache.bookkeeper.common.util.OrderedExecutor;
 import org.apache.bookkeeper.mledger.AsyncCallbacks.DeleteLedgerCallback;
 import org.apache.bookkeeper.mledger.AsyncCallbacks.OpenLedgerCallback;
@@ -105,8 +110,10 @@ import org.apache.bookkeeper.mledger.ManagedLedgerException;
 import org.apache.bookkeeper.mledger.ManagedLedgerException.ManagedLedgerFencedException;
 import org.apache.bookkeeper.mledger.ManagedLedgerException.ManagedLedgerNotFoundException;
 import org.apache.bookkeeper.mledger.ManagedLedgerFactory;
+import org.apache.bookkeeper.mledger.impl.LedgerMetadataUtils;
 import org.apache.bookkeeper.mledger.impl.NonAppendableLedgerOffloader;
 import org.apache.bookkeeper.mledger.impl.cache.RangeEntryCacheManagerImpl;
+import org.apache.bookkeeper.mledger.util.Errors;
 import org.apache.commons.collections4.MapUtils;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.commons.lang3.exception.ExceptionUtils;
@@ -118,6 +125,7 @@ import org.apache.pulsar.broker.PulsarServerException;
 import org.apache.pulsar.broker.PulsarService;
 import org.apache.pulsar.broker.ServiceConfiguration;
 import org.apache.pulsar.broker.ServiceConfiguration.RequestFrameMemoryMode;
+import org.apache.pulsar.broker.ServiceConfigurationUtils;
 import org.apache.pulsar.broker.TransactionMetadataStoreService;
 import org.apache.pulsar.broker.authentication.AuthenticationService;
 import org.apache.pulsar.broker.authorization.AuthorizationService;
@@ -125,6 +133,7 @@ import org.apache.pulsar.broker.cache.BundlesQuotas;
 import org.apache.pulsar.broker.delayed.DelayedDeliveryTrackerFactory;
 import org.apache.pulsar.broker.delayed.DelayedDeliveryTrackerLoader;
 import org.apache.pulsar.broker.delayed.InMemoryDelayedDeliveryTrackerFactory;
+import org.apache.pulsar.broker.delayed.bucket.BucketDelayedDeliveryTracker;
 import org.apache.pulsar.broker.intercept.BrokerInterceptor;
 import org.apache.pulsar.broker.intercept.ManagedLedgerInterceptorImpl;
 import org.apache.pulsar.broker.loadbalance.LoadManager;
@@ -292,6 +301,8 @@ public class BrokerService implements Closeable {
     // Multi-layer topics map:
     // Namespace --> Bundle --> topicName --> topic
     private final Map<String, Map<String, Map<String, Topic>>> multiLayerTopicsMap = new ConcurrentHashMap<>();
+    // Incremented whenever a bundle split/transfer refreshes the index so in-flight insertions retry.
+    private final AtomicLong topicStatsMapsRefreshVersion = new AtomicLong();
     private final Runnable cancelLocalMetadataStoreListener;
     private final Runnable cancelConfigurationMetadataStoreListener;
     private long numberOfNamespaceBundles = 0;
@@ -796,7 +807,8 @@ public class BrokerService implements Closeable {
             boolean isTls = "pulsar+ssl".equals(a.getAddress().getScheme());
             PulsarChannelInitializer.PulsarChannelOptions opts = PulsarChannelInitializer.PulsarChannelOptions.builder()
                             .enableTLS(isTls)
-                            .listenerName(a.getListenerName()).build();
+                            .listenerName(a.getListenerName())
+                            .defaultBinding(isLegacyPortBinding(serviceConfig, a)).build();
 
             ServerBootstrap b = defaultServerBootstrap.clone();
             PulsarChannelInitializer channelInitializer =
@@ -846,6 +858,29 @@ public class BrokerService implements Closeable {
         this.startSegmentLoadReporter();
         this.startClearInvalidateTopicNameCacheTask();
     }
+
+    private static boolean isLegacyPortBinding(ServiceConfiguration config, BindAddress bindAddress) {
+        String internalListenerName = StringUtils.defaultIfBlank(config.getInternalListenerName(),
+                ServiceConfiguration.DEFAULT_INTERNAL_LISTENER_NAME);
+        if (!StringUtils.equals(bindAddress.getListenerName(), internalListenerName)) {
+            return false;
+        }
+        URI address = bindAddress.getAddress();
+        if (config.getBrokerServicePort().isPresent()) {
+            URI legacy = URI.create(ServiceConfigurationUtils.brokerUrl(config.getBindAddress(),
+                    config.getBrokerServicePort().get()));
+            if (legacy.equals(address)) {
+                return true;
+            }
+        }
+        if (config.getBrokerServicePortTls().isPresent()) {
+            URI legacy = URI.create(ServiceConfigurationUtils.brokerUrlTls(config.getBindAddress(),
+                    config.getBrokerServicePortTls().get()));
+            return legacy.equals(address);
+        }
+        return false;
+    }
+
 
     /**
      * Start the periodic per-segment load reporter (PIP-483). On each tick this broker sweeps
@@ -1624,7 +1659,7 @@ public class BrokerService implements Closeable {
      * 2. If the topic metadata exists, the topic is created regardless of {@code createIfMissing}.
      * 3. If the topic metadata not exists, and {@code createIfMissing} is false,
      *    returns an empty Optional in a CompletableFuture. And this empty future not be added to the map.
-     * 4. Otherwise, use computeIfAbsent. It returns the existing topic or creates and adds a new topicFuture.
+     * 4. Otherwise, return the existing topic future or atomically install a new one before loading.
      *    Any exceptions will remove the topicFuture from the map.
      *
      * @param topicName The name of the topic, potentially including partition information.
@@ -1773,25 +1808,7 @@ public class BrokerService implements Closeable {
                     topicEventsDispatcher.notify(topicName.toString(), TopicEvent.LOAD, EventStage.BEFORE);
                 }
                 if (topicName.isPartitioned() || createIfMissing) {
-                    return topics.computeIfAbsent(topicName.toString(), (name) -> {
-                        topicEventsDispatcher
-                                .notify(topicName.toString(), TopicEvent.CREATE, EventStage.BEFORE);
-
-                        CompletableFuture<Optional<Topic>> res = createNonPersistentTopic(name);
-                        CompletableFuture<Optional<Topic>> eventFuture = res.thenApply(optTopic -> {
-                            if (optTopic.isEmpty()) {
-                                throw new CompletionException(new BrokerServiceException.TopicNotFoundException(
-                                        "Non-persistent topic does not exist: " + name));
-                            }
-                            return optTopic;
-                        });
-
-                        eventFuture = topicEventsDispatcher
-                                .notifyOnCompletion(eventFuture, topicName.toString(), TopicEvent.CREATE);
-                        topicEventsDispatcher
-                                .notifyOnCompletion(eventFuture, topicName.toString(), TopicEvent.LOAD);
-                        return res;
-                    });
+                    return getOrCreateNonPersistentTopic(topicName.toString());
                 }
                 CompletableFuture<Optional<Topic>> topicFuture = topics.get(topicName.toString());
                 if (topicFuture == null) {
@@ -2069,7 +2086,10 @@ public class BrokerService implements Closeable {
                         });
                         return config;
                     });
-            mlConfigFuture.thenAccept(config -> {
+            mlConfigFuture.thenCompose(config ->
+                    // The deletion of the managed ledger removes the cursors, and with them the IDs of these ledgers.
+                    deleteLedgersReferencedByCursors(tn, config).thenApply(__ -> config)
+            ).thenAccept(config -> {
                 getManagedLedgerFactoryForTopic(tn, config.getStorageClassName())
                         .asyncDelete(tn.getPersistenceNamingEncoding(),
                                 mlConfigFuture, new DeleteLedgerCallback() {
@@ -2085,13 +2105,100 @@ public class BrokerService implements Closeable {
                                     }
                                 }, null);
             }).exceptionally(ex1 -> {
-                log.error().attr("topic", topic).log("Failed to get managed ledger config for topic");
+                log.error().attr("topic", topic).exception(ex1)
+                        .log("Failed to delete the managed ledger of an unloaded topic");
                 future.completeExceptionally(ex1);
                 return null;
             });
          });
 
         return future;
+    }
+
+    /**
+     * Deletes the ledgers of an unloaded topic that only its cursors reference: the compacted ledger and the
+     * snapshots of the delayed messages. A cursor ledger or a property that can't be read doesn't fail the deletion,
+     * because a topic that can't be loaded must still be deletable.
+     */
+    private CompletableFuture<Void> deleteLedgersReferencedByCursors(TopicName topicName, ManagedLedgerConfig config) {
+        ManagedLedgerFactory factory = getManagedLedgerFactoryForTopic(topicName, config.getStorageClassName());
+        String managedLedgerName = topicName.getPersistenceNamingEncoding();
+        return pulsar.getPulsarResources().getTopicResources().getManagedLedgerCursorsFromStoreAsync(topicName)
+                .thenCompose(cursors -> {
+                    List<CompletableFuture<Void>> deletions = new ArrayList<>();
+                    for (String cursor : cursors.orElse(List.of())) {
+                        deletions.add(factory.getCursorPropertiesAsync(managedLedgerName, cursor)
+                                .thenCompose(properties -> deleteDelayedMessageSnapshots(topicName, properties)));
+                        if (PersistentTopic.isCompactionSubscription(cursor)) {
+                            deletions.add(factory.recoverMarkDeletePropertiesAsync(managedLedgerName, cursor, config)
+                                    .thenCompose(properties -> {
+                                        Long ledgerId = properties.get(Compactor.COMPACTED_TOPIC_LEDGER_PROPERTY);
+                                        return ledgerId == null ? CompletableFuture.completedFuture(null)
+                                                : deleteLedgerCreatedForTopic(topicName, ledgerId,
+                                                        LedgerMetadataUtils.METADATA_PROPERTY_COMPACTEDTOPIC);
+                                    }));
+                        }
+                    }
+                    return FutureUtil.waitForAll(deletions);
+                });
+    }
+
+    private CompletableFuture<Void> deleteDelayedMessageSnapshots(TopicName topicName,
+                                                                  Map<String, String> cursorProperties) {
+        List<CompletableFuture<Void>> deletions = new ArrayList<>();
+        cursorProperties.forEach((key, value) -> {
+            if (!key.startsWith(BucketDelayedDeliveryTracker.DELAYED_BUCKET_KEY_PREFIX)) {
+                return;
+            }
+            long ledgerId;
+            try {
+                ledgerId = Long.parseLong(value);
+            } catch (NumberFormatException e) {
+                log.warn().attr("topic", topicName).attr("bucketKey", key).attr("bucketId", value)
+                        .log("Skipping the delayed message snapshot of a deleted topic, its ledger ID is malformed");
+                return;
+            }
+            deletions.add(deleteLedgerCreatedForTopic(topicName, ledgerId,
+                    LedgerMetadataUtils.METADATA_PROPERTY_DELAYED_INDEX_TOPIC));
+        });
+        return FutureUtil.waitForAll(deletions);
+    }
+
+    /**
+     * Deletes a ledger whose ID was read from a cursor. The deletion can't be undone, so the ledger is kept unless its
+     * own metadata says that it was created for this topic.
+     *
+     * @param topicMetadataKey the key of the topic name in the custom metadata of the ledger
+     */
+    private CompletableFuture<Void> deleteLedgerCreatedForTopic(TopicName topicName, long ledgerId,
+                                                                String topicMetadataKey) {
+        BookKeeper bookKeeper = pulsar.getBookKeeperClient();
+        return bookKeeper.getLedgerMetadata(ledgerId).thenCompose(metadata -> {
+            if (!isNameOfTopic(metadata.getCustomMetadata().get(topicMetadataKey), topicName)) {
+                log.warn().attr("topic", topicName).attr("ledgerId", ledgerId)
+                        .log("Not deleting a ledger referenced by a deleted topic, it was not created for the topic");
+                return CompletableFuture.<Void>completedFuture(null);
+            }
+            return bookKeeper.newDeleteLedgerOp().withLedgerId(ledgerId).execute();
+        }).exceptionally(error -> {
+            if (Errors.isNoSuchLedgerExistsException(
+                    BKException.getExceptionCode(FutureUtil.unwrapCompletionException(error)))) {
+                return null;
+            }
+            throw FutureUtil.wrapToCompletionException(error);
+        });
+    }
+
+    /**
+     * Checks whether a topic name in the custom metadata of a ledger is the name of the given topic. It can be a short
+     * name, because the compact-topic command stores the name that it was called with.
+     */
+    private static boolean isNameOfTopic(byte[] storedName, TopicName topicName) {
+        if (storedName == null) {
+            return false;
+        }
+        String name = new String(storedName, StandardCharsets.UTF_8);
+        return TopicName.isValid(name) && topicName.equals(TopicName.get(name));
     }
 
     public CompletableFuture<ManagedLedgerFactory> getManagedLedgerFactoryForTopic(TopicName topicName) {
@@ -2140,13 +2247,29 @@ public class BrokerService implements Closeable {
                     });
     }
 
-    private CompletableFuture<Optional<Topic>> createNonPersistentTopic(String topic) {
+    private CompletableFuture<Optional<Topic>> getOrCreateNonPersistentTopic(String topic) {
+        // Publish the future before starting the load. Even an inline stats update must see its own cache entry.
         CompletableFuture<Optional<Topic>> topicFuture = new CompletableFuture<>();
+        var existing = topics.putIfAbsent(topic, topicFuture);
+        if (existing != null) {
+            return existing;
+        }
+        topicEventsDispatcher.notify(topic, TopicEvent.CREATE, EventStage.BEFORE);
         topicFuture.exceptionally(t -> {
             pulsarStats.recordTopicLoadFailed(TopicLoadFailureReason.OTHERS);
             pulsar.getExecutor().execute(() -> topics.remove(topic, topicFuture));
             return null;
         });
+        CompletableFuture<Optional<Topic>> eventFuture = topicFuture.thenApply(optTopic -> {
+            if (optTopic.isEmpty()) {
+                throw new CompletionException(new BrokerServiceException.TopicNotFoundException(
+                        "Non-persistent topic does not exist: " + topic));
+            }
+            return optTopic;
+        });
+        eventFuture = topicEventsDispatcher.notifyOnCompletion(eventFuture, topic, TopicEvent.CREATE);
+        topicEventsDispatcher.notifyOnCompletion(eventFuture, topic, TopicEvent.LOAD);
+
         final long topicCreateTimeMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime());
         NonPersistentTopic nonPersistentTopic;
         try {
@@ -2161,7 +2284,7 @@ public class BrokerService implements Closeable {
             topicFuture.completeExceptionally(e);
             return topicFuture;
         }
-        checkTopicNsOwnership(topic)
+        FutureUtil.supplySafely(() -> checkTopicNsOwnership(topic))
                 .thenCompose((__) -> validateTopicConsistency(TopicName.get(topic)))
                 .thenRun(() -> {
             nonPersistentTopic.initialize()
@@ -3241,19 +3364,9 @@ public class BrokerService implements Closeable {
     }
 
     private void addTopicToStatsMaps(TopicName topicName, Topic topic) {
+        long refreshVersion = topicStatsMapsRefreshVersion.get();
         pulsar.getNamespaceService().getBundleAsync(topicName)
-                .thenAccept(namespaceBundle -> {
-                    if (namespaceBundle != null) {
-                        synchronized (multiLayerTopicsMap) {
-                            String serviceUnit = namespaceBundle.toString();
-                            multiLayerTopicsMap.computeIfAbsent(topicName.getNamespace(),
-                                    __ -> new ConcurrentHashMap<>()
-                            ).computeIfAbsent(serviceUnit, __ -> new ConcurrentHashMap<>()
-                            ).put(topicName.toString(), topic);
-                        }
-                    }
-                    invalidateOfflineTopicStatCache(topicName);
-                })
+                .thenCompose(namespaceBundle -> addTopicToStatsMaps(topicName, topic, namespaceBundle, refreshVersion))
                 .exceptionally(ex -> {
                     log.warn()
                             .exception(ex)
@@ -3262,22 +3375,74 @@ public class BrokerService implements Closeable {
                 });
     }
 
+    private CompletableFuture<Void> addTopicToStatsMaps(TopicName topicName, Topic topic,
+                                                        NamespaceBundle namespaceBundle, long refreshVersion) {
+        if (namespaceBundle == null) {
+            invalidateOfflineTopicStatCache(topicName);
+            return CompletableFuture.completedFuture(null);
+        }
+        boolean retry;
+        boolean skipped = false;
+        synchronized (multiLayerTopicsMap) {
+            if (refreshVersion != topicStatsMapsRefreshVersion.get()) {
+                retry = true;
+            } else if (isTopicRemovedOrRemoving(topicName, topic)) {
+                retry = false;
+                skipped = true;
+            } else {
+                String serviceUnit = namespaceBundle.toString();
+                multiLayerTopicsMap.computeIfAbsent(topicName.getNamespace(),
+                        __ -> new ConcurrentHashMap<>()
+                ).computeIfAbsent(serviceUnit, __ -> new ConcurrentHashMap<>()
+                ).put(topicName.toString(), topic);
+                retry = false;
+            }
+        }
+        if (skipped) {
+            return CompletableFuture.completedFuture(null);
+        }
+        if (retry) {
+            // A split or transfer refreshed the index while this lookup was in flight. Re-resolve the current
+            // bundle instead of recreating an entry for the retired bundle.
+            long currentRefreshVersion = topicStatsMapsRefreshVersion.get();
+            return pulsar.getNamespaceService().getBundleAsync(topicName)
+                    .thenCompose(currentBundle ->
+                            addTopicToStatsMaps(topicName, topic, currentBundle, currentRefreshVersion));
+        }
+        invalidateOfflineTopicStatCache(topicName);
+        return CompletableFuture.completedFuture(null);
+    }
+
+    private boolean isTopicRemovedOrRemoving(TopicName topicName, Topic topic) {
+        if (!(topic instanceof AbstractTopic abstractTopic)) {
+            return false;
+        }
+        CompletableFuture<Optional<Topic>> createFuture = abstractTopic.getCreateFuture();
+        // Cleanup evicts the future before clearing the removal marker. Check the marker first so that
+        // cleanup finishing between the two reads cannot make a removed topic look live.
+        return createFuture != null && (topicCacheRemovalsInProgress.contains(createFuture)
+                || topics.get(topicName.toString()) != createFuture);
+    }
+
     public void refreshTopicToStatsMaps(NamespaceBundle oldBundle) {
         requireNonNull(oldBundle);
         try {
-            // retrieve all topics under existing old bundle
-            List<Topic> topics = getAllTopicsFromNamespaceBundle(oldBundle.getNamespaceObject().toString(),
-                    oldBundle.toString());
+            List<Topic> topics;
+            synchronized (multiLayerTopicsMap) {
+                topicStatsMapsRefreshVersion.incrementAndGet();
+                // retrieve all topics under existing old bundle
+                topics = getAllTopicsFromNamespaceBundle(oldBundle.getNamespaceObject().toString(),
+                        oldBundle.toString());
+                // remove old bundle from the map
+                final var namespaceTopicsMap = multiLayerTopicsMap.get(oldBundle.getNamespaceObject().toString());
+                if (namespaceTopicsMap != null) {
+                    namespaceTopicsMap.remove(oldBundle.toString());
+                }
+                pulsarStats.invalidBundleStats(oldBundle.toString());
+            }
             if (!isEmpty(topics)) {
                 // add topic under new split bundles which already updated into NamespaceBundleFactory.bundleCache
-                topics.stream().forEach(t -> {
-                    addTopicToStatsMaps(TopicName.get(t.getName()), t);
-                });
-                // remove old bundle from the map
-                synchronized (multiLayerTopicsMap) {
-                    multiLayerTopicsMap.get(oldBundle.getNamespaceObject().toString()).remove(oldBundle.toString());
-                    pulsarStats.invalidBundleStats(oldBundle.toString());
-                }
+                topics.forEach(t -> addTopicToStatsMaps(TopicName.get(t.getName()), t));
             }
         } catch (Exception e) {
             log.warn().exception(e).log("Got exception while refreshing topicStats map");
