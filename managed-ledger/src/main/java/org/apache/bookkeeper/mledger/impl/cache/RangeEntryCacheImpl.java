@@ -144,7 +144,7 @@ public class RangeEntryCacheImpl implements EntryCache {
         return ml.getName();
     }
 
-    @VisibleForTesting
+    @Override
     public InflightReadsLimiter getPendingReadsLimiter() {
         return manager.getInflightReadsLimiter();
     }
@@ -443,7 +443,7 @@ public class RangeEntryCacheImpl implements EntryCache {
                 .log("Reading entries in range");
 
         InflightReadsLimiter pendingReadsLimiter = getPendingReadsLimiter();
-        if (!acquirePermits || pendingReadsLimiter.isDisabled()) {
+        if (!acquirePermits || pendingReadsLimiter.isDisabled() || pendingReadsLimiter.hasReplayPermits(ctx)) {
             doAsyncReadEntriesByPosition(lh, firstPosition, lastPosition, numberOfEntries, maxSizeBytes,
                     expectedReadCount, originalCallback, ctx);
         } else {

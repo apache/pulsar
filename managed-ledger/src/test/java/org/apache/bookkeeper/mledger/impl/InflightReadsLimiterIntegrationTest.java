@@ -26,6 +26,7 @@ import io.netty.util.concurrent.DefaultThreadFactory;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
@@ -467,6 +468,133 @@ public class InflightReadsLimiterIntegrationTest extends MockedBookKeeperTestCas
         }
     }
 
+    @Test
+    public void testReplayDoesNotWaitForItsOwnPermits() throws Exception {
+        ManagedLedgerFactoryConfig factoryConfig = new ManagedLedgerFactoryConfig();
+        factoryConfig.setMaxCacheSize(0);
+        factoryConfig.setManagedLedgerMaxReadsInFlightSize(1500);
+        factoryConfig.setManagedLedgerMaxReadsInFlightPermitsAcquireTimeoutMillis(3000);
+        ManagedLedgerFactoryImpl factory = new ManagedLedgerFactoryImpl(metadataStore, bkc, factoryConfig);
+        try {
+            ManagedLedgerConfig config = defaultConfig();
+            config.setMaxEntriesPerLedger(1);
+            ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open("replay_permits", config);
+            ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("c1");
+            Position first = ledger.addEntry(new byte[1000]);
+            Position second = ledger.addEntry(new byte[1000]);
+            Assert.assertNotEquals(first.getLedgerId(), second.getLedgerId());
+            InflightReadsLimiter limiter = ((RangeEntryCacheManagerImpl) factory.getEntryCacheManager())
+                    .getInflightReadsLimiter();
+
+            // Each read fits alone, but the replay holds both entries until it can deliver them together.
+            HoldingReadEntriesCallback callback = new HoldingReadEntriesCallback();
+            cursor.asyncReplayEntries(Set.of(first, second), callback, null, true);
+            try {
+                List<Entry> entries = callback.entries.get(10, TimeUnit.SECONDS);
+                Assert.assertEquals(entries.stream().map(Entry::getPosition).toList(), List.of(first, second));
+                Assert.assertEquals(limiter.getRemainingBytes(), 0L);
+            } finally {
+                callback.entries.thenAccept(entries -> entries.forEach(Entry::release));
+            }
+            Assert.assertEquals(limiter.getRemainingBytes(), 1500L);
+        } finally {
+            factory.shutdown();
+        }
+    }
+
+    @Test
+    public void testReplayQueuesForCachedEntriesAndRangeTogether() throws Exception {
+        int entrySize = 1000;
+        long perEntry = entrySize + RangeEntryCacheImpl.BOOKKEEPER_READ_OVERHEAD_PER_ENTRY;
+        ManagedLedgerFactoryConfig factoryConfig = new ManagedLedgerFactoryConfig();
+        factoryConfig.setManagedLedgerMaxReadsInFlightSize(5 * perEntry);
+        factoryConfig.setManagedLedgerMaxReadsInFlightPermitsAcquireQueueSize(1);
+        factoryConfig.setCacheEvictionIntervalMs(3600_000);
+        ManagedLedgerFactoryImpl factory = new ManagedLedgerFactoryImpl(metadataStore, bkc, factoryConfig);
+        try {
+            ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open("queued_replay", defaultConfig());
+            ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("c1");
+            Position p0 = ledger.addEntry(new byte[entrySize]);
+            ledger.addEntry(new byte[entrySize]);
+            Position p2 = ledger.addEntry(new byte[entrySize]);
+            ledger.entryCache.clear();
+            Position p3 = ledger.addEntry(new byte[entrySize]);
+            Position p4 = ledger.addEntry(new byte[entrySize]);
+            Position p5 = ledger.addEntry(new byte[entrySize]);
+            Assert.assertTrue(ledger.entryCache.hasEntry(p3) && ledger.entryCache.hasEntry(p4)
+                    && ledger.entryCache.hasEntry(p5));
+            InflightReadsLimiter limiter = ((RangeEntryCacheManagerImpl) factory.getEntryCacheManager())
+                    .getInflightReadsLimiter();
+
+            // Hold two cached entries. The next replay needs four entries' worth of permits, including
+            // the gap at 1. It must queue without taking the permits for the cache hit at 5.
+            HoldingReadEntriesCallback holding = new HoldingReadEntriesCallback();
+            HoldingReadEntriesCallback queued = new HoldingReadEntriesCallback();
+            Object context = new Object();
+            try {
+                cursor.asyncReplayEntries(Set.of(p3, p4), holding, null);
+                try {
+                    holding.entries.get(10, TimeUnit.SECONDS);
+                    Assert.assertEquals(limiter.getRemainingBytes(), 3 * perEntry);
+                    cursor.asyncReplayEntries(Set.of(p0, p2, p5), queued, context, true);
+                    Assert.assertFalse(queued.entries.isDone());
+                    Assert.assertEquals(limiter.getRemainingBytes(), 3 * perEntry);
+
+                    // The queue is full. A throwing callback must receive the rejection only once.
+                    AtomicInteger failures = new AtomicInteger();
+                    HoldingReadEntriesCallback rejected = new HoldingReadEntriesCallback() {
+                        @Override
+                        public void readEntriesFailed(ManagedLedgerException exception, Object ctx) {
+                            failures.incrementAndGet();
+                            super.readEntriesFailed(exception, ctx);
+                            throw new IllegalStateException("replay failure callback threw");
+                        }
+                    };
+                    cursor.asyncReplayEntries(Set.of(p0, p2, p5), rejected, null);
+                    Assert.assertEquals(failures.get(), 1);
+                    Assert.assertTrue(rejected.entries.handle((entries, error) -> error).get(10, TimeUnit.SECONDS)
+                            instanceof ManagedLedgerException.TooManyRequestsException);
+                } finally {
+                    holding.entries.thenAccept(entries -> entries.forEach(Entry::release));
+                }
+                List<Entry> entries = queued.entries.get(10, TimeUnit.SECONDS);
+                Assert.assertSame(queued.context, context);
+                Assert.assertEquals(entries.stream().map(Entry::getPosition).toList(), List.of(p0, p2, p5));
+                Assert.assertEquals(limiter.getRemainingBytes(), perEntry);
+            } finally {
+                queued.entries.thenAccept(entries -> entries.forEach(Entry::release));
+            }
+            Assert.assertEquals(limiter.getRemainingBytes(), 5 * perEntry);
+        } finally {
+            factory.shutdown();
+        }
+    }
+
+    @Test
+    public void testReplayReleasesPermitsOnReadFailure() throws Exception {
+        ManagedLedgerFactoryConfig factoryConfig = new ManagedLedgerFactoryConfig();
+        factoryConfig.setManagedLedgerMaxReadsInFlightSize(1500);
+        ManagedLedgerFactoryImpl factory = new ManagedLedgerFactoryImpl(metadataStore, bkc, factoryConfig);
+        try {
+            ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open("failed_replay", defaultConfig());
+            ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("c1");
+            Position cached = ledger.addEntry(new byte[1000]);
+            Position missing = PositionFactory.create(cached.getLedgerId() + 1, 0);
+            Assert.assertTrue(ledger.entryCache.hasEntry(cached));
+
+            HoldingReadEntriesCallback callback = new HoldingReadEntriesCallback();
+            cursor.asyncReplayEntries(Set.of(cached, missing), callback, null);
+            callback.entries.thenAccept(entries -> entries.forEach(Entry::release));
+            Throwable failure = callback.entries.handle((entries, error) -> error).get(10, TimeUnit.SECONDS);
+            Assert.assertTrue(failure instanceof ManagedLedgerException.LedgerNotExistException);
+            InflightReadsLimiter limiter = ((RangeEntryCacheManagerImpl) factory.getEntryCacheManager())
+                    .getInflightReadsLimiter();
+            Assert.assertEquals(limiter.getRemainingBytes(), 1500L);
+        } finally {
+            factory.shutdown();
+        }
+    }
+
     @DataProvider
     public Object[][] continuationReadPaths() {
         return new Object[][]{{false, false}, {false, true}, {true, false}, {true, true}};
@@ -843,9 +971,11 @@ public class InflightReadsLimiterIntegrationTest extends MockedBookKeeperTestCas
     class HoldingReadEntriesCallback implements AsyncCallbacks.ReadEntriesCallback {
 
         CompletableFuture<List<Entry>> entries = new CompletableFuture<>();
+        Object context;
 
         @Override
         public void readEntriesComplete(List<Entry> entriesRead, Object ctx) {
+            context = ctx;
             entries.complete(entriesRead);
         }
 
