@@ -248,6 +248,42 @@ public class ClientDeduplicationTest extends SharedPulsarBaseTest {
         producer.close();
     }
 
+    @Test(timeOut = 60000)
+    public void testRestartedProducerBatchWithStoredAndNewSequenceIds() throws Exception {
+        String topic = newTopicName();
+        admin.namespaces().setDeduplicationStatus(getNamespace(), true);
+
+        ProducerBuilder<byte[]> producerBuilder = pulsarClient.newProducer().topic(topic).producerName("app")
+                .batchingMaxPublishDelay(300, TimeUnit.MILLISECONDS);
+        // The application sends messages 1 to 4 and stops before it has noted that 3 and 4 were stored.
+        try (Producer<byte[]> producer = producerBuilder.create()) {
+            for (int i = 1; i <= 4; i++) {
+                producer.newMessage().sequenceId(i).value(("message-" + i).getBytes()).send();
+            }
+        }
+
+        // After its restart it sends 3 and 4 again and continues with 5 and 6.
+        try (Producer<byte[]> producer = producerBuilder.create()) {
+            List<CompletableFuture<MessageId>> sends = new ArrayList<>();
+            for (int i = 3; i <= 6; i++) {
+                sends.add(producer.newMessage().sequenceId(i).value(("message-" + i).getBytes()).sendAsync());
+            }
+            for (CompletableFuture<MessageId> send : sends) {
+                send.get(20, TimeUnit.SECONDS);
+            }
+        }
+
+        List<String> storedMessages = new ArrayList<>();
+        try (Reader<byte[]> reader = pulsarClient.newReader().topic(topic)
+                .startMessageId(MessageId.earliest).create()) {
+            while (reader.hasMessageAvailable()) {
+                storedMessages.add(new String(reader.readNext(5, TimeUnit.SECONDS).getData()));
+            }
+        }
+        assertEquals(storedMessages, Arrays.asList("message-1", "message-2", "message-3", "message-4",
+                "message-5", "message-6"));
+    }
+
     @Test(timeOut = 30000)
     public void testProducerDeduplicationNonBatchAsync() throws Exception {
         String topic = newTopicName();
