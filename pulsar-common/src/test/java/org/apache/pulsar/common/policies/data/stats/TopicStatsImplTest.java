@@ -85,6 +85,55 @@ public class TopicStatsImplTest {
         assertEquals(aggregate.earliestMsgPublishTimeInBacklogs, expected);
     }
 
+    @DataProvider
+    public Object[][] partitionSubscriptionBacklogSizes() {
+        return new Object[][] {
+                {new long[] {-1, -1}, -1L},
+                {new long[] {-1, -1, -1, -1}, -1L},
+                {new long[] {-1, 100}, 100L},
+                {new long[] {100, -1}, 100L},
+                {new long[] {-1, 0}, 0L},
+                {new long[] {0, -1}, 0L},
+                {new long[] {0, 0}, 0L},
+                {new long[] {100, 200}, 300L},
+                {new long[] {-1, -1, 100, 200}, 300L},
+                {new long[] {100, -1, 200}, 300L}
+        };
+    }
+
+    @Test(dataProvider = "partitionSubscriptionBacklogSizes")
+    public void testSubscriptionBacklogSizeAcrossPartitions(long[] backlogSizes, long expected) {
+        PartitionedTopicStatsImpl aggregate = new PartitionedTopicStatsImpl();
+        for (long backlogSize : backlogSizes) {
+            TopicStatsImpl partition = new TopicStatsImpl();
+            SubscriptionStatsImpl subscription = new SubscriptionStatsImpl();
+            subscription.backlogSize = backlogSize;
+            partition.subscriptions.put("sub", subscription);
+            aggregate.add(partition);
+        }
+        assertEquals(aggregate.subscriptions.get("sub").backlogSize, expected);
+    }
+
+    @Test
+    public void testSubscriptionBacklogSizeAfterReset() {
+        PartitionedTopicStatsImpl aggregate = new PartitionedTopicStatsImpl();
+        TopicStatsImpl partition = new TopicStatsImpl();
+        SubscriptionStatsImpl subscription = new SubscriptionStatsImpl();
+        subscription.backlogSize = -1L;
+        partition.subscriptions.put("sub", subscription);
+        aggregate.add(partition);
+        assertEquals(aggregate.subscriptions.get("sub").backlogSize, -1L);
+
+        aggregate.reset();
+        aggregate.add(partition);
+        assertEquals(aggregate.subscriptions.get("sub").backlogSize, -1L);
+
+        aggregate.reset();
+        subscription.backlogSize = 100L;
+        aggregate.add(partition);
+        assertEquals(aggregate.subscriptions.get("sub").backlogSize, 100L);
+    }
+
     @Test
     public void testAddAggregatesPartitionTimestampsInEitherOrder() {
         TopicStatsImpl older = new TopicStatsImpl();
