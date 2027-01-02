@@ -25,6 +25,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.CALLS_REAL_METHODS;
 import static org.mockito.Mockito.any;
+import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doCallRealMethod;
 import static org.mockito.Mockito.doNothing;
@@ -68,6 +69,7 @@ import java.util.concurrent.CompletionException;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
@@ -1879,9 +1881,7 @@ public class ConsumerImplTest {
         consumer.setClientCnx(cnx);
         CompletableFuture<Void> close = consumer.closeAsync();
         retry.getValue().run();
-        assertThat(disconnectedSeek).isCompletedExceptionally();
-        assertThatThrownBy(disconnectedSeek::join)
-                .hasCauseInstanceOf(PulsarClientException.AlreadyClosedException.class);
+        assertFailedWithAlreadyClosed(disconnectedSeek);
 
         closeResponse.complete(null);
         close.join();
@@ -1889,6 +1889,126 @@ public class ConsumerImplTest {
         assertThat(closedSeek).isCompletedExceptionally();
         assertThatThrownBy(closedSeek::join).hasCauseInstanceOf(PulsarClientException.AlreadyClosedException.class);
         verify(scheduler).schedule(any(Runnable.class), anyLong(), any(TimeUnit.class));
+    }
+
+    @DataProvider
+    public static Object[][] reconnectedBeforeClose() {
+        return new Object[][]{{false}, {true}};
+    }
+
+    @Test(dataProvider = "reconnectedBeforeClose", timeOut = 30000)
+    public void testCloseFailsSeekThatWaitsForConnection(boolean reconnected) {
+        CompletableFuture<Void> seek = seekWithoutConnection();
+        CompletableFuture<Void> closeReturned = new CompletableFuture<Void>().orTimeout(5, TimeUnit.SECONDS);
+        CompletableFuture<Void> callback = seek.exceptionally(e -> closeReturned.join());
+        if (reconnected) {
+            // The broker does not answer the close request
+            consumer.setClientCnx(mockConnection(new CompletableFuture<>()));
+        }
+
+        consumer.closeAsync();
+        closeReturned.complete(null);
+
+        assertFailedWithAlreadyClosed(seek);
+        assertThat(callback).as("the close returns while a callback of the seek is blocked")
+                .succeedsWithin(10, TimeUnit.SECONDS);
+    }
+
+    @Test(timeOut = 30000)
+    public void testUnsubscribeFailsSeekThatWaitsForConnection() throws Exception {
+        CompletableFuture<Void> seek = seekWithoutConnection();
+        consumer.setClientCnx(mockConnection(CompletableFuture.completedFuture(null)));
+
+        consumer.unsubscribeAsync().get(5, TimeUnit.SECONDS);
+
+        assertFailedWithAlreadyClosed(seek);
+    }
+
+    @DataProvider
+    public static Object[][] nextSeekSentBeforeOldRetry() {
+        return new Object[][]{{false}, {true}};
+    }
+
+    @Test(dataProvider = "nextSeekSentBeforeOldRetry", timeOut = 30000)
+    public void testRetryOfSeekFailedByCloseLeavesNextSeekAlone(boolean nextSeekSent) {
+        ScheduledExecutorService scheduler = mock(ScheduledExecutorService.class);
+        ConsumerImpl<byte[]> reader = createNonDurableConsumer(scheduler, new MessageIdImpl(5, 7, -1));
+        List<String> startPositions = new ArrayList<>();
+        CompletableFuture<ProducerResponse> seekResponse = new CompletableFuture<>();
+        ClientCnx initial = mockSeekConnection(startPositions, seekResponse);
+        reader.connectionOpened(initial).join();
+        reader.connectionClosed(initial, Optional.of(0L), Optional.empty());
+        CompletableFuture<Void> failedSeek = reader.seekAsync(new MessageIdImpl(3, 1, -1));
+        ArgumentCaptor<Runnable> retries = ArgumentCaptor.forClass(Runnable.class);
+        verify(scheduler).schedule(retries.capture(), anyLong(), any(TimeUnit.class));
+        Runnable oldRetry = retries.getValue();
+
+        // A close while an unsubscribe is in flight fails the seek. The broker then rejects the unsubscribe,
+        // which leaves the consumer usable.
+        ClientCnx cnx = mockSeekConnection(startPositions, seekResponse);
+        reader.connectionOpened(cnx).join();
+        CompletableFuture<ProducerResponse> unsubscribeResponse = new CompletableFuture<>();
+        doAnswer(invocation -> {
+            invocation.<ByteBuf>getArgument(0).release();
+            return unsubscribeResponse;
+        }).when(cnx).sendRequestWithId(any(ByteBuf.class), anyLong());
+        CompletableFuture<Void> unsubscribe = reader.unsubscribeAsync();
+        reader.closeAsync();
+        assertFailedWithAlreadyClosed(failedSeek);
+        unsubscribeResponse.completeExceptionally(new PulsarClientException("unsubscribe rejected"));
+        assertThat(unsubscribe).isCompletedExceptionally();
+
+        // The consumer reconnects, and the next seek is sent at once or waits for its own retry.
+        reader.connectionClosed(cnx, Optional.of(0L), Optional.empty());
+        ClientCnx current = mockSeekConnection(startPositions, seekResponse);
+        if (nextSeekSent) {
+            reader.connectionOpened(current).join();
+        }
+        CompletableFuture<Void> nextSeek = reader.seekAsync(new MessageIdImpl(9, 3, -1));
+        if (!nextSeekSent) {
+            reader.connectionOpened(current).join();
+        }
+        clearInvocations(current);
+
+        oldRetry.run();
+        verify(current, never()).sendRequestWithId(any(ByteBuf.class), anyLong());
+        if (!nextSeekSent) {
+            verify(scheduler, times(2)).schedule(retries.capture(), anyLong(), any(TimeUnit.class));
+            retries.getValue().run();
+            verify(current).sendRequestWithId(any(ByteBuf.class), anyLong());
+        }
+
+        assertThat(nextSeek).isNotDone();
+        seekResponse.complete(null);
+        assertThat(nextSeek).isCompleted();
+        ClientCnx last = mockSeekConnection(startPositions, new CompletableFuture<>());
+        reader.connectionClosed(current, Optional.of(0L), Optional.empty());
+        reader.connectionOpened(last).join();
+        assertThat(startPositions).as("start position of each subscribe").last().isEqualTo("9:3");
+    }
+
+    // Starts a seek whose retry never runs, as when closing the client shuts down the executor.
+    private CompletableFuture<Void> seekWithoutConnection() {
+        ScheduledExecutorService scheduler = mock(ScheduledExecutorService.class);
+        when(consumer.getClient().getScheduledExecutorProvider().getExecutor()).thenReturn(scheduler);
+        CompletableFuture<Void> seek = consumer.seekAsync(1L);
+        verify(scheduler).schedule(any(Runnable.class), anyLong(), any(TimeUnit.class));
+        assertThat(seek).isNotDone();
+        return seek;
+    }
+
+    private static ClientCnx mockConnection(CompletableFuture<ProducerResponse> response) {
+        ClientCnx cnx = mock(ClientCnx.class);
+        doAnswer(invocation -> {
+            invocation.<ByteBuf>getArgument(0).release();
+            return response;
+        }).when(cnx).sendRequestWithId(any(ByteBuf.class), anyLong());
+        return cnx;
+    }
+
+    private static void assertFailedWithAlreadyClosed(CompletableFuture<Void> seek) {
+        assertThat(seek).failsWithin(5, TimeUnit.SECONDS).withThrowableOfType(ExecutionException.class)
+                .withCauseInstanceOf(PulsarClientException.AlreadyClosedException.class);
     }
 
     @Test(timeOut = 30000)

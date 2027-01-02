@@ -20,11 +20,25 @@ package org.apache.pulsar.client.impl;
 
 import java.net.URI;
 import java.net.URISyntaxException;
+import java.util.concurrent.Executor;
+import java.util.concurrent.ForkJoinPool;
 import java.util.concurrent.atomic.AtomicReferenceFieldUpdater;
 import java.util.function.UnaryOperator;
 import org.apache.commons.lang3.StringUtils;
 
 abstract class HandlerState {
+    // Completes the futures of operations failed on close. A blocked callback must not hold back the other
+    // futures, so use the common pool only when it has more than one worker; otherwise use a thread per task, as
+    // CompletableFuture's default async executor does on Java 21. On Java 25 that executor is always the common
+    // pool, which has a single worker on a host with 2 CPUs.
+    static final Executor CLOSE_FAILURE_EXECUTOR = ForkJoinPool.getCommonPoolParallelism() > 1
+            ? ForkJoinPool.commonPool()
+            : task -> {
+                Thread thread = new Thread(task, "pulsar-client-close-failure");
+                thread.setDaemon(true);
+                thread.start();
+            };
+
     protected final PulsarClientImpl client;
     protected final String topic;
     protected volatile URI redirectedClusterURI;
