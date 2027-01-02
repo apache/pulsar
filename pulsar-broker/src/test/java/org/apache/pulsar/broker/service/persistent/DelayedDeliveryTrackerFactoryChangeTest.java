@@ -20,11 +20,14 @@ package org.apache.pulsar.broker.service.persistent;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.doAnswer;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.Collectors;
 import lombok.Cleanup;
+import org.apache.bookkeeper.mledger.ManagedCursor;
 import org.apache.pulsar.broker.BrokerTestUtil;
 import org.apache.pulsar.broker.delayed.BucketDelayedDeliveryTrackerFactory;
 import org.apache.pulsar.broker.delayed.InMemoryDelayedDeliveryTrackerFactory;
@@ -106,6 +109,46 @@ public class DelayedDeliveryTrackerFactoryChangeTest extends ProducerConsumerBas
         delayedDelete.get();
 
         assertThat(admin.topics().getSubscriptions(topic)).containsExactlyInAnyOrder("sub", "other-sub");
+    }
+
+    @Test(dataProvider = "trueFalse", timeOut = 60_000)
+    public void testDelayedBucketUnsubscribeKeepsRecreatedCursor(boolean delaySnapshotDelete) throws Exception {
+        String topic = BrokerTestUtil.newUniqueName("persistent://public/default/testDelayedBucketUnsubscribe");
+        createBucketSnapshots(topic, "sub", "other-sub");
+        Class<?> factory = delaySnapshotDelete ? BucketDelayedDeliveryTrackerFactory.class : GatedBucketFactory.class;
+        restartBroker(config -> config.setDelayedDeliveryTrackerFactoryClassName(factory.getName()));
+        admin.lookups().lookupTopic(topic);
+        assertThat(getBucketSnapshots(topic, "sub")).isNotEmpty();
+
+        // Pause either the first snapshot deletion or the callback after the last property update.
+        CompletableFuture<Void> resume = delaySnapshotDelete ? pulsarTestContext.getMockBookKeeper().promiseAfter(0)
+                : ((GatedBucketFactory) pulsar.getBrokerService().getDelayedDeliveryTrackerFactory()).resume;
+        CompletableFuture<Void> first = admin.topics().deleteSubscriptionAsync(topic, "sub");
+        try {
+            Awaitility.await().until(() -> resume.getNumberOfDependents() > 0);
+            admin.topics().deleteSubscription(topic, "sub", true);
+            admin.topics().createSubscription(topic, "sub", MessageId.earliest);
+            admin.topics().updateSubscriptionProperties(topic, "sub", Map.of("generation", "new"));
+        } finally {
+            resume.complete(null);
+        }
+        first.get(10, TimeUnit.SECONDS);
+
+        // The subscription may still be in the topic's map even if its cursor was deleted.
+        admin.topics().unload(topic);
+        assertThat(admin.topics().getSubscriptions(topic)).containsExactlyInAnyOrder("sub", "other-sub");
+        assertThat(admin.topics().getSubscriptionProperties(topic, "sub")).containsEntry("generation", "new");
+    }
+
+    public static class GatedBucketFactory extends BucketDelayedDeliveryTrackerFactory {
+        private final AtomicBoolean first = new AtomicBoolean(true);
+        private final CompletableFuture<Void> resume = new CompletableFuture<>();
+
+        @Override
+        public CompletableFuture<Void> cleanResidualSnapshots(ManagedCursor cursor) {
+            CompletableFuture<Void> cleanup = super.cleanResidualSnapshots(cursor);
+            return first.getAndSet(false) ? cleanup.thenCompose(__ -> resume) : cleanup;
+        }
     }
 
     private void restartBrokerWithInMemoryTracker(String topic) throws Exception {
