@@ -23,8 +23,10 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.when;
 import com.google.common.util.concurrent.RateLimiter;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Deque;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -234,6 +236,103 @@ public class PerformanceTransactionEndTest {
         assertThat(exitCodes).containsExactly(0);
     }
 
+    /**
+     * With {@code --txn-disable}, a task's send can still be pending when the last task is counted.
+     * The run must wait for it before reporting the summary, so a late success or failure is counted.
+     */
+    @Test(dataProvider = "awaitSends", timeOut = 60000)
+    public void countsNonTransactionalSendThatFinishesAfterTheTaskLimit(boolean awaitSends)
+            throws Exception {
+        CompletableFuture<Object> heldSend = new CompletableFuture<>();
+        completions.schedule(() -> heldSend.complete(null), 200, TimeUnit.MILLISECONDS);
+        FakeTransactionalWorkers workers = new FakeTransactionalWorkers(awaitSends, () -> heldSend,
+                () -> CompletableFuture.completedFuture(null));
+        workers.arguments.isDisableTransaction = true;
+        workers.arguments.numMessagesReceivedPerTransaction = 0;
+        workers.arguments.numTransactions = 1;
+        workers.arguments.transactionTimeout = 5;
+
+        workers.run();
+
+        assertThat(workers.sent).as("messages sent").containsEntry(0, 1);
+        assertThat(workers.getMessagesSendSuccessfully()).as("messages send success").isEqualTo(1);
+        assertThat(workers.getMessagesSendFailed()).as("messages send failed").isZero();
+        assertThat(workers.violations).isEmpty();
+        assertThat(exitCodes).containsExactly(0);
+    }
+
+    @Test(dataProvider = "awaitSends", timeOut = 60000)
+    public void countsFailedNonTransactionalSendThatFinishesAfterTheTaskLimit(boolean awaitSends)
+            throws Exception {
+        CompletableFuture<Object> heldSend = new CompletableFuture<>();
+        completions.schedule(() -> heldSend.completeExceptionally(new IllegalStateException("send failed")),
+                200, TimeUnit.MILLISECONDS);
+        FakeTransactionalWorkers workers = new FakeTransactionalWorkers(awaitSends, () -> heldSend,
+                () -> CompletableFuture.completedFuture(null));
+        workers.arguments.isDisableTransaction = true;
+        workers.arguments.numMessagesReceivedPerTransaction = 0;
+        workers.arguments.numTransactions = 1;
+        workers.arguments.transactionTimeout = 5;
+
+        workers.run();
+
+        assertThat(workers.sent).as("messages sent").containsEntry(0, 1);
+        assertThat(workers.getMessagesSendSuccessfully()).as("messages send success").isZero();
+        assertThat(workers.getMessagesSendFailed()).as("messages send failed").isEqualTo(1);
+        assertThat(workers.violations).isEmpty();
+        assertThat(exitCodes).containsExactly(0);
+    }
+
+    /** A failed send must not cut the wait short and let another pending send miss the summary. */
+    @Test(dataProvider = "awaitSends", timeOut = 60000)
+    public void countsEveryNonTransactionalSendBeforeTheSummary(boolean awaitSends) throws Exception {
+        CompletableFuture<Object> failedSend = new CompletableFuture<>();
+        CompletableFuture<Object> slowSend = new CompletableFuture<>();
+        completions.schedule(() -> failedSend.completeExceptionally(new IllegalStateException("send failed")),
+                100, TimeUnit.MILLISECONDS);
+        completions.schedule(() -> slowSend.complete(null), 300, TimeUnit.MILLISECONDS);
+        Deque<CompletableFuture<Object>> sends = new ArrayDeque<>(List.of(failedSend, slowSend));
+        FakeTransactionalWorkers workers = new FakeTransactionalWorkers(awaitSends, sends::remove,
+                () -> CompletableFuture.completedFuture(null));
+        workers.arguments.isDisableTransaction = true;
+        workers.arguments.numMessagesReceivedPerTransaction = 0;
+        workers.arguments.numMessagesProducedPerTransaction = 2;
+        workers.arguments.numTransactions = 1;
+        workers.arguments.transactionTimeout = 5;
+
+        workers.run();
+
+        assertThat(workers.sent).as("messages sent").containsEntry(0, 2);
+        assertThat(workers.getMessagesSendSuccessfully()).as("messages send success").isEqualTo(1);
+        assertThat(workers.getMessagesSendFailed()).as("messages send failed").isEqualTo(1);
+        assertThat(workers.violations).isEmpty();
+        assertThat(exitCodes).containsExactly(0);
+    }
+
+    /** A held non-transactional send holds the run up for {@code --txn-timeout}, not forever. */
+    @Test(dataProvider = "awaitSends", timeOut = 60000)
+    public void givesUpOnNonTransactionalSendsAfterTheTransactionTimeout(boolean awaitSends)
+            throws Exception {
+        CompletableFuture<Object> heldSend = new CompletableFuture<>();
+        // Complete it after the assertion window so a regression cannot leave the test worker stuck.
+        completions.schedule(() -> heldSend.complete(null), 4, TimeUnit.SECONDS);
+        FakeTransactionalWorkers workers = new FakeTransactionalWorkers(awaitSends, () -> heldSend,
+                () -> CompletableFuture.completedFuture(null));
+        workers.arguments.isDisableTransaction = true;
+        workers.arguments.numMessagesReceivedPerTransaction = 0;
+        workers.arguments.numTransactions = 1;
+        workers.arguments.transactionTimeout = 1;
+
+        long start = System.nanoTime();
+        workers.run();
+        long elapsedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
+
+        assertThat(elapsedMillis).as("run time in ms").isBetween(500L, 3000L);
+        assertThat(workers.getMessagesSendSuccessfully()).as("messages send success").isZero();
+        assertThat(workers.getMessagesSendFailed()).as("messages send failed").isZero();
+        assertThat(exitCodes).containsExactly(0);
+    }
+
     /** An end that never completes holds the run up for {@code --txn-timeout}, not forever. */
     @Test(timeOut = 60000)
     public void givesUpOnTransactionEndsAfterTheTransactionTimeout() throws Exception {
@@ -368,7 +467,10 @@ public class PerformanceTransactionEndTest {
 
         private void record(Map<Integer, Integer> operations, String operation, Integer transaction) {
             if (transaction == null) {
-                violations.add(operation + " outside of a transaction");
+                if (!arguments.isDisableTransaction) {
+                    violations.add(operation + " outside of a transaction");
+                }
+                operations.merge(0, 1, Integer::sum);
                 return;
             }
             if (endedSet.contains(transaction)) {

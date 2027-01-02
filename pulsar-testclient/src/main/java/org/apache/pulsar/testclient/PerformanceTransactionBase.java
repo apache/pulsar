@@ -108,6 +108,8 @@ public abstract class PerformanceTransactionBase<ClientT, ProducerT, ConsumerT, 
     private final AtomicInteger workersReady = new AtomicInteger();
     /** Ends of the transactions ended so far that may still be in flight, awaited before the run reports done. */
     private final Queue<CompletableFuture<Void>> pendingTxnEnds = new ConcurrentLinkedQueue<>();
+    /** Non-transactional sends that may still be in flight, awaited before the run reports done. */
+    private final Queue<CompletableFuture<?>> pendingNonTxnSends = new ConcurrentLinkedQueue<>();
     /** Serializes permit polling so waiting test threads do not each spin on the rate limiter. */
     private final ReentrantLock permitLock = new ReentrantLock();
 
@@ -333,6 +335,7 @@ public abstract class PerformanceTransactionBase<ClientT, ProducerT, ConsumerT, 
                 // would cut off the transaction ends still in flight.
                 stopWorkers(executorService, testEndTime);
                 PerfClientUtils.awaitTransactionEnds(log, pendingTxnEnds, arguments.transactionTimeout);
+                PerfClientUtils.awaitTransactionSends(log, pendingNonTxnSends, arguments.transactionTimeout);
                 if (workersReady.get() == 0) {
                     log.error("No test thread finished setup before the test run ended");
                     PerfClientUtils.exit(1);
@@ -453,11 +456,18 @@ public abstract class PerformanceTransactionBase<ClientT, ProducerT, ConsumerT, 
             List<CompletableFuture<?>> pendingSends = new ArrayList<>();
             for (ProducerT producer : producers) {
                 for (int j = 0; j < arguments.numMessagesProducedPerTransaction; j++) {
-                    pendingSends.add(sendAndRecord(producer, payloadBytes, transaction));
+                    CompletableFuture<?> sendFuture = sendAndRecord(producer, payloadBytes, transaction);
+                    pendingSends.add(sendFuture);
+                    if (transaction == null) {
+                        // Non-transactional sends are not covered by a transaction end; keep
+                        // them until their result is counted, and normalize failures for allOf.
+                        pendingNonTxnSends.add(sendFuture.exceptionally(t -> null));
+                    }
                 }
             }
+            pendingNonTxnSends.removeIf(CompletableFuture::isDone);
 
-            if (awaitSendsBeforeEndingTransaction()) {
+            if (transaction != null && awaitSendsBeforeEndingTransaction()) {
                 // allOf().exceptionally() swallows individual send failures here — they are
                 // already counted by sendAndRecord.
                 try {
@@ -647,6 +657,18 @@ public abstract class PerformanceTransactionBase<ClientT, ProducerT, ConsumerT, 
     @VisibleForTesting
     long getTransactionsEndedSuccessfully() {
         return totalNumEndTxnOpSuccess.sum();
+    }
+
+    /** The count the summary reports as "message send success". */
+    @VisibleForTesting
+    long getMessagesSendSuccessfully() {
+        return numMessagesSendSuccess.sum();
+    }
+
+    /** The count the summary reports as "message send failed". */
+    @VisibleForTesting
+    long getMessagesSendFailed() {
+        return numMessagesSendFailed.sum();
     }
 
     private List<List<ConsumerT>> buildConsumers(ClientT client) throws Exception {

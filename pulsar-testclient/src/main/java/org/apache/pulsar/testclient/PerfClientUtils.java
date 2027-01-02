@@ -467,6 +467,32 @@ public class PerfClientUtils {
     }
 
     /**
+     * Wait for the sends a perf tool has issued before it reports the run done: the summary reads
+     * their outcome, and the exit that follows ends the process. The wait is bounded by
+     * {@code --txn-timeout}, as sends have no timeout by default and a broker that stopped answering
+     * must not hang the tool, and an interrupt ends it.
+     *
+     * @param log the tool's logger, for the warning when the wait gives up
+     * @param sends the sends, each completing normally once its outcome is counted
+     * @param timeoutSeconds the tool's {@code --txn-timeout}
+     */
+    static void awaitTransactionSends(Logger log, Collection<? extends CompletableFuture<?>> sends,
+                                      long timeoutSeconds) {
+        try {
+            CompletableFuture.allOf(sends.toArray(new CompletableFuture[0])).get(timeoutSeconds, TimeUnit.SECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        } catch (TimeoutException e) {
+            log.warn()
+                    .attr("timeoutSeconds", timeoutSeconds)
+                    .log("Gave up waiting for the sends at the end of the run");
+        } catch (ExecutionException e) {
+            // The sends count their own failures, so only a failure of that counting lands here.
+            log.warn().exception(e).log("Send failed");
+        }
+    }
+
+    /**
      * Check if the throwable or any of its causes is an InterruptedException.
      *
      * @param throwable the throwable to check
