@@ -33,6 +33,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import lombok.Cleanup;
 import org.apache.pulsar.cli.ClientApi;
 import org.apache.pulsar.client.api.ProducerAccessMode;
+import org.apache.pulsar.client.api.ProxyProtocol;
 import org.apache.pulsar.client.api.SubscriptionType;
 import org.apache.pulsar.zookeeper.LocalBookkeeperEnsemble;
 import org.testng.annotations.Test;
@@ -146,6 +147,32 @@ public class PulsarPerfTestToolTest {
         PerformanceConsumer consumer = parse("", "consume", "-sp", "EARLIEST", "my-topic");
         assertThat(consumer.subscriptionInitialPosition)
                 .isEqualTo(org.apache.pulsar.client.api.SubscriptionInitialPosition.Earliest);
+    }
+
+    @Test
+    public void testV5ProxyRequiresProtocol() throws Exception {
+        String conf = "brokerServiceUrl=pulsar+ssl://broker.example:6651\n";
+        String proxyUrl = "pulsar+ssl://proxy.example:6651";
+        PerformanceReader missing = parse(conf, "read", "--client-api", "V5", "--proxy-url", proxyUrl, "my-topic");
+        PerformanceReader blank = parse(conf + "proxyProtocol=SNI\n", "read", "--client-api", "V5",
+                "--proxy-url", proxyUrl, "--proxy-protocol", "  ", "my-topic");
+        for (PerformanceReader reader : List.of(missing, blank)) {
+            assertThatThrownBy(() -> PerfClientUtils.createV5ClientBuilderFromArguments(reader))
+                    .isInstanceOf(CommandLine.ParameterException.class)
+                    .hasMessageContaining("--proxy-protocol");
+        }
+    }
+
+    @Test
+    public void testV5ProxyDefaults() throws Exception {
+        String conf = "brokerServiceUrl=pulsar+ssl://broker.example:6651\n";
+        PerformanceReader direct = parse(conf + "proxyServiceUrl=\n", "read", "--client-api", "V5", "my-topic");
+        assertThat(PerfClientUtils.createV5ClientBuilderFromArguments(direct)).isNotNull();
+
+        PerformanceReader proxied = parse(conf + "proxyProtocol=SNI\n", "read", "--client-api", "V5",
+                "--proxy-url", "pulsar+ssl://proxy.example:6651", "my-topic");
+        assertThat(proxied.proxyProtocol).isEqualTo(ProxyProtocol.SNI);
+        assertThat(PerfClientUtils.createV5ClientBuilderFromArguments(proxied)).isNotNull();
     }
 
     @Test
