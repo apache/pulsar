@@ -138,6 +138,11 @@ public class FaultInjectionMetadataStore implements MetadataStoreExtended {
     }
 
     @Override
+    public CompletableFuture<Void> sync(String path) {
+        return store.sync(path);
+    }
+
+    @Override
     public CompletableFuture<Void> deleteRecursive(String path, Set<Option> opts) {
         Optional<MetadataStoreException> ex = programmedFailure(OperationType.DELETE, path);
         if (ex.isPresent()) {

@@ -123,6 +123,22 @@ public interface MetaStore {
     void asyncGetCursorInfo(String ledgerName, String cursorName, MetaStoreCallback<ManagedCursorInfo> callback);
 
     /**
+     * Get the cursor metadata after synchronizing with the metadata store, so that a read-back after a failed
+     * write does not observe a value older than a write that committed before this call.
+     *
+     * @param ledgerName
+     *            the name of the ManagedLedger
+     * @param cursorName
+     *            the name of the cursor
+     * @param callback
+     *            callback object
+     */
+    default void asyncGetCursorInfoAfterSync(String ledgerName, String cursorName,
+            MetaStoreCallback<ManagedCursorInfo> callback) {
+        asyncGetCursorInfo(ledgerName, cursorName, callback);
+    }
+
+    /**
      * Update the persisted position of a cursor.
      *
      * @param ledgerName
