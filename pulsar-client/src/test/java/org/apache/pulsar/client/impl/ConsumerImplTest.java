@@ -105,6 +105,7 @@ import org.apache.pulsar.client.api.PulsarClientException;
 import org.apache.pulsar.client.api.Schema;
 import org.apache.pulsar.client.api.SubscriptionMode;
 import org.apache.pulsar.client.api.SubscriptionType;
+import org.apache.pulsar.client.api.TypedMessageBuilder;
 import org.apache.pulsar.client.api.transaction.TxnID;
 import org.apache.pulsar.client.impl.conf.ClientConfigurationData;
 import org.apache.pulsar.client.impl.conf.ConsumerConfigurationData;
@@ -4178,36 +4179,62 @@ public class ConsumerImplTest {
                 .isEqualTo(10);
     }
 
-    @Test(timeOut = 10000)
-    public void testTruncatedBatchAtMaxRedeliverCountSkipsDlqCacheAndDelivery() throws Exception {
+    @DataProvider
+    public Object[][] truncatedBatchRedeliveries() {
+        return new Object[][] {{2, true}, {2, false}, {3, true}, {3, false}};
+    }
+
+    @Test(dataProvider = "truncatedBatchRedeliveries", timeOut = 10000)
+    @SuppressWarnings("unchecked")
+    public void testTruncatedBatchPreservesReadableMessagesForDeadLetter(int redeliveryCount,
+                                                                         boolean batchIndexAckEnabled)
+            throws Exception {
         ConsumerConfigurationData<byte[]> conf = new ConsumerConfigurationData<>();
         conf.setReceiverQueueSize(100);
+        conf.setBatchIndexAckEnabled(batchIndexAckEnabled);
         conf.setDeadLetterPolicy(DeadLetterPolicy.builder().maxRedeliverCount(2).build());
         conf.setAcknowledgementsGroupTimeMicros(0);
-        setupReadySharedConsumer(PERSISTENT_TOPIC, conf);
+        setupDirectSharedConsumer(PERSISTENT_TOPIC, conf);
         ClientCnx cnx = consumer.getClientCnx();
         List<BaseCommand> writtenCommands = captureWrittenCommands();
         int initialPermits = consumer.getAvailablePermits();
 
-        // At redeliveryCount == maxRedeliverCount, index 0 is buffered in pendingDeadLetterDeliveries before index 1
-        // fails; neither DLQ caching nor delivery may run after discarding the truncated batch.
-        deliverBatchFrameAndAssertReleased(cnx, 19L, 90L, 5, serializeSingleBatchEntry("dlq-candidate"), 2,
-                "maxRedeliverCount truncated batch");
+        ProducerBuilderImpl<byte[]> producerBuilder = mock(ProducerBuilderImpl.class, Mockito.RETURNS_SELF);
+        Producer<byte[]> producer = mock(Producer.class);
+        doReturn(producerBuilder).when(consumer.getClient()).newProducer(any(Schema.class));
+        when(producerBuilder.createAsync()).thenReturn(CompletableFuture.completedFuture(producer));
+        TypedMessageBuilder<byte[]> builder = mock(TypedMessageBuilder.class, Mockito.RETURNS_SELF);
+        doReturn(builder).when(producer).newMessage(any(Schema.class));
+        CompletableFuture<MessageId> send = new CompletableFuture<>();
+        when(builder.sendAsync()).thenReturn(send);
 
-        assertThat(writtenCommands).as("whole-entry discard ack written")
-                .extracting(BaseCommand::getType)
-                .containsExactly(BaseCommand.Type.ACK);
-        assertBatchDeserializeErrorAck(writtenCommands.get(0).getAck(), 19L, 90L);
-        assertThat(consumer.getPossibleSendToDeadLetterTopicMessages())
-                .as("truncated batch must not be cached for dead-letter processing")
-                .isEmpty();
-        consumer.internalPinnedExecutor.submit(() -> { }).get(5, TimeUnit.SECONDS);
-        assertThat(consumer.numMessagesInQueue())
-                .as("buffered pending dead-letter deliveries must not be delivered after discard")
-                .isZero();
-        assertThat(consumer.getAvailablePermits() - initialPermits)
-                .as("all 5 charged permits returned when buffered prefix is discarded")
-                .isEqualTo(5);
+        deliverBatchFrameAndAssertReleased(cnx, 19L, 90L, 5, serializeSingleBatchEntry("dlq-candidate"),
+                redeliveryCount, "truncated batch with a dead letter policy");
+
+        MessageIdImpl entryId = new MessageIdImpl(19L, 90L, -1);
+        assertThat(consumer.getPossibleSendToDeadLetterTopicMessages().get(entryId))
+                .as("only the readable message is cached for dead-letter processing").hasSize(1);
+        if (redeliveryCount == conf.getDeadLetterPolicy().getMaxRedeliverCount()) {
+            verify(builder, never()).sendAsync();
+            assertThat(consumer.getAvailablePermits() - initialPermits).as("only the tail is skipped").isEqualTo(4);
+            assertReceivesPayload("dlq-candidate", "last application delivery");
+            consumer.redeliverUnacknowledgedMessages(Set.of(entryId));
+        }
+        assertThat(consumer.numMessagesInQueue()).isZero();
+        assertThat(consumer.getAvailablePermits() - initialPermits).as("all permits returned once").isEqualTo(5);
+        verify(builder).value("dlq-candidate".getBytes(StandardCharsets.UTF_8));
+        verify(builder).sendAsync();
+        if (batchIndexAckEnabled) {
+            assertThat(writtenCommands).hasSize(1);
+            assertBatchDeserializeErrorAck(writtenCommands.get(0).getAck(), 19L, 90L, 0x01L);
+        } else {
+            assertThat(writtenCommands).as("no whole-entry ack while the DLQ send is pending").isEmpty();
+        }
+
+        send.complete(new MessageIdImpl(20L, 1L, -1));
+        assertThat(writtenCommands).hasSize(batchIndexAckEnabled ? 2 : 1);
+        assertWholeEntryIndividualAck(writtenCommands.get(writtenCommands.size() - 1).getAck(), 19L, 90L);
+        assertThat(consumer.getPossibleSendToDeadLetterTopicMessages()).isEmpty();
 
         deliverValidMessage(cnx, 19L, 91L, "after-dlq-truncated");
         assertReceivesPayload("after-dlq-truncated", "after dlq truncated batch");

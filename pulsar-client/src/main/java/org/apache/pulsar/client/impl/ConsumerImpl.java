@@ -2587,7 +2587,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                             .log("unable to obtain message in batch");
                     int remainingPermits = Math.max(0, chargedPermits - deliveredMessages);
                     discardCorruptedBatchTail(batchMessage, cnx, ackSetInMessageId, discardedBatchIndexes, i, batchSize,
-                            skippedPrefixIndexes, duplicatePrefixIndexes, deliveredMessages > 0,
+                            skippedPrefixIndexes, duplicatePrefixIndexes,
                             ValidationError.BatchDeSerializeError, remainingPermits);
                     break;
                 }
@@ -2633,11 +2633,12 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                     pendingDeadLetterDeliveries.add(message);
                 } else {
                     executeNotifyCallback(message);
-                    deliveredMessages++;
                 }
+                // Buffered deliveries also return their permits when the application consumes them.
+                deliveredMessages++;
             }
-            if (!failed && possibleToDeadLetter != null) {
-                // Publish the complete batch before an application callback can acknowledge it or close the consumer.
+            if (possibleToDeadLetter != null) {
+                // Cache all readable messages before a callback can acknowledge them or close the consumer.
                 boolean cached = cachePossibleDeadLetterMessages(batchMessage, possibleToDeadLetter, cnx);
                 if (redeliveryCount > deadLetterPolicy.getMaxRedeliverCount()) {
                     if (cached) {
@@ -3147,13 +3148,13 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
     private void discardCorruptedBatchTail(MessageIdImpl messageId, ClientCnx currentCnx,
                                            BitSet ackSetInMessageId, DiscardedBatchIndexes discardedBatchIndexes,
                                            int failedIndex, int batchSize, BitSet skippedPrefixIndexes,
-                                           BitSet duplicatePrefixIndexes, boolean anyDelivered,
+                                           BitSet duplicatePrefixIndexes,
                                            ValidationError validationError, int permits) {
         BitSetRecyclable pendingAckSet = null;
         boolean emptyAfterClear;
         synchronized (ackSetInMessageId) {
-            if (!anyDelivered || !hasRemainingPrefixBit(ackSetInMessageId, failedIndex,
-                    skippedPrefixIndexes, duplicatePrefixIndexes)) {
+            // A readable index may still be waiting for application delivery or a dead-letter send.
+            if (!hasRemainingPrefixBit(ackSetInMessageId, failedIndex, skippedPrefixIndexes, duplicatePrefixIndexes)) {
                 ackSetInMessageId.clear();
                 if (discardedBatchIndexes != null) {
                     discardedBatchIndexes.markEntryAcknowledged();
