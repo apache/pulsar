@@ -122,6 +122,7 @@ import org.apache.pulsar.common.policies.data.SubscribeRate;
 import org.apache.pulsar.common.policies.data.TenantInfoImpl;
 import org.apache.pulsar.common.policies.data.TopicStats;
 import org.apache.pulsar.common.policies.data.TopicType;
+import org.apache.pulsar.common.protocol.schema.IsCompatibilityResponse;
 import org.apache.pulsar.common.protocol.schema.PostSchemaPayload;
 import org.apache.pulsar.common.stats.AnalyzeSubscriptionBacklogResult;
 import org.apache.pulsar.common.util.ObjectMapperFactory;
@@ -2632,7 +2633,9 @@ public class PulsarAdminToolTest {
         verify(schemas).createSchema("persistent://tn1/ns1/tp1", input);
 
         cmdSchemas = new CmdSchemas(() -> admin);
-        cmdSchemas.run(split("compatibility -f " + schemaFile + " persistent://tn1/ns1/tp1"));
+        doReturn(new IsCompatibilityResponse(true, "FULL")).when(schemas)
+                .testCompatibility(anyString(), any(PostSchemaPayload.class));
+        assertTrue(cmdSchemas.run(split("compatibility -f " + schemaFile + " persistent://tn1/ns1/tp1")));
         input = new ObjectMapper().readValue(new File(schemaFile), PostSchemaPayload.class);
         verify(schemas).testCompatibility("persistent://tn1/ns1/tp1", input);
 
@@ -2654,6 +2657,40 @@ public class PulsarAdminToolTest {
         postSchemaPayload.setSchema(SchemaExtractor.getJsonSchemaInfo(schemaDefinition));
         postSchemaPayload.setProperties(schemaDefinition.getProperties());
         verify(schemas).createSchema("persistent://tn1/ns1/tp1", postSchemaPayload);
+    }
+
+    @Test
+    void schemasCompatibilityExitCode() throws Exception {
+        PulsarAdmin admin = Mockito.mock(PulsarAdmin.class);
+        Schemas schemas = Mockito.mock(Schemas.class);
+        doReturn(schemas).when(admin).schemas();
+        String schemaFile = PulsarAdminToolTest.class.getClassLoader()
+                .getResource("test_schema_create.json").getFile();
+        String command = "compatibility -f " + schemaFile + " persistent://tn1/ns1/tp1";
+
+        PrintStream originalOut = System.out;
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        try {
+            System.setOut(new PrintStream(out, true, StandardCharsets.UTF_8));
+
+            doReturn(new IsCompatibilityResponse(true, "FULL")).when(schemas)
+                    .testCompatibility(anyString(), any(PostSchemaPayload.class));
+            assertTrue(new CmdSchemas(() -> admin).run(split(command)));
+            String compatibleOutput = out.toString(StandardCharsets.UTF_8);
+            assertTrue(compatibleOutput.contains("\"compatibility\" : true"), compatibleOutput);
+            assertTrue(compatibleOutput.contains("\"schemaCompatibilityStrategy\" : \"FULL\""), compatibleOutput);
+
+            out.reset();
+            doReturn(new IsCompatibilityResponse(false, "FULL")).when(schemas)
+                    .testCompatibility(anyString(), any(PostSchemaPayload.class));
+            assertFalse(new CmdSchemas(() -> admin).run(split(command)));
+            String incompatibleOutput = out.toString(StandardCharsets.UTF_8);
+            assertTrue(incompatibleOutput.contains("\"compatibility\" : false"), incompatibleOutput);
+            assertTrue(incompatibleOutput.contains("\"schemaCompatibilityStrategy\" : \"FULL\""),
+                    incompatibleOutput);
+        } finally {
+            System.setOut(originalOut);
+        }
     }
 
     @Test
