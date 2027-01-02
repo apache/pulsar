@@ -1506,6 +1506,20 @@ public class ConsumerImplTest {
     }
 
     @Test
+    public void testTopicDomainIsNormalized() {
+        createConsumer(consumerConf, "Non-Persistent://tenant/ns1/my-topic");
+
+        assertThat(consumer.getTopic()).isEqualTo(topic);
+    }
+
+    @Test
+    public void testShortTopicNameIsKept() {
+        createConsumer(consumerConf, "my-topic");
+
+        assertThat(consumer.getTopic()).isEqualTo("my-topic");
+    }
+
+    @Test
     public void testSeekAsyncInternal() {
         ClientCnx cnx = mock(ClientCnx.class);
         CompletableFuture<ProducerResponse> clientReq = new CompletableFuture<>();

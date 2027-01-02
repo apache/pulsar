@@ -227,7 +227,7 @@ public class TopicName implements ServiceUnitId {
                             domain, tenant, namespacePortion, localName,
                             String.format("%04x-%04x-%d", segmentRange.start(), segmentRange.end(), segmentId));
                 } else {
-                    this.completeTopicName = completeTopicName;
+                    this.completeTopicName = normalizeDomain(domain, completeTopicName, index);
                 }
             }
 
@@ -578,7 +578,7 @@ public class TopicName implements ServiceUnitId {
     public static String toFullTopicName(String topic) {
         final int index = topic.indexOf("://");
         if (index >= 0) {
-            TopicDomain.getEnum(topic.substring(0, index));
+            final TopicDomain domain = TopicDomain.getEnum(topic.substring(0, index));
             final List<String> parts = splitBySlash(topic.substring(index + "://".length()), 4);
             if (parts.size() == 4) {
                 throw new IllegalArgumentException(
@@ -593,7 +593,7 @@ public class TopicName implements ServiceUnitId {
             if (StringUtils.isBlank(parts.get(2))) {
                 throw new IllegalArgumentException(topic + " has blank local topic");
             }
-            return topic; // it's a valid full topic name
+            return normalizeDomain(domain, topic, index); // it's a valid full topic name
         } else {
             List<String> parts = splitBySlash(topic, 0);
             if (parts.size() != 1 && parts.size() != 3) {
@@ -612,6 +612,17 @@ public class TopicName implements ServiceUnitId {
                 return "persistent://" + topic;
             }
         }
+    }
+
+    /**
+     * Returns the full topic name with its domain written as {@link TopicDomain#value()}, since
+     * {@link TopicDomain#getEnum(String)} ignores the case of the domain. The rest of the name is kept as it is.
+     */
+    private static String normalizeDomain(TopicDomain domain, String fullTopicName, int domainEnd) {
+        if (fullTopicName.startsWith(domain.value())) {
+            return fullTopicName;
+        }
+        return domain.value() + fullTopicName.substring(domainEnd);
     }
 
     /**

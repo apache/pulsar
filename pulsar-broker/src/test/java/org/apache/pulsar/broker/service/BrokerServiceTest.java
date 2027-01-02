@@ -186,6 +186,29 @@ public class BrokerServiceTest extends BrokerTestBase {
     private final Map<TopicName, Answer<?>> bundleLookupAnswers = new ConcurrentHashMap<>();
     private final Map<TopicName, Answer<?>> ownershipCheckerAnswers = new ConcurrentHashMap<>();
 
+    @DataProvider
+    public static Object[][] topicDomainSpellings() {
+        return new Object[][] {
+                {"persistent", "PERSISTENT"},
+                {"non-persistent", "Non-Persistent"},
+        };
+    }
+
+    @Test(dataProvider = "topicDomainSpellings")
+    public void testTopicIsLoadedOnceForAnyDomainSpelling(String domain, String otherSpelling) throws Exception {
+        BrokerService service = pulsar.getBrokerService();
+        String name = "://prop/ns-abc/testTopicIsLoadedOnceForAnyDomainSpelling-" + UUID.randomUUID();
+        // The broker has to own the namespace bundle before it can load the topic
+        admin.lookups().lookupTopic(domain + name);
+
+        Topic topic = service.getOrCreateTopic(otherSpelling + name).get(10, TimeUnit.SECONDS);
+
+        assertThat(topic.getName()).isEqualTo(domain + name);
+        assertThat(service.getOrCreateTopic(domain + name).get(10, TimeUnit.SECONDS)).isSameAs(topic);
+        assertThat(service.getTopics().keySet()).filteredOn(loadedTopic -> loadedTopic.endsWith(name))
+                .containsExactly(domain + name);
+    }
+
     @Test
     public void testTopicLoadTimeoutReason() {
         TopicLoadingContext context = new TopicLoadingContext(TopicName.get("persistent://public/default/test"), true,
