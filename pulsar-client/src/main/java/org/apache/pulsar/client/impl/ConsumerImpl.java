@@ -4108,8 +4108,8 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         // we haven't read yet. use startMessageId for comparison
         if (lastDequeuedMessageId == MessageId.earliest) {
             final MessageIdAdv startMessageId = this.startMessageId;
-            // For a compacted rollback, earliest is a placeholder for the broker's time-based cursor.
-            if (startMessageId == null || (readCompacted && startsFromRollbackPosition(startMessageId))) {
+            // For a rollback, earliest is a placeholder for the broker's time-based cursor.
+            if (startMessageId == null || startsFromRollbackPosition(startMessageId)) {
                 internalGetLastMessageIdAsync().thenAccept(response -> {
                     lastMessageIdInBroker = response.lastMessageId;
                     completehasMessageAvailableWithValue(booleanFuture,
