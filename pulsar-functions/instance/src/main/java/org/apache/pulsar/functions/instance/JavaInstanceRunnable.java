@@ -279,13 +279,14 @@ public class JavaInstanceRunnable implements AutoCloseable, Runnable {
                 this.componentType);
 
         // initialize the thread context
-        ThreadContext.put("function", FunctionCommon.getFullyQualifiedName(instanceConfig.getFunctionDetails()));
+        String functionName = FunctionCommon.getFullyQualifiedName(instanceConfig.getFunctionDetails());
+        ThreadContext.put("function", functionName);
         ThreadContext.put("functionname", instanceConfig.getFunctionDetails().getName());
         ThreadContext.put("instance", instanceConfig.getInstanceName());
 
         log.info()
-                .attr("function", instanceConfig.getFunctionDetails().getName())
-                .attr("details", instanceConfig.getFunctionDetails())
+                .attr("function", functionName)
+                .attr("instanceId", instanceConfig.getInstanceId())
                 .log("Starting Java Instance");
 
         // The worker validates this when the component is submitted; resolving it again also covers

@@ -474,7 +474,7 @@ public class FunctionRuntimeManager implements AutoCloseable {
                     }
                     if (workerInfo == null) {
                         log.warn().attr("instanceId", fullyQualifiedInstanceId)
-                            .attr("assignment", assignment)
+                            .attr("workerId", assignedWorkerId)
                             .attr("workerList", workerInfoList)
                             .log("Has not been assigned yet");
                         continue;
@@ -735,7 +735,8 @@ public class FunctionRuntimeManager implements AutoCloseable {
         } else {
             Assignment assignment = new Assignment();
             assignment.parseFrom(msg.getData());
-            log.info().attr("assignment", assignment)
+            log.info().attr("instanceId", () -> FunctionCommon.getFullyQualifiedInstanceId(assignment.getInstance()))
+                    .attr("workerId", assignment.getWorkerId())
                     .log("Received assignment update");
             processAssignment(assignment);
         }
@@ -954,7 +955,8 @@ public class FunctionRuntimeManager implements AutoCloseable {
             this.functionRuntimeInfos.put(fullyQualifiedInstanceId, functionRuntimeInfo);
         } else {
             //Somehow this function is already started
-            log.warn().attr("function", functionRuntimeInfo)
+            log.warn().attr("instanceId", fullyQualifiedInstanceId)
+                    .attr("workerId", assignment.getWorkerId())
                     .log("Function already running. Going to restart function.");
             this.conditionallyStopFunction(functionRuntimeInfo);
         }

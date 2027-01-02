@@ -400,7 +400,8 @@ public class SchedulerManager implements AutoCloseable {
                     MessageId messageId = publishNewAssignment(deleteCopy, true);
 
                     // Directly update in memory assignment cache since I am leader
-                    log.info().attr("assignment", assignment)
+                    log.info().attr("instanceId", fullyQualifiedInstanceId)
+                            .attr("workerId", assignment.getWorkerId())
                             .log("Deleting assignment");
                     functionRuntimeManager.deleteAssignment(fullyQualifiedInstanceId);
                     // update message id associated with current view of assignments map
@@ -429,7 +430,8 @@ public class SchedulerManager implements AutoCloseable {
                     MessageId messageId = publishNewAssignment(newAssignment, false);
 
                     // Directly update in memory assignment cache since I am leader
-                    log.info().attr("assignment", newAssignment)
+                    log.info().attr("instanceId", fullyQualifiedInstanceId)
+                            .attr("workerId", newAssignment.getWorkerId())
                             .log("Updating assignment");
                     functionRuntimeManager.processAssignment(newAssignment);
                     // update message id associated with current view of assignments map
@@ -464,7 +466,7 @@ public class SchedulerManager implements AutoCloseable {
         workerStatsManager.scheduleStrategyExecTimeStartEnd();
 
         assignments.addAll(unassignedInstances.getRight());
-        log.debug().attr("assignments", assignments)
+        log.debug().attr("assignmentCount", assignments.size())
                 .log("New assignments computed");
 
         isCompactionNeeded.set(!assignments.isEmpty());
@@ -473,7 +475,8 @@ public class SchedulerManager implements AutoCloseable {
             MessageId messageId = publishNewAssignment(assignment, false);
 
             // Directly update in memory assignment cache since I am leader
-            log.info().attr("assignment", assignment)
+            log.info().attr("instanceId", () -> FunctionCommon.getFullyQualifiedInstanceId(assignment.getInstance()))
+                    .attr("workerId", assignment.getWorkerId())
                     .log("Adding assignment");
             functionRuntimeManager.processAssignment(assignment);
             // update message id associated with current view of assignments map
@@ -521,7 +524,8 @@ public class SchedulerManager implements AutoCloseable {
         for (Assignment assignment : rebalancedAssignments) {
             MessageId messageId = publishNewAssignment(assignment, false);
             // Directly update in memory assignment cache since I am leader
-            log.info().attr("assignment", assignment)
+            log.info().attr("instanceId", () -> FunctionCommon.getFullyQualifiedInstanceId(assignment.getInstance()))
+                    .attr("workerId", assignment.getWorkerId())
                     .log("Rebalance - new assignment");
             functionRuntimeManager.processAssignment(assignment);
             // update message id associated with current view of assignments map
@@ -705,14 +709,16 @@ public class SchedulerManager implements AutoCloseable {
     }
 
     private MessageId publishNewAssignment(Assignment assignment, boolean deleted) {
+        String fullyQualifiedInstanceId = null;
         try {
-            String fullyQualifiedInstanceId = FunctionCommon.getFullyQualifiedInstanceId(assignment.getInstance());
+            fullyQualifiedInstanceId = FunctionCommon.getFullyQualifiedInstanceId(assignment.getInstance());
             // publish empty message with instance-id key so, compactor can delete and skip delivery of this instance-id
             // message
             return exclusiveProducer.newMessage().key(fullyQualifiedInstanceId)
                     .value(deleted ? "".getBytes() : assignment.toByteArray()).send();
         } catch (Exception e) {
-            log.error().attr("assignment", assignment)
+            log.error().attr("instanceId", fullyQualifiedInstanceId)
+                    .attr("workerId", assignment == null ? null : assignment.getWorkerId())
                     .attr("action", deleted ? "send" : "deleted")
                     .exception(e).log("Failed to process assignment update");
             throw new RuntimeException(e);

@@ -221,7 +221,7 @@ public class MetaStoreImpl implements MetaStore, Consumer<Notification> {
             MetaStoreCallback<Void> callback) {
         log.debug().attr("ledgerName", ledgerName)
                 .attr("version", stat)
-                .attr("content", mlInfo)
+                .attr("ledgers", () -> LedgerMetadataUtils.ledgerIds(mlInfo))
                 .log("Updating metadata");
 
         String path = PREFIX + ledgerName;
@@ -295,13 +295,13 @@ public class MetaStoreImpl implements MetaStore, Consumer<Notification> {
             expectedVersion = stat.getVersion();
             log.debug().attr("ledgerName", ledgerName)
                     .attr("cursorName", cursorName)
-                    .attr("info", info)
+                    .attr("cursorsLedgerId", info.getCursorsLedgerId())
                     .log("Creating consumer on meta-data store");
         } else {
             expectedVersion = -1;
             log.debug().attr("ledgerName", ledgerName)
                     .attr("cursorName", cursorName)
-                    .attr("info", info)
+                    .attr("cursorsLedgerId", info.getCursorsLedgerId())
                     .log("Updating consumer on meta-data store");
         }
         FutureUtil.supplySafely(() -> {
