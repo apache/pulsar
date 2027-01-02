@@ -119,6 +119,20 @@ public class PulsarAdminBuilderImplTest {
     }
 
     @Test
+    public void testPositiveSubMillisecondRequestTimeoutRoundsUp() {
+        PulsarAdminBuilderImpl builder = new PulsarAdminBuilderImpl();
+
+        builder.requestTimeout(500, TimeUnit.MICROSECONDS);
+        assertThat(builder.getConf().getRequestTimeoutMs()).isEqualTo(1);
+
+        builder.requestTimeout(1, TimeUnit.NANOSECONDS);
+        assertThat(builder.getConf().getRequestTimeoutMs()).isEqualTo(1);
+
+        builder.requestTimeout(3, TimeUnit.SECONDS);
+        assertThat(builder.getConf().getRequestTimeoutMs()).isEqualTo(3000);
+    }
+
+    @Test
     public void testLoadConfSetsAuthUsingAuthParamsProp() {
         Map<String, Object> confProps = new HashMap<>();
         confProps.put(AUTH_PLUGIN_CLASS_PROP, MOCK_AUTH_SECRET_PLUGIN_CLASS);
