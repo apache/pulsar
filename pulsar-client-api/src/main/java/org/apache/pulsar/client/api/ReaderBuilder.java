@@ -242,6 +242,16 @@ public interface ReaderBuilder<T> extends Cloneable {
      * application calls {@link Consumer#receive()}. Using a higher value could potentially increase the consumer
      * throughput at the expense of bigger memory utilization.
      *
+     * <p><b>Setting the reader queue size as zero</b>
+     * <ul>
+     * <li>Disables pre-fetching of messages. Neither {@link Reader#readNext(int, TimeUnit)} nor partitioned topics or
+     * multiple topics can be used when the reader queue size is zero. {@link Reader#readNext()} should not be
+     * interrupted when the reader queue size is zero.</li>
+     * <li>Doesn't support batch messages. If a reader receives a batch message, the reader stops working:
+     * {@link Reader#readNext()} throws {@link PulsarClientException} and {@link Reader#readNextAsync()} fails the
+     * returned future.</li>
+     * </ul>
+     *
      * <p>Default value is {@code 1000} messages and should be good for most use cases.
      *
      * @param receiverQueueSize
