@@ -392,7 +392,12 @@ public class FunctionConfigUtils {
         }
 
         functionDetails.setClientApi(FunctionCommon.convertClientApi(functionConfig.getClientApi()));
-        ClientApiResolver.resolve(functionDetails);
+        FunctionDetails.ClientApi clientApi = ClientApiResolver.resolve(functionDetails);
+        if (clientApi == FunctionDetails.ClientApi.V4 && functionConfig.getRuntime() == FunctionConfig.Runtime.JAVA
+                && Integer.valueOf(0).equals(functionConfig.getMaxMessageRetries())) {
+            throw new IllegalArgumentException(
+                    "maxMessageRetries must be at least 1 for a dead letter policy with the V4 Java client");
+        }
 
         return validateFunctionDetails(functionDetails);
     }

@@ -347,6 +347,28 @@ public class FunctionApiV3ResourceTest extends AbstractFunctionApiResourceTest {
     }
 
     @Test
+    public void testCreateJavaFunctionRejectsZeroMessageRetries() {
+        FunctionConfig config = createDefaultFunctionConfig();
+        config.setMaxMessageRetries(0);
+        String packageUrl = getPulsarApiExamplesNar().toURI().toString();
+
+        assertThatThrownBy(() -> registerFunction(TENANT, NAMESPACE, FUNCTION, null, null, packageUrl, config))
+                .isInstanceOf(RestException.class)
+                .hasMessageContaining("maxMessageRetries must be at least 1");
+    }
+
+    @Test
+    public void testUpdateJavaFunctionRejectsZeroMessageRetries() {
+        FunctionConfig update = new FunctionConfig();
+        update.setMaxMessageRetries(0);
+        update.setDeadLetterTopic("test-dlq");
+
+        assertThatThrownBy(() -> updateAndGetDetails(update))
+                .isInstanceOf(RestException.class)
+                .hasMessageContaining("maxMessageRetries must be at least 1");
+    }
+
+    @Test
     public void testUpdateBuiltinFunctionParallelism() {
         FunctionConfig update = new FunctionConfig();
         update.setParallelism(PARALLELISM + 1);
@@ -550,6 +572,8 @@ public class FunctionApiV3ResourceTest extends AbstractFunctionApiResourceTest {
     @Test
     public void testUpdateFunctionResetsDefaults() {
         var details = mockedFunctionMetadata.getFunctionDetails();
+        // Only the V5 client supports a dead letter policy with zero retries.
+        details.setClientApi(FunctionDetails.ClientApi.V5);
         details.getSource().setCleanupSubscription(true);
         details.setUserConfig("{\"a\":\"b\"}");
         details.setRetryDetails().setMaxMessageRetries(5);
