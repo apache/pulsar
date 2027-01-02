@@ -21,12 +21,15 @@ package org.apache.pulsar.functions.runtime.kubernetes;
 import static org.apache.pulsar.functions.runtime.RuntimeUtils.FUNCTIONS_INSTANCE_CLASSPATH;
 import static org.apache.pulsar.functions.utils.FunctionCommon.roundDecimal;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -45,6 +48,7 @@ import io.kubernetes.client.openapi.ApiException;
 import io.kubernetes.client.openapi.apis.AppsV1Api;
 import io.kubernetes.client.openapi.apis.CoreV1Api;
 import io.kubernetes.client.openapi.models.V1Container;
+import io.kubernetes.client.openapi.models.V1ObjectMeta;
 import io.kubernetes.client.openapi.models.V1PodList;
 import io.kubernetes.client.openapi.models.V1PodSpec;
 import io.kubernetes.client.openapi.models.V1PodTemplateSpec;
@@ -92,6 +96,7 @@ import org.mockito.Mockito;
 import org.testng.Assert;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeClass;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 /**
@@ -1463,6 +1468,57 @@ public class KubernetesRuntimeTest {
             // check that "--metrics_port 0" argument is passed
             assertTrue(container.getProcessArgs().stream().collect(Collectors.joining(" "))
                     .contains("--metrics_port 0"));
+        }
+    }
+
+    @DataProvider
+    public Object[][] serviceCreateResults() {
+        return new Object[][] {
+                {HttpURLConnection.HTTP_CONFLICT, "statefulset", 0},
+                {HttpURLConnection.HTTP_FORBIDDEN, "service", 0},
+                {HttpURLConnection.HTTP_CREATED, "statefulset", 1}
+        };
+    }
+
+    @Test(dataProvider = "serviceCreateResults")
+    public void testStartFailureOnlyDeletesNewService(int serviceStatus, String failedResource,
+                                                      int expectedServiceDeletes) throws Exception {
+        CoreV1Api coreApi = mock(CoreV1Api.class, Mockito.RETURNS_DEEP_STUBS);
+        AppsV1Api appsApi = mock(AppsV1Api.class, Mockito.RETURNS_DEEP_STUBS);
+        CoreV1Api.APIcreateNamespacedServiceRequest createService = mock();
+        when(coreApi.createNamespacedService(anyString(), any())).thenReturn(createService);
+        if (serviceStatus == HttpURLConnection.HTTP_CREATED) {
+            when(createService.execute()).thenReturn(new V1Service().metadata(new V1ObjectMeta().uid("new-service")));
+        } else {
+            when(createService.execute()).thenThrow(new ApiException(serviceStatus, "Cannot create Service"));
+        }
+        when(appsApi.createNamespacedStatefulSet(anyString(), any()).execute())
+                .thenThrow(new ApiException(HttpURLConnection.HTTP_FORBIDDEN, "Cannot create StatefulSet"));
+
+        // Allow any delete to complete so we can check which resources the failed start removed.
+        when(appsApi.readNamespacedStatefulSet(anyString(), anyString()).execute())
+                .thenThrow(new ApiException(HttpURLConnection.HTTP_NOT_FOUND, "Deleted"));
+        when(coreApi.listNamespacedPod(anyString()).labelSelector(anyString()).execute())
+                .thenReturn(new V1PodList().items(Collections.emptyList()));
+        CoreV1Api.APIdeleteNamespacedServiceRequest deleteService =
+                mock(CoreV1Api.APIdeleteNamespacedServiceRequest.class, Mockito.RETURNS_SELF);
+        when(coreApi.deleteNamespacedService(anyString(), anyString())).thenReturn(deleteService);
+        when(coreApi.readNamespacedService(anyString(), anyString()).execute())
+                .thenThrow(new ApiException(HttpURLConnection.HTTP_NOT_FOUND, "Deleted"));
+
+        factory = createKubernetesRuntimeFactory(null, 10, 1.0, 1.0);
+        factory.setCoreClient(coreApi);
+        factory.setAppsClient(appsApi);
+        InstanceConfig config = createJavaInstanceConfig(FunctionDetails.Runtime.JAVA, false);
+        KubernetesRuntime runtime = factory.createContainer(config, userJarFile, userJarFile, null, null, 30L);
+
+        assertThatThrownBy(runtime::start).isInstanceOf(RuntimeException.class)
+                .hasMessageContaining("Failed to create " + failedResource);
+        verify(appsApi, never()).deleteNamespacedStatefulSet(anyString(), anyString());
+        verify(coreApi, Mockito.times(expectedServiceDeletes)).deleteNamespacedService(anyString(), anyString());
+        if (expectedServiceDeletes == 1) {
+            verify(deleteService).body(argThat(options -> "new-service".equals(options.getPreconditions().getUid())));
+            verify(deleteService).execute();
         }
     }
 
