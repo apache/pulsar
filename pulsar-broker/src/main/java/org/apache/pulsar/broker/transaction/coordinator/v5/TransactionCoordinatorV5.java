@@ -165,7 +165,8 @@ public class TransactionCoordinatorV5 {
         this.cancelAssignmentSessionListener = pulsar.getLocalMetadataStore()
                 .registerCancellableSessionListener(this::onLeaderSessionEvent);
         this.localLeader = new TcLeader(pulsar.getBrokerId(), pulsar.getBrokerServiceUrl(),
-                pulsar.getBrokerServiceUrlTls(), pulsar.getSafeWebServiceAddress());
+                pulsar.getBrokerServiceUrlTls(), pulsar.getSafeWebServiceAddress(),
+                pulsar.getAdvertisedListeners());
         for (int partition = 0; partition < partitionCount; partition++) {
             final int p = partition;
             LeaderElection<TcLeader> election = pulsar.getCoordinationService().getLeaderElection(
