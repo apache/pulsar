@@ -20,7 +20,6 @@ package org.apache.pulsar.client.admin.internal;
 
 import static org.asynchttpclient.Dsl.post;
 import static org.asynchttpclient.Dsl.put;
-import com.google.gson.Gson;
 import jakarta.ws.rs.client.Entity;
 import jakarta.ws.rs.client.WebTarget;
 import jakarta.ws.rs.core.GenericType;
@@ -176,18 +175,24 @@ public class SinksImpl extends ComponentResource implements Sinks, Sink {
 
     @Override
     public CompletableFuture<Void> createSinkWithUrlAsync(SinkConfig sinkConfig, String pkgUrl) {
-        final FormDataMultiPart mp = new FormDataMultiPart();
-        mp.bodyPart(new FormDataBodyPart("url", pkgUrl, MediaType.TEXT_PLAIN_TYPE));
-        mp.bodyPart(new FormDataBodyPart("sinkConfig",
-                new Gson().toJson(sinkConfig),
-                MediaType.APPLICATION_JSON_TYPE));
-        CompletableFuture<Void> validationFuture = new CompletableFuture<>();
+        CompletableFuture<Void> future = new CompletableFuture<>();
         if (!validateSinkName(sinkConfig.getTenant(), sinkConfig.getNamespace(),
-                sinkConfig.getName(), validationFuture)) {
-            return validationFuture;
+                sinkConfig.getName(), future)) {
+            return future;
         }
-        WebTarget path = sink.path(sinkConfig.getTenant()).path(sinkConfig.getNamespace()).path(sinkConfig.getName());
-        return asyncPostRequest(path, Entity.entity(mp, MediaType.MULTIPART_FORM_DATA));
+        try {
+            final FormDataMultiPart mp = new FormDataMultiPart();
+            mp.bodyPart(new FormDataBodyPart("url", pkgUrl, MediaType.TEXT_PLAIN_TYPE));
+            mp.bodyPart(new FormDataBodyPart("sinkConfig",
+                    objectWriter().writeValueAsString(sinkConfig),
+                    MediaType.APPLICATION_JSON_TYPE));
+            WebTarget path = sink.path(sinkConfig.getTenant()).path(sinkConfig.getNamespace())
+                    .path(sinkConfig.getName());
+            return asyncPostRequest(path, Entity.entity(mp, MediaType.MULTIPART_FORM_DATA));
+        } catch (Exception e) {
+            future.completeExceptionally(getApiException(e));
+            return future;
+        }
     }
 
     @Override
@@ -285,7 +290,7 @@ public class SinksImpl extends ComponentResource implements Sinks, Sink {
             mp.bodyPart(new FormDataBodyPart("url", pkgUrl, MediaType.TEXT_PLAIN_TYPE));
             mp.bodyPart(new FormDataBodyPart(
                     "sinkConfig",
-                    new Gson().toJson(sinkConfig),
+                    objectWriter().writeValueAsString(sinkConfig),
                     MediaType.APPLICATION_JSON_TYPE));
             UpdateOptionsImpl options = (UpdateOptionsImpl) updateOptions;
             if (options != null) {

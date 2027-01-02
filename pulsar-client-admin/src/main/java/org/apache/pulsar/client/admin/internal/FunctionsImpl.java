@@ -21,7 +21,6 @@ package org.apache.pulsar.client.admin.internal;
 import static org.asynchttpclient.Dsl.get;
 import static org.asynchttpclient.Dsl.post;
 import static org.asynchttpclient.Dsl.put;
-import com.google.gson.Gson;
 import jakarta.ws.rs.client.Entity;
 import jakarta.ws.rs.client.InvocationCallback;
 import jakarta.ws.rs.client.WebTarget;
@@ -202,15 +201,21 @@ public class FunctionsImpl extends ComponentResource implements Functions {
 
     @Override
     public CompletableFuture<Void> createFunctionWithUrlAsync(FunctionConfig functionConfig, String pkgUrl) {
-        WebTarget path = functions.path(functionConfig.getTenant())
-                .path(functionConfig.getNamespace()).path(functionConfig.getName());
+        final CompletableFuture<Void> future = new CompletableFuture<>();
+        try {
+            WebTarget path = functions.path(functionConfig.getTenant())
+                    .path(functionConfig.getNamespace()).path(functionConfig.getName());
 
-        final FormDataMultiPart mp = new FormDataMultiPart();
-        mp.bodyPart(new FormDataBodyPart("url", pkgUrl, MediaType.TEXT_PLAIN_TYPE));
-        mp.bodyPart(new FormDataBodyPart(
-                "functionConfig", new Gson().toJson(functionConfig), MediaType.APPLICATION_JSON_TYPE));
-
-        return asyncPostRequest(path, Entity.entity(mp, MediaType.MULTIPART_FORM_DATA));
+            final FormDataMultiPart mp = new FormDataMultiPart();
+            mp.bodyPart(new FormDataBodyPart("url", pkgUrl, MediaType.TEXT_PLAIN_TYPE));
+            mp.bodyPart(new FormDataBodyPart(
+                    "functionConfig", objectWriter().writeValueAsString(functionConfig),
+                    MediaType.APPLICATION_JSON_TYPE));
+            return asyncPostRequest(path, Entity.entity(mp, MediaType.MULTIPART_FORM_DATA));
+        } catch (Exception e) {
+            future.completeExceptionally(getApiException(e));
+            return future;
+        }
     }
 
     @Override
