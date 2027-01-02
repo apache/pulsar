@@ -20,6 +20,9 @@ package org.apache.pulsar.broker.resourcegroup;
 
 import static org.apache.pulsar.common.util.Runnables.catchingAndLoggingThrowables;
 import com.google.common.annotations.VisibleForTesting;
+import com.google.common.collect.HashMultimap;
+import com.google.common.collect.Multimaps;
+import com.google.common.collect.SetMultimap;
 import io.prometheus.metrics.core.datapoints.Timer;
 import io.prometheus.metrics.core.metrics.Counter;
 import io.prometheus.metrics.core.metrics.Summary;
@@ -27,6 +30,7 @@ import io.prometheus.metrics.model.snapshots.SummarySnapshot;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
@@ -105,7 +109,7 @@ public class ResourceGroupService implements AutoCloseable{
       throws PulsarAdminException {
         this.checkRGCreateParams(rgName, rgConfig);
         ResourceGroup rg = new ResourceGroup(this, rgName, rgConfig);
-        resourceGroupsMap.put(rgName, rg);
+        addResourceGroup(rgName, rg);
     }
 
     /**
@@ -119,7 +123,24 @@ public class ResourceGroupService implements AutoCloseable{
                                     ResourceUsageConsumer rgConsumer) throws PulsarAdminException {
         this.checkRGCreateParams(rgName, rgConfig);
         ResourceGroup rg = new ResourceGroup(this, rgName, rgConfig, rgPublisher, rgConsumer);
-        resourceGroupsMap.put(rgName, rg);
+        addResourceGroup(rgName, rg);
+    }
+
+    private void addResourceGroup(String name, ResourceGroup group) {
+        resourceGroupsMap.put(name, group);
+        groupWaiters.removeAll(name).forEach(waiter -> waiter.complete(null));
+    }
+
+    /** Cancel the returned future when the topic stops waiting for this group. */
+    public CompletableFuture<Void> whenResourceGroupAvailable(String name) {
+        var waiter = new CompletableFuture<Void>();
+        groupWaiters.put(name, waiter);
+        waiter.whenComplete((__, ex) -> groupWaiters.remove(name, waiter));
+        // A group may have been loaded between the topic's lookup and the registration above.
+        if (resourceGroupsMap.containsKey(name)) {
+            waiter.complete(null);
+        }
+        return waiter;
     }
 
     /**
@@ -377,6 +398,7 @@ public class ResourceGroupService implements AutoCloseable{
         }
 
         resourceGroupsMap.clear();
+        groupWaiters.clear();
         tenantToRGsMap.clear();
         namespaceToRGsMap.clear();
         topicProduceStats.clear();
@@ -900,6 +922,8 @@ public class ResourceGroupService implements AutoCloseable{
 
     // Given a RG-name, get the resource-group
     private ConcurrentHashMap<String, ResourceGroup> resourceGroupsMap = new ConcurrentHashMap<>();
+    private final SetMultimap<String, CompletableFuture<Void>> groupWaiters =
+            Multimaps.synchronizedSetMultimap(HashMultimap.create());
 
     // Given a tenant-name, record its associated resource-group
     private ConcurrentHashMap<String, ResourceGroup> tenantToRGsMap = new ConcurrentHashMap<>();
