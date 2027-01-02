@@ -4236,7 +4236,10 @@ public class TopicPoliciesTest extends MockedPulsarServiceBaseTest {
                 .setReplicationClusters(topic, List.of()));
         assertThrows(PulsarAdminException.PreconditionFailedException.class, () -> admin.topics()
                 .setReplicationClusters(topic, null));
-
+        Assertions.assertThatThrownBy(() -> admin.topics().setReplicationClusters(
+                topic, List.of("test", "invalid-cluster")))
+                .isInstanceOf(PulsarAdminException.PreconditionFailedException.class)
+                .hasMessage("Invalid cluster id: invalid-cluster");
     }
 
     @Test

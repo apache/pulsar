@@ -19,6 +19,7 @@
 package org.apache.pulsar.broker.admin;
 
 import static org.apache.pulsar.common.naming.NamespaceName.SYSTEM_NAMESPACE;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
@@ -581,17 +582,7 @@ public class NamespacesTest extends MockedPulsarServiceBaseTest {
                     List.of("use", "invalid-cluster"), false));
             fail("should have failed");
         } catch (RestException e) {
-            assertEquals(e.getResponse().getStatus(), Status.FORBIDDEN.getStatusCode());
-        }
-
-        try {
-            asyncRequests(rsp -> namespaces.setNamespaceReplicationClusters(rsp, this.testTenant,
-                    this.testGlobalNamespaces.get(0).getLocalName(),
-                    List.of("use", "invalid-cluster"),  false));
-            fail("should have failed");
-        } catch (RestException e) {
-            // Ok, invalid-cluster is an invalid cluster id
-            assertEquals(e.getResponse().getStatus(), Status.FORBIDDEN.getStatusCode());
+            assertEquals(e.getResponse().getStatus(), Status.PRECONDITION_FAILED.getStatusCode());
         }
 
         // First remove usw from namespace replication clusters before removing from tenant
@@ -1397,6 +1388,19 @@ public class NamespacesTest extends MockedPulsarServiceBaseTest {
         admin.namespaces().createNamespace(namespace, 100);
         assertThrows(PulsarAdminException.PreconditionFailedException.class,
                 () -> admin.namespaces().setNamespaceReplicationClusters(namespace, Set.of(), false));
+        assertThatThrownBy(() -> admin.namespaces().setNamespaceReplicationClusters(
+                namespace, Set.of(testLocalCluster, "invalid-cluster"), false))
+                .isInstanceOf(PulsarAdminException.PreconditionFailedException.class)
+                .hasMessage("Invalid cluster id: invalid-cluster");
+    }
+
+    @Test
+    public void testSetNamespaceAllowedClustersWithUnknownCluster() {
+        String namespace = testLocalNamespaces.get(0).toString();
+        assertThatThrownBy(() -> admin.namespaces().setNamespaceAllowedClusters(
+                namespace, Set.of(testLocalCluster, "invalid-cluster")))
+                .isInstanceOf(PulsarAdminException.PreconditionFailedException.class)
+                .hasMessage("Invalid cluster id: invalid-cluster");
     }
 
     @Test
