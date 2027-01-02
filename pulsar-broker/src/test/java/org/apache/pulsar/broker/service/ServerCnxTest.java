@@ -203,6 +203,7 @@ import org.apache.pulsar.common.api.proto.CommandSubscribe.SubType;
 import org.apache.pulsar.common.api.proto.CommandSuccess;
 import org.apache.pulsar.common.api.proto.CommandWatchTcAssignmentsUpdate;
 import org.apache.pulsar.common.api.proto.CommandWatchTopicListSuccess;
+import org.apache.pulsar.common.api.proto.MarkerType;
 import org.apache.pulsar.common.api.proto.MessageMetadata;
 import org.apache.pulsar.common.api.proto.ProtocolVersion;
 import org.apache.pulsar.common.api.proto.ScalableConsumerType;
@@ -2685,6 +2686,56 @@ public class ServerCnxTest {
         } finally {
             completeHeldPublishes();
         }
+    }
+
+    @DataProvider
+    public Object[][] transactionMarkerSends() {
+        return new Object[][]{
+                // marker type, whether the SEND command has the transaction id, highest sequence id
+                {MarkerType.TXN_COMMIT, true, -1L},
+                {MarkerType.TXN_COMMIT, false, -1L},
+                {MarkerType.TXN_COMMIT, false, 0L},
+                {MarkerType.TXN_ABORT, true, -1L},
+                {MarkerType.TXN_ABORT, false, -1L},
+                {MarkerType.TXN_ABORT, false, 0L},
+        };
+    }
+
+    @Test(timeOut = 30000, dataProvider = "transactionMarkerSends")
+    public void testSendTransactionMarkerIsNotAllowed(MarkerType markerType, boolean txnIdInCommand,
+                                                      long highestSequenceId) throws Exception {
+        resetChannel();
+        setChannelConnected();
+
+        ByteBuf clientCommand = Commands.newProducer(successTopicName, 1 /* producer id */, 1 /* request id */,
+                "prod-name", Collections.emptyMap(), false);
+        channel.writeInbound(clientCommand);
+        assertTrue(getResponse() instanceof CommandProducerSuccess);
+
+        MessageMetadata messageMetadata = new MessageMetadata()
+                .setPublishTime(System.currentTimeMillis())
+                .setProducerName("prod-name")
+                .setSequenceId(0)
+                .setTxnidMostBits(1)
+                .setTxnidLeastBits(2)
+                .setMarkerType(markerType.getValue());
+        clientCommand = ByteBufPair.coalesce(Commands.newSend(1, 0, highestSequenceId, 1, txnIdInCommand ? 2 : -1,
+                txnIdInCommand ? 1 : -1, ChecksumType.Crc32c, -1, -1, messageMetadata, Unpooled.buffer(1024)));
+        channel.writeInbound(Unpooled.copiedBuffer(clientCommand));
+        clientCommand.release();
+
+        Object response = getResponse();
+        assertThat(response).isInstanceOf(CommandSendError.class);
+        assertThat(((CommandSendError) response).getError()).isEqualTo(ServerError.NotAllowedError);
+        assertThat(((CommandSendError) response).getMessage())
+                .isEqualTo("Transaction markers cannot be published by producers");
+        verify(ledgerMock, never()).asyncAddEntry(any(ByteBuf.class), anyInt(), any(), any());
+        verify(ledgerMock, never()).asyncAddEntry(any(ByteBuf.class), any(), any());
+
+        // The connection and the producer remain usable.
+        sendMessage();
+        assertThat(getResponse()).isInstanceOf(CommandSendReceipt.class);
+        channel.finish();
     }
 
     @Test(timeOut = 30000)

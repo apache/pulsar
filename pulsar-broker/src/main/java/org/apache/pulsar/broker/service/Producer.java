@@ -67,6 +67,7 @@ import org.apache.pulsar.common.policies.data.TopicOperation;
 import org.apache.pulsar.common.policies.data.stats.NonPersistentPublisherStatsImpl;
 import org.apache.pulsar.common.policies.data.stats.PublisherStatsImpl;
 import org.apache.pulsar.common.protocol.Commands;
+import org.apache.pulsar.common.protocol.Markers;
 import org.apache.pulsar.common.protocol.schema.SchemaVersion;
 import org.apache.pulsar.common.util.DateFormatter;
 import org.apache.pulsar.opentelemetry.OpenTelemetryAttributes;
@@ -328,6 +329,18 @@ public class Producer {
                 // sequence past it, which would make the resend of the corrupted message look like a duplicate.
                 fence();
             }
+            return false;
+        }
+
+        // Transaction commit and abort markers are written directly to the managed ledger by the broker.
+        if (Markers.isTxnMarker(Commands.peekMessageMetadata(headersAndPayload, "Check-Txn-Marker", -1))) {
+            // The buffer can be released before the task runs.
+            int msgSize = headersAndPayload.readableBytes();
+            cnx.execute(() -> {
+                cnx.getCommandSender().sendSendError(producerId, sequenceId, ServerError.NotAllowedError,
+                        "Transaction markers cannot be published by producers");
+                cnx.completedSendOperation(isNonPersistentTopic, msgSize);
+            });
             return false;
         }
 
