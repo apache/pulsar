@@ -23,6 +23,8 @@ import java.util.List;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.stream.Collectors;
@@ -71,6 +73,14 @@ public class ClusterResources extends BaseResources<ClusterData> {
         return getAsync(joinPath(BASE_CLUSTERS_PATH, clusterName));
     }
 
+    public CompletableFuture<List<String>> getNamespacesForClusterAsync(String tenant, String clusterName) {
+        return getChildrenAsync(joinPath(BASE_POLICIES_PATH, tenant, clusterName));
+    }
+
+    /**
+     * @deprecated Use {@link #getNamespacesForClusterAsync(String, String)} instead.
+     */
+    @Deprecated
     public List<String> getNamespacesForCluster(String tenant, String clusterName) throws MetadataStoreException {
         return getChildren(joinPath(BASE_POLICIES_PATH, tenant, clusterName));
     }
@@ -116,15 +126,19 @@ public class ClusterResources extends BaseResources<ClusterData> {
                 });
     }
 
+    /**
+     * @deprecated Use {@link #isClusterUsedAsync(String)} instead.
+     */
+    @Deprecated
     public boolean isClusterUsed(String clusterName) throws MetadataStoreException {
-        for (String tenant : getCache().getChildren(BASE_POLICIES_PATH).join()) {
-            if (!getCache().getChildren(joinPath(BASE_POLICIES_PATH, tenant, clusterName)).join().isEmpty()) {
-                // We found a tenant that has at least a namespace in this cluster
-                return true;
-            }
+        try {
+            return isClusterUsedAsync(clusterName).get(getOperationTimeoutSec(), TimeUnit.SECONDS);
+        } catch (ExecutionException e) {
+            throw (e.getCause() instanceof MetadataStoreException) ? (MetadataStoreException) e.getCause()
+                    : new MetadataStoreException(e.getCause());
+        } catch (Exception e) {
+            throw new MetadataStoreException("Failed to check if cluster is used: " + clusterName, e);
         }
-
-        return false;
     }
 
     public boolean clusterExists(String clusterName) throws MetadataStoreException {
