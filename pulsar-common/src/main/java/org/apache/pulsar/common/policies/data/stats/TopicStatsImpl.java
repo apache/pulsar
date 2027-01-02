@@ -296,6 +296,10 @@ public class TopicStatsImpl implements TopicStats {
         this.backlogSize += stats.backlogSize;
         this.publishRateLimitedTimes += stats.publishRateLimitedTimes;
         this.offloadedStorageSize += stats.offloadedStorageSize;
+        this.lastOffloadSuccessTimeStamp = Math.max(
+                this.lastOffloadSuccessTimeStamp, stats.lastOffloadSuccessTimeStamp);
+        this.lastOffloadFailureTimeStamp = Math.max(
+                this.lastOffloadFailureTimeStamp, stats.lastOffloadFailureTimeStamp);
         this.nonContiguousDeletedMessagesRanges += stats.nonContiguousDeletedMessagesRanges;
         this.nonContiguousDeletedMessagesRangesSerializedSize += stats.nonContiguousDeletedMessagesRangesSerializedSize;
         this.delayedMessageIndexSizeInBytes += stats.delayedMessageIndexSizeInBytes;
