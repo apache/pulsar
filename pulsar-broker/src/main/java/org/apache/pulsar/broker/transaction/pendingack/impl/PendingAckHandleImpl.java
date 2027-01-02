@@ -29,6 +29,7 @@ import io.netty.util.Timer;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.BitSet;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -771,6 +772,45 @@ public class PendingAckHandleImpl extends PendingAckHandleState implements Pendi
             }
             handleLowWaterMark.release();
         }
+    }
+
+    /**
+     * A redelivered batch skips indexes held by transactions. The client can report these as acknowledged,
+     * even omitting the ack set entirely when it acknowledges the last visible message.
+     */
+    public Position prepareIndividualAck(Position position, boolean trackBatchAcks) {
+        // A whole-entry ack normally needs neither the handle's lock nor a pending-ack entry.
+        if ((!trackBatchAcks || !AckSetStateUtil.hasAckSet(position))
+                && (!batchIndexAckEnabled || getPositionInPendingAck(position) == null)) {
+            return position;
+        }
+        synchronized (this) {
+            Position cursorPosition = excludePendingBatchIndexes(position);
+            if (trackBatchAcks && AckSetStateUtil.hasAckSet(cursorPosition)) {
+                syncBatchPositionAckSetForTransaction(cursorPosition);
+            }
+            return cursorPosition;
+        }
+    }
+
+    private Position excludePendingBatchIndexes(Position position) {
+        if (!batchIndexAckEnabled || individualAckOfTransaction == null || individualAckOfTransaction.isEmpty()) {
+            return position;
+        }
+        var pending = individualAckPositions.get(position);
+        if (pending == null || pending.right <= 0 || !AckSetStateUtil.hasAckSet(pending.left)) {
+            return position;
+        }
+        // Only acknowledge indexes that were still available before merging this ack. The cursor intersects
+        // this with its own ack set, so previously committed indexes stay acknowledged. Use the batch size
+        // supplied by the transaction since trailing zero words may be absent from the pending ack set.
+        BitSet remaining = BitSet.valueOf(getAckSetArrayOrNull(pending.left));
+        remaining.flip(0, pending.right);
+        long[] ackSet = getAckSetArrayOrNull(position);
+        if (ackSet != null) {
+            remaining.or(BitSet.valueOf(ackSet));
+        }
+        return createPositionWithAckSet(position.getLedgerId(), position.getEntryId(), remaining.toLongArray());
     }
 
     @Override

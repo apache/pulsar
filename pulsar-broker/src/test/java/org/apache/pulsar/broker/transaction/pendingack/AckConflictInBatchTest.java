@@ -34,6 +34,7 @@ import org.apache.pulsar.client.api.SubscriptionType;
 import org.apache.pulsar.client.api.transaction.Transaction;
 import org.testng.annotations.AfterClass;
 import org.testng.annotations.BeforeClass;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 /**
@@ -67,6 +68,79 @@ public class AckConflictInBatchTest extends TransactionTestBase {
             assertRejected(consumer, ids.get(0), other);
             assertNotDeliveredAfterAbort(consumer, other);
             owner.commit().get(10, TimeUnit.SECONDS);
+        }
+    }
+
+    @DataProvider
+    public Object[][] redeliveredBatchAcks() {
+        return new Object[][] {{true, 0}, {true, 1}, {true, 2}, {true, 9}, {false, 9}};
+    }
+
+    @Test(dataProvider = "redeliveredBatchAcks")
+    public void testAbortAfterPlainAckOfRedeliveredBatch(boolean batchIndexAck, int ackCount) throws Exception {
+        String topic = newTopic();
+        Transaction transaction = newTransaction();
+        List<MessageId> ids;
+        try (Consumer<Integer> first = subscribe(topic)) {
+            ids = sendAndReceive(topic, first, 10);
+            first.acknowledgeAsync(ids.get(0), transaction).get(10, TimeUnit.SECONDS);
+        }
+
+        // The dispatcher skips index 0 while the transaction is open.
+        try (Consumer<Integer> second = subscribe(topic, SubscriptionType.Shared, batchIndexAck)) {
+            for (int i = 1; i < ids.size(); i++) {
+                Message<Integer> message = second.receive(10, TimeUnit.SECONDS);
+                assertThat(message).isNotNull();
+                assertThat(message.getMessageId()).isEqualTo(ids.get(i));
+                if (i <= ackCount) {
+                    second.acknowledge(message);
+                }
+            }
+            assertThat(admin.topics().getStats(topic).getSubscriptions().get("sub").getUnackedMessages())
+                    .isEqualTo(ids.size() - 1 - ackCount);
+            transaction.abort().get(10, TimeUnit.SECONDS);
+        }
+
+        try (Consumer<Integer> consumer = subscribe(topic)) {
+            List<MessageId> expected = new ArrayList<>(ids);
+            expected.subList(1, 1 + ackCount).clear();
+            for (MessageId id : expected) {
+                Message<Integer> message = consumer.receive(10, TimeUnit.SECONDS);
+                assertThat(message).as("redelivery of %s after abort", id).isNotNull();
+                assertThat(message.getMessageId()).isEqualTo(id);
+            }
+            assertThat(consumer.receive(1, TimeUnit.SECONDS)).isNull();
+        }
+    }
+
+    @Test
+    public void testPlainAckWithTwoTransactionsInRedeliveredBatch() throws Exception {
+        String topic = newTopic();
+        Transaction committed = newTransaction();
+        Transaction aborted = newTransaction();
+        List<MessageId> ids;
+        try (Consumer<Integer> first = subscribe(topic)) {
+            ids = sendAndReceive(topic, first, 65);
+            first.acknowledge(ids.get(1));
+            first.acknowledgeAsync(ids.get(0), committed).get(10, TimeUnit.SECONDS);
+            first.acknowledgeAsync(ids.get(64), aborted).get(10, TimeUnit.SECONDS);
+        }
+        // The last word of the dispatcher's bitmap is empty and is omitted on the wire.
+        try (Consumer<Integer> second = subscribe(topic, SubscriptionType.Shared, false)) {
+            for (int i = 2; i < 64; i++) {
+                Message<Integer> message = second.receive(10, TimeUnit.SECONDS);
+                assertThat(message).isNotNull();
+                assertThat(message.getMessageId()).isEqualTo(ids.get(i));
+                second.acknowledge(message);
+            }
+            committed.commit().get(10, TimeUnit.SECONDS);
+            aborted.abort().get(10, TimeUnit.SECONDS);
+        }
+        try (Consumer<Integer> consumer = subscribe(topic)) {
+            Message<Integer> message = consumer.receive(10, TimeUnit.SECONDS);
+            assertThat(message).isNotNull();
+            assertThat(message.getMessageId()).isEqualTo(ids.get(64));
+            assertThat(consumer.receive(1, TimeUnit.SECONDS)).isNull();
         }
     }
 
@@ -175,11 +249,15 @@ public class AckConflictInBatchTest extends TransactionTestBase {
     }
 
     private Consumer<Integer> subscribe(String topic, SubscriptionType type) throws Exception {
+        return subscribe(topic, type, true);
+    }
+
+    private Consumer<Integer> subscribe(String topic, SubscriptionType type, boolean batchIndexAck) throws Exception {
         return pulsarClient.newConsumer(Schema.INT32)
                 .topic(topic)
                 .subscriptionName("sub")
                 .subscriptionType(type)
-                .enableBatchIndexAcknowledgment(true)
+                .enableBatchIndexAcknowledgment(batchIndexAck)
                 .acknowledgmentGroupTime(0, TimeUnit.MILLISECONDS)
                 .isAckReceiptEnabled(true)
                 .subscribe();

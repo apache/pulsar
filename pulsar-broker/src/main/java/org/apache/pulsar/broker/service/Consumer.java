@@ -55,6 +55,7 @@ import org.apache.pulsar.broker.authentication.AuthenticationDataSubscription;
 import org.apache.pulsar.broker.loadbalance.extensions.data.BrokerLookupData;
 import org.apache.pulsar.broker.service.persistent.PersistentSubscription;
 import org.apache.pulsar.broker.service.persistent.PersistentTopic;
+import org.apache.pulsar.broker.transaction.pendingack.impl.PendingAckHandleImpl;
 import org.apache.pulsar.client.api.MessageId;
 import org.apache.pulsar.client.api.transaction.TxnID;
 import org.apache.pulsar.common.api.proto.CommandAck;
@@ -953,20 +954,12 @@ public class Consumer {
      * Build the position from the message id, syncing batch index ack state if needed.
      */
     private Position buildPosition(MessageIdData msgId) {
-        if (msgId.getAckSetsCount() > 0) {
-            long[] ackSets = new long[msgId.getAckSetsCount()];
-            for (int j = 0; j < msgId.getAckSetsCount(); j++) {
-                ackSets[j] = msgId.getAckSetAt(j);
-            }
-            Position position =
-                    AckSetStateUtil.createPositionWithAckSet(msgId.getLedgerId(), msgId.getEntryId(), ackSets);
-            if (isTransactionEnabled() && Subscription.isIndividualAckMode(subType)) {
-                ((PersistentSubscription) subscription)
-                        .syncBatchPositionBitSetForPendingAck(position);
-            }
-            return position;
+        Position position = getAckPosition(false, msgId);
+        if (subscription instanceof PersistentSubscription persistentSubscription
+                && persistentSubscription.getPendingAckHandle() instanceof PendingAckHandleImpl handle) {
+            return handle.prepareIndividualAck(position, Subscription.isIndividualAckMode(subType));
         }
-        return PositionFactory.create(msgId.getLedgerId(), msgId.getEntryId());
+        return position;
     }
 
     /**
@@ -978,19 +971,20 @@ public class Consumer {
             return batchSize;
         }
 
-        long[] ackSets = new long[msgId.getAckSetsCount()];
-        for (int j = 0; j < msgId.getAckSetsCount(); j++) {
-            ackSets[j] = msgId.getAckSetAt(j);
-        }
         if (!isAcknowledgmentAtBatchIndexLevelEnabled || !Subscription.isIndividualAckMode(subType)
                 || !consumer.getPendingAcks().contains(position.getLedgerId(), position.getEntryId())) {
             return 0;
         }
         long[] cursorAckSet = getCursorAckSet(position);
         if (cursorAckSet == null) {
-            return batchSize - LongArrayAckSets.cardinality(ackSets);
+            // The pending count and the client's bitmap both exclude indexes skipped on redelivery.
+            int remaining = 0;
+            for (int i = 0; i < msgId.getAckSetsCount(); i++) {
+                remaining += Long.bitCount(msgId.getAckSetAt(i));
+            }
+            return batchSize - remaining;
         }
-        return LongArrayAckSets.cardinalityOfDifference(cursorAckSet, ackSets);
+        return LongArrayAckSets.cardinalityOfDifference(cursorAckSet, AckSetStateUtil.getAckSetArrayOrNull(position));
     }
 
     private long getAckedCountForTransactionAck(int batchSize, long[] ackSets) {
