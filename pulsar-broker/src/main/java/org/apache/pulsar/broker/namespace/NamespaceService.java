@@ -1568,7 +1568,7 @@ public class NamespaceService implements AutoCloseable {
                         NamespaceService::mergeTopicsAndPartitions);
     }
 
-    private boolean usesDefaultBundleEnumeration(NamespaceBundle bundle) {
+    public boolean usesDefaultBundleEnumeration(NamespaceBundle bundle) {
         // Custom services may override the enumeration methods, and custom bundles may override includes().
         return getClass() == NamespaceService.class && bundle.getClass() == NamespaceBundle.class
                 && bundle.getNamespaceBundleFactory() == bundleFactory;

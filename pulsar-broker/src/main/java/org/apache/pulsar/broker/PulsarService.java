@@ -108,6 +108,7 @@ import org.apache.pulsar.broker.resourcegroup.ResourceUsageTopicTransportManager
 import org.apache.pulsar.broker.resourcegroup.ResourceUsageTransportManager;
 import org.apache.pulsar.broker.resources.ClusterResources;
 import org.apache.pulsar.broker.resources.PulsarResources;
+import org.apache.pulsar.broker.resources.TopicResources;
 import org.apache.pulsar.broker.rest.Topics;
 import org.apache.pulsar.broker.service.BrokerService;
 import org.apache.pulsar.broker.service.HealthChecker;
@@ -170,13 +171,17 @@ import org.apache.pulsar.client.util.ScheduledExecutorProvider;
 import org.apache.pulsar.common.conf.InternalConfigurationData;
 import org.apache.pulsar.common.configuration.PulsarConfigurationLoader;
 import org.apache.pulsar.common.configuration.VipStatus;
+import org.apache.pulsar.common.naming.ConsistentHashingTopicBundleAssigner;
 import org.apache.pulsar.common.naming.NamespaceBundle;
+import org.apache.pulsar.common.naming.NamespaceBundles;
 import org.apache.pulsar.common.naming.NamespaceName;
+import org.apache.pulsar.common.naming.TopicDomain;
 import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.policies.data.ClusterDataImpl;
 import org.apache.pulsar.common.policies.data.InactiveTopicDeleteMode;
 import org.apache.pulsar.common.policies.data.OffloadPoliciesImpl;
 import org.apache.pulsar.common.protocol.schema.SchemaStorage;
+import org.apache.pulsar.common.util.Codec;
 import org.apache.pulsar.common.util.FutureUtil;
 import org.apache.pulsar.common.util.GracefulExecutorServicesShutdown;
 import org.apache.pulsar.common.util.Reflections;
@@ -1656,7 +1661,7 @@ public class PulsarService implements AutoCloseable, ShutdownService {
     }
 
     /**
-     * Load all the topics contained in a namespace.
+     * Preload the persistent topics contained in a bundle.
      *
      * @param bundle <code>NamespaceBundle</code> to identify the service unit
      */
@@ -1664,23 +1669,18 @@ public class PulsarService implements AutoCloseable, ShutdownService {
         executor.submit(() -> {
             log.info().attr("bundle", bundle).log("Loading all topics on bundle");
 
-            NamespaceName nsName = bundle.getNamespaceObject();
-            List<CompletableFuture<Optional<Topic>>> persistentTopics = new ArrayList<>();
             long topicLoadStart = System.nanoTime();
-
-            AtomicInteger failedCount = new AtomicInteger(0);
-            for (String topic : getNamespaceService().getListOfPersistentTopics(nsName)
-                    .get(config.getMetadataStoreOperationTimeoutSeconds(), TimeUnit.SECONDS)) {
+            List<String> topics = getTopicsToPreload(bundle);
+            List<CompletableFuture<Optional<Topic>>> persistentTopics = new ArrayList<>(topics.size());
+            AtomicInteger failedCount = new AtomicInteger();
+            for (String topic : topics) {
                 try {
-                    TopicName topicName = TopicName.get(topic);
-                    if (bundle.includes(topicName) && !isTransactionInternalName(topicName)) {
-                        CompletableFuture<Optional<Topic>> future = brokerService.getTopicIfExists(topic);
-                        if (future != null) {
-                            persistentTopics.add(future.exceptionally(e -> {
-                                failedCount.incrementAndGet();
-                                return Optional.empty();
-                            }));
-                        }
+                    CompletableFuture<Optional<Topic>> future = brokerService.getTopicIfExists(topic);
+                    if (future != null) {
+                        persistentTopics.add(future.exceptionally(e -> {
+                            failedCount.incrementAndGet();
+                            return Optional.empty();
+                        }));
                     }
                 } catch (Throwable t) {
                     log.warn().attr("topic", topic).exception(t).log("Failed to preload topic");
@@ -1704,6 +1704,62 @@ public class PulsarService implements AutoCloseable, ShutdownService {
             }
             return null;
         });
+    }
+
+    // Finish filtering on the preload worker before starting any topic loads.
+    private List<String> getTopicsToPreload(NamespaceBundle bundle)
+            throws InterruptedException, ExecutionException, TimeoutException {
+        NamespaceService service = getNamespaceService();
+        NamespaceName ns = bundle.getNamespaceObject();
+        int timeout = config.getMetadataStoreOperationTimeoutSeconds();
+        if (service.usesDefaultBundleEnumeration(bundle)
+                && service.getNamespaceBundleFactory().getTopicBundleAssignmentStrategy().getClass()
+                        == ConsistentHashingTopicBundleAssigner.class) {
+            TopicResources resources = getPulsarResources().getTopicResources();
+            if (resources != null && resources.getClass() == TopicResources.class) {
+                List<String> children = resources.listPersistentTopicChildrenAsync(ns).get(timeout, TimeUnit.SECONDS);
+                return selectTopicChildren(bundle, children);
+            }
+        }
+
+        // Custom implementations may override topic enumeration or bundle membership.
+        List<String> topics = new ArrayList<>();
+        for (String topic : service.getListOfPersistentTopics(ns).get(timeout, TimeUnit.SECONDS)) {
+            try {
+                TopicName name = TopicName.get(topic);
+                if (bundle.includes(name) && !isTransactionInternalName(name)) {
+                    topics.add(topic);
+                }
+            } catch (Throwable t) {
+                log.warn().attr("topic", topic).exception(t).log("Failed to filter topic for preload");
+            }
+        }
+        return topics;
+    }
+
+    @VisibleForTesting
+    static List<String> selectTopicChildren(NamespaceBundle bundle, List<String> children) {
+        String prefix = TopicDomain.persistent + "://" + bundle.getNamespaceObject() + "/";
+        var range = bundle.getKeyRange();
+        var factory = bundle.getNamespaceBundleFactory();
+        boolean fullRange = range.lowerEndpoint().equals(NamespaceBundles.FULL_LOWER_BOUND)
+                && range.upperEndpoint().equals(NamespaceBundles.FULL_UPPER_BOUND);
+        List<String> topics = new ArrayList<>();
+        for (String child : children) {
+            try {
+                // Hash the full name including the partition suffix before populating the TopicName cache.
+                String topic = prefix + Codec.decode(child);
+                if (!fullRange && !range.contains(factory.getLongHashCode(topic))) {
+                    continue;
+                }
+                if (!isTransactionInternalName(TopicName.get(topic))) {
+                    topics.add(topic);
+                }
+            } catch (Throwable t) {
+                log.warn().attr("child", child).exception(t).log("Failed to filter topic for preload");
+            }
+        }
+        return topics;
     }
 
     // No need to synchronize since config is only init once
