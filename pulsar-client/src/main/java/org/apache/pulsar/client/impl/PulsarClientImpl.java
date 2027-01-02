@@ -1037,6 +1037,9 @@ public class PulsarClientImpl implements PulsarClient {
             // not keep it then.
             if (producer.isTerminalState()) {
                 cleanupProducer(producer);
+            } else if (state.get() != State.Open) {
+                // closeAsync() may have closed the producers before this one was added, and nothing else closes it.
+                producer.closeAsync();
             }
         }).exceptionally(ex -> {
             log.warn().attr("topic", topic).exceptionMessage(ex).log("Failed to get partitioned topic metadata");
@@ -2137,6 +2140,9 @@ public class PulsarClientImpl implements PulsarClient {
         // not keep it then.
         if (consumer.isTerminalState()) {
             cleanupConsumer(consumer);
+        } else if (state.get() != State.Open) {
+            // closeAsync() may have closed the consumers before this one was added, and nothing else closes it.
+            consumer.closeAsync();
         }
     }
 

@@ -257,8 +257,8 @@ public class PartitionedProducerImpl<T> extends ProducerBase<T> {
     /**
      * closeAsync() closes the producers that are in the map when it iterates, so a producer that is added after
      * that would be left open. Call this after adding a producer: when the partitioned producer is closing or
-     * closed, the producer is closed. It stays in the map: closeAsync() sizes its counter with the map size, so
-     * removing it could leave the future returned by closeAsync() pending, and closing a producer twice is harmless.
+     * closed, the producer is closed. It stays in the map, like every other closed partition producer, and closing
+     * a producer twice is harmless.
      *
      * @return true if the partitioned producer is closing or closed, and the producer was closed
      */
@@ -398,9 +398,12 @@ public class PartitionedProducerImpl<T> extends ProducerBase<T> {
         }
 
         AtomicReference<Throwable> closeFail = new AtomicReference<Throwable>();
-        AtomicInteger completed = new AtomicInteger(producers.size());
+        // Iterate over a copy: the close of a producer fails its creation if that is still pending, and the callbacks
+        // of the creation can remove producers from the map. All the producers that are counted must be visited.
+        List<ProducerImpl<T>> producersToClose = List.copyOf(producers.values());
+        AtomicInteger completed = new AtomicInteger(producersToClose.size());
         CompletableFuture<Void> closeFuture = new CompletableFuture<>();
-        for (Producer<T> producer : producers.values()) {
+        for (Producer<T> producer : producersToClose) {
             if (producer != null) {
                 producer.closeAsync().handle((closed, ex) -> {
                     if (ex != null) {
@@ -525,8 +528,11 @@ public class PartitionedProducerImpl<T> extends ProducerBase<T> {
                                             .attr("old", oldPartitionNumber)
                                             .attr("new", currentPartitionNumber)
                                             .log("Failed to create producers for extended partitions");
-                                    IntStream.range(oldPartitionNumber, producers.size())
-                                            .forEach(i -> producers.remove(i).closeAsync());
+                                    // A close that has started closes the new producers too, and waits for them
+                                    if (getState() != State.Closing && getState() != State.Closed) {
+                                        IntStream.range(oldPartitionNumber, producers.size())
+                                                .forEach(i -> producers.remove(i).closeAsync());
+                                    }
                                     future.completeExceptionally(ex);
                                     return null;
                                 });
