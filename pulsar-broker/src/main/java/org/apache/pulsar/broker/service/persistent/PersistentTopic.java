@@ -5371,6 +5371,43 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
         }
         // Do not let a lookup started before an invalidation repopulate the cache with a stale value.
         long positionVersion = lastDispatchablePositionVersion.get();
+        return findLastDispatchablePosition().thenApply(position -> {
+            // Update lastDispatchablePosition to the given position if it was not invalidated meanwhile.
+            updateLastDispatchablePosition(position, positionVersion);
+            return position;
+        });
+    }
+
+    /**
+     * Get the last dispatchable position after the entry at the given position, which this topic returned as the last
+     * dispatchable one, turned out to be lost.
+     *
+     * <p>If the lost position is still cached, it's replaced with the result of a new search. It stays cached when the
+     * search fails.
+     *
+     * @param lostPosition the position of the lost entry
+     */
+    public CompletableFuture<Position> replaceLostLastDispatchablePosition(Position lostPosition) {
+        if (!lostPosition.equals(lastDispatchablePosition)) {
+            return getLastDispatchablePosition();
+        }
+        long positionVersion = lastDispatchablePositionVersion.get();
+        return findLastDispatchablePosition().thenApply(position -> {
+            synchronized (this) {
+                if (positionVersion == lastDispatchablePositionVersion.get()
+                        && lostPosition.equals(lastDispatchablePosition)) {
+                    // Not updateLastDispatchablePosition: it only moves forward, and the result is usually older.
+                    lastDispatchablePosition = position;
+                } else {
+                    // Keeps a newer position, and drops the result if the cache was invalidated meanwhile.
+                    updateLastDispatchablePosition(position, positionVersion);
+                }
+            }
+            return position;
+        });
+    }
+
+    private CompletableFuture<Position> findLastDispatchablePosition() {
         Position lastPosition;
         if (transactionBuffer instanceof TransactionBufferDisable) {
             lastPosition = getLastPosition();
@@ -5391,11 +5428,7 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                 return !isTxnAborted(txnID, entry.getPosition());
             }
             return true;
-        }, lastPosition).thenApply(position -> {
-            // Update lastDispatchablePosition to the given position if it was not invalidated meanwhile.
-            updateLastDispatchablePosition(position, positionVersion);
-            return position;
-        });
+        }, lastPosition);
     }
 
     /**
