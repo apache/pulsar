@@ -381,6 +381,13 @@ public class ConcurrentOpenLongPairRangeSet<T extends Comparable<T>> implements 
                 ? getSafeEntry(upperEndpoint)
                 : getSafeEntry(upperEndpoint) + 1;
 
+        // an empty range has no value to set, not even the first value after the open lower bound.
+        // upperValueClosed is Integer.MIN_VALUE when the + 1 above overflowed, that range is not empty
+        if (lowerEndpoint.getKey() == upperEndpoint.getKey() && lowerValueOpen >= upperValueClosed
+                && upperValueClosed != Integer.MIN_VALUE) {
+            return;
+        }
+
         // #addOpenClosed doesn't create bitSet for lower-key because it avoids setting up values for non-exist items
         // into the key-ledger. so, create bitSet and initialize so, it can't be ignored at #addOpenClosed
         if (range.hasLowerBound()) {
