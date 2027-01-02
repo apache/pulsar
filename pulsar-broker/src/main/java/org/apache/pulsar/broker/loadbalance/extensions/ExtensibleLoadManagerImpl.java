@@ -732,8 +732,8 @@ public class ExtensibleLoadManagerImpl implements ExtensibleLoadManager, BrokerS
      * Checks if this broker owns the bundle, for a caller that is about to delete a topic's metadata.
      * {@link #checkOwnershipAsync} answers like a lookup: for an ordinary bundle it shares the result of an owner
      * lookup that is in flight and waits for an ownership change in progress, so it can answer with the owner from
-     * before a transfer. For an ordinary bundle this check reads the last state that this broker has received from
-     * the service unit state channel instead, see {@link ServiceUnitStateChannel#isOwnedInLocalView(String)}.
+     * before a transfer. For an ordinary bundle this check reads the state in the service unit state channel instead,
+     * after catching up with it, see {@link ServiceUnitStateChannel#isOwnedInLatestStateAsync(String)}.
      *
      * <p>The load manager's internal topics and the heartbeat and SLA monitor namespaces get the answer that
      * {@link #checkOwnershipAsync} gives: they belong to the channel owner, and to the broker that the namespace is
@@ -745,9 +745,9 @@ public class ExtensibleLoadManagerImpl implements ExtensibleLoadManager, BrokerS
                 return serviceUnitStateChannel.getChannelOwnerAsync()
                         .thenApply(owner -> brokerRegistry.getBrokerId().equals(owner.orElse(null)));
             }
-            return getHeartbeatOrSLAMonitorBrokerId(bundleUnit).thenApply(candidateBroker -> candidateBroker != null
-                    ? candidateBroker.equals(brokerRegistry.getBrokerId())
-                    : serviceUnitStateChannel.isOwnedInLocalView(bundleUnit.toString()));
+            return getHeartbeatOrSLAMonitorBrokerId(bundleUnit).thenCompose(candidateBroker -> candidateBroker != null
+                    ? CompletableFuture.completedFuture(candidateBroker.equals(brokerRegistry.getBrokerId()))
+                    : serviceUnitStateChannel.isOwnedInLatestStateAsync(bundleUnit.toString()));
         });
     }
 

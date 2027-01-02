@@ -29,8 +29,11 @@ import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.atLeastOnce;
+import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -136,6 +139,16 @@ public class ScalableTopicControllerFailoverTest {
         if (broker2 != null) {
             broker2.close();
         }
+    }
+
+    @Test
+    public void testFollowerRefusesARegistrationAsNotTheLeader() throws Exception {
+        broker1.newController().initialize().get();
+        ScalableTopicController follower = broker2.newController();
+        follower.initialize().get();
+
+        assertThatThrownBy(() -> follower.registerConsumer("sub", "consumer-1", 1L, ScalableConsumerType.STREAM,
+                mock(TransportCnx.class))).isInstanceOf(NotControllerLeaderException.class);
     }
 
     /**
@@ -245,6 +258,9 @@ public class ScalableTopicControllerFailoverTest {
                     broker1.takeOverControllerLock();
                     Awaitility.await().atMost(Duration.ofSeconds(5))
                             .until(() -> first.isLeader() && !second.isLeader());
+                    // The controller is the leader before it records the takeover: wait for the takeover
+                    // itself, which completes after that.
+                    first.takeOverInProgress().get(5, TimeUnit.SECONDS);
                 }
             }
             if (restoreFails) {
@@ -599,6 +615,44 @@ public class ScalableTopicControllerFailoverTest {
         assertThat(recreated.isLeader()).as("the controller created again on broker 1").isTrue();
     }
 
+    /** Registrations that wait for a leader to take over again reach it in their order. */
+    @Test
+    public void testRegistrationsHeldByATakeOverArriveInTheirOrder() throws Exception {
+        ScalableTopicResources heldResources = spy(broker1.resources);
+        ScalableTopicService service = new ScalableTopicService(broker1.brokerService, heldResources,
+                broker1.coordinationService);
+        CompletableFuture<List<String>> subscriptions = new CompletableFuture<>();
+        try {
+            ScalableTopicController controller = service.getOrCreateController(topic).get(5, TimeUnit.SECONDS);
+            broker2.newController().initialize().get(5, TimeUnit.SECONDS);
+            broker2.takeOverControllerLock();
+            Awaitility.await().atMost(Duration.ofSeconds(5)).until(() -> !controller.isLeader());
+            doReturn(subscriptions).when(heldResources).listSubscriptionsAsync(topic);
+            broker1.takeOverControllerLock();
+            Awaitility.await().atMost(Duration.ofSeconds(5))
+                    .until(() -> !controller.takeOverInProgress().isDone());
+
+            TransportCnx first = openCnx();
+            TransportCnx repeat = openCnx();
+            var held = List.of(
+                    service.registerConsumer(topic, "sub", "consumer", 1, ScalableConsumerType.STREAM, first),
+                    service.registerConsumer(topic, "sub", "consumer", 1, ScalableConsumerType.STREAM, repeat));
+            subscriptions.complete(List.of());
+            for (var registration : held) {
+                registration.get(5, TimeUnit.SECONDS);
+            }
+            clearInvocations(first, repeat);
+            service.registerConsumer(topic, "sub", "other", 2, ScalableConsumerType.STREAM, openCnx())
+                    .get(5, TimeUnit.SECONDS);
+
+            verify(repeat).sendScalableConsumerAssignment(eq(1L), any());
+            verify(first, never()).sendScalableConsumerAssignment(anyLong(), any());
+        } finally {
+            subscriptions.complete(List.of());
+            service.close();
+        }
+    }
+
     /**
      * A follower seeing the lock released for a topic whose record can't be read, like the empty
      * one that a store re-creating missing parents leaves under the lock of a deleted topic, has
@@ -653,6 +707,118 @@ public class ScalableTopicControllerFailoverTest {
         }
     }
 
+    /**
+     * The leader releases the lock while the follower's metadata store is disconnected: ZooKeeper doesn't
+     * send the follower that event after it has reconnected with the same session, so the follower has to
+     * look at the lock itself. The topic has no leader otherwise.
+     */
+    @Test(timeOut = 60_000)
+    public void testFollowerTakesOverALockReleasedWhileItWasDisconnected() throws Exception {
+        ScalableTopicController leader = broker1.newController();
+        leader.initialize().get();
+        try (DisconnectableBroker broker3 = new DisconnectableBroker("broker-3")) {
+            ScalableTopicController follower = broker3.broker.newController();
+            follower.initialize().get();
+            assertThat(follower.isLeader()).as("broker 3, following broker 1").isFalse();
+
+            broker3.disconnect();
+            leader.close().get();
+            broker3.reconnect();
+
+            Awaitility.await().untilAsserted(() -> assertThat(follower.isLeader())
+                    .as("broker 3, the only one left to lead").isTrue());
+        }
+    }
+
+    /**
+     * As above, but another broker has taken the lock before the follower reconnects: the follower must
+     * learn of the new leader, and keep following.
+     */
+    @Test(timeOut = 60_000)
+    public void testFollowerLearnsOfALeaderElectedWhileItWasDisconnected() throws Exception {
+        broker1.newController().initialize().get();
+        try (DisconnectableBroker broker3 = new DisconnectableBroker("broker-3")) {
+            ScalableTopicController follower = broker3.broker.newController();
+            follower.initialize().get();
+            assertThat(follower.getLeaderBrokerId().get()).as("leader known to broker 3").contains("broker-1");
+
+            broker3.disconnect();
+            broker2.takeOverControllerLock();
+            broker3.reconnect();
+
+            Awaitility.await().untilAsserted(() -> assertThat(follower.getLeaderBrokerId().get())
+                    .as("leader known to broker 3").contains("broker-2"));
+            assertThat(follower.isLeader()).as("broker 3, now following broker 2").isFalse();
+        }
+    }
+
+    @DataProvider
+    public Object[][] leaderOrFollower() {
+        return new Object[][]{{true}, {false}};
+    }
+
+    /**
+     * The topic is deleted while the metadata store of a broker with a controller for it is disconnected.
+     * Once reconnected, the controller must find that the topic is gone, and leave no lock behind.
+     */
+    @Test(dataProvider = "leaderOrFollower", timeOut = 60_000)
+    public void testControllerOfATopicDeletedWhileDisconnectedIsReleased(boolean leader) throws Exception {
+        if (!leader) {
+            broker1.newController().initialize().get();
+        }
+        try (DisconnectableBroker broker3 = new DisconnectableBroker("broker-3")) {
+            ScalableTopicController controller = broker3.broker.newController();
+            controller.setTopicDeletedAction(controller::close);
+            controller.initialize().get();
+            assertThat(controller.isLeader()).as("broker 3 leads").isEqualTo(leader);
+
+            broker3.disconnect();
+            for (ScalableTopicController other : broker1.controllers) {
+                other.close().get();
+            }
+            broker1.resources.deleteScalableTopicAsync(topic).get();
+            broker3.reconnect();
+
+            Awaitility.await().untilAsserted(() -> {
+                assertThat(controller.isClosed()).as("controller of the deleted topic closed").isTrue();
+                assertThat(broker1.store.exists(broker1.resources.controllerLockPath(topic)).get())
+                        .as("controller lock of the deleted topic").isFalse();
+            });
+        }
+    }
+
+    /** A broker that can lose its connection to ZooKeeper, and only that broker, without losing its session. */
+    private final class DisconnectableBroker implements AutoCloseable {
+        private final DisconnectableZkProxy proxy = new DisconnectableZkProxy(zks.getConnectionString());
+        private final Broker broker;
+        private final BlockingQueue<SessionEvent> sessionEvents = new LinkedBlockingQueue<>();
+        private final long sessionId;
+
+        DisconnectableBroker(String brokerId) throws Exception {
+            broker = new Broker(brokerId, proxy.getConnectionString());
+            broker.store.registerCancellableSessionListener(sessionEvents::add);
+            sessionId = broker.zkStore().getZkSessionId();
+        }
+
+        void disconnect() throws Exception {
+            proxy.disconnect();
+            assertThat(sessionEvents.poll(10, TimeUnit.SECONDS)).isEqualTo(SessionEvent.ConnectionLost);
+        }
+
+        void reconnect() throws Exception {
+            proxy.reconnect();
+            assertThat(sessionEvents.poll(10, TimeUnit.SECONDS)).isEqualTo(SessionEvent.Reconnected);
+            assertThat(broker.zkStore().getZkSessionId()).as("ZooKeeper session, kept").isEqualTo(sessionId);
+        }
+
+        @Override
+        public void close() throws Exception {
+            proxy.reconnect();
+            broker.close();
+            proxy.close();
+        }
+    }
+
     /** A broker of the test: its own metadata session, coordination service and controllers. */
     private final class Broker implements AutoCloseable {
         private final String brokerId;
@@ -666,8 +832,12 @@ public class ScalableTopicControllerFailoverTest {
         private final TopicResources topicResources = mock(TopicResources.class);
 
         Broker(String brokerId) throws Exception {
+            this(brokerId, zks.getConnectionString());
+        }
+
+        Broker(String brokerId, String connectionString) throws Exception {
             this.brokerId = brokerId;
-            store = MetadataStoreExtended.create(zks.getConnectionString(), MetadataStoreConfig.builder().build());
+            store = MetadataStoreExtended.create(connectionString, MetadataStoreConfig.builder().build());
             coordinationService = new CoordinationServiceImpl(store);
             resources = new ScalableTopicResources(store, 30);
 
@@ -700,6 +870,10 @@ public class ScalableTopicControllerFailoverTest {
             return controller;
         }
 
+        ZKMetadataStore zkStore() {
+            return (ZKMetadataStore) ((DualMetadataStore) store).getSourceStore();
+        }
+
         /**
          * Replace the controller lock with one owned by this broker's session, in a single transaction: the
          * other brokers' elections, re-electing when they see the lock deleted, find this broker holding it.
@@ -707,7 +881,7 @@ public class ScalableTopicControllerFailoverTest {
         void takeOverControllerLock() throws Exception {
             String lockPath = resources.controllerLockPath(topic);
             byte[] value = ObjectMapperFactory.getMapper().writer().writeValueAsBytes(brokerId);
-            ((ZKMetadataStore) ((DualMetadataStore) store).getSourceStore()).getZkClient().multi(List.of(
+            zkStore().getZkClient().multi(List.of(
                     Op.delete(lockPath, -1),
                     Op.create(lockPath, value, ZooDefs.Ids.OPEN_ACL_UNSAFE, CreateMode.EPHEMERAL)));
         }

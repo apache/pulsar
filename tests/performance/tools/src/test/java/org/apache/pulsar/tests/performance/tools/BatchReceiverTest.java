@@ -70,6 +70,22 @@ public class BatchReceiverTest {
     }
 
     @Test
+    public void endsWithAnEmptyBatchWhenNoMoreMessagesCome() throws Exception {
+        BatchReceiver<Integer> receiver = new BatchReceiver<>(new BatchReceiver.Source<Integer>() {
+            @Override
+            public Integer receive() {
+                return null;
+            }
+
+            @Override
+            public Integer receive(Duration timeout) {
+                throw new AssertionError("The first message comes from receive()");
+            }
+        }, message -> true, 2, Duration.ofMillis(100), System::nanoTime);
+        assertThat(receiver.next()).isEmpty();
+    }
+
+    @Test
     public void countsTheTimeFromTheFirstMessage() throws Exception {
         // the wait for the first message doesn't count, and a later message doesn't extend the time
         arrivals.addAll(List.of(new Arrival(0, 5_000), new Arrival(1, 60), new Arrival(2, 60)));

@@ -19,7 +19,6 @@
 package org.apache.pulsar.admin.cli;
 
 import static org.apache.commons.lang3.StringUtils.isBlank;
-import static org.apache.commons.lang3.StringUtils.isNotBlank;
 import static org.apache.pulsar.common.naming.TopicName.DEFAULT_NAMESPACE;
 import static org.apache.pulsar.common.naming.TopicName.PUBLIC_TENANT;
 import com.fasterxml.jackson.core.JsonProcessingException;
@@ -678,11 +677,11 @@ public class CmdSources extends CmdBase {
 
         @Override
         void runCmd() throws Exception {
-            if (isNotBlank(instanceId)) {
+            if (instanceId != null) {
                 try {
                     getAdmin().sources().restartSource(tenant, namespace, sourceName, Integer.parseInt(instanceId));
                 } catch (NumberFormatException e) {
-                    System.err.println("instance-id must be a number");
+                    throw new ParameterException("instance-id must be a number");
                 }
             } else {
                 getAdmin().sources().restartSource(tenant, namespace, sourceName);
@@ -700,11 +699,11 @@ public class CmdSources extends CmdBase {
 
         @Override
         void runCmd() throws Exception {
-            if (isNotBlank(instanceId)) {
+            if (instanceId != null) {
                 try {
                     getAdmin().sources().stopSource(tenant, namespace, sourceName, Integer.parseInt(instanceId));
                 } catch (NumberFormatException e) {
-                    System.err.println("instance-id must be a number");
+                    throw new ParameterException("instance-id must be a number");
                 }
             } else {
                 getAdmin().sources().stopSource(tenant, namespace, sourceName);
@@ -722,11 +721,11 @@ public class CmdSources extends CmdBase {
 
         @Override
         void runCmd() throws Exception {
-            if (isNotBlank(instanceId)) {
+            if (instanceId != null) {
                 try {
                     getAdmin().sources().startSource(tenant, namespace, sourceName, Integer.parseInt(instanceId));
                 } catch (NumberFormatException e) {
-                    System.err.println("instance-id must be a number");
+                    throw new ParameterException("instance-id must be a number");
                 }
             } else {
                 getAdmin().sources().startSource(tenant, namespace, sourceName);

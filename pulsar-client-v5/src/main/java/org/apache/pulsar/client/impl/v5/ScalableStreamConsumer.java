@@ -37,6 +37,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.function.Function;
+import java.util.function.Predicate;
 import org.apache.pulsar.client.api.KeySharedPolicy;
 import org.apache.pulsar.client.api.Range;
 import org.apache.pulsar.client.api.SubscriptionType;
@@ -129,6 +130,14 @@ final class ScalableStreamConsumer<T>
      */
     private final ConcurrentHashMap<Long, ConcurrentLinkedQueue<org.apache.pulsar.client.api.MessageId>>
             sharedSegmentUnacked = new ConcurrentHashMap<>();
+    /**
+     * What each segment has delivered while it was shared. The positions given out for the segment refer to it, so that
+     * {@link #ackSegmentUpTo} can still tell what they stand for once the segment is owned whole. It is kept when the
+     * segment is released, owned whole or subscribed again: a position also stands for the messages of the earlier
+     * subscribes.
+     */
+    private final ConcurrentHashMap<Long, SharedSegmentPosition.Deliveries> sharedSegmentDeliveries =
+            new ConcurrentHashMap<>();
 
     /**
      * PIP-486: per whole-segment (Exclusive) consumer, the highest position the application has
@@ -299,11 +308,33 @@ final class ScalableStreamConsumer<T>
             String topicName,
             List<ActiveSegment> initialAssignment,
             StreamMessageSink<T> messageSink) {
+        return createAsyncImpl(client, v5Schema, consumerConf, session, topicName, initialAssignment,
+                messageSink, __ -> true);
+    }
+
+    /**
+     * Publish the consumer for ack routing once every initial subscribe has succeeded, before any receive
+     * loop can deliver a message. If the topic left the matching set or the namespace consumer is closing,
+     * close the per-topic consumer without starting delivery.
+     */
+    static <T> CompletableFuture<ScalableStreamConsumer<T>> createAsyncImpl(
+            PulsarClientV5 client,
+            Schema<T> v5Schema,
+            ConsumerConfigurationData<T> consumerConf,
+            ScalableConsumerClient session,
+            String topicName,
+            List<ActiveSegment> initialAssignment,
+            StreamMessageSink<T> messageSink,
+            Predicate<ScalableStreamConsumer<T>> publish) {
         ScalableStreamConsumer<T> consumer = new ScalableStreamConsumer<>(
                 client, v5Schema, consumerConf, session, topicName, messageSink);
         consumer.latestAssignment = initialAssignment;
         return consumer.subscribeInitialWithRetry(initialAssignment)
                 .thenApply(__ -> {
+                    if (!publish.test(consumer)) {
+                        consumer.closeAsync();
+                        return consumer;
+                    }
                     consumer.startDelivery();
                     session.setListener(consumer);
                     return consumer;
@@ -397,8 +428,13 @@ final class ScalableStreamConsumer<T>
      * cumulatively. PIP-486 bucket-shared segments are Key_Shared underneath, where cumulative acks
      * are not permitted — the ack is translated into individually acking every delivered-but-unacked
      * id up to the position (exactly the messages this consumer received: its buckets' share).
+     *
+     * <p>A position from when the segment was shared is skipped on a segment that is now owned whole if the messages
+     * that this consumer received up to it while it shared the segment are acked already. A cumulative ack would add
+     * only the messages of a consumer that has left without acking them. If one of them has no successful ack, or was
+     * acked in a transaction, which may not take effect, the position is acked cumulatively all the same.
      */
-    private void ackSegmentUpTo(long segmentId, org.apache.pulsar.client.api.MessageId position,
+    private void ackSegmentUpTo(long segmentId, org.apache.pulsar.client.api.MessageId vectorPosition,
                                 org.apache.pulsar.client.api.transaction.Transaction v4Txn) {
         // A draining consumer takes precedence: during a release the segment's slot in
         // segmentConsumers is vacated (or already holds the re-subscribe chain), but the acks that
@@ -408,8 +444,12 @@ final class ScalableStreamConsumer<T>
         if (future == null) {
             return;
         }
+        var position = SharedSegmentPosition.unwrap(vectorPosition);
         var unacked = sharedSegmentUnacked.get(segmentId);
         if (unacked == null) {
+            if (vectorPosition instanceof SharedSegmentPosition shared && shared.isAcked()) {
+                return;
+            }
             if (v4Txn != null) {
                 ackSegmentUpToInTransaction(segmentId, position, v4Txn, future);
                 return;
@@ -451,7 +491,11 @@ final class ScalableStreamConsumer<T>
         if (toAck.isEmpty()) {
             return;
         }
-        trackDrainAck(segmentId, future.thenCompose(c -> {
+        var deliveries = sharedSegmentDeliveries.get(segmentId);
+        if (v4Txn != null && deliveries != null) {
+            deliveries.ackedInTransaction(toAck);
+        }
+        CompletableFuture<Void> ack = future.thenCompose(c -> {
             if (v4Txn == null) {
                 return c.acknowledgeAsync(toAck);
             }
@@ -460,7 +504,10 @@ final class ScalableStreamConsumer<T>
                 acks.add(c.acknowledgeAsync(msgId, v4Txn));
             }
             return FutureUtil.waitForAll(acks);
-        }));
+        });
+        // The drain of a release waits for the tracked future, so the acks are recorded when the segment changes hands.
+        trackDrainAck(segmentId, v4Txn != null || deliveries == null ? ack
+                : ack.thenRun(() -> deliveries.acked(toAck)));
     }
 
     /**
@@ -631,6 +678,7 @@ final class ScalableStreamConsumer<T>
                     drainingConsumers.clear();
                     pendingDrainAcks.clear();
                     sharedSegmentUnacked.clear();
+                    sharedSegmentDeliveries.clear();
                     lastCumulativeAcked.clear();
                     cumulativeAckWatermark.clear();
                     pendingTransactionalAcks.clear();
@@ -1007,6 +1055,8 @@ final class ScalableStreamConsumer<T>
         } else {
             // Key_Shared consumers cannot ack cumulatively: track delivered ids so a cumulative ack
             // can be translated into individual acks (see sharedSegmentUnacked).
+            sharedSegmentDeliveries.computeIfAbsent(segment.segmentId(),
+                    __ -> new SharedSegmentPosition.Deliveries());
             sharedSegmentUnacked.put(segment.segmentId(), new ConcurrentLinkedQueue<>());
         }
         // Only legacy segments wrap a persistent:// topic that the regular-to-scalable
@@ -1082,8 +1132,14 @@ final class ScalableStreamConsumer<T>
                 if (segmentReceiveEpoch.getOrDefault(segmentId, 0L) != armedEpoch) {
                     return;
                 }
+                var unacked = sharedSegmentUnacked.get(segmentId);
+                var deliveries = unacked != null ? sharedSegmentDeliveries.get(segmentId) : null;
+                if (deliveries != null) {
+                    deliveries.delivered(v4MsgId);
+                }
                 // Update the latest delivered position for this segment
-                var previous = latestDelivered.put(segmentId, v4MsgId);
+                var previous = latestDelivered.put(segmentId,
+                        deliveries != null ? new SharedSegmentPosition(v4MsgId, deliveries) : v4MsgId);
                 if (previous != null && previous.compareTo(v4MsgId) >= 0) {
                     // Delivery went backwards: the broker is redelivering (reconnect, seek, nack).
                     // Acks issued before it may never have reached the broker, so forget what this
@@ -1093,7 +1149,6 @@ final class ScalableStreamConsumer<T>
 
                 // PIP-486 bucket-shared segment: remember the id so a cumulative ack can be translated
                 // into individual acks (Key_Shared consumers cannot ack cumulatively).
-                var unacked = sharedSegmentUnacked.get(segmentId);
                 if (unacked != null) {
                     unacked.add(v4MsgId);
                 }
@@ -1141,6 +1196,7 @@ final class ScalableStreamConsumer<T>
                         .log("Sealed segment drained, closing v4 consumer");
                 segmentConsumers.remove(segmentId);
                 sharedSegmentUnacked.remove(segmentId);
+                sharedSegmentDeliveries.remove(segmentId);
                 lastCumulativeAcked.remove(segmentId);
                             resetAckWatermark(segmentId);
                 latestDelivered.remove(segmentId);
