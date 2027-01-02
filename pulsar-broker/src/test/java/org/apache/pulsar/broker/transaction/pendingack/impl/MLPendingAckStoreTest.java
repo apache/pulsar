@@ -41,6 +41,7 @@ import io.netty.util.TimerTask;
 import io.netty.util.concurrent.DefaultThreadFactory;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Iterator;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -364,6 +365,7 @@ public class MLPendingAckStoreTest extends TransactionTestBase {
         ManagedLedger managedLedger = mock(ManagedLedger.class);
         when(managedLedger.getName()).thenReturn("test-pending-ack-log");
         when(managedLedger.getConfig()).thenReturn(mlConfig);
+        when(managedLedger.getLedgersInfo()).thenReturn(Collections.emptyNavigableMap());
         // Deliberately ahead of the cursor's mark-delete position, so the replay loop's guard stays true.
         when(managedLedger.getLastConfirmedEntry()).thenReturn(PositionFactory.create(5, 10));
         TxnLogBufferedWriterConfig config = new TxnLogBufferedWriterConfig();

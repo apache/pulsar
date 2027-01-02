@@ -69,6 +69,13 @@ public class ManagedLedgerConfig {
     private long retentionSizeInMB = 0;
     private boolean autoSkipNonRecoverableData;
     private boolean ledgerForceRecovery;
+    /**
+     * If set, force recovery records the ID of a discarded last ledger under this property on the
+     * preceding non-empty ledger. A reader can then detect the gap even after another reopen.
+     */
+    @Getter
+    @Setter
+    private String skippedLastLedgerProperty;
     private boolean lazyCursorRecovery = false;
     private long metadataOperationsTimeoutSeconds = 60;
     private long readEntryTimeoutSeconds = 120;

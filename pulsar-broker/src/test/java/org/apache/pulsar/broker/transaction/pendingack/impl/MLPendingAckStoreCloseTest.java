@@ -34,6 +34,7 @@ import com.google.common.util.concurrent.MoreExecutors;
 import io.netty.util.Timeout;
 import io.netty.util.Timer;
 import java.util.ArrayDeque;
+import java.util.Collections;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
@@ -286,6 +287,7 @@ public class MLPendingAckStoreCloseTest {
 
         TestContext() {
             when(ledger.getName()).thenReturn("test/pending-ack-log");
+            when(ledger.getLedgersInfo()).thenReturn(Collections.emptyNavigableMap());
             when(ledger.getLastConfirmedEntry()).thenReturn(PositionFactory.EARLIEST);
             when(cursor.getName()).thenReturn("__pending_ack_state");
             when(cursor.getMarkDeletedPosition()).thenReturn(PositionFactory.EARLIEST);

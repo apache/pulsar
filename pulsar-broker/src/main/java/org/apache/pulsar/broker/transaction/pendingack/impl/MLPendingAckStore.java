@@ -90,6 +90,7 @@ public class MLPendingAckStore implements PendingAckStore {
 
     private static final Logger LOG = Logger.get(MLPendingAckStore.class);
     private static final String SKIPPED_REPLAY_RANGES = "#pulsar_internal.pendingAckSkippedReplayRanges";
+    static final String SKIPPED_LAST_LEDGER = "#pulsar_internal.pendingAckSkippedLastLedger";
     private static final int MAX_UNAVAILABLE_READ_RETRIES = 3;
     private final Logger log;
 
@@ -494,6 +495,24 @@ public class MLPendingAckStore implements PendingAckStore {
         return ranges;
     }
 
+    private Deque<Range<Position>> loadSkippedRanges() {
+        RangeSet<Position> ranges = readSkippedReplayRanges(cursor.getCursorProperties());
+        // A last ledger lost at open is already absent from the replay snapshot. Treat its boundary
+        // like a read-time skip, including on later loads with force recovery turned off.
+        for (var ledger : managedLedger.getLedgersInfo().values()) {
+            for (int i = 0; i < ledger.getPropertiesCount(); i++) {
+                var property = ledger.getPropertyAt(i);
+                if (SKIPPED_LAST_LEDGER.equals(property.getKey())) {
+                    Position prefix = PositionFactory.create(ledger.getLedgerId(), ledger.getEntries() - 1);
+                    Position gap = PositionFactory.create(Long.parseLong(property.getValue()), -1);
+                    ranges.add(Range.openClosed(prefix, gap));
+                    break;
+                }
+            }
+        }
+        return new ArrayDeque<>(ranges.asRanges());
+    }
+
     class PendingAckReplay implements Runnable {
 
         private final FillEntryQueueCallback fillEntryQueueCallback;
@@ -520,7 +539,7 @@ public class MLPendingAckStore implements PendingAckStore {
                     return;
                 }
                 if (skippedRanges == null) {
-                    skippedRanges = new ArrayDeque<>(readSkippedReplayRanges(cursor.getCursorProperties()).asRanges());
+                    skippedRanges = loadSkippedRanges();
                     skippedRanges.removeIf(range -> range.upperEndpoint().compareTo(currentLoadPosition) <= 0);
                 }
                 while (fillEntryQueueCallback.fillQueue(this)) {
