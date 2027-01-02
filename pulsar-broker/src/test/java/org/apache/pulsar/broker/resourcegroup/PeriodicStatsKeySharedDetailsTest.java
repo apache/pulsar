@@ -84,9 +84,9 @@ public class PeriodicStatsKeySharedDetailsTest extends SharedPulsarBaseTest {
             int originalPublishInterval = getConfig().getResourceUsageTransportPublishIntervalInSecs();
             // Keep the service's own periodic aggregation from firing concurrently with this test.
             getConfig().setResourceUsageTransportPublishIntervalInSecs(3600);
-            try {
-                ResourceGroupService rgs = new ResourceGroupService(getPulsar(), TimeUnit.SECONDS,
-                        new ResourceUsageTopicTransportManager(getPulsar()), new ResourceQuotaCalculator() {
+            try (ResourceUsageTopicTransportManager transport = new ResourceUsageTopicTransportManager(getPulsar());
+                 ResourceGroupService rgs = new ResourceGroupService(getPulsar(), TimeUnit.SECONDS,
+                        transport, new ResourceQuotaCalculator() {
                             @Override
                             public boolean needToReportLocalUsage(long currentBytesUsed, long lastReportedBytes,
                                                                   long currentMessagesUsed,
@@ -99,7 +99,7 @@ public class PeriodicStatsKeySharedDetailsTest extends SharedPulsarBaseTest {
                             public long computeLocalQuota(long confUsage, long myUsage, long[] allUsages) {
                                 return 0;
                             }
-                        });
+                        })) {
                 String rgName = "stats-key-shared-rg";
                 NamespaceName testNamespace = NamespaceName.get(getNamespace());
                 try {
