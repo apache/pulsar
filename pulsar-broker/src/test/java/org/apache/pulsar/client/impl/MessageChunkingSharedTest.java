@@ -51,10 +51,12 @@ import org.apache.pulsar.client.api.MessageListener;
 import org.apache.pulsar.client.api.Producer;
 import org.apache.pulsar.client.api.PulsarClientException;
 import org.apache.pulsar.client.api.Schema;
+import org.apache.pulsar.client.api.SubscriptionMode;
 import org.apache.pulsar.client.api.SubscriptionType;
 import org.apache.pulsar.common.api.proto.MessageMetadata;
 import org.apache.pulsar.common.protocol.Commands;
 import org.awaitility.Awaitility;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 @CustomLog
@@ -241,13 +243,19 @@ public class MessageChunkingSharedTest extends SharedPulsarBaseTest {
         assertReceivedFirst(topic, "sub", chunkedValue, "last");
     }
 
-    @Test
-    public void testSeekAcknowledgesAllSkippedChunks() throws Exception {
+    @DataProvider
+    public static Object[][] subscriptionModes() {
+        return new Object[][] {{SubscriptionMode.Durable}, {SubscriptionMode.NonDurable}};
+    }
+
+    @Test(dataProvider = "subscriptionModes")
+    public void testSeekAcknowledgesAllSkippedChunks(SubscriptionMode mode) throws Exception {
         String topic = newTopicName();
         MessageIdAdv chunkedId = sendChunkedMessageBetweenOthers(topic, createChunkedMessage(4));
         @Cleanup
         Consumer<String> consumer = pulsarClient.newConsumer(Schema.STRING).topic(topic)
-                .subscriptionName("sub").startPaused(true).isAckReceiptEnabled(true).subscribe();
+                .subscriptionName("seek-sub").subscriptionMode(mode).startPaused(true).isAckReceiptEnabled(true)
+                .subscribe();
         consumer.seek(chunkedId);
         consumer.resume();
 
@@ -255,7 +263,7 @@ public class MessageChunkingSharedTest extends SharedPulsarBaseTest {
         assertThat(last).isNotNull();
         assertThat(last.getValue()).isEqualTo("last");
         consumer.acknowledge(last);
-        assertThat(admin.topics().getStats(topic, true).getSubscriptions().get("sub").getMsgBacklog()).isZero();
+        assertThat(admin.topics().getStats(topic, true).getSubscriptions().get("seek-sub").getMsgBacklog()).isZero();
     }
 
     @Test

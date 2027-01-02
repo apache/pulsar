@@ -54,7 +54,7 @@ public class MessagePayloadContextImpl implements MessagePayloadContext {
     private ClientCnx deliveryCnx;
     private int redeliveryCount;
     private BitSet ackSetInMessageId;
-    private boolean ackSetSizedByProcessor;
+    private BitSet unackedIndexes;
     private DiscardedBatchIndexes discardedBatchIndexes;
     private BitSetRecyclable ackBitSet;
     private long consumerEpoch;
@@ -103,7 +103,7 @@ public class MessagePayloadContextImpl implements MessagePayloadContext {
         redeliveryCount = 0;
         consumerEpoch = DEFAULT_CONSUMER_EPOCH;
         ackSetInMessageId = null;
-        ackSetSizedByProcessor = false;
+        unackedIndexes = null;
         discardedBatchIndexes = null;
         if (ackBitSet != null) {
             ackBitSet.recycle();
@@ -136,6 +136,14 @@ public class MessagePayloadContextImpl implements MessagePayloadContext {
         return ackSetInMessageId;
     }
 
+    /**
+     * The indexes that were unacknowledged before the processor created any message, or null if it has created none.
+     * The set of {@link #getAckSetInMessageId()} loses the ones that are dropped for being before the start.
+     */
+    BitSet getUnackedIndexes() {
+        return unackedIndexes;
+    }
+
     DiscardedBatchIndexes getDiscardedBatchIndexes() {
         return discardedBatchIndexes;
     }
@@ -151,7 +159,7 @@ public class MessagePayloadContextImpl implements MessagePayloadContext {
                                        MessagePayload payload,
                                        boolean containMetadata,
                                        Schema<T> schema) {
-        if (!ackSetSizedByProcessor) {
+        if (unackedIndexes == null) {
             // All message ids of the entry share this ack set. It must cover the number of messages that the processor
             // reports, because the metadata only has the right number for the Pulsar format. It can be changed in place
             // here because no message id refers to it yet.
@@ -160,7 +168,7 @@ public class MessagePayloadContextImpl implements MessagePayloadContext {
             if (ackBitSet != null) {
                 ackSetInMessageId.and(BitSet.valueOf(ackBitSet.toLongArray()));
             }
-            ackSetSizedByProcessor = true;
+            unackedIndexes = BitSet.valueOf(ackSetInMessageId.toLongArray());
         }
         final ByteBuf payloadBuffer = MessagePayloadUtils.convertToByteBuf(payload);
         try {

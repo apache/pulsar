@@ -40,6 +40,7 @@ import org.apache.bookkeeper.mledger.impl.ManagedLedgerImpl;
 import org.apache.pulsar.broker.BrokerTestUtil;
 import org.apache.pulsar.broker.service.SharedPulsarBaseTest;
 import org.apache.pulsar.broker.service.persistent.PersistentTopic;
+import org.apache.pulsar.client.impl.ClientCnx;
 import org.apache.pulsar.client.impl.ConsumerImpl;
 import org.apache.pulsar.client.impl.MessageIdImpl;
 import org.apache.pulsar.common.policies.data.ManagedLedgerInternalStats;
@@ -49,6 +50,7 @@ import org.awaitility.Awaitility;
 import org.awaitility.reflect.WhiteboxImpl;
 import org.testng.Assert;
 import org.testng.annotations.BeforeMethod;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 @Test(groups = "broker-api")
@@ -621,5 +623,162 @@ public class NonDurableSubscriptionTest extends SharedPulsarBaseTest {
         reader.close();
         producer.close();
         admin.topics().delete(topicName, false);
+    }
+
+    @DataProvider
+    public static Object[][] batchingAndRecreation() {
+        // batching, recreate the subscription by unloading the topic (true) or by reconnecting the consumer (false),
+        // payload processor, inclusive start with cumulative acknowledgments
+        return new Object[][] {
+                {false, true, null, false},
+                {true, true, null, false},
+                {false, false, null, false},
+                {true, false, null, false},
+                {false, true, MessagePayloadProcessor.DEFAULT, false},
+                {true, true, MessagePayloadProcessor.DEFAULT, false},
+                {true, true, MessagePayloadProcessor.DEFAULT, true},
+        };
+    }
+
+    @DataProvider
+    public static Object[][] recreationAndBatchIndexAck() {
+        // recreate the subscription by unloading the topic (true) or by reconnecting the consumer (false)
+        return new Object[][] {{true, true}, {false, true}, {true, false}, {false, false}};
+    }
+
+    @Test(dataProvider = "batchingAndRecreation")
+    public void testBacklogAfterNonDurableSubscriptionIsRecreated(boolean batching, boolean unload,
+                                                                  MessagePayloadProcessor payloadProcessor,
+                                                                  boolean inclusiveStart) throws Exception {
+        String topicName = newTopicName();
+        String subName = "non-durable-sub";
+        // a client of its own: the test closes its consumer's connection
+        @Cleanup
+        PulsarClient client = newPulsarClient();
+        @Cleanup
+        Producer<String> producer = client.newProducer(Schema.STRING).topic(topicName).enableBatching(batching)
+                .batchingMaxMessages(5).batchingMaxPublishDelay(1, TimeUnit.HOURS).create();
+        ConsumerBuilder<String> builder = client.newConsumer(Schema.STRING).topic(topicName).subscriptionName(subName)
+                .subscriptionMode(SubscriptionMode.NonDurable).messagePayloadProcessor(payloadProcessor)
+                .subscriptionInitialPosition(SubscriptionInitialPosition.Earliest);
+        if (inclusiveStart) {
+            builder.startMessageIdInclusive();
+        }
+        @Cleanup
+        Consumer<String> consumer = builder.subscribe();
+        for (int i = 0; i < 10; i++) {
+            producer.sendAsync("message" + i);
+        }
+        producer.flush();
+        for (int i = 0; i < 10; i++) {
+            Message<String> message = consumer.receive(10, TimeUnit.SECONDS);
+            assertThat(message).as("message %d", i).isNotNull();
+            if (inclusiveStart) {
+                consumer.acknowledgeCumulative(message);
+            } else {
+                consumer.acknowledge(message);
+            }
+        }
+        awaitBacklog(topicName, subName, 0);
+
+        recreateSubscription(consumer, topicName, subName, unload);
+        // the entry the broker resends from before the start is dropped by the consumer and must not stay in backlog
+        awaitBacklog(topicName, subName, 0);
+        assertThat(consumer.receive(1, TimeUnit.SECONDS)).as("message delivered again").isNull();
+    }
+
+    @Test(dataProvider = "recreationAndBatchIndexAck")
+    public void testBacklogAfterRecreationInTheMiddleOfABatch(boolean unload, boolean batchIndexAck)
+            throws Exception {
+        String topicName = newTopicName();
+        String subName = "non-durable-sub";
+        @Cleanup
+        PulsarClient client = newPulsarClient();
+        @Cleanup
+        Producer<String> producer = client.newProducer(Schema.STRING).topic(topicName).enableBatching(true)
+                .batchingMaxMessages(5).batchingMaxPublishDelay(1, TimeUnit.HOURS).create();
+        @Cleanup
+        Consumer<String> consumer = client.newConsumer(Schema.STRING).topic(topicName).subscriptionName(subName)
+                .subscriptionMode(SubscriptionMode.NonDurable).isAckReceiptEnabled(true)
+                .enableBatchIndexAcknowledgment(batchIndexAck)
+                .subscriptionInitialPosition(SubscriptionInitialPosition.Earliest).subscribe();
+        for (int i = 0; i < 5; i++) {
+            producer.sendAsync("message" + i);
+        }
+        producer.flush();
+        // the subscription that is about to be recreated has the acknowledgments of the first two messages
+        for (int i = 0; i < 2; i++) {
+            consumer.acknowledgeAsync(consumer.receive(10, TimeUnit.SECONDS)).get(10, TimeUnit.SECONDS);
+        }
+
+        // the consumer restarts from the third message of the batch, which is still in its receiver queue
+        recreateSubscription(consumer, topicName, subName, unload);
+        List<Message<String>> messages = new ArrayList<>();
+        for (int i = 2; i < 5; i++) {
+            Message<String> message = consumer.receive(10, TimeUnit.SECONDS);
+            assertThat(message).as("message %d", i).isNotNull();
+            assertThat(message.getValue()).isEqualTo("message" + i);
+            messages.add(message);
+        }
+        assertThat(admin.topics().getStats(topicName).getSubscriptions().get(subName).getMsgBacklog())
+                .as("backlog before the application acknowledges the rest of the batch").isEqualTo(1);
+        for (Message<String> message : messages) {
+            consumer.acknowledge(message);
+        }
+        awaitBacklog(topicName, subName, 0);
+    }
+
+    @DataProvider
+    public static Object[][] batchingAndInclusiveStart() {
+        return new Object[][] {{false, false}, {true, false}, {false, true}, {true, true}};
+    }
+
+    @Test(dataProvider = "batchingAndInclusiveStart")
+    public void testReaderBacklogOnIdleTopicAfterUnload(boolean batching, boolean inclusiveStart) throws Exception {
+        String topicName = newTopicName();
+        String subName = "non-durable-reader";
+        @Cleanup
+        Producer<String> producer = pulsarClient.newProducer(Schema.STRING).topic(topicName).enableBatching(batching)
+                .batchingMaxMessages(5).batchingMaxPublishDelay(1, TimeUnit.HOURS).create();
+        ReaderBuilder<String> readerBuilder = pulsarClient.newReader(Schema.STRING).topic(topicName)
+                .subscriptionName(subName).startMessageId(MessageId.earliest);
+        if (inclusiveStart) {
+            readerBuilder.startMessageIdInclusive();
+        }
+        @Cleanup
+        Reader<String> reader = readerBuilder.create();
+        for (int i = 0; i < 5; i++) {
+            producer.sendAsync("message" + i);
+        }
+        producer.flush();
+        for (int i = 0; i < 5; i++) {
+            assertThat(reader.readNext(10, TimeUnit.SECONDS)).as("message %d", i).isNotNull();
+        }
+        awaitBacklog(topicName, subName, 0);
+
+        admin.topics().unload(topicName);
+        Awaitility.await().until(() -> reader.isConnected()
+                && admin.topics().getStats(topicName).getSubscriptions().containsKey(subName));
+        awaitBacklog(topicName, subName, 0);
+    }
+
+    private void recreateSubscription(Consumer<String> consumer, String topicName, String subName, boolean unload)
+            throws Exception {
+        ConsumerImpl<String> consumerImpl = (ConsumerImpl<String>) consumer;
+        ClientCnx previousCnx = consumerImpl.getClientCnx();
+        if (unload) {
+            admin.topics().unload(topicName);
+        } else {
+            previousCnx.close();
+        }
+        Awaitility.await().until(() -> consumer.isConnected()
+                && (unload || consumerImpl.getClientCnx() != previousCnx)
+                && admin.topics().getStats(topicName).getSubscriptions().containsKey(subName));
+    }
+
+    private void awaitBacklog(String topicName, String subName, long expected) {
+        Awaitility.await().untilAsserted(() -> assertThat(
+                admin.topics().getStats(topicName).getSubscriptions().get(subName).getMsgBacklog())
+                .as("backlog of %s", subName).isEqualTo(expected));
     }
 }

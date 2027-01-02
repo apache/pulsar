@@ -25,6 +25,7 @@ import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertNotEquals;
+import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.fail;
@@ -64,6 +65,7 @@ import org.apache.pulsar.client.api.PulsarClient;
 import org.apache.pulsar.client.api.PulsarClientException;
 import org.apache.pulsar.client.api.Schema;
 import org.apache.pulsar.client.api.SubscriptionInitialPosition;
+import org.apache.pulsar.client.api.SubscriptionMode;
 import org.apache.pulsar.client.api.SubscriptionType;
 import org.apache.pulsar.client.api.transaction.Transaction;
 import org.apache.pulsar.client.api.transaction.TransactionCoordinatorClient;
@@ -1825,5 +1827,90 @@ public class TransactionEndToEndTest extends TransactionTestBase {
         failoverConsumer.close();
         producer.close();
         admin.topics().delete(topic, true);
+    }
+
+    @DataProvider
+    public static Object[][] nonDurableRecreation() {
+        // batching, recreate the subscription by unloading the topic (true) or by reconnecting the consumer (false),
+        // cumulative acknowledgment, number of messages of the two that are received before
+        return new Object[][] {
+                {false, true, false, 1},
+                {false, false, false, 1},
+                {false, true, true, 2},
+                {true, true, false, 2},
+                {true, false, false, 2},
+                {true, true, true, 2},
+                {true, true, false, 1},
+        };
+    }
+
+    @Test(dataProvider = "nonDurableRecreation")
+    public void testTxnAckAfterNonDurableSubscriptionIsRecreated(boolean batching, boolean unload, boolean cumulative,
+                                                                 int received) throws Exception {
+        String input = BrokerTestUtil.newUniqueName("persistent://" + NAMESPACE1 + "/non-durable-input");
+        String output = BrokerTestUtil.newUniqueName("persistent://" + NAMESPACE1 + "/non-durable-output");
+        String subName = "non-durable-sub";
+        // a client of its own: the test closes its consumer's connection
+        @Cleanup
+        PulsarClient client = createNewPulsarClient(PulsarClient.builder()
+                .serviceUrl(getPulsarServiceList().get(0).getBrokerServiceUrl()).enableTransaction(true));
+        @Cleanup
+        Producer<String> inputProducer = pulsarClient.newProducer(Schema.STRING).topic(input).enableBatching(batching)
+                .batchingMaxMessages(2).batchingMaxPublishDelay(1, TimeUnit.HOURS).create();
+        @Cleanup
+        Producer<String> outputProducer = client.newProducer(Schema.STRING).topic(output).create();
+        @Cleanup
+        Consumer<String> outputConsumer = pulsarClient.newConsumer(Schema.STRING).topic(output)
+                .subscriptionName("output-sub").subscribe();
+        @Cleanup
+        ConsumerImpl<String> consumer = (ConsumerImpl<String>) client.newConsumer(Schema.STRING).topic(input)
+                .subscriptionName(subName).subscriptionMode(SubscriptionMode.NonDurable).isAckReceiptEnabled(true)
+                .enableBatchIndexAcknowledgment(true)
+                .subscriptionInitialPosition(SubscriptionInitialPosition.Earliest).subscribe();
+        inputProducer.sendAsync("input0");
+        inputProducer.sendAsync("input1");
+        inputProducer.flush();
+        List<MessageId> messageIds = new ArrayList<>();
+        for (int i = 0; i < received; i++) {
+            messageIds.add(receiveValue(consumer, "input" + i).getMessageId());
+        }
+
+        // the subscription is recreated while the application is still processing the messages
+        ClientCnx previousCnx = consumer.getClientCnx();
+        if (unload) {
+            admin.topics().unload(input);
+        } else {
+            previousCnx.close();
+        }
+        Awaitility.await().until(() -> consumer.isConnected()
+                && (unload || consumer.getClientCnx() != previousCnx)
+                && admin.topics().getStats(input).getSubscriptions().containsKey(subName));
+        // once the consumer gets a later message, it has dropped what the broker sent again
+        inputProducer.sendAsync("later");
+        inputProducer.flush();
+        for (int i = received; i < 2; i++) {
+            receiveValue(consumer, "input" + i);
+        }
+        receiveValue(consumer, "later");
+
+        Transaction txn = client.newTransaction().withTransactionTimeout(1, TimeUnit.MINUTES).build()
+                .get(10, TimeUnit.SECONDS);
+        outputProducer.newMessage(txn).value("output").send();
+        if (cumulative) {
+            consumer.acknowledgeCumulativeAsync(messageIds.get(received - 1), txn).get(10, TimeUnit.SECONDS);
+        } else {
+            for (MessageId messageId : messageIds) {
+                consumer.acknowledgeAsync(messageId, txn).get(10, TimeUnit.SECONDS);
+            }
+        }
+        txn.commit().get(10, TimeUnit.SECONDS);
+        receiveValue(outputConsumer, "output");
+    }
+
+    private static Message<String> receiveValue(Consumer<String> consumer, String expected) throws Exception {
+        Message<String> message = consumer.receive(10, TimeUnit.SECONDS);
+        assertNotNull(message, expected);
+        assertEquals(message.getValue(), expected);
+        return message;
     }
 }

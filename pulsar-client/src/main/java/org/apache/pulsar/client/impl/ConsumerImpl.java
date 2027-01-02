@@ -1953,6 +1953,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         final AtomicInteger skippedMessages = new AtomicInteger(0);
         final AtomicInteger deliveredMessages = new AtomicInteger(0);
         final BitSet deliveredIndexes = new BitSet();
+        final ClientCnx deliveryCnx = cnx();
         int chargedPermits = 0;
         int permitsToReturn = 0;
         try {
@@ -1966,10 +1967,11 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                     // Read before executeNotifyCallback because a pooled message can be released and recycled once
                     // handed off to the pinned executor.
                     MessageId deliveredMessageId = msgImpl.getMessageId();
-                    if (deliveredMessageId instanceof BatchMessageIdImpl
-                            && acknowledgmentsGroupingTracker.isDuplicate(deliveredMessageId)) {
+                    if (deliveredMessageId instanceof BatchMessageIdImpl batchMessageId
+                            && acknowledgmentsGroupingTracker.isDuplicate(batchMessageId)) {
                         msgImpl.release();
                         skippedMessages.incrementAndGet();
+                        acknowledgeDuplicateStart(messageId, deliveryCnx, batchMessageId.getBatchIndex(), sharedAckSet);
                         return;
                     }
                     executeNotifyCallback(msgImpl);
@@ -1994,7 +1996,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             ClientCnx currentCnx = cnx();
             if (entryContext != null && !deliveredIndexes.isEmpty()) {
                 discardCorruptedBatch(messageId, currentCnx, entryContext.getAckSetInMessageId(),
-                        entryContext.getDiscardedBatchIndexes(), deliveredIndexes,
+                        entryContext.getDiscardedBatchIndexes(), entryContext.getUnackedIndexes(), deliveredIndexes,
                         ValidationError.BatchDeSerializeError, remainingPermits);
             } else if (deliveredMessages.get() == 0) {
                 discardCorruptedMessage(messageId, currentCnx, ValidationError.BatchDeSerializeError, remainingPermits);
@@ -2077,6 +2079,9 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                     .log("Ignoring message as it was already being acked earlier by same consumer");
 
             increaseAvailablePermits(cnx, numMessages);
+            if (!isChunkedMessage) {
+                acknowledgeDuplicateStart(msgId, cnx, -1, null);
+            }
             return;
         }
 
@@ -2613,6 +2618,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                         duplicatePrefixIndexes = new BitSet();
                     }
                     duplicatePrefixIndexes.set(i);
+                    acknowledgeDuplicateStart(batchMessage, cnx, i, ackSetInMessageId);
                     continue;
                 }
                 if (possibleToDeadLetter != null) {
@@ -3116,7 +3122,8 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
 
     private void discardCorruptedBatch(MessageIdImpl messageId, ClientCnx currentCnx,
                                        BitSet ackSetInMessageId, DiscardedBatchIndexes discardedBatchIndexes,
-                                       BitSet retainedIndexes, ValidationError validationError, int permits) {
+                                       BitSet unackedIndexes, BitSet retainedIndexes,
+                                       ValidationError validationError, int permits) {
         BitSetRecyclable pendingAckSet = null;
         boolean emptyAfterClear;
         synchronized (ackSetInMessageId) {
@@ -3128,7 +3135,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                 emptyAfterClear = true;
             } else {
                 if (discardedBatchIndexes != null && !conf.isBatchIndexAckEnabled()) {
-                    BitSet discarded = BitSet.valueOf(ackSetInMessageId.toLongArray());
+                    BitSet discarded = BitSet.valueOf(unackedIndexes.toLongArray());
                     discarded.andNot(retainedIndexes);
                     if (!discarded.isEmpty()) {
                         discardedBatchIndexes.record(discarded);
@@ -3206,15 +3213,11 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             discarded.set(i);
         }
         if (skippedPrefixIndexes != null) {
-            for (int i = skippedPrefixIndexes.nextSetBit(0); i >= 0;
-                    i = skippedPrefixIndexes.nextSetBit(i + 1)) {
-                if (ackSetInMessageId.get(i)) {
-                    if (discarded == null) {
-                        discarded = new BitSet();
-                    }
-                    discarded.set(i);
-                }
+            // Also the ones before the start, which are already cleared from the ack set
+            if (discarded == null) {
+                discarded = new BitSet();
             }
+            discarded.or(skippedPrefixIndexes);
         }
         return discarded;
     }
@@ -3276,15 +3279,49 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
     }
 
     /**
-     * Only acknowledge a durable seek target when this consumer actually skips it. A Shared subscription
-     * can dispatch it to another consumer. Send the individual ack on the delivery connection so it cannot
-     * be flushed on a later subscription.
+     * Whether to acknowledge the start entry that the broker sends again when it recreates a non-durable subscription.
+     * Otherwise the entry stays in the backlog. Only an exclusive consumer is sure to have received it before. A
+     * compacted read is left alone, and so is a client with transactions enabled: the application may still be about
+     * to acknowledge the message in a transaction, and the broker rejects that for an entry that is already
+     * acknowledged.
+     */
+    private boolean shouldAcknowledgeNonDurableStart() {
+        return subscriptionMode == SubscriptionMode.NonDurable
+                && conf.getSubscriptionType() == SubscriptionType.Exclusive && !readCompacted
+                && !client.getConfiguration().isEnableTransaction();
+    }
+
+    /**
+     * Acknowledge the start entry, or one index of its batch, that is skipped because the application has already
+     * acknowledged it. That acknowledgment may have gone to a non-durable subscription that was recreated since.
+     */
+    private void acknowledgeDuplicateStart(MessageIdImpl messageId, ClientCnx deliveryCnx, int batchIndex,
+                                           BitSet batchAckSet) {
+        if (!shouldAcknowledgeNonDurableStart() || !isSameEntry(messageId, startMessageId)) {
+            return;
+        }
+        if (batchAckSet != null) {
+            synchronized (batchAckSet) {
+                batchAckSet.clear(batchIndex);
+                if (!batchAckSet.isEmpty()) {
+                    return;
+                }
+            }
+        }
+        acknowledgeSkippedEntry(messageId, deliveryCnx, null, null);
+    }
+
+    /**
+     * Only acknowledge a durable seek target, or the start of a recreated non-durable subscription, when this
+     * consumer actually skips it. A Shared subscription can dispatch it to another consumer. Send the individual
+     * ack on the delivery connection so it cannot be flushed on a later subscription.
      */
     void acknowledgeSkippedEntry(MessageIdImpl messageId, ClientCnx deliveryCnx, MessageIdImpl[] chunks,
                                  BitSet batchAckSet) {
         // The compaction subscription only accepts a cumulative ack with the new compacted ledger ID.
-        if (subscriptionMode != SubscriptionMode.Durable || COMPACTION_SUBSCRIPTION.equals(subscription)
-                || deliveryCnx != cnx()) {
+        boolean shouldAcknowledge = subscriptionMode == SubscriptionMode.Durable
+                ? !COMPACTION_SUBSCRIPTION.equals(subscription) : shouldAcknowledgeNonDurableStart();
+        if (!shouldAcknowledge || deliveryCnx != cnx()) {
             return;
         }
         if (chunks != null) {
