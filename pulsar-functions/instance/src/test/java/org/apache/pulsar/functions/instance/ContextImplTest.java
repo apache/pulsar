@@ -34,14 +34,20 @@ import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertTrue;
+import io.prometheus.metrics.core.metrics.Summary;
+import io.prometheus.metrics.model.snapshots.SummarySnapshot;
 import java.nio.ByteBuffer;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import org.apache.pulsar.client.admin.PulsarAdmin;
 import org.apache.pulsar.client.api.ClientBuilder;
@@ -658,5 +664,47 @@ public class ContextImplTest {
         assertThat(metrics).containsEntry("user_metric_latency_count", 0.0)
                 .containsEntry("user_metric_latency_sum", 0.0);
         assertThat(metrics.get("user_metric_latency_0.5")).isNaN();
+    }
+
+    @Test
+    public void testGetMetricsConcurrentWithRecordMetric() throws Exception {
+        FunctionCollectorRegistry collectorRegistry = mock(FunctionCollectorRegistry.class);
+        Summary summary = mock(Summary.class);
+        when(collectorRegistry.registerIfNotExist(anyString(), any(Summary.class))).thenReturn(summary);
+        Summary emptySummary = Summary.builder().name("test_summary").help("test").labelNames("metric").build();
+        SummarySnapshot emptySnapshot = emptySummary.collect();
+        when(summary.collect()).thenReturn(emptySnapshot);
+
+        AtomicBoolean blockNextLabelValues = new AtomicBoolean(false);
+        CountDownLatch labelValuesEntered = new CountDownLatch(1);
+        CountDownLatch releaseLabelValues = new CountDownLatch(1);
+        when(summary.labelValues(any(String[].class))).thenAnswer(invocation -> {
+            if (blockNextLabelValues.getAndSet(false)) {
+                labelValuesEntered.countDown();
+                releaseLabelValues.await(10, TimeUnit.SECONDS);
+            }
+            return summary;
+        });
+
+        ContextImpl context = new ContextImpl(config, logger, client, new EnvironmentBasedSecretsProvider(),
+                collectorRegistry, new String[]{"public", "public/default", "fn", "0", "standalone",
+                "public/default/fn"}, FunctionDetails.ComponentType.FUNCTION, null, new InstanceStateManager(),
+                pulsarAdmin, clientBuilder, t -> {}, producerCache);
+        for (int i = 0; i < 32; i++) {
+            context.recordMetric("existing" + i, i);
+        }
+        blockNextLabelValues.set(true);
+
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        try {
+            Future<Map<String, Double>> future = executor.submit(context::getMetrics);
+            assertTrue(labelValuesEntered.await(10, TimeUnit.SECONDS));
+            context.recordMetric("newMetric", 1.0);
+            releaseLabelValues.countDown();
+            assertThat(future.get(10, TimeUnit.SECONDS)).isEmpty();
+        } finally {
+            releaseLabelValues.countDown();
+            executor.shutdownNow();
+        }
     }
 }

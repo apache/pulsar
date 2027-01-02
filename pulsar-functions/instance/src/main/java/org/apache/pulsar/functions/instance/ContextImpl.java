@@ -129,7 +129,7 @@ class ContextImpl implements Context, SinkContext, SourceContext, AutoCloseable 
 
     private ComponentStatsManager statsManager;
 
-    Map<String, String[]> userMetricsLabels = new HashMap<>();
+    Map<String, String[]> userMetricsLabels = new ConcurrentHashMap<>();
     private final String[] metricsLabels;
     private final Summary userMetricsSummary;
 
