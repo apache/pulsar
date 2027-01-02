@@ -23,10 +23,12 @@ import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertNull;
+import static org.testng.Assert.assertSame;
 import static org.testng.Assert.assertTrue;
 import java.util.Arrays;
 import java.util.HashSet;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import lombok.Cleanup;
 import lombok.CustomLog;
@@ -40,6 +42,7 @@ import org.apache.pulsar.client.api.SubscriptionInitialPosition;
 import org.apache.pulsar.common.naming.TopicDomain;
 import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.policies.data.TenantInfoImpl;
+import org.apache.pulsar.common.policies.data.TopicType;
 import org.apache.pulsar.metadata.api.MetadataEvent;
 import org.apache.pulsar.metadata.api.extended.MetadataStoreExtended;
 import org.apache.pulsar.zookeeper.LocalBookkeeperEnsemble;
@@ -123,23 +126,78 @@ public class SyncConfigStoreTest extends GeoReplicationWithConfigurationSyncTest
     }
 
     @Test(timeOut = 120_000)
+    public void testDynamicSyncWithPartitionedAutoCreation() throws Exception {
+        String syncTopic = SYNC_EVENT_TOPIC + "_partitioned";
+        TopicType oldType = config1.getAllowAutoTopicCreationType();
+        int oldPartitions = config1.getDefaultNumPartitions();
+        config1.setAllowAutoTopicCreationType(TopicType.PARTITIONED);
+        config1.setDefaultNumPartitions(2);
+        try {
+            admin1.brokers().updateDynamicConfiguration(CONF_NAME_SYNC_EVENT_TOPIC, syncTopic);
+            Awaitility.await().until(() -> pulsar1.getConfigMetadataSynchronizer() != null);
+
+            // Creating the sync topic itself needs a configuration store write, just like creating a tenant.
+            admin1.tenants().createTenant("sync-tenant", new TenantInfoImpl(Set.of(), Set.of(cluster1)));
+            Awaitility.await().until(() -> pulsar1.getConfigMetadataSynchronizer().isStarted());
+            assertEquals(admin1.topics().getPartitionedTopicMetadata(syncTopic).partitions, 2);
+            assertEquals(admin1.tenants().getTenantInfo("sync-tenant").getAllowedClusters(), Set.of(cluster1));
+        } finally {
+            config1.setAllowAutoTopicCreationType(oldType);
+            config1.setDefaultNumPartitions(oldPartitions);
+            admin1.brokers().deleteDynamicConfiguration(CONF_NAME_SYNC_EVENT_TOPIC);
+            Awaitility.await().until(() -> pulsar1.getConfigMetadataSynchronizer() == null);
+        }
+    }
+
+    @Test(timeOut = 120_000)
+    public void testReplacePendingConfigurationMetadataSynchronizer() throws Exception {
+        MetadataStoreExtended store = (MetadataStoreExtended) pulsar1.getConfigurationMetadataStore();
+        try {
+            admin1.brokers().updateDynamicConfiguration(CONF_NAME_SYNC_EVENT_TOPIC, SYNC_EVENT_TOPIC + "_old");
+            Awaitility.await().until(() -> pulsar1.getConfigMetadataSynchronizer() != null
+                    && pulsar1.getConfigMetadataSynchronizer().isStarted());
+            PulsarMetadataEventSynchronizer active = pulsar1.getConfigMetadataSynchronizer();
+
+            // The missing namespace keeps the replacement producer from starting.
+            admin1.brokers().updateDynamicConfiguration(CONF_NAME_SYNC_EVENT_TOPIC, "persistent://public/missing/sync");
+            Awaitility.await().until(() -> pulsar1.getConfigMetadataSynchronizer().getState()
+                    == PulsarMetadataEventSynchronizer.State.Starting_Producer);
+            PulsarMetadataEventSynchronizer pending = pulsar1.getConfigMetadataSynchronizer();
+            assertSame(store.getMetadataEventSynchronizer().orElseThrow(), active);
+            assertTrue(active.isStarted());
+
+            admin1.brokers().updateDynamicConfiguration(CONF_NAME_SYNC_EVENT_TOPIC, SYNC_EVENT_TOPIC + "_new");
+            Awaitility.await().until(() -> pulsar1.getConfigMetadataSynchronizer().isStarted());
+            assertSame(store.getMetadataEventSynchronizer().orElseThrow(), pulsar1.getConfigMetadataSynchronizer());
+            Awaitility.await().until(() -> active.getState() == PulsarMetadataEventSynchronizer.State.Closed
+                    && pending.getState() == PulsarMetadataEventSynchronizer.State.Closed);
+        } finally {
+            admin1.brokers().deleteDynamicConfiguration(CONF_NAME_SYNC_EVENT_TOPIC);
+            Awaitility.await().until(() -> pulsar1.getConfigMetadataSynchronizer() == null);
+        }
+    }
+
+    @Test(timeOut = 120_000)
     public void testStartBrokerWithConfigurationMetadataSyncEventTopic() throws Exception {
         String syncTopic = SYNC_EVENT_TOPIC + "_at_start";
         ServiceConfiguration config = new ServiceConfiguration();
         setConfigDefaults(config, cluster1, bkEnsemble1, brokerConfigZk1);
+        config.setAllowAutoTopicCreationType(TopicType.PARTITIONED);
+        config.setDefaultNumPartitions(2);
         config.setConfigurationMetadataSyncEventTopic(syncTopic);
         @Cleanup
         PulsarService broker = new PulsarService(config);
         broker.start();
+        // A test consumer must not create the topic on behalf of the synchronizer.
+        Awaitility.await().until(() -> broker.getConfigMetadataSynchronizer().isStarted());
+        assertEquals(admin1.topics().getPartitionedTopicMetadata(syncTopic).partitions, 2);
 
         @Cleanup
         Consumer<MetadataEvent> consumer = client1.newConsumer(Schema.AVRO(MetadataEvent.class)).topic(syncTopic)
                 .subscriptionName("test").subscriptionInitialPosition(SubscriptionInitialPosition.Earliest)
                 .subscribe();
-        PulsarMetadataEventSynchronizer synchronizer = (PulsarMetadataEventSynchronizer)
-                ((MetadataStoreExtended) broker.getConfigurationMetadataStore()).getMetadataEventSynchronizer()
-                        .orElseThrow();
-        Awaitility.await().untilAsserted(() -> assertTrue(synchronizer.isStarted()));
+        assertSame(((MetadataStoreExtended) broker.getConfigurationMetadataStore()).getMetadataEventSynchronizer()
+                .orElseThrow(), broker.getConfigMetadataSynchronizer());
         String path = "/test-sync-at-start";
         broker.getConfigurationMetadataStore().put(path, new byte[0], Optional.empty()).get();
 

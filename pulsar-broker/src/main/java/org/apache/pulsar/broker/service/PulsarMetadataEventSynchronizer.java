@@ -45,6 +45,7 @@ import org.apache.pulsar.common.util.Backoff;
 import org.apache.pulsar.common.util.FutureUtil;
 import org.apache.pulsar.metadata.api.MetadataEvent;
 import org.apache.pulsar.metadata.api.MetadataEventSynchronizer;
+import org.apache.pulsar.metadata.api.extended.MetadataStoreExtended;
 
 @CustomLog
 public class PulsarMetadataEventSynchronizer implements MetadataEventSynchronizer {
@@ -55,6 +56,7 @@ public class PulsarMetadataEventSynchronizer implements MetadataEventSynchronize
     protected volatile PulsarClientImpl client;
     protected volatile Producer<MetadataEvent> producer;
     protected volatile Consumer<MetadataEvent> consumer;
+    private MetadataStoreExtended storeToAttach;
     private final CopyOnWriteArrayList<Function<MetadataEvent, CompletableFuture<Void>>>
     listeners = new CopyOnWriteArrayList<>();
 
@@ -87,6 +89,11 @@ public class PulsarMetadataEventSynchronizer implements MetadataEventSynchronize
     }
 
     public void start() throws PulsarServerException {
+        start(null);
+    }
+
+    /** Attach to the store only once the producer can publish writes, before subscribing to the sync topic. */
+    public void start(MetadataStoreExtended store) throws PulsarServerException {
         if (StringUtils.isBlank(topicName)) {
             log.info("metadata topic doesn't exist.. skipping metadata synchronizer init..");
             return;
@@ -94,7 +101,15 @@ public class PulsarMetadataEventSynchronizer implements MetadataEventSynchronize
         log.info().attr("topic", topicName).log("Metadata event synchronizer is starting on topic");
         this.client = (PulsarClientImpl) pulsar.getClient();
         if (STATE_UPDATER.compareAndSet(this, State.Init, State.Starting_Producer)) {
+            storeToAttach = store;
             startProducer();
+        }
+    }
+
+    /** Cancel a superseded startup without interrupting the producer still serving the store. */
+    public synchronized void closeIfPending() {
+        if (state == State.Init || state == State.Starting_Producer) {
+            closeAsync();
         }
     }
 
@@ -158,8 +173,7 @@ public class PulsarMetadataEventSynchronizer implements MetadataEventSynchronize
             .sendTimeout(0, TimeUnit.SECONDS) //
             .maxPendingMessages(MAX_PRODUCER_PENDING_SIZE).createAsync().thenAccept(prod -> {
                 backOff.reset();
-                if (STATE_UPDATER.compareAndSet(this, State.Starting_Producer, State.Starting_Consumer)) {
-                    producer = prod;
+                if (installProducer(prod)) {
                     log.info().attr("topic", topicName).log("producer is created successfully");
                     PulsarMetadataEventSynchronizer.this.startConsumer();
                 } else {
@@ -190,6 +204,22 @@ public class PulsarMetadataEventSynchronizer implements MetadataEventSynchronize
             });
     }
 
+    // Serialize the handoff with closeIfPending and closeAsync so a late producer cannot reattach itself.
+    private synchronized boolean installProducer(Producer<MetadataEvent> prod) {
+        if (state != State.Starting_Producer) {
+            return false;
+        }
+        producer = prod;
+        state = State.Starting_Consumer;
+        if (storeToAttach != null) {
+            var previous = storeToAttach.getMetadataEventSynchronizer();
+            // Updating the store also registers its listener. A consumer with no listener acknowledges events.
+            storeToAttach.updateMetadataEventSynchronizer(this);
+            previous.ifPresent(MetadataEventSynchronizer::closeAsync);
+        }
+        return true;
+    }
+
     @VisibleForTesting
     public Producer<MetadataEvent> getProducer() {
         return producer;
@@ -199,6 +229,7 @@ public class PulsarMetadataEventSynchronizer implements MetadataEventSynchronize
     private void startConsumer() {
         if (isClosingOrClosed()) {
             log.info().attr("topic", topicName).log("Skip to start new consumer because the synchronizer is closed");
+            return;
         }
         if (consumer != null) {
             log.error()
@@ -238,8 +269,7 @@ public class PulsarMetadataEventSynchronizer implements MetadataEventSynchronize
             });
         consumerBuilder.subscribeAsync().thenAccept(consumer -> {
             backOff.reset();
-            if (STATE_UPDATER.compareAndSet(this, State.Starting_Consumer, State.Started)) {
-                this.consumer = consumer;
+            if (installConsumer(consumer)) {
                 log.info().attr("topic", topicName).log("successfully created consumer");
             } else {
                 State stateTransient = state;
@@ -267,6 +297,15 @@ public class PulsarMetadataEventSynchronizer implements MetadataEventSynchronize
             brokerService.executor().schedule(this::startConsumer, waitTimeMs, TimeUnit.MILLISECONDS);
             return null;
         });
+    }
+
+    private synchronized boolean installConsumer(Consumer<MetadataEvent> newConsumer) {
+        if (state != State.Starting_Consumer) {
+            return false;
+        }
+        consumer = newConsumer;
+        state = State.Started;
+        return true;
     }
 
     /**

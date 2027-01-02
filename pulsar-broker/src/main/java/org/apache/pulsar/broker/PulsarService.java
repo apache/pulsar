@@ -319,7 +319,8 @@ public class PulsarService implements AutoCloseable, ShutdownService {
     private CoordinationService coordinationService;
     private TransactionBufferSnapshotServiceFactory transactionBufferSnapshotServiceFactory;
     private MetadataStore configurationMetadataStore;
-    private PulsarMetadataEventSynchronizer configMetadataSynchronizer;
+    // The requested synchronizer. The store keeps the active one until this one's producer is ready.
+    private volatile PulsarMetadataEventSynchronizer configMetadataSynchronizer;
     private boolean shouldShutdownConfigurationMetadataStore;
 
     private PulsarResources pulsarResources;
@@ -731,6 +732,10 @@ public class PulsarService implements AutoCloseable, ShutdownService {
             asyncCloseFutures.add(closeLocalMetadataStore());
             if (configMetadataSynchronizer != null) {
                 asyncCloseFutures.add(configMetadataSynchronizer.closeAsync());
+                if (configurationMetadataStore instanceof MetadataStoreExtended store) {
+                    store.getMetadataEventSynchronizer().filter(active -> active != configMetadataSynchronizer)
+                            .ifPresent(active -> asyncCloseFutures.add(active.closeAsync()));
+                }
             }
             if (configurationMetadataStore != null && shouldShutdownConfigurationMetadataStore) {
                 configurationMetadataStore.close();
@@ -1022,10 +1027,8 @@ public class PulsarService implements AutoCloseable, ShutdownService {
             coordinationService = new CoordinationServiceImpl(localMetadataStore);
 
             if (config.isConfigurationStoreSeparated()) {
-                configMetadataSynchronizer = StringUtils.isNotBlank(config.getConfigurationMetadataSyncEventTopic())
-                        ? new PulsarMetadataEventSynchronizer(this, config.getConfigurationMetadataSyncEventTopic())
-                        : null;
-                configurationMetadataStore = createConfigurationMetadataStore(configMetadataSynchronizer,
+                // Starting the producer can itself write partitioned-topic metadata to this store.
+                configurationMetadataStore = createConfigurationMetadataStore(null,
                         openTelemetry.getOpenTelemetryService().getOpenTelemetry());
                 shouldShutdownConfigurationMetadataStore = true;
             } else {
@@ -1217,8 +1220,11 @@ public class PulsarService implements AutoCloseable, ShutdownService {
             if (localMetadataSynchronizer != null) {
                 localMetadataSynchronizer.start();
             }
-            if (configMetadataSynchronizer != null) {
-                configMetadataSynchronizer.start();
+            String syncTopic = config.getConfigurationMetadataSyncEventTopic();
+            if (isNotBlank(syncTopic) && !isConfigurationMetadataStoreSharedWithLocal()
+                    && configurationMetadataStore instanceof MetadataStoreExtended store) {
+                configMetadataSynchronizer = new PulsarMetadataEventSynchronizer(this, syncTopic);
+                configMetadataSynchronizer.start(store);
             }
 
             long currentTimestamp = System.currentTimeMillis();
@@ -2611,10 +2617,14 @@ public class PulsarService implements AutoCloseable, ShutdownService {
     public void initConfigMetadataSynchronizerIfNeeded() {
         mutex.lock();
         try {
+            // During startup we read the effective topic after the broker service has been initialized.
+            if (state != State.Started) {
+                return;
+            }
             final String newTopic = config.getConfigurationMetadataSyncEventTopic();
             final PulsarMetadataEventSynchronizer oldSynchronizer = configMetadataSynchronizer;
             // Skip if not support.
-            if (!(configurationMetadataStore instanceof MetadataStoreExtended)) {
+            if (!(configurationMetadataStore instanceof MetadataStoreExtended store)) {
                 log.info()
                         .attr("configurationMetadataStore", configurationMetadataStore.getClass().getName())
                         .log("Skip to update Metadata Synchronizer because of the Configuration Metadata Store using"
@@ -2630,55 +2640,31 @@ public class PulsarService implements AutoCloseable, ShutdownService {
                                 + " same as the Local Metadata Store.");
                 return;
             }
-            // Skip if no changes.
-            //   case-1: both null.
-            //   case-2: both topics are the same.
-            if ((oldSynchronizer == null && StringUtils.isBlank(newTopic))) {
-                log.info("Skip to update Metadata Synchronizer because the topic[null] does not changed.");
-            }
-            if (StringUtils.isNotBlank(newTopic) && oldSynchronizer != null) {
-                TopicName newTopicName = TopicName.get(newTopic);
-                TopicName oldTopicName = TopicName.get(oldSynchronizer.getTopicName());
-                if (newTopicName.equals(oldTopicName)) {
-                    log.info()
-                            .attr("topic", oldTopicName)
-                            .log("Skip to update Metadata Synchronizer because the topic does not changed.");
-                }
-            }
-            // Update(null or not null).
-            //   1.set the new one.
-            //   2.close the old one.
-            //   3.async start the new one.
-            if (StringUtils.isBlank(newTopic)) {
-                configMetadataSynchronizer = null;
-            } else {
-                configMetadataSynchronizer = new PulsarMetadataEventSynchronizer(this, newTopic);
-            }
-            // close the old one and start the new one.
-            PulsarMetadataEventSynchronizer newSynchronizer = configMetadataSynchronizer;
-            MetadataStoreExtended metadataStoreExtended = (MetadataStoreExtended) configurationMetadataStore;
-            metadataStoreExtended.updateMetadataEventSynchronizer(newSynchronizer);
-            Runnable startNewSynchronizer = () -> {
-                if (newSynchronizer == null) {
+            if (oldSynchronizer != null) {
+                if (isNotBlank(newTopic)
+                        && TopicName.get(newTopic).equals(TopicName.get(oldSynchronizer.getTopicName()))) {
                     return;
                 }
+                oldSynchronizer.closeIfPending();
+            }
+            if (StringUtils.isBlank(newTopic)) {
+                var active = store.getMetadataEventSynchronizer();
+                store.updateMetadataEventSynchronizer(null);
+                configMetadataSynchronizer = null;
+                active.ifPresent(synchronizer -> synchronizer.closeAsync());
+                return;
+            }
+            PulsarMetadataEventSynchronizer newSynchronizer = new PulsarMetadataEventSynchronizer(this, newTopic);
+            configMetadataSynchronizer = newSynchronizer;
+            executor.execute(() -> {
                 try {
-                    newSynchronizer.start();
+                    newSynchronizer.start(store);
                 } catch (Exception e) {
                     // It only occurs when get internal client fails.
                     log.error()
                             .attr("topic", newTopic)
                             .exception(e)
                             .log("Start Metadata Synchronizer with topic failed.");
-                }
-            };
-            executor.submit(() -> {
-                if (oldSynchronizer != null) {
-                    oldSynchronizer.closeAsync().whenComplete((ignore, ex) -> {
-                        startNewSynchronizer.run();
-                    });
-                } else {
-                    startNewSynchronizer.run();
                 }
             });
         } finally {
