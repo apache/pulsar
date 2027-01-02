@@ -31,6 +31,9 @@ public interface LeaderElection<T> extends AutoCloseable {
      * Warning: because of the distributed nature of the leader election, having been promoted to "leader" status will
      * never provide a strong guarantee that no one else also thinks it's the leader. The caller will have to deal with
      * these race conditions when using the resource itself (eg. using compareAndSet() or fencing mechanisms).
+     * <p>
+     * If the operation fails, the election stays open and is retried in the background until it settles or this
+     * instance is closed. The state change listener is notified of the outcome.
      *
      * @param proposedValue
      *            the value to set for the leader, in the case this instance succeeds in becoming leader

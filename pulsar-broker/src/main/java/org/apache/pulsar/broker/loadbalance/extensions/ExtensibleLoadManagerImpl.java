@@ -504,6 +504,14 @@ public class ExtensibleLoadManagerImpl implements ExtensibleLoadManager, BrokerS
                     log.warn().exceptionMessage(e).log("Failed to close the broker registry");
                 }
             }
+            if (this.leaderElectionService != null) {
+                try {
+                    // A failed election is retried until it is closed, and would make this load manager the leader
+                    leaderElectionService.close();
+                } catch (Exception e) {
+                    log.warn().exceptionMessage(e).log("Failed to close the leader election");
+                }
+            }
         } finally {
             try {
                 closeClient();
