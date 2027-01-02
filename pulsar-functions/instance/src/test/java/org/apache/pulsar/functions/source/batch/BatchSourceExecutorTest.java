@@ -164,6 +164,8 @@ public class BatchSourceExecutorTest {
       if (!config.containsKey("DELAY_MS")) {
         throw new IllegalArgumentException("Bad config passed to TestTriggerer");
       }
+      Assert.assertEquals(config.get("DELAY_MS"), 500.0);
+      Assert.assertEquals(config.get("id"), 1234567890123456789L);
     }
 
     @Override
@@ -219,6 +221,7 @@ public class BatchSourceExecutorTest {
     testBatchConfig.setDiscoveryTriggererClassName(TestDiscoveryTriggerer.class.getName());
     Map<String, Object> triggererConfig = new HashMap<>();
     triggererConfig.put("DELAY_MS", 500);
+    triggererConfig.put("id", 1234567890123456789L);
     testBatchConfig.setDiscoveryTriggererConfig(triggererConfig);
     return testBatchConfig;
   }

@@ -21,6 +21,10 @@ package org.apache.pulsar.functions.instance;
 import static com.google.common.base.Preconditions.checkArgument;
 import static org.apache.commons.lang3.StringUtils.isEmpty;
 import static org.apache.commons.lang3.StringUtils.isNotBlank;
+import com.google.gson.Gson;
+import com.google.gson.GsonBuilder;
+import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.net.InetAddress;
 import java.net.UnknownHostException;
 import java.util.HashMap;
@@ -40,6 +44,7 @@ import org.apache.pulsar.client.api.SizeUnit;
 import org.apache.pulsar.client.api.v5.PulsarClientBuilder;
 import org.apache.pulsar.client.api.v5.config.ConnectionPolicy;
 import org.apache.pulsar.client.api.v5.config.MemorySize;
+import org.apache.pulsar.common.io.BatchSourceConfig;
 import org.apache.pulsar.common.util.Reflections;
 import org.apache.pulsar.functions.api.SerDe;
 import org.apache.pulsar.functions.proto.FunctionDetails;
@@ -52,6 +57,28 @@ import org.apache.pulsar.tls.TlsPolicy;
 @CustomLog
 @UtilityClass
 public class InstanceUtils {
+    static final Gson CONFIG_GSON = new GsonBuilder()
+            .setObjectToNumberStrategy(reader -> parseConfigNumber(reader.nextString()))
+            .create();
+
+    private static Number parseConfigNumber(String text) {
+        // Functions and triggerers may cast values to Double. Keep it unless an integer loses precision.
+        double value = Double.parseDouble(text);
+        if (Math.abs(value) < (1L << 53) || StringUtils.containsAny(text, '.', 'e', 'E')) {
+            return value;
+        }
+        BigInteger integer = new BigInteger(text);
+        // Compare the exact binary value. Casting back to long would hide rounding at Long.MAX_VALUE.
+        if (Double.isFinite(value) && new BigDecimal(value).toBigIntegerExact().equals(integer)) {
+            return value;
+        }
+        return integer.bitLength() < Long.SIZE ? integer.longValue() : integer;
+    }
+
+    public static BatchSourceConfig parseBatchSourceConfig(String json) {
+        return CONFIG_GSON.fromJson(json, BatchSourceConfig.class);
+    }
+
     public static SerDe<?> initializeSerDe(String serdeClassName, ClassLoader clsLoader, Class<?> typeArg,
                                            boolean deser) {
         SerDe<?> serDe = createInstance(serdeClassName, clsLoader, SerDe.class);
