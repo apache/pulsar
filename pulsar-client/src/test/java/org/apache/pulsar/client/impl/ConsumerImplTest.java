@@ -4335,6 +4335,79 @@ public class ConsumerImplTest {
         return consumer.acknowledgeAsync(messageId, txn);
     }
 
+    private TransactionCoordinatorClientImpl setupBatchAckTimeoutConsumer(
+            String description, MessagePayloadProcessor payloadProcessor, boolean batchIndexAckEnabled) {
+        ConsumerConfigurationData<byte[]> conf = new ConsumerConfigurationData<>();
+        conf.setAckTimeoutMillis(TimeUnit.SECONDS.toMillis(10));
+        conf.setBatchIndexAckEnabled(batchIndexAckEnabled);
+        conf.setPayloadProcessor(payloadProcessor);
+        TransactionCoordinatorClientImpl coordinator = setupDirectConsumer(PERSISTENT_TOPIC, conf,
+                SubscriptionType.Shared);
+        captureTransactionAcks(() -> CompletableFuture.completedFuture(null));
+        byte[] batch = concatByteArrays(serializeSingleBatchEntry("first"), serializeSingleBatchEntry("second"));
+        deliverBatchFrameAndAssertReleased(consumer.getClientCnx(), 1L, 2L, 2, batch, description);
+        return coordinator;
+    }
+
+    @Test(dataProvider = "transactionalAckModes", timeOut = 10000)
+    public void testTransactionalBatchAckRemovesTimeoutOnCommit(
+            String description, MessagePayloadProcessor payloadProcessor, boolean listApi) throws Exception {
+        TransactionCoordinatorClientImpl coordinator = setupBatchAckTimeoutConsumer(description,
+                payloadProcessor, true);
+        Message<byte[]> first = receiveAndAssertPayload("first", description);
+        Message<byte[]> second = receiveAndAssertPayload("second", description);
+        try {
+            MessageIdAdv firstId = (MessageIdAdv) first.getMessageId();
+            MessageId entryId = MessageIdAdvUtils.discardBatch(firstId);
+            UnAckedMessageTracker tracker = consumer.getUnAckedMessageTracker();
+            TransactionImpl txn = newTransaction(coordinator, 1L);
+            if (listApi) {
+                consumer.acknowledgeAsync(List.of(firstId, second.getMessageId()), txn).get(5, TimeUnit.SECONDS);
+            } else {
+                consumer.acknowledgeAsync(firstId, txn).get(5, TimeUnit.SECONDS);
+                consumer.acknowledgeAsync(second.getMessageId(), txn).get(5, TimeUnit.SECONDS);
+            }
+            assertThat(tracker.contains(entryId)).as("batch pending commit").isTrue();
+
+            txn.commit().get(5, TimeUnit.SECONDS);
+            assertThat(firstId.getAckSet().isEmpty()).as("all indexes committed").isTrue();
+            assertThat(tracker.contains(entryId)).as("fully committed batch still tracked for timeout").isFalse();
+        } finally {
+            first.release();
+            second.release();
+        }
+    }
+
+    @Test(dataProvider = "batchIndexAckFlags", timeOut = 10000)
+    public void testTransactionalBatchAckKeepsTimeoutForOutstandingIndex(
+            String description, boolean batchIndexAckEnabled) throws Exception {
+        TransactionCoordinatorClientImpl coordinator = setupBatchAckTimeoutConsumer(description, null,
+                batchIndexAckEnabled);
+        Message<byte[]> first = receiveAndAssertPayload("first", description);
+        Message<byte[]> second = receiveAndAssertPayload("second", description);
+        try {
+            MessageId entryId = MessageIdAdvUtils.discardBatch(first.getMessageId());
+            UnAckedMessageTracker tracker = consumer.getUnAckedMessageTracker();
+            TransactionImpl partial = newTransaction(coordinator, 1L);
+            consumer.acknowledgeAsync(first.getMessageId(), partial).get(5, TimeUnit.SECONDS);
+            partial.commit().get(5, TimeUnit.SECONDS);
+            assertThat(tracker.contains(entryId)).as("second index still outstanding").isTrue();
+
+            TransactionImpl aborted = newTransaction(coordinator, 2L);
+            consumer.acknowledgeAsync(second.getMessageId(), aborted).get(5, TimeUnit.SECONDS);
+            aborted.abort().get(5, TimeUnit.SECONDS);
+            assertThat(tracker.contains(entryId)).as("second index aborted").isTrue();
+
+            TransactionImpl retry = newTransaction(coordinator, 3L);
+            consumer.acknowledgeAsync(second.getMessageId(), retry).get(5, TimeUnit.SECONDS);
+            retry.commit().get(5, TimeUnit.SECONDS);
+            assertThat(tracker.contains(entryId)).as("last outstanding index committed").isFalse();
+        } finally {
+            first.release();
+            second.release();
+        }
+    }
+
     @Test(dataProvider = "transactionalAckModes", timeOut = 10000)
     public void testTransactionalAckAfterTruncationCarriesDiscardedTailAndPreservesValidPrefix(
             String description, MessagePayloadProcessor payloadProcessor, boolean listApi) throws Exception {
