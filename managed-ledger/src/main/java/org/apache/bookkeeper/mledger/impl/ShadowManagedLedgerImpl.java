@@ -54,6 +54,8 @@ public class ShadowManagedLedgerImpl extends ManagedLedgerImpl {
     private boolean loaded;
     private ManagedLedgerInfo pendingSourceInfo;
     private Stat pendingSourceStat;
+    // The last position of the source once it is terminated, null before that
+    private volatile Position sourceTerminatedPosition;
     // Kept so that closing this instance unwatches the source only if no other instance has started watching it
     private final MetaStore.UpdateCallback<ManagedLedgerInfo> sourceManagedLedgerInfoCallback =
             (managedLedgerInfo, stat) ->
@@ -132,6 +134,7 @@ public class ShadowManagedLedgerImpl extends ManagedLedgerImpl {
                     NestedPositionInfo terminatedPosition = mlInfo.getTerminatedPosition();
                     lastConfirmedEntry =
                             PositionFactory.create(terminatedPosition.getLedgerId(), terminatedPosition.getEntryId());
+                    sourceTerminatedPosition = lastConfirmedEntry;
                     log.info().attr("name", name)
                             .attr("source", sourceMLName)
                             .attr("lastConfirmedEntry", lastConfirmedEntry)
@@ -292,7 +295,9 @@ public class ShadowManagedLedgerImpl extends ManagedLedgerImpl {
         if (currentLedger == null) {
             return;
         }
-        lastConfirmedEntry = PositionFactory.create(currentLedger.getId(), currentLedger.getLastAddConfirmed());
+        // The handle can have been opened before the source was terminated, and then its LAC may be behind.
+        lastConfirmedEntry = isTerminatedPositionOpened() ? sourceTerminatedPosition
+                : PositionFactory.create(currentLedger.getId(), currentLedger.getLastAddConfirmed());
         // bypass empty ledgers, find last ledger with Message if possible.
         while (lastConfirmedEntry.getEntryId() == -1) {
             Map.Entry<Long, LedgerInfo> formerLedger = ledgers.lowerEntry(lastConfirmedEntry.getLedgerId());
@@ -303,6 +308,16 @@ public class ShadowManagedLedgerImpl extends ManagedLedgerImpl {
                 break;
             }
         }
+    }
+
+    /**
+     * Whether the source is terminated and this managed ledger has opened the ledger of its last position. Before that,
+     * the last confirmed entry must not move to the terminated position: a cursor at the end of the current ledger only
+     * moves on to the next ledger once that is the current one, and would repeat its read without pause until then.
+     */
+    private boolean isTerminatedPositionOpened() {
+        return sourceTerminatedPosition != null && currentLedger != null
+                && sourceTerminatedPosition.getLedgerId() <= currentLedger.getId();
     }
 
     @Override
@@ -382,10 +397,14 @@ public class ShadowManagedLedgerImpl extends ManagedLedgerImpl {
 
         if (mlInfo.hasTerminatedPosition()) {
             NestedPositionInfo terminatedPosition = mlInfo.getTerminatedPosition();
-            lastConfirmedEntry =
+            sourceTerminatedPosition =
                     PositionFactory.create(terminatedPosition.getLedgerId(), terminatedPosition.getEntryId());
+            if (isTerminatedPositionOpened()) {
+                lastConfirmedEntry = sourceTerminatedPosition;
+            }
             log.info().attr("name", name)
                     .attr("source", sourceMLName)
+                    .attr("terminatedPosition", sourceTerminatedPosition)
                     .attr("lastConfirmedEntry", lastConfirmedEntry)
                     .log("Process managed ledger terminated");
         }
@@ -520,6 +539,12 @@ public class ShadowManagedLedgerImpl extends ManagedLedgerImpl {
             } else {
                 break;
             }
+        }
+
+        if (isTerminatedPositionOpened()) {
+            // The last confirmed entry moved to the terminated position, and there may be no add left to wake up the
+            // waiting reads.
+            notifyCursors();
         }
     }
 
