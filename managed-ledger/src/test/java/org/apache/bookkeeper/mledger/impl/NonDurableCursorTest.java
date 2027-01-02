@@ -683,6 +683,33 @@ public class NonDurableCursorTest extends MockedBookKeeperTestCase {
     }
 
     @Test
+    public void testAckOfTrimmedEntryCountsForReadCompactedCursor() throws Exception {
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open("testAckOfTrimmedEntryCountsForReadCompactedCursor",
+                defaultConfig().setMaxEntriesPerLedger(1));
+        ManagedCursor durableCursor = ledger.openCursor("c1");
+        ManagedCursor compactedCursor = ledger.newNonDurableCursor(PositionFactory.EARLIEST, "compacted",
+                CommandSubscribe.InitialPosition.Earliest, true);
+        List<Position> positions = new ArrayList<>();
+        for (int i = 0; i < 5; i++) {
+            positions.add(ledger.addEntry(("entry-" + i).getBytes(UTF_8)));
+        }
+
+        durableCursor.markDelete(positions.get(2));
+        CompletableFuture<Void> promise = new CompletableFuture<>();
+        ledger.internalTrimConsumedLedgers(promise);
+        promise.join();
+        assertFalse(ledger.ledgerExists(positions.get(1).getLedgerId()));
+
+        // The reader can still receive the trimmed entries from the compacted ledger, so they stay in the estimate
+        // until it acknowledges them.
+        assertEquals(compactedCursor.getNumberOfEntriesInBacklog(false), 5);
+        compactedCursor.delete(positions.get(1));
+        assertEquals(compactedCursor.getNumberOfEntriesInBacklog(false), 4);
+
+        ledger.close();
+    }
+
+    @Test
     public void testBacklogStatsWhenDroppingData() throws Exception {
         ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open("testBacklogStatsWhenDroppingData",
                 defaultConfig().setMaxEntriesPerLedger(1));

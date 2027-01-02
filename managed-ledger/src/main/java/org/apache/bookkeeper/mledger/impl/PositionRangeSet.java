@@ -30,6 +30,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.LongPredicate;
 import org.apache.bookkeeper.mledger.Position;
 import org.apache.bookkeeper.mledger.PositionFactory;
 import org.apache.commons.lang3.mutable.MutableInt;
@@ -369,9 +370,20 @@ class PositionRangeSet implements LongPairRangeSet<Position> {
 
     @Override
     public int cardinality(long lowerLedgerId, long lowerEntryId, long upperLedgerId, long upperEntryId) {
+        return cardinality(lowerLedgerId, lowerEntryId, upperLedgerId, upperEntryId, ledgerId -> true);
+    }
+
+    /**
+     * The same as {@link #cardinality(long, long, long, long)}, but only counts the ledgers that the filter accepts.
+     */
+    int cardinality(long lowerLedgerId, long lowerEntryId, long upperLedgerId, long upperEntryId,
+                    LongPredicate ledgerFilter) {
         Long2ObjectSortedMap<LongBitmap> subMap = rangeBitmapMap.subMap(lowerLedgerId, upperLedgerId + 1);
         MutableInt v = new MutableInt(0);
         subMap.forEach((ledgerId, bitmap) -> {
+            if (!ledgerFilter.test(ledgerId)) {
+                return;
+            }
             if (ledgerId == lowerLedgerId && ledgerId == upperLedgerId) {
                 long count = bitmap.rank(upperEntryId + 1) - bitmap.rank(lowerEntryId);
                 v.add(Math.toIntExact(count));

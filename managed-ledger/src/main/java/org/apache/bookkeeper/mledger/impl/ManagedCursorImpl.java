@@ -1908,7 +1908,8 @@ public class ManagedCursorImpl implements ManagedCursor {
             Range<Position> backlogRange = Range.openClosed(markDeletePosition, lastPosition);
             deletedCount = individualDeletedMessages.cardinality(
                     backlogRange.lowerEndpoint().getLedgerId(), backlogRange.lowerEndpoint().getEntryId(),
-                    backlogRange.upperEndpoint().getLedgerId(), backlogRange.upperEndpoint().getEntryId());
+                    backlogRange.upperEndpoint().getLedgerId(), backlogRange.upperEndpoint().getEntryId(),
+                    this::isInBacklog);
         } finally {
             lock.readLock().unlock();
         }
@@ -2257,7 +2258,9 @@ public class ManagedCursorImpl implements ManagedCursor {
             // PositionRangeSet emits open-closed ranges within a single ledger. Count from their bounds instead
             // of visiting every entry while holding the cursor write lock.
             individualDeletedMessages.forEachRawRange((lowerLedgerId, lowerEntryId, upperLedgerId, upperEntryId) -> {
-                ackedEntriesAfterMdPosition.add(upperEntryId - lowerEntryId);
+                if (isInBacklog(lowerLedgerId)) {
+                    ackedEntriesAfterMdPosition.add(upperEntryId - lowerEntryId);
+                }
                 return true;
             });
             MSG_CONSUMED_COUNTER_UPDATER.addAndGet(ManagedCursorImpl.this,
@@ -2784,6 +2787,23 @@ public class ManagedCursorImpl implements ManagedCursor {
                 rangeCallback, ctx);
     }
 
+    /**
+     * Whether the backlog includes the entries of the given ledger. Acknowledgments of other entries must not be
+     * counted. A cursor can have some when the managed ledger was loaded without its last ledger: it keeps those from
+     * before, which filter the entries read from the compacted ledger, and consumers can send more. A reader of
+     * compacted data also keeps trimmed ledgers in its estimated backlog until it moves past them.
+     */
+    private boolean isInBacklog(long ledgerId) {
+        return ledger.ledgerExists(ledgerId)
+                || this instanceof NonDurableCursorImpl cursor && cursor.isReadCompacted();
+    }
+
+    private void countIndividualAck(Position position) {
+        if (isInBacklog(position.getLedgerId())) {
+            MSG_CONSUMED_COUNTER_UPDATER.incrementAndGet(this);
+        }
+    }
+
     protected long getNumberOfEntries(Range<Position> range) {
         long allEntries = ledger.getNumberOfEntries(range);
         Position lower = range.lowerEndpoint();
@@ -2806,7 +2826,7 @@ public class ManagedCursorImpl implements ManagedCursor {
         try {
             deletedEntriesCount = individualDeletedMessages.cardinality(
                     lower.getLedgerId(), lower.getEntryId(),
-                    range.upperEndpoint().getLedgerId(), range.upperEndpoint().getEntryId());
+                    range.upperEndpoint().getLedgerId(), range.upperEndpoint().getEntryId(), this::isInBacklog);
         } finally {
             lock.readLock().unlock();
         }
@@ -3088,7 +3108,8 @@ public class ManagedCursorImpl implements ManagedCursor {
                     && newMarkDeletePosition.getEntryId() == oldMarkDeletePosition.getEntryId() + 1) {
                 // Mark-deleting the position next to current one
                 skippedEntries = individualDeletedMessages.contains(newMarkDeletePosition.getLedgerId(),
-                        newMarkDeletePosition.getEntryId()) ? 0 : 1;
+                        newMarkDeletePosition.getEntryId())
+                        || !isInBacklog(newMarkDeletePosition.getLedgerId()) ? 0 : 1;
             } else {
                 skippedEntries = getNumberOfEntries(Range.openClosed(oldMarkDeletePosition, newMarkDeletePosition));
             }
@@ -3848,7 +3869,7 @@ public class ManagedCursorImpl implements ManagedCursor {
                         batchDeletedIndexes.remove(position);
                     }
                     if (deleteWholeEntry(position)) {
-                        MSG_CONSUMED_COUNTER_UPDATER.incrementAndGet(this);
+                        countIndividualAck(position);
                         log.debug().attr("deletedMessages", individualDeletedMessages)
                                 .log("Individually deleted messages");
                     } else {
@@ -3877,7 +3898,7 @@ public class ManagedCursorImpl implements ManagedCursor {
                         individualDeletedMessages.addOpenClosed(previousPosition.getLedgerId(),
                             previousPosition.getEntryId(),
                             position.getLedgerId(), position.getEntryId());
-                        MSG_CONSUMED_COUNTER_UPDATER.incrementAndGet(this);
+                        countIndividualAck(position);
                         batchDeletedIndexes.remove(position);
                     } else if (changed) {
                         putBatchIndex(position, givenBitSet, previous == null);

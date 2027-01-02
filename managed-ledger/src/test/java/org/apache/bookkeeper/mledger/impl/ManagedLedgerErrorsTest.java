@@ -481,6 +481,151 @@ public class ManagedLedgerErrorsTest extends MockedBookKeeperTestCase {
         assertThat(readAll(reopened.openCursor("c1"))).containsExactly(first);
     }
 
+    @DataProvider
+    public static Object[][] lostLastLedger() {
+        List<Object[]> cases = new ArrayList<>();
+        for (int rc : List.of(BKException.Code.NoSuchLedgerExistsException,
+                BKException.Code.LedgerRecoveryException)) {
+            for (boolean longArrays : new boolean[] {false, true}) {
+                cases.add(new Object[] {rc, longArrays, false});
+                cases.add(new Object[] {rc, longArrays, true});
+            }
+        }
+        return cases.toArray(new Object[0][]);
+    }
+
+    @Test(dataProvider = "lostLastLedger")
+    public void backlogDoesNotCountAcksInALostLastLedger(int rc, boolean longArrays, boolean unreadBefore)
+            throws Exception {
+        ManagedLedgerConfig config = lostLedgerConfig(longArrays);
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open("my_test_ledger", config);
+        ManagedCursor cursor = ledger.openCursor("c1");
+        List<Position> unread = new ArrayList<>();
+        Position markDeleted = null;
+        if (unreadBefore) {
+            // The mark-delete position stays in the ledger before the lost one
+            List<Position> kept = addEntries(ledger, 2);
+            markDeleted = kept.get(0);
+            cursor.markDelete(markDeleted);
+            unread.add(kept.get(1));
+            // Reopening the managed ledger starts a new ledger
+            ledger.close();
+            ledger = (ManagedLedgerImpl) factory.open("my_test_ledger", config);
+            cursor = ledger.openCursor("c1");
+        }
+        List<Position> lost = addEntries(ledger, 5);
+        if (!unreadBefore) {
+            markDeleted = lost.get(0);
+            cursor.markDelete(markDeleted);
+        }
+        cursor.delete(lost.subList(2, 5));
+        ledger.close();
+
+        // The long arrays are only stored in a cursor ledger
+        awaitLedgersInBookKeeper(1 + (unreadBefore ? 1 : 0) + (longArrays ? 1 : 0));
+        bkc.failNow(rc);
+        ledger = (ManagedLedgerImpl) factory.open("my_test_ledger", config);
+        assertThat(ledger.getLedgersInfo()).doesNotContainKey(lost.get(0).getLedgerId());
+        cursor = ledger.openCursor("c1");
+        assertThat(cursor.getMarkDeletedPosition()).isEqualTo(markDeleted);
+        assertBacklog(cursor, unread.size());
+
+        // As many entries as there are acknowledgments in the lost ledger
+        unread.addAll(addEntries(ledger, 3));
+        assertBacklog(cursor, unread.size());
+        assertThat(cursor.getEstimatedSizeSinceMarkDeletePosition()).isEqualTo(unread.size() * "entry".length());
+
+        ledger.close();
+        ledger = (ManagedLedgerImpl) factory.open("my_test_ledger", config);
+        cursor = ledger.openCursor("c1");
+        assertBacklog(cursor, unread.size());
+        assertThat(readAll(cursor)).containsExactlyElementsOf(unread);
+
+        cursor.delete(unread.get(1));
+        assertBacklog(cursor, unread.size() - 1);
+        cursor.delete(unread);
+        assertBacklog(cursor, 0);
+    }
+
+    @Test
+    public void backlogDoesNotCountLateAcksInALostLastLedger() throws Exception {
+        ManagedLedgerConfig config = lostLedgerConfig(false);
+        config.setDeletionAtBatchIndexLevelEnabled(true);
+        List<String> names = List.of("individual", "batch", "cumulative", "reset");
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open("my_test_ledger", config);
+        for (String name : names) {
+            ledger.openCursor(name);
+        }
+        List<Position> kept = addEntries(ledger, 2);
+        for (String name : names) {
+            ledger.openCursor(name).markDelete(kept.get(0));
+        }
+        ledger.close();
+        ledger = (ManagedLedgerImpl) factory.open("my_test_ledger", config);
+        List<Position> lost = addEntries(ledger, 5);
+        ledger.close();
+
+        awaitLedgersInBookKeeper(2);
+        bkc.failNow(BKException.Code.NoSuchLedgerExistsException);
+        ledger = (ManagedLedgerImpl) factory.open("my_test_ledger", config);
+        assertThat(ledger.getLedgersInfo()).doesNotContainKey(lost.get(0).getLedgerId());
+        Position added = addEntries(ledger, 1).get(0);
+
+        // Consumers can still acknowledge the messages that they received before the ledger was lost
+        ManagedCursor individual = ledger.openCursor("individual");
+        individual.delete(lost.get(1));
+        assertBacklog(individual, 2);
+
+        ManagedCursorImpl batch = (ManagedCursorImpl) ledger.openCursor("batch");
+        batch.delete(AckSetStateUtil.createPositionWithAckSet(lost.get(1).getLedgerId(), lost.get(1).getEntryId(),
+                new long[] {0}));
+        assertThat(batch.isMessageDeleted(lost.get(1))).isTrue();
+        assertBacklog(batch, 2);
+
+        ManagedCursor cumulative = ledger.openCursor("cumulative");
+        cumulative.markDelete(lost.get(1));
+        cumulative.markDelete(lost.get(2));
+        assertBacklog(cumulative, 1);
+        assertThat(readAll(cumulative)).containsExactly(added);
+
+        ManagedCursor reset = ledger.openCursor("reset");
+        reset.delete(lost.get(1));
+        reset.resetCursor(kept.get(0));
+        assertBacklog(reset, 3);
+    }
+
+    private ManagedLedgerConfig lostLedgerConfig(boolean longArrays) {
+        ManagedLedgerConfig config = initManagedLedgerConfig(defaultConfig());
+        config.setLedgerForceRecovery(true);
+        config.setPersistentUnackedRangesWithMultipleEntriesEnabled(longArrays);
+        config.setPersistIndividualAckAsLongArray(longArrays);
+        // Store the acknowledgments in the cursor ledger, the only place for long arrays
+        config.setMaxUnackedRangesToPersistInMetadataStore(longArrays ? 0 : 1000);
+        return config;
+    }
+
+    private static List<Position> addEntries(ManagedLedger ledger, int count) throws Exception {
+        List<Position> positions = new ArrayList<>();
+        for (int i = 0; i < count; i++) {
+            positions.add(ledger.addEntry("entry".getBytes(UTF_8)));
+        }
+        return positions;
+    }
+
+    // Closing a cursor deletes its old ledger in the background, which would take the failure meant for the next open
+    private void awaitLedgersInBookKeeper(int ledgers) {
+        Awaitility.await().untilAsserted(() -> assertThat(bkc.getLedgers()).hasSize(ledgers));
+    }
+
+    // The raw estimate too: getNumberOfEntriesInBacklog(false) hides an estimate below 0
+    private static void assertBacklog(ManagedCursor cursor, long expected) {
+        ManagedCursorImpl impl = (ManagedCursorImpl) cursor;
+        assertThat(cursor.getNumberOfEntriesInBacklog(true)).as("precise backlog").isEqualTo(expected);
+        assertThat(impl.ledger.getEntriesAddedCounter() - impl.getMessagesConsumedCounter())
+                .as("estimated backlog").isEqualTo(expected);
+        assertThat(cursor.hasBacklog(false)).isEqualTo(expected > 0);
+    }
+
     private static List<Position> readAll(ManagedCursor cursor) throws Exception {
         List<Position> positions = new ArrayList<>();
         while (cursor.hasMoreEntries()) {
