@@ -206,7 +206,8 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
         // subscriptionRedeliveryTrackerEnabled is dynamic, so it is checked on every use instead of once here.
         this.redeliveryTracker = new SwitchableRedeliveryTracker(new InMemoryRedeliveryTracker(),
                 serviceConfig::isSubscriptionRedeliveryTrackerEnabled);
-        this.readBatchSize = serviceConfig.getDispatcherMaxReadBatchSize();
+        // readBatchSize grows by doubling, so it could not recover from a non-positive value
+        this.readBatchSize = Math.max(serviceConfig.getDispatcherMaxReadBatchSize(), 1);
         this.maxReplayPriorityDurationNanos =
                 TimeUnit.MILLISECONDS.toNanos(serviceConfig.getDispatcherMaxReplayPriorityDurationInMillis());
         this.initializeDispatchRateLimiterIfNeeded();
@@ -812,7 +813,8 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
 
     // left pair is messagesToRead, right pair is bytesToRead
     protected Pair<Integer, Long> calculateToRead(int currentTotalAvailablePermits) {
-        int maxReadBatchSize = Math.min(readBatchSize, serviceConfig.getDispatcherMaxReadBatchSize());
+        // With a limit of 0, the rate limit check below would take the read as throttled and only reschedule it
+        int maxReadBatchSize = Math.min(readBatchSize, Math.max(serviceConfig.getDispatcherMaxReadBatchSize(), 1));
         int messagesToRead = Math.min(currentTotalAvailablePermits, maxReadBatchSize);
         long bytesToRead = serviceConfig.getDispatcherMaxReadSizeBytes();
 
@@ -1005,8 +1007,10 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
             havePendingReplayRead = false;
         }
 
-        if (readBatchSize < serviceConfig.getDispatcherMaxReadBatchSize()) {
-            int newReadBatchSize = Math.min(readBatchSize * 2, serviceConfig.getDispatcherMaxReadBatchSize());
+        // Read the setting once: an update to 0 between two reads would store a batch size that can't grow again
+        int maxReadBatchSize = Math.max(serviceConfig.getDispatcherMaxReadBatchSize(), 1);
+        if (readBatchSize < maxReadBatchSize) {
+            int newReadBatchSize = Math.min(readBatchSize * 2, maxReadBatchSize);
             log.debug()
                     .attr("readBatchSize", readBatchSize)
                     .attr("newReadBatchSize", newReadBatchSize)
