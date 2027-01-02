@@ -1312,6 +1312,39 @@ public class FunctionConfigUtilsTest {
     }
 
     @Test
+    public void testGoFunctionAcceptsMessageRetriesWithoutADeadLetterTopic() {
+        // The Go instance derives the default dead letter topic from the input topic and the subscription.
+        FunctionConfig functionConfig = minimalGoFunctionConfig();
+        functionConfig.setMaxMessageRetries(1);
+
+        FunctionConfigUtils.validateNonJavaFunction(functionConfig);
+
+        FunctionDetails functionDetails = FunctionConfigUtils.convert(functionConfig);
+        assertEquals(functionDetails.getRetryDetails().getMaxMessageRetries(), 1);
+        assertEquals(functionDetails.getRetryDetails().getDeadLetterTopic(), "");
+    }
+
+    @Test
+    public void testGoFunctionTreatsNegativeMessageRetriesAsUnset() {
+        // doGolangChecks rejects only 0. A negative value leaves the retries unset, as for Java and Python functions.
+        FunctionConfig functionConfig = minimalGoFunctionConfig();
+        functionConfig.setMaxMessageRetries(-1);
+
+        FunctionConfigUtils.validateNonJavaFunction(functionConfig);
+
+        assertFalse(FunctionConfigUtils.convert(functionConfig).hasRetryDetails());
+    }
+
+    @Test(expectedExceptions = IllegalArgumentException.class,
+            expectedExceptionsMessageRegExp = "Dead Letter Topic specified, however max retries is set to infinity")
+    public void testGoFunctionRejectsDeadLetterTopicWithoutMessageRetries() {
+        FunctionConfig functionConfig = minimalGoFunctionConfig();
+        functionConfig.setDeadLetterTopic("persistent://public/default/dlq");
+
+        FunctionConfigUtils.validateNonJavaFunction(functionConfig);
+    }
+
+    @Test
     public void testConvertClientApi() {
         FunctionConfig functionConfig = createFunctionConfig();
         functionConfig.setInputSpecs(new HashMap<>());
