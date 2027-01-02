@@ -151,6 +151,11 @@ public class ConsumerStatsImpl implements ConsumerStats, Cloneable {
         this.unackedMessages += stats.unackedMessages;
         // Subscription stats can combine different consumers at the same list position.
         boolean sameConsumer = this.consumerName != null && this.consumerName.equals(stats.consumerName);
+        this.address = mergeConsumerDetail(sameConsumer, this.address, stats.address);
+        this.connectedSince = mergeConsumerDetail(sameConsumer, this.connectedSince, stats.connectedSince);
+        this.clientVersion = mergeConsumerDetail(sameConsumer, this.clientVersion, stats.clientVersion);
+        this.metadata = mergeConsumerDetail(sameConsumer, this.metadata, stats.metadata);
+        this.appId = mergeConsumerDetail(sameConsumer, this.appId, stats.appId);
         this.blockedConsumerOnUnackedMsgs = stats.blockedConsumerOnUnackedMsgs
                 || (sameConsumer && this.blockedConsumerOnUnackedMsgs);
         this.drainingHashesCount = stats.drainingHashesCount;
@@ -162,6 +167,11 @@ public class ConsumerStatsImpl implements ConsumerStats, Cloneable {
         this.firstMessagesSentTimestamp = stats.firstMessagesSentTimestamp;
         this.firstConsumedFlowTimestamp = stats.firstConsumedFlowTimestamp;
         return this;
+    }
+
+    private static <T> T mergeConsumerDetail(boolean sameConsumer, T current, T next) {
+        // For the same consumer, only report values shared by all partitions.
+        return !sameConsumer || Objects.equals(current, next) ? next : null;
     }
 
     public String getAddress() {
