@@ -1780,9 +1780,6 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                 // to the startMessageId
                 log.debug().attr("startMessageId", start)
                         .log("Ignoring message from before the startMessageId");
-                if (shouldAcknowledgeEntriesBeforeStart()) {
-                    acknowledgeBatchIndexBeforeStart(messageId, index, ackSetInMessageId);
-                }
                 if (!isSingleMessageAcked(ackBitSet, index)) {
                     acknowledgeSkippedEntry(messageId, deliveryCnx, null, ackSetInMessageId);
                 }
@@ -2080,9 +2077,8 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                     .log("Ignoring message as it was already being acked earlier by same consumer");
 
             increaseAvailablePermits(cnx, numMessages);
-            if (!isChunkedMessage && isSameEntry(msgId, startMessageId) && shouldAcknowledgeEntriesBeforeStart()) {
-                // The earlier acknowledgment may have gone to a non-durable subscription that was recreated since
-                doAcknowledge(msgId, AckType.Individual, Collections.emptyMap(), null);
+            if (!isChunkedMessage) {
+                acknowledgeDuplicateStart(msgId, cnx, -1, null);
             }
             return;
         }
@@ -2202,9 +2198,6 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                 // bits are the still-unacked indexes). An undecryptable batch can also reach this block;
                 // for the plain and chunked cases there is no ackSet and numMessages is 1.
                 increaseAvailablePermits(cnx, chargedPermits);
-                if (!isMessageUndecryptable && chunkedMessageIds == null && shouldAcknowledgeEntriesBeforeStart()) {
-                    doAcknowledge(msgId, AckType.Individual, Collections.emptyMap(), null);
-                }
                 // A batch consumed without decryption can still have indexes after the seek target.
                 acknowledgeSkippedEntry(msgId, cnx, chunkedMessageIds,
                         numMessages > 1 ? BatchMessageIdImpl.newAckSet(numMessages) : null);
@@ -2623,9 +2616,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                         duplicatePrefixIndexes = new BitSet();
                     }
                     duplicatePrefixIndexes.set(i);
-                    if (isSameEntry(batchMessage, startMessageId) && shouldAcknowledgeEntriesBeforeStart()) {
-                        acknowledgeBatchIndexBeforeStart(batchMessage, i, ackSetInMessageId);
-                    }
+                    acknowledgeDuplicateStart(batchMessage, cnx, i, ackSetInMessageId);
                     continue;
                 }
                 if (possibleToDeadLetter != null) {
@@ -2697,44 +2688,6 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
             return true;
         }
         return false;
-    }
-
-    /**
-     * Whether the entries dropped for being before {@link #startMessageId} are acknowledged. A non-durable subscription
-     * is recreated from the start id, and the broker steps it back one entry, which it sends again. Unless they are
-     * acknowledged, the dropped entries stay in the subscription's backlog. Only an exclusive subscription is sure to
-     * have delivered them to this consumer before; a compacted read is left alone. Chunked and undecryptable messages
-     * are also left alone, by the callers.
-     */
-    private boolean shouldAcknowledgeEntriesBeforeStart() {
-        return subscriptionMode == SubscriptionMode.NonDurable
-                && conf.getSubscriptionType() == SubscriptionType.Exclusive && !readCompacted;
-    }
-
-    /**
-     * Acknowledges an entry that a payload processor delivers as a single message and that is dropped for being before
-     * the start.
-     */
-    void acknowledgeEntryBeforeStart(MessageIdImpl entryId, MessageMetadata msgMetadata) {
-        final boolean isChunkedMessage = msgMetadata.hasNumChunksFromMsg() && msgMetadata.getNumChunksFromMsg() > 1;
-        if (!isChunkedMessage && !isMessageUndecryptable(msgMetadata) && shouldAcknowledgeEntriesBeforeStart()) {
-            doAcknowledge(entryId, AckType.Individual, Collections.emptyMap(), null);
-        }
-    }
-
-    /**
-     * Marks a dropped batch index as acknowledged in the ack set shared by the messages of the entry, and acknowledges
-     * the entry once nothing of it is left to acknowledge.
-     */
-    private void acknowledgeBatchIndexBeforeStart(MessageIdImpl entryId, int index, BitSet ackSetInMessageId) {
-        boolean entryAcknowledged;
-        synchronized (ackSetInMessageId) {
-            ackSetInMessageId.clear(index);
-            entryAcknowledged = ackSetInMessageId.isEmpty();
-        }
-        if (entryAcknowledged) {
-            doAcknowledge(entryId, AckType.Individual, Collections.emptyMap(), null);
-        }
     }
 
     private boolean isPriorBatchIndex(long idx, MessageIdAdv start) {
@@ -3324,15 +3277,46 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
     }
 
     /**
-     * Only acknowledge a durable seek target when this consumer actually skips it. A Shared subscription
-     * can dispatch it to another consumer. Send the individual ack on the delivery connection so it cannot
-     * be flushed on a later subscription.
+     * Whether to acknowledge the start entry that the broker sends again when it recreates a non-durable subscription.
+     * Otherwise the entry stays in the backlog. Only an exclusive consumer is sure to have received it before. A
+     * compacted read is left alone.
+     */
+    private boolean shouldAcknowledgeNonDurableStart() {
+        return subscriptionMode == SubscriptionMode.NonDurable
+                && conf.getSubscriptionType() == SubscriptionType.Exclusive && !readCompacted;
+    }
+
+    /**
+     * Acknowledge the start entry, or one index of its batch, that is skipped because the application has already
+     * acknowledged it. That acknowledgment may have gone to a non-durable subscription that was recreated since.
+     */
+    private void acknowledgeDuplicateStart(MessageIdImpl messageId, ClientCnx deliveryCnx, int batchIndex,
+                                           BitSet batchAckSet) {
+        if (!shouldAcknowledgeNonDurableStart() || !isSameEntry(messageId, startMessageId)) {
+            return;
+        }
+        if (batchAckSet != null) {
+            synchronized (batchAckSet) {
+                batchAckSet.clear(batchIndex);
+                if (!batchAckSet.isEmpty()) {
+                    return;
+                }
+            }
+        }
+        acknowledgeSkippedEntry(messageId, deliveryCnx, null, null);
+    }
+
+    /**
+     * Only acknowledge a durable seek target, or the start of a recreated non-durable subscription, when this
+     * consumer actually skips it. A Shared subscription can dispatch it to another consumer. Send the individual
+     * ack on the delivery connection so it cannot be flushed on a later subscription.
      */
     void acknowledgeSkippedEntry(MessageIdImpl messageId, ClientCnx deliveryCnx, MessageIdImpl[] chunks,
                                  BitSet batchAckSet) {
         // The compaction subscription only accepts a cumulative ack with the new compacted ledger ID.
-        if (subscriptionMode != SubscriptionMode.Durable || COMPACTION_SUBSCRIPTION.equals(subscription)
-                || deliveryCnx != cnx()) {
+        boolean shouldAcknowledge = subscriptionMode == SubscriptionMode.Durable
+                ? !COMPACTION_SUBSCRIPTION.equals(subscription) : shouldAcknowledgeNonDurableStart();
+        if (!shouldAcknowledge || deliveryCnx != cnx()) {
             return;
         }
         if (chunks != null) {

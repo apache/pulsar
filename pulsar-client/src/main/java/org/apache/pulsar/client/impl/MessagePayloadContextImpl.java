@@ -196,7 +196,6 @@ public class MessagePayloadContextImpl implements MessagePayloadContext {
     @Override
     public <T> Message<T> asSingleMessage(MessagePayload payload, Schema<T> schema) {
         if (consumer.isEntryBeforeStart(messageId)) {
-            consumer.acknowledgeEntryBeforeStart(messageId, messageMetadata);
             consumer.acknowledgeSkippedEntry(messageId, deliveryCnx, null,
                     getNumMessages() > 1 ? ackSetInMessageId : null);
             return null;

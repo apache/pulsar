@@ -27,10 +27,8 @@ import static org.testng.Assert.assertTrue;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicInteger;
 import lombok.Cleanup;
 import lombok.CustomLog;
 import org.apache.bookkeeper.client.LedgerHandle;
@@ -719,77 +717,6 @@ public class NonDurableSubscriptionTest extends SharedPulsarBaseTest {
             consumer.acknowledge(message);
         }
         awaitBacklog(topicName, subName, 0);
-    }
-
-    @DataProvider
-    public static Object[][] subscriptionTypeAndReadCompacted() {
-        // subscription type, read compacted, acknowledgments made for the dropped entry
-        return new Object[][] {
-                {SubscriptionType.Exclusive, false, 1},
-                {SubscriptionType.Shared, false, 0},
-                {SubscriptionType.Exclusive, true, 0},
-        };
-    }
-
-    @Test(dataProvider = "subscriptionTypeAndReadCompacted")
-    public void testAcknowledgmentOfEntryDroppedBeforeStart(SubscriptionType subscriptionType, boolean readCompacted,
-                                                            int droppedEntryAcks) throws Exception {
-        String topicName = newTopicName();
-        String subName = "non-durable-sub";
-        AtomicInteger acks = new AtomicInteger();
-        @Cleanup
-        Producer<String> producer = pulsarClient.newProducer(Schema.STRING).topic(topicName).enableBatching(false)
-                .create();
-        @Cleanup
-        Consumer<String> consumer = pulsarClient.newConsumer(Schema.STRING).topic(topicName).subscriptionName(subName)
-                .subscriptionMode(SubscriptionMode.NonDurable).subscriptionType(subscriptionType)
-                .readCompacted(readCompacted).isAckReceiptEnabled(true)
-                .subscriptionInitialPosition(SubscriptionInitialPosition.Earliest)
-                .intercept(new ConsumerInterceptor<String>() {
-                    @Override
-                    public void close() {
-                    }
-
-                    @Override
-                    public Message<String> beforeConsume(Consumer<String> consumer, Message<String> message) {
-                        return message;
-                    }
-
-                    @Override
-                    public void onAcknowledge(Consumer<String> consumer, MessageId messageId, Throwable exception) {
-                        if (exception == null) {
-                            acks.incrementAndGet();
-                        }
-                    }
-
-                    @Override
-                    public void onAcknowledgeCumulative(Consumer<String> consumer, MessageId messageId,
-                                                        Throwable exception) {
-                    }
-
-                    @Override
-                    public void onNegativeAcksSend(Consumer<String> consumer, Set<MessageId> messageIds) {
-                    }
-
-                    @Override
-                    public void onAckTimeoutSend(Consumer<String> consumer, Set<MessageId> messageIds) {
-                    }
-                }).subscribe();
-        for (int i = 0; i < 3; i++) {
-            producer.send("message" + i);
-        }
-        for (int i = 0; i < 3; i++) {
-            consumer.acknowledgeAsync(consumer.receive(10, TimeUnit.SECONDS)).get(10, TimeUnit.SECONDS);
-        }
-        assertThat(acks.get()).as("acknowledgments before the unload").isEqualTo(3);
-
-        recreateSubscription(consumer, topicName, subName, true);
-        // the broker resends the last entry, which the consumer drops before it receives the next message
-        producer.send("message3");
-        Message<String> next = consumer.receive(10, TimeUnit.SECONDS);
-        assertThat(next).as("message after the dropped entry").isNotNull();
-        assertThat(next.getValue()).isEqualTo("message3");
-        assertThat(acks.get()).as("acknowledgments seen by the interceptor").isEqualTo(3 + droppedEntryAcks);
     }
 
     @DataProvider

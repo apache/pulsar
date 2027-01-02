@@ -3287,6 +3287,38 @@ public class ConsumerImplTest {
     }
 
     @DataProvider
+    public static Object[][] nonDurableSubscriptions() {
+        // subscription type, read compacted, acknowledgments sent for the skipped start entry
+        return new Object[][] {
+                {SubscriptionType.Exclusive, false, 1},
+                {SubscriptionType.Exclusive, true, 0},
+                {SubscriptionType.Failover, false, 0},
+                {SubscriptionType.Shared, false, 0},
+        };
+    }
+
+    @Test(dataProvider = "nonDurableSubscriptions")
+    public void testAcknowledgmentOfSkippedNonDurableStart(SubscriptionType type, boolean readCompacted,
+                                                           int expectedAcks) {
+        var conf = new ConsumerConfigurationData<byte[]>();
+        conf.setSubscriptionMode(SubscriptionMode.NonDurable);
+        conf.setSubscriptionType(type);
+        conf.setReadCompacted(readCompacted);
+        consumer = ConsumerImpl.newConsumerImpl(consumer.client, PERSISTENT_TOPIC, conf, executorProvider, -1, false,
+                new CompletableFuture<>(), new MessageIdImpl(1L, 2L, -1), Schema.BYTES, null, true);
+        ClientCnx cnx = ClientTestFixtures.mockClientCnx();
+        consumer.setClientCnx(cnx);
+        consumer.setState(HandlerState.State.Ready);
+
+        List<BaseCommand> commands = captureWrittenCommands();
+        deliverSingleMessage(cnx, 2L);
+
+        assertThat(consumer.getAvailablePermits()).as("the skipped message returns its permit").isOne();
+        assertThat(commands).filteredOn(BaseCommand::hasAck).as("only an exclusive consumer is sure to have received "
+                + "the start entry before").hasSize(expectedAcks);
+    }
+
+    @DataProvider
     public static Object[][] startMessageIdInclusive() {
         return new Object[][] {{false}, {true}};
     }
