@@ -40,6 +40,7 @@ import java.util.function.Function;
 import java.util.function.Predicate;
 import java.util.stream.Collectors;
 import lombok.CustomLog;
+import org.apache.pulsar.broker.resources.ScalableTopicMetadata.CancelledSuccessors;
 import org.apache.pulsar.broker.resources.ScalableTopicMetadata.PendingLayoutTransition;
 import org.apache.pulsar.common.naming.NamespaceName;
 import org.apache.pulsar.common.naming.TopicName;
@@ -495,14 +496,15 @@ public class ScalableTopicResources extends BaseResources<ScalableTopicMetadata>
         // properties and the underlying store needs to see the post-modification view.
         return updateTopicRecordAsync(tn, md -> {
             PendingLayoutTransition pending = md.getPendingLayoutTransition();
+            CancelledSuccessors cancelled = md.getCancelledSuccessors();
             String incarnationId = md.getIncarnationId();
             long originalEpoch = md.getEpoch();
             long originalNextSegmentId = md.getNextSegmentId();
             Map<Long, SegmentInfo> originalSegments = new LinkedHashMap<>(md.getSegments());
             ScalableTopicMetadata updated = updateFunction.apply(md);
             if (incarnationId != null) {
-                // Layout projections made by generic writers must not erase the record's lifetime identity.
-                updated = updated.toBuilder().incarnationId(incarnationId).build();
+                // Generic projections must preserve the record's lifetime identity and outstanding cleanup.
+                updated = updated.toBuilder().incarnationId(incarnationId).cancelledSuccessors(cancelled).build();
             }
             if (pending != null) {
                 // Policy/property/deletion updates may proceed, but must preserve the recovery plan.
@@ -572,7 +574,8 @@ public class ScalableTopicResources extends BaseResources<ScalableTopicMetadata>
 
     /**
      * Cancel a reserved plan that has not started sealing: the published layout stays as it is. The
-     * successor IDs of the plan are not reused, since its successor topics may already exist.
+     * successor IDs of the plan are not reused, since its successor topics may already exist. Record
+     * them for deletion in the same write so a crash after cancellation cannot orphan them.
      */
     public CompletableFuture<Void> cancelLayoutTransitionAsync(TopicName tn, PendingLayoutTransition pending,
                                                                BooleanSupplier currentTerm) {
@@ -582,7 +585,30 @@ public class ScalableTopicResources extends BaseResources<ScalableTopicMetadata>
                 throw new IllegalStateException(
                         "Scalable topic layout transition was replaced or started sealing: " + tn);
             }
-            return md.toBuilder().nextSegmentId(pending.nextSegmentId()).pendingLayoutTransition(null).build();
+            Map<Long, SegmentInfo> cancelled = new LinkedHashMap<>(md.cancelledSuccessorsForCurrentIncarnation());
+            pending.replacements().forEach((id, segment) -> {
+                if (!pending.sources().containsKey(id)) {
+                    cancelled.put(id, segment);
+                }
+            });
+            return md.toBuilder().nextSegmentId(pending.nextSegmentId()).pendingLayoutTransition(null)
+                    .cancelledSuccessors(new CancelledSuccessors(pending.incarnationId(), cancelled)).build();
+        });
+    }
+
+    /** Acknowledge only the deleted successor, preserving later cancellations and layout changes. */
+    public CompletableFuture<Void> removeCancelledSuccessorAsync(TopicName tn, String incarnationId,
+                                                                 SegmentInfo successor, BooleanSupplier currentTerm) {
+        return updateTopicRecordAsync(tn, md -> {
+            if (!currentTerm.getAsBoolean() || md.isDeleted() || !incarnationId.equals(md.getIncarnationId())) {
+                throw new IllegalStateException("Lost scalable topic leadership: " + tn);
+            }
+            Map<Long, SegmentInfo> remaining = new LinkedHashMap<>(md.cancelledSuccessorsForCurrentIncarnation());
+            if (!remaining.remove(successor.segmentId(), successor)) {
+                return md;
+            }
+            return md.toBuilder().cancelledSuccessors(remaining.isEmpty() ? null
+                    : new CancelledSuccessors(incarnationId, remaining)).build();
         });
     }
 

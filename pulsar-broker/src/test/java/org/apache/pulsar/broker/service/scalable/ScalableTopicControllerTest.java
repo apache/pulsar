@@ -2611,6 +2611,64 @@ public class ScalableTopicControllerTest {
     }
 
     @Test
+    public void testGcRetriesCancelledSuccessorDeletionAcrossTakeover() throws Exception {
+        installGcMocks(-1);
+        controller.initialize().get();
+        ScalableTopicMetadata before = readMetadata();
+        SegmentLayout planned = SegmentLayout.fromMetadata(before).splitSegment(0, System.currentTimeMillis());
+        String first = SegmentTopicName.backingTopicName(topicName, planned.getAllSegments().get(4L));
+        String second = SegmentTopicName.backingTopicName(topicName, planned.getAllSegments().get(5L));
+        IllegalStateException createFailure = new IllegalStateException("topic limit reached");
+        when(scalableTopics.createSegmentAsync(eq(second), any()))
+                .thenReturn(CompletableFuture.failedFuture(createFailure));
+        when(scalableTopics.deleteSegmentAsync(first, true))
+                .thenReturn(CompletableFuture.failedFuture(new IllegalStateException("delete failed")))
+                .thenReturn(CompletableFuture.failedFuture(new IllegalStateException("retry failed")))
+                .thenReturn(CompletableFuture.completedFuture(null));
+
+        assertThatThrownBy(() -> controller.splitSegment(0).get(10, TimeUnit.SECONDS)).hasCause(createFailure);
+        verify(scalableTopics).createSegmentAsync(eq(first), any());
+        verify(scalableTopics, timeout(10_000)).deleteSegmentAsync(first, true);
+        ScalableTopicMetadata after = readMetadata();
+        assertThat(after.getPendingLayoutTransition()).isNull();
+        assertThat(after.getSegments()).isEqualTo(before.getSegments());
+        assertThat(after.getNextSegmentId()).isEqualTo(6L);
+
+        // The unpublished successor needs cleanup even when published segments are retained forever.
+        controller.runGcTickAsync().get(10, TimeUnit.SECONDS);
+        controller.close().get(10, TimeUnit.SECONDS);
+        controller = newController(topicName);
+        controller.initialize().get(10, TimeUnit.SECONDS);
+        controller.runGcTickAsync().get(10, TimeUnit.SECONDS);
+        verify(scalableTopics, times(3)).deleteSegmentAsync(first, true);
+
+        controller.runGcTickAsync().get(10, TimeUnit.SECONDS);
+        verify(scalableTopics, times(3)).deleteSegmentAsync(first, true);
+        verify(scalableTopics, never()).deleteSegmentAsync(backingTopicOf(0), true);
+    }
+
+    @Test
+    public void testGcFindsCancelledSuccessorsWhenLeaderStoppedBeforeCleanup() throws Exception {
+        installGcMocks(-1);
+        PendingLayoutTransition plan = reserveSplit(readMetadata(), 0);
+        // The previous leader stopped just after the cancellation write, before either delete.
+        resources.cancelLayoutTransitionAsync(topicName, plan, () -> true).get(10, TimeUnit.SECONDS);
+        String created = SegmentTopicName.backingTopicName(topicName, plan.replacements().get(4L));
+        String missing = SegmentTopicName.backingTopicName(topicName, plan.replacements().get(5L));
+        when(scalableTopics.deleteSegmentAsync(missing, true))
+                .thenReturn(CompletableFuture.failedFuture(new PulsarAdminException.NotFoundException(
+                        new RuntimeException("gone"), "Segment topic not found", 404)));
+
+        controller.initialize().get(10, TimeUnit.SECONDS);
+        controller.runGcTickAsync().get(10, TimeUnit.SECONDS);
+        controller.runGcTickAsync().get(10, TimeUnit.SECONDS);
+
+        verify(scalableTopics).deleteSegmentAsync(created, true);
+        verify(scalableTopics).deleteSegmentAsync(missing, true);
+        verify(scalableTopics, times(2)).deleteSegmentAsync(anyString(), anyBoolean());
+    }
+
+    @Test
     public void testTakeoverCancelsAnUnsealedTransitionThatCannotComplete() throws Exception {
         ScalableTopicMetadata before = readMetadata();
         // A previous leader reserved this plan and stopped before sealing any source.
@@ -2681,6 +2739,7 @@ public class ScalableTopicControllerTest {
 
     @Test
     public void testCancelledSuccessorsAreKeptOnceTheTopicIsCreatedAgain() throws Exception {
+        installGcMocks(-1);
         controller.close().get();
         ScalableTopicResources actualResources = resources;
         resources = spy(resources);
@@ -2704,6 +2763,7 @@ public class ScalableTopicControllerTest {
                 .hasCauseInstanceOf(IllegalStateException.class);
 
         assertThat(readMetadata().getPendingLayoutTransition()).as("the plan was cancelled").isNull();
+        controller.runGcTickAsync().get(10, TimeUnit.SECONDS);
         Awaitility.await().during(Duration.ofSeconds(1)).atMost(Duration.ofSeconds(5)).untilAsserted(() ->
                 verify(scalableTopics, never()).deleteSegmentAsync(anyString(), anyBoolean()));
     }
