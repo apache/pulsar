@@ -317,6 +317,9 @@ public class FunctionsImpl extends ComponentImpl implements Functions<PulsarWork
 
         FunctionConfig existingFunctionConfig = FunctionConfigUtils
                 .convertFromDetails(existingComponent.getFunctionDetails());
+        // convertFromDetails leaves false unset, which would reapply the registration default on update.
+        existingFunctionConfig.setForwardSourceMessageProperty(
+                existingComponent.getFunctionDetails().getSink().isForwardSourceMessageProperty());
         if (preserveBatchingEnabled) {
             var existingBatching = existingFunctionConfig.getProducerConfig().getBatchingConfig();
             functionConfig.getProducerConfig().getBatchingConfig()
