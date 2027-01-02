@@ -325,9 +325,6 @@ public class OpAddEntry implements AddCallback, CloseCallback, Runnable, Managed
             return;
         }
 
-        ManagedLedgerImpl.NUMBER_OF_ENTRIES_UPDATER.incrementAndGet(ml);
-        ManagedLedgerImpl.TOTAL_SIZE_UPDATER.addAndGet(ml, dataLength);
-
         // ctx will contain a Position instance only in the case of ShadowManagedLedgerImpl
         long ledgerId = ledger != null ? ledger.getId() : ((Position) ctx).getLedgerId();
         Position lastEntry = PositionFactory.create(ledgerId, entryId);
@@ -352,7 +349,7 @@ public class OpAddEntry implements AddCallback, CloseCallback, Runnable, Managed
             entry.release();
         }
 
-        ml.updateLastPositionAndCounter(lastEntry);
+        ml.updateLastPositionAndCounter(lastEntry, dataLength);
 
         // A closed managed ledger closes the current ledger itself. Its close waits for this completion, and not for
         // the callback of another close of the ledger

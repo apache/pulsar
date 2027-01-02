@@ -608,6 +608,56 @@ public class ManagedLedgerTerminationTest extends MockedBookKeeperTestCase {
     }
 
     @Test(timeOut = 20000)
+    public void terminationRetryCountsRecoveredEntriesAndBytesOnce() throws Exception {
+        @Cleanup
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open("termination-recovery-totals",
+                initManagedLedgerConfig(defaultConfig()));
+        @Cleanup
+        ManagedCursor cursor = ledger.openCursor("cursor");
+        Position first = ledger.addEntry(new byte[100]);
+        cursor.markDelete(first);
+
+        // BookKeeper stores both entries, but the managed ledger has only confirmed the first 100 bytes.
+        CompletableFuture<Void> firstGate = bkc.addEntryResponseGate();
+        CompletableFuture<Void> secondGate = bkc.addEntryResponseGate();
+        try {
+            CompletableFuture<Position> add1 = addEntryAsync(ledger, "a".repeat(1000));
+            CompletableFuture<Position> add2 = addEntryAsync(ledger, "b".repeat(1000));
+            Awaitility.await().untilAsserted(() -> assertThat(ledger.currentLedger.getLastAddConfirmed()).isEqualTo(2));
+            bkc.failNow(BKException.Code.WriteException);
+            assertThatThrownBy(ledger::terminate).isInstanceOf(ManagedLedgerException.class);
+            assertThat(ledger.getLastConfirmedEntry()).isEqualTo(first);
+
+            Position last = ledger.terminate();
+            assertThat(last).isEqualTo(PositionFactory.create(first.getLedgerId(), 2));
+            assertThat(ledger).extracting(ManagedLedger::getNumberOfEntries, ManagedLedger::getTotalSize)
+                    .containsExactly(3L, 2100L);
+            assertThat(ledger.asyncFindPosition(entry -> {
+                boolean beforeLast = entry.getPosition().compareTo(last) < 0;
+                entry.release();
+                return beforeLast;
+            }).get(5, TimeUnit.SECONDS)).isEqualTo(last);
+            // The estimate uses the average entry size in the ledger.
+            assertThat(ledger.getEstimatedBacklogSize()).isEqualTo(2 * 700);
+            cursor.markDelete(last);
+            assertThat(ledger.getEstimatedBacklogSize()).isZero();
+            assertThat(ledger.getNumberOfActiveEntries()).isZero();
+
+            // Late add callbacks must not count the recovered entries a second time.
+            firstGate.complete(null);
+            assertThat(add1.get(5, TimeUnit.SECONDS)).isEqualTo(first.getNext());
+            assertThat(ledger.getLastConfirmedEntry()).isEqualTo(last);
+            secondGate.complete(null);
+            assertThat(add2.get(5, TimeUnit.SECONDS)).isEqualTo(last);
+            assertThat(ledger.getNumberOfEntries()).isEqualTo(3);
+            assertThat(ledger.getTotalSize()).isEqualTo(2100);
+        } finally {
+            firstGate.complete(null);
+            secondGate.complete(null);
+        }
+    }
+
+    @Test(timeOut = 20000)
     public void terminateWithCursor() throws Exception {
         ManagedLedger ledger = factory.open("my_test_ledger", initManagedLedgerConfig(defaultConfig()));
         ManagedCursor c1 = ledger.openCursor("c1");
