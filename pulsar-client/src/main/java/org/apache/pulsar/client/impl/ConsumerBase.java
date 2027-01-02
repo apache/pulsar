@@ -37,6 +37,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicIntegerFieldUpdater;
@@ -1218,8 +1219,21 @@ public abstract class ConsumerBase<T> extends HandlerState implements Consumer<T
         internalPinnedExecutor.execute(() -> doPendingBatchReceiveTask(timeout));
     }
 
+    void resumeBatchReceiveTimeout() {
+        // Recheck the original deadlines if the timer fired while unsubscribe was in flight.
+        Timeout timeout = batchReceiveTimeout;
+        if (timeout != null && timeout.isExpired() && !incomingMessages.isTerminated()) {
+            try {
+                pendingBatchReceiveTask(timeout);
+            } catch (RejectedExecutionException e) {
+                log.debug().exception(e).log("Cannot resume batch receive timeout during client shutdown");
+            }
+        }
+    }
+
     private void doPendingBatchReceiveTask(Timeout timeout) {
-        if (timeout.isCancelled()) {
+        // The original timer callback may already be queued when a failed unsubscribe resumes it.
+        if (timeout != batchReceiveTimeout || timeout.isCancelled()) {
             return;
         }
 

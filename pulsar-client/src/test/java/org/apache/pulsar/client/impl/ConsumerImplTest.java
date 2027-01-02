@@ -45,9 +45,11 @@ import io.netty.buffer.Unpooled;
 import io.netty.channel.ChannelFuture;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelPromise;
+import io.netty.util.HashedWheelTimer;
 import io.netty.util.ReferenceCountUtil;
 import io.netty.util.Timeout;
 import io.netty.util.Timer;
+import io.netty.util.TimerTask;
 import io.netty.util.concurrent.EventExecutor;
 import io.netty.util.concurrent.ImmediateEventExecutor;
 import java.nio.charset.StandardCharsets;
@@ -599,6 +601,42 @@ public class ConsumerImplTest {
         future.cancel(true);
         // then
         Assert.assertFalse(consumer.hasPendingBatchReceive());
+    }
+
+    @Test(timeOut = 30000)
+    public void testBatchReceiveTimeoutAfterFailedUnsubscribe() throws Exception {
+        ClientCnx cnx = mock(ClientCnx.class);
+        CompletableFuture<ProducerResponse> unsubscribeResponse = new CompletableFuture<>();
+        doAnswer(invocation -> {
+            invocation.<ByteBuf>getArgument(0).release();
+            return unsubscribeResponse;
+        }).when(cnx).sendRequestWithId(any(ByteBuf.class), anyLong());
+        consumer.setClientCnx(cnx);
+
+        // Hold the first timeout callback until the unsubscribe is in flight.
+        @Cleanup("stop")
+        Timer timer = new HashedWheelTimer(10, TimeUnit.MILLISECONDS);
+        ArgumentCaptor<TimerTask> task = ArgumentCaptor.forClass(TimerTask.class);
+        CompletableFuture<Timeout> expired = new CompletableFuture<>();
+        when(consumer.client.timer().newTimeout(task.capture(), anyLong(), any())).thenAnswer(invocation ->
+                timer.newTimeout(expired::complete, invocation.getArgument(1), invocation.getArgument(2)));
+        CompletableFuture<Messages<byte[]>> pending = consumer.batchReceiveAsync();
+        assertThat(internalExecutor.submit(consumer::hasBatchReceiveTimeout).get(5, TimeUnit.SECONDS)).isTrue();
+        when(consumer.client.timer()).thenReturn(timer);
+
+        CompletableFuture<Void> unsubscribe = consumer.unsubscribeAsync();
+        task.getValue().run(expired.get(5, TimeUnit.SECONDS));
+        // Wait for the pinned executor to process the timeout before rejecting the unsubscribe.
+        assertThat(internalExecutor.submit(consumer::getState).get(5, TimeUnit.SECONDS))
+                .isEqualTo(HandlerState.State.Closing);
+        assertThat(pending).isNotDone();
+        unsubscribeResponse.completeExceptionally(new PulsarClientException.ConsumerBusyException("In use"));
+        assertThat(unsubscribe).isCompletedExceptionally();
+        assertThat(consumer.getState()).isEqualTo(HandlerState.State.Ready);
+
+        assertThat(pending).as("batch pending during unsubscribe").succeedsWithin(5, TimeUnit.SECONDS);
+        assertThat(pending.join()).isEmpty();
+        assertThat(consumer.batchReceiveAsync().get(5, TimeUnit.SECONDS)).isEmpty();
     }
 
     @Test(timeOut = 30000)

@@ -625,6 +625,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                     int discarded = pendingRedeliveryPermits;
                     pendingRedeliveryPermits = -1;
                     setState(State.Ready);
+                    resumeBatchReceiveTimeout();
                     // A waiting close may have terminated the queue, or a new connection may have replaced this one.
                     if (!incomingMessages.isTerminated()
                             && !connectionHandler.isSupersededAttempt(cnx, cnxEpoch)) {
