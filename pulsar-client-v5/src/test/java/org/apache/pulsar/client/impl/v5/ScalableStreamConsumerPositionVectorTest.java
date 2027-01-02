@@ -18,6 +18,7 @@
  */
 package org.apache.pulsar.client.impl.v5;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockConstruction;
@@ -77,10 +78,11 @@ public class ScalableStreamConsumerPositionVectorTest {
     private static final TopicName OTHER_TOPIC = TopicName.get("topic://public/default/position-vector-other");
     private static final long STALLED_SEGMENT = 0;
 
-    /** The first receive of each segment's consumer, completed by the test on a thread of its own. */
-    private final Map<Long, CompletableFuture<Message<byte[]>>> firstReceives = new ConcurrentHashMap<>();
+    /** The pending receive of each segment consumer, completed by the test. */
+    private final Map<Long, CompletableFuture<Message<byte[]>>> pendingReceives = new ConcurrentHashMap<>();
     /** The position each segment has been cumulatively acked up to. */
     private final Map<Long, MessageId> acked = new ConcurrentHashMap<>();
+    private final List<MessageId> individuallyAcked = new ArrayList<>();
     /** What went wrong in the hook: the receive loop handles what the hook throws, so the test must look here. */
     private final AtomicReference<Throwable> hookFailure = new AtomicReference<>();
     private CountDownLatch stalled;
@@ -92,8 +94,9 @@ public class ScalableStreamConsumerPositionVectorTest {
 
     @BeforeMethod
     public void setup() {
-        firstReceives.clear();
+        pendingReceives.clear();
         acked.clear();
+        individuallyAcked.clear();
         hookFailure.set(null);
         stalled = new CountDownLatch(1);
         resume = new CountDownLatch(1);
@@ -183,6 +186,43 @@ public class ScalableStreamConsumerPositionVectorTest {
                 "the ack covers a message that no receive returned");
     }
 
+    @Test(timeOut = 60_000)
+    public void sharedSegmentAckStopsAtTheReceivedMessage() throws Exception {
+        ActiveSegment shared = new ActiveSegment(0, HashRange.full(), segment(TOPIC, 0).segmentTopicName(),
+                null, List.of(0x8000), List.of(HashRange.of(0, 0x7fff)));
+        consumer = ScalableStreamConsumer.createAsync(client, Schema.bytes(), conf(),
+                mock(ScalableConsumerClient.class), TOPIC.toString(), List.of(shared)).join();
+
+        MessageId first = new MessageIdImpl(1, 5, -1);
+        MessageId second = new MessageIdImpl(1, 2, -1);
+        MessageId third = new MessageIdImpl(1, 1, -1);
+        assertTrue(pendingReceives.get(0L).complete(message(first)));
+        var received = consumer.receive(Duration.ofSeconds(10));
+        assertNotNull(received);
+
+        // Redeliveries with earlier ledger positions are still waiting in the receive queue.
+        assertTrue(pendingReceives.get(0L).complete(message(second)));
+        assertTrue(pendingReceives.get(0L).complete(message(third)));
+        consumer.acknowledgeCumulative(received.id());
+        assertThat(individuallyAcked).containsExactly(first);
+
+        // A repeated vector must not reach a later delivery, even if the same id turns up again.
+        assertTrue(pendingReceives.get(0L).complete(message(first)));
+        consumer.acknowledgeCumulative(received.id());
+        assertThat(individuallyAcked).containsExactly(first);
+
+        // A restored position must still cover all earlier deliveries, including higher ledger positions.
+        assertNotNull(consumer.receive(Duration.ofSeconds(10)));
+        var last = consumer.receive(Duration.ofSeconds(10));
+        assertNotNull(last);
+        consumer.acknowledgeCumulative(MessageIdV5.fromByteArray(last.id().toByteArray()));
+        assertThat(individuallyAcked).containsExactly(first, second, third);
+        var repeated = consumer.receive(Duration.ofSeconds(10));
+        assertNotNull(repeated);
+        consumer.acknowledgeCumulative(repeated.id());
+        assertThat(individuallyAcked).containsExactly(first, second, third, first);
+    }
+
     private void verifyVectorsCoverOnlyMessagesReceivedBefore(long otherSegment) throws Exception {
         Thread stalledThread = deliver(STALLED_SEGMENT);
         assertTrue(stalled.await(30, TimeUnit.SECONDS), "segment 0's message must reach the seam");
@@ -249,8 +289,8 @@ public class ScalableStreamConsumerPositionVectorTest {
 
     /** Completes the segment's pending receive, on a thread of its own like the v4 consumers' executors. */
     private Thread deliver(long segmentId) {
-        Message<byte[]> message = message(segmentId);
-        Thread thread = new Thread(() -> firstReceives.get(segmentId).complete(message), "segment-" + segmentId);
+        Message<byte[]> message = message(new MessageIdImpl(segmentId, 0, -1));
+        Thread thread = new Thread(() -> pendingReceives.get(segmentId).complete(message), "segment-" + segmentId);
         thread.setDaemon(true);
         thread.start();
         return thread;
@@ -269,13 +309,13 @@ public class ScalableStreamConsumerPositionVectorTest {
     }
 
     @SuppressWarnings("unchecked")
-    private static Message<byte[]> message(long segmentId) {
+    private static Message<byte[]> message(MessageId id) {
         Message<byte[]> message = mock(Message.class);
-        when(message.getMessageId()).thenReturn(new MessageIdImpl(segmentId, 0, -1));
+        when(message.getMessageId()).thenReturn(id);
         return message;
     }
 
-    /** A segment consumer whose first receive is completed by the test; later receives never complete. */
+    /** A segment consumer whose receives are completed by the test. */
     @SuppressWarnings("unchecked")
     private Consumer<byte[]> segmentConsumer(long segmentId) {
         List<CompletableFuture<Message<byte[]>>> receives = new ArrayList<>();
@@ -286,8 +326,12 @@ public class ScalableStreamConsumerPositionVectorTest {
                         synchronized (receives) {
                             receives.add(receive);
                         }
-                        firstReceives.putIfAbsent(segmentId, receive);
+                        pendingReceives.put(segmentId, receive);
                         yield receive;
+                    }
+                    case "acknowledgeAsync" -> {
+                        individuallyAcked.addAll((List<MessageId>) args[0]);
+                        yield CompletableFuture.completedFuture(null);
                     }
                     case "acknowledgeCumulativeAsync" -> {
                         acked.put(segmentId, (MessageId) args[0]);
