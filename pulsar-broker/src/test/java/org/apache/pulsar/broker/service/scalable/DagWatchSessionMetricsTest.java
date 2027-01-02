@@ -102,6 +102,16 @@ public class DagWatchSessionMetricsTest {
         session = new DagWatchSession(1L, TOPIC, cnx, resources, brokerService, false, request);
     }
 
+    /** Backs the mocked listener registry with a set, so a test can see what stays registered. */
+    private Set<ScalableTopicResources.MetadataPathListener> trackPathListeners() {
+        Set<ScalableTopicResources.MetadataPathListener> listeners = new HashSet<>();
+        doAnswer(invocation -> listeners.add(invocation.getArgument(0)))
+                .when(resources).registerPathListener(any());
+        doAnswer(invocation -> listeners.remove(invocation.getArgument(0)))
+                .when(resources).deregisterPathListener(any());
+        return listeners;
+    }
+
     @AfterMethod(alwaysRun = true)
     public void tearDown() {
         session.close();
@@ -131,35 +141,30 @@ public class DagWatchSessionMetricsTest {
     }
 
     @Test
-    public void closeBeforeStartRetainsOriginalRegistrationBehavior() {
+    public void closeBeforeStartLeavesNoListenerRegistered() {
+        Set<ScalableTopicResources.MetadataPathListener> listeners = trackPathListeners();
         session.close();
         CompletableFuture<ScalableTopicLayoutResponse> started = session.start();
         initialRead.complete(Optional.of(ScalableTopicMetadata.builder().build()));
         assertThat(started).isCompleted();
+        assertThat(listeners).as("a session closed before start must not stay registered").isEmpty();
         verify(resources).registerPathListener(session);
-        verify(resources).deregisterPathListener(session);
         verify(metrics).sessionClosed(ScalableTopicMetrics.WatchType.TOPIC);
         verify(request).failure();
     }
 
     @Test
-    public void closeRacingRegistrationRetainsOriginalLateListenerBehavior() {
-        Set<ScalableTopicResources.MetadataPathListener> listeners = new HashSet<>();
+    public void closeRacingRegistrationLeavesNoListenerRegistered() {
+        Set<ScalableTopicResources.MetadataPathListener> listeners = trackPathListeners();
         doAnswer(invocation -> {
             session.close(); // The close wins before the registration becomes visible.
             listeners.add(session);
             return null;
         }).when(resources).registerPathListener(session);
-        doAnswer(invocation -> {
-            listeners.remove(session);
-            return null;
-        }).when(resources).deregisterPathListener(session);
 
         CompletableFuture<ScalableTopicLayoutResponse> started = session.start();
         assertThat(started).isNotDone();
-        assertThat(listeners).as("metrics must not repair the pre-existing late-registration leak")
-                .containsExactly(session);
-        verify(resources).deregisterPathListener(session);
+        assertThat(listeners).as("a listener registered after close must be removed").isEmpty();
         verify(metrics).sessionClosed(ScalableTopicMetrics.WatchType.TOPIC);
         verify(request).failure();
     }

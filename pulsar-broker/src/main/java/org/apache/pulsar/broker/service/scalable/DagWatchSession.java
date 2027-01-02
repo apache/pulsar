@@ -156,6 +156,12 @@ public class DagWatchSession implements ScalableTopicResources.MetadataPathListe
         // Register through the resources-level fan-out so close() can deregister us
         // and we don't accumulate stale store-level listeners over time.
         resources.registerPathListener(this);
+        if (closed) {
+            // close() ran before the registration above (the session was replaced, or its
+            // connection closed, right after it was created) and had nothing to deregister:
+            // undo the registration, or the listener stays for the broker's lifetime.
+            resources.deregisterPathListener(this);
+        }
 
         return resources.getScalableTopicMetadataAsync(topicName, true)
                 .thenCompose(optMd -> {
