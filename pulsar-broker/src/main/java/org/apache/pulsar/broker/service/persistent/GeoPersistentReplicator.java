@@ -280,7 +280,8 @@ public class GeoPersistentReplicator extends PersistentReplicator {
                             .attr("ledgerId", entry.getLedgerId())
                             .attr("entryId", entry.getEntryId())
                             .log("Publishing");
-                    ProducerSendCallback callback = ProducerSendCallback.create(this, entry, msg, inFlightTask);
+                    ProducerSendCallback callback = ProducerSendCallback.create(this, producer, entry, msg,
+                            inFlightTask);
                     headersAndPayload.retain();
                     // sendAsync can complete its callback before returning.
                     handedToProducer = true;

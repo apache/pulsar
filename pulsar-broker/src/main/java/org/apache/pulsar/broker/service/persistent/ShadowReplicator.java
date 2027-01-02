@@ -138,7 +138,7 @@ public class ShadowReplicator extends PersistentReplicator {
                         .setValue(String.format("%s:%s", entry.getLedgerId(), entry.getEntryId()));
 
                 // Increment pending messages for messages produced locally
-                ProducerSendCallback callback = ProducerSendCallback.create(this, entry, msg, inFlightTask);
+                ProducerSendCallback callback = ProducerSendCallback.create(this, producer, entry, msg, inFlightTask);
                 // sendAsync can complete its callback before returning.
                 handedToProducer = true;
                 producer.sendAsync(msg, callback);
