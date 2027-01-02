@@ -989,6 +989,16 @@ public class BatchMessageContainerImplTest {
         return MessageImpl.create(metadata, payload, Schema.BYTES, null);
     }
 
+    private static MessageImpl<byte[]> newReplicationMessage(long sequenceId, String key, List<String> replicateTo) {
+        MessageImpl<byte[]> message = newMessage(sequenceId, null, null);
+        if (key != null) {
+            message.getMessageBuilder().setPartitionKey(key);
+        }
+        message.getMessageBuilder().clearReplicateTo();
+        message.getMessageBuilder().addAllReplicateTos(replicateTo);
+        return message;
+    }
+
     /**
      * An inner batch whose first add fails to allocate clears itself and stays empty, so the outer container's
      * message count is never incremented and the outer is not cleared either. Any transaction identity captured
@@ -1088,6 +1098,79 @@ public class BatchMessageContainerImplTest {
                     .as("a transactional message was admitted into a plain entry-bucket batch through the"
                             + " transaction identity left behind by a failed add")
                     .isFalse();
+        } finally {
+            container.discard(null);
+        }
+    }
+
+    /**
+     * A batch carries one replicate_to list in its metadata, taken from its first message, and
+     * SingleMessageMetadata cannot carry a per-message setting. Messages with different replication settings
+     * must therefore not share a batch, or geo-replication applies the first message's setting to all of them.
+     */
+    @Test
+    public void testReplicationIsPartOfBatchIdentity() throws Exception {
+        ProducerImpl<?> producer = createTestProducer();
+        BatchMessageContainerImpl container = new BatchMessageContainerImpl(producer);
+        try {
+            container.add(newReplicationMessage(1L, null, List.of()), null);
+            assertTrue(container.hasSameReplication(newReplicationMessage(2L, null, List.of())),
+                    "messages with the default replication must still batch together");
+            assertFalse(container.hasSameReplication(newReplicationMessage(2L, null, List.of("__local__"))),
+                    "a local-only message was accepted into a replicated batch");
+        } finally {
+            container.discard(null);
+        }
+
+        BatchMessageContainerImpl local = new BatchMessageContainerImpl(producer);
+        try {
+            local.add(newReplicationMessage(1L, null, List.of("__local__")), null);
+            assertTrue(local.hasSameReplication(newReplicationMessage(2L, null, List.of("__local__"))));
+            assertFalse(local.hasSameReplication(newReplicationMessage(2L, null, List.of())),
+                    "a replicated message was accepted into a local-only batch");
+        } finally {
+            local.discard(null);
+        }
+
+        BatchMessageContainerImpl restricted = new BatchMessageContainerImpl(producer);
+        try {
+            restricted.add(newReplicationMessage(1L, null, List.of("cluster-a", "cluster-b")), null);
+            assertTrue(restricted.hasSameReplication(
+                            newReplicationMessage(2L, null, List.of("cluster-b", "cluster-a"))),
+                    "the order of cluster names does not change replication");
+            assertFalse(restricted.hasSameReplication(newReplicationMessage(2L, null, List.of("cluster-a"))));
+            assertFalse(restricted.hasSameReplication(
+                    newReplicationMessage(2L, null, List.of("cluster-a", "cluster-c"))));
+        } finally {
+            restricted.discard(null);
+        }
+    }
+
+    @Test
+    public void testKeyBasedContainerKeepsReplicationSettingsApart() throws Exception {
+        BatchMessageKeyBasedContainer container = new BatchMessageKeyBasedContainer();
+        container.setProducer(createTestProducer());
+        try {
+            container.add(newReplicationMessage(1L, "key-1", List.of("__local__")), null);
+            assertFalse(container.hasSameReplication(newReplicationMessage(2L, "key-1", List.of())),
+                    "a replicated message was accepted into a local-only key-based batch");
+            assertTrue(container.hasSameReplication(newReplicationMessage(2L, "key-2", List.of())),
+                    "a different key has its own batch metadata");
+        } finally {
+            container.discard(null);
+        }
+    }
+
+    @Test
+    public void testEntryBucketContainerKeepsReplicationSettingsApart() throws Exception {
+        EntryBucketBatchContainer container = new EntryBucketBatchContainer(List.of());
+        container.setProducer(createTestProducer(CompressionType.NONE));
+        try {
+            container.add(newReplicationMessage(1L, null, List.of("__local__")), null);
+            assertThat(container.hasSameReplication(newReplicationMessage(2L, null, List.of())))
+                    .as("a replicated message was accepted into a local-only entry-bucket batch")
+                    .isFalse();
+            assertThat(container.hasSameReplication(newReplicationMessage(2L, null, List.of("__local__")))).isTrue();
         } finally {
             container.discard(null);
         }

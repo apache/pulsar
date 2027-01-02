@@ -26,6 +26,7 @@ import io.netty.util.ReferenceCountUtil;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashSet;
 import java.util.List;
 import lombok.CustomLog;
 import lombok.Getter;
@@ -501,5 +502,21 @@ class BatchMessageContainerImpl extends AbstractBatchMessageContainer {
             return msg.getSchemaVersion() == null;
         }
         return Arrays.equals(msg.getSchemaVersion(), messageMetadata.getSchemaVersion());
+    }
+
+    @Override
+    public boolean hasSameReplication(MessageImpl<?> msg) {
+        if (numMessagesInBatch == 0) {
+            return true;
+        }
+        MessageMetadata msgMetadata = msg.getMessageBuilder();
+        if (messageMetadata.getReplicateTosCount() == 0 && msgMetadata.getReplicateTosCount() == 0) {
+            return true;
+        }
+        if (messageMetadata.getReplicateTosList().equals(msgMetadata.getReplicateTosList())) {
+            return true;
+        }
+        return new HashSet<>(messageMetadata.getReplicateTosList())
+                .equals(new HashSet<>(msgMetadata.getReplicateTosList()));
     }
 }

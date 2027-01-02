@@ -182,4 +182,10 @@ class EntryBucketBatchContainer extends AbstractBatchMessageContainer {
         BatchMessageContainerImpl c = batches.get(bucketOf(splits, entryBucketHash(msg)));
         return c == null || c.hasSameSchema(msg);
     }
+
+    @Override
+    public boolean hasSameReplication(MessageImpl<?> msg) {
+        BatchMessageContainerImpl c = batches.get(bucketOf(splits, entryBucketHash(msg)));
+        return c == null || c.hasSameReplication(msg);
+    }
 }

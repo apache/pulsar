@@ -53,6 +53,15 @@ public interface BatchMessageContainerBase extends BatchMessageContainer {
     boolean hasSameSchema(MessageImpl<?> msg);
 
     /**
+     * Check the batch message container has the same replication setting as the message want to add.
+     *
+     * @param msg the message want to add
+     * @return return true if the container has the same replication setting as the specific message,
+     *         otherwise return false.
+     */
+    boolean hasSameReplication(MessageImpl<?> msg);
+
+    /**
      * Set producer of the message batch container.
      *
      * @param producer producer
