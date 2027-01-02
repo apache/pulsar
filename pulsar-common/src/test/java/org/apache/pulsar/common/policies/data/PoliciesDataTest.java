@@ -87,6 +87,26 @@ public class PoliciesDataTest {
         assertNotEquals(new Policies(), policies);
     }
 
+    @DataProvider
+    public Object[][] namespacePolicyFields() {
+        return new Object[][] {
+                {"max_subscriptions_per_topic"},
+                {"max_topics_per_namespace"},
+                {"deduplicationSnapshotIntervalSeconds"}
+        };
+    }
+
+    @Test(dataProvider = "namespacePolicyFields")
+    public void testNamespacePolicyEquality(String field) {
+        ObjectMapper mapper = ObjectMapperFactory.create();
+        Policies configured = mapper.convertValue(Map.of(field, 1000), Policies.class);
+        Policies different = mapper.convertValue(Map.of(field, 2000), Policies.class);
+        Policies same = mapper.convertValue(Map.of(field, 1000), Policies.class);
+
+        assertThat(configured).as(field).isNotEqualTo(new Policies()).isNotEqualTo(different);
+        assertThat(configured).as(field).isEqualTo(same).hasSameHashCodeAs(same);
+    }
+
     @Test
     public void propertyAdmin() {
         TenantInfo pa1 = TenantInfo.builder()
