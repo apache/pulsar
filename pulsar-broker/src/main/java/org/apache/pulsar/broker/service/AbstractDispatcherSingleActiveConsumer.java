@@ -98,10 +98,10 @@ public abstract class AbstractDispatcherSingleActiveConsumer extends AbstractBas
         this.topicName = topicName;
         this.consumers = new CopyOnWriteArrayList<>();
         this.partitionIndex = partitionIndex;
-        // Non-persistent subscriptions also use selection index zero for unpartitioned topics.
+        // Exclusive subscriptions always pass 0, so partitionIndex alone cannot identify a partitioned topic.
         this.partitionedTopic = TopicName.get(topicName).isPartitioned();
         this.subscriptionType = subscriptionType;
-        this.useSubscriptionOrder = subscriptionType == SubType.Failover && partitionIndex < 0
+        this.useSubscriptionOrder = subscriptionType == SubType.Failover && !partitionedTopic
                 && serviceConfig.isActiveConsumerFailoverUseSubscriptionOrderForNonPartitionedTopics();
         this.cursor = cursor;
     }
