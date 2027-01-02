@@ -5755,6 +5755,11 @@ public class BrokerService implements Closeable {
     private CompletableFuture<Boolean> isAllowAutoTopicCreationAsync(
             final TopicName topicName, final Optional<Policies> policies,
             final Supplier<CompletableFuture<Boolean>> newTopicCheck) {
+        // Regular topics require an existing namespace. System service namespaces can operate without policies.
+        if (policies.isEmpty() && !topicName.isScalable() && !topicName.isSegment()
+                && !NamespaceService.isSystemServiceNamespace(topicName.getNamespace())) {
+            return CompletableFuture.completedFuture(false);
+        }
         if (policies.isPresent() && policies.get().deleted) {
             log.info()
                     .attr("namespaceObject", topicName.getNamespaceObject())

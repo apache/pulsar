@@ -302,6 +302,10 @@ public class ServerCnxTest {
         pulsar = pulsarTestContext.getPulsarService();
         managedLedgerFactory = pulsarTestContext.getDefaultManagedLedgerFactory();
         brokerService = pulsarTestContext.getBrokerService();
+        Policies policies = new Policies();
+        policies.replication_clusters.add(svcConfig.getClusterName());
+        pulsarTestContext.getPulsarResources().getNamespaceResources()
+                .createPolicies(TopicName.get(successTopicName).getNamespaceObject(), policies);
 
         namespaceService = pulsar.getNamespaceService();
         doReturn(CompletableFuture.completedFuture(mock(NamespaceBundle.class))).when(namespaceService)
@@ -1243,10 +1247,6 @@ public class ServerCnxTest {
                 .allowTopicOperationAsync(eq(topic), eq("pass.proxy"), eq(TopicOperation.LOOKUP), any());
         Mockito.doThrow(new IllegalStateException("Provider failed before returning a future")).when(provider)
                 .allowTopicOperationAsync(eq(topic), eq("pass.throw"), eq(TopicOperation.LOOKUP), any());
-        Policies policies = new Policies();
-        policies.replication_clusters.add(svcConfig.getClusterName());
-        pulsarTestContext.getPulsarResources().getNamespaceResources().createPolicies(topic.getNamespaceObject(),
-                policies);
         LookupResult owner = LookupResult.builder().type(LookupResult.Type.BrokerUrl)
                 .brokerServiceUrl("pulsar://owner:6650").build();
         CompletableFuture<LookupOptions> lookupStarted = new CompletableFuture<>();
@@ -2465,8 +2465,13 @@ public class ServerCnxTest {
         channel.finish();
     }
 
-    @Test(timeOut = 30000)
-    public void testNonExistentTopicSuperUserAccess() throws Exception {
+    @DataProvider
+    public Object[][] missingTopics() {
+        return new Object[][] {{successTopicName, true}, {nonExistentTopicName, false}};
+    }
+
+    @Test(dataProvider = "missingTopics", timeOut = 30000)
+    public void testNonExistentTopicSuperUserAccess(String topicName, boolean namespaceExists) throws Exception {
         AuthorizationService authorizationService =
                 ownMock(spyWithClassAndConstructorArgs(AuthorizationService.class, svcConfig,
                         pulsar.getPulsarResources()));
@@ -2484,28 +2489,37 @@ public class ServerCnxTest {
         // Test producer creation
         resetChannel();
         setChannelConnected();
-        ByteBuf newProducerCmd = Commands.newProducer(nonExistentTopicName, 1 /* producer id */, 1 /* request id */,
+        ByteBuf newProducerCmd = Commands.newProducer(topicName, 1 /* producer id */, 1 /* request id */,
                 "prod-name", Collections.emptyMap(), false);
         channel.writeInbound(newProducerCmd);
-        assertTrue(getResponse() instanceof CommandProducerSuccess);
-
-        PersistentTopic topicRef = (PersistentTopic) brokerService.getTopicReference(nonExistentTopicName).get();
-        assertNotNull(topicRef);
-        assertEquals(topicRef.getProducers().size(), 1);
+        if (namespaceExists) {
+            assertTrue(getResponse() instanceof CommandProducerSuccess);
+            assertEquals(brokerService.getTopicReference(topicName).orElseThrow().getProducers().size(), 1);
+        } else {
+            assertThat(getResponse()).isInstanceOfSatisfying(CommandError.class,
+                    error -> assertThat(error.getError()).isEqualTo(ServerError.TopicNotFound));
+            assertThat(brokerService.getTopicReference(topicName)).isEmpty();
+        }
         channel.finish();
 
-        // Test consumer creation
+        // Use a different topic so the consumer also has to create it.
+        String consumerTopicName = topicName + "-consumer";
         resetChannel();
         setChannelConnected();
-        ByteBuf newSubscribeCmd = Commands.newSubscribe(nonExistentTopicName, //
+        ByteBuf newSubscribeCmd = Commands.newSubscribe(consumerTopicName, //
                 successSubName, 1 /* consumer id */, 1 /* request id */, SubType.Exclusive, 0,
                 "test" /* consumer name */, 0 /* avoid reseting cursor */);
         channel.writeInbound(newSubscribeCmd);
-        topicRef = (PersistentTopic) brokerService.getTopicReference(nonExistentTopicName).get();
-        assertNotNull(topicRef);
-        assertTrue(topicRef.getSubscriptions().containsKey(successSubName));
-        assertTrue(topicRef.getSubscription(successSubName).getDispatcher().isConsumerConnected());
-        assertTrue(getResponse() instanceof CommandSuccess);
+        if (namespaceExists) {
+            assertTrue(getResponse() instanceof CommandSuccess);
+            Topic topicRef = brokerService.getTopicReference(consumerTopicName).orElseThrow();
+            assertTrue(topicRef.getSubscriptions().containsKey(successSubName));
+            assertTrue(topicRef.getSubscription(successSubName).getDispatcher().isConsumerConnected());
+        } else {
+            assertThat(getResponse()).isInstanceOfSatisfying(CommandError.class,
+                    error -> assertThat(error.getError()).isEqualTo(ServerError.TopicNotFound));
+            assertThat(brokerService.getTopicReference(consumerTopicName)).isEmpty();
+        }
         channel.finish();
     }
 
@@ -4067,8 +4081,7 @@ public class ServerCnxTest {
         // `org.apache.pulsar.broker.service.AbstractTopic.updateNamespaceReplicatorDispatchRate`
         policies.replicatorDispatchRate = new HashMap<>();
         pulsarTestContext.getPulsarResources().getNamespaceResources()
-                .createPolicies(TopicName.get(encryptionRequiredTopicName).getNamespaceObject(),
-                        policies);
+                .setPolicies(TopicName.get(encryptionRequiredTopicName).getNamespaceObject(), __ -> policies);
 
         // test success case: encrypted producer can connect
         ByteBuf clientCommand =
@@ -4106,8 +4119,7 @@ public class ServerCnxTest {
         // `org.apache.pulsar.broker.service.AbstractTopic.updateNamespaceReplicatorDispatchRate`
         policies.replicatorDispatchRate = new HashMap<>();
         pulsarTestContext.getPulsarResources().getNamespaceResources()
-                .createPolicies(TopicName.get(encryptionRequiredTopicName).getNamespaceObject(),
-                        policies);
+                .setPolicies(TopicName.get(encryptionRequiredTopicName).getNamespaceObject(), __ -> policies);
 
         // test failure case: unencrypted producer cannot connect
         ByteBuf clientCommand =
@@ -4149,8 +4161,7 @@ public class ServerCnxTest {
         // `org.apache.pulsar.broker.service.AbstractTopic.updateNamespaceReplicatorDispatchRate`
         policies.replicatorDispatchRate = new HashMap<>();
         pulsarTestContext.getPulsarResources().getNamespaceResources()
-                .createPolicies(TopicName.get(encryptionRequiredTopicName).getNamespaceObject(),
-                        policies);
+                .setPolicies(TopicName.get(encryptionRequiredTopicName).getNamespaceObject(), __ -> policies);
 
         // test failure case: unencrypted producer cannot connect
         ByteBuf clientCommand =
@@ -4190,8 +4201,7 @@ public class ServerCnxTest {
         // `org.apache.pulsar.broker.service.AbstractTopic.updateNamespaceReplicatorDispatchRate`
         policies.replicatorDispatchRate = new HashMap<>();
         pulsarTestContext.getPulsarResources().getNamespaceResources()
-                .createPolicies(TopicName.get(encryptionRequiredTopicName).getNamespaceObject(),
-                        policies);
+                .setPolicies(TopicName.get(encryptionRequiredTopicName).getNamespaceObject(), __ -> policies);
 
         ByteBuf clientCommand =
                 Commands.newProducer(encryptionRequiredTopicName, 1 /* producer id */, 1 /* request id */,
@@ -4237,8 +4247,7 @@ public class ServerCnxTest {
         // `org.apache.pulsar.broker.service.AbstractTopic.updateNamespaceReplicatorDispatchRate`
         policies.replicatorDispatchRate = new HashMap<>();
         pulsarTestContext.getPulsarResources().getNamespaceResources()
-                .createPolicies(TopicName.get(encryptionRequiredTopicName).getNamespaceObject(),
-                        policies);
+                .setPolicies(TopicName.get(encryptionRequiredTopicName).getNamespaceObject(), __ -> policies);
 
         ByteBuf clientCommand =
                 Commands.newProducer(encryptionRequiredTopicName, 1 /* producer id */, 1 /* request id */,
@@ -6057,10 +6066,6 @@ public class ServerCnxTest {
                 .allowTopicAutoCreationAsync(any(), any(), any(), any(), any());
 
         TopicName topicName = TopicName.get(successTopicName);
-        Policies policies = new Policies();
-        policies.replication_clusters.add(svcConfig.getClusterName());
-        pulsarTestContext.getPulsarResources().getNamespaceResources()
-                .createPolicies(topicName.getNamespaceObject(), policies);
         CompletableFuture<Boolean> policyFuture = new CompletableFuture<>();
         AtomicInteger policyReads = new AtomicInteger();
         doAnswer(invocation -> {
@@ -6154,10 +6159,6 @@ public class ServerCnxTest {
         CompletableFuture<PartitionedTopicMetadata> metadataFuture = new CompletableFuture<>();
         CompletableFuture<Void> lookupStarted = new CompletableFuture<>();
         if (brokerAllowAutoCreate) {
-            Policies policies = new Policies();
-            policies.replication_clusters.add(svcConfig.getClusterName());
-            pulsarTestContext.getPulsarResources().getNamespaceResources()
-                    .createPolicies(topicName.getNamespaceObject(), policies);
             doAnswer(invocation -> {
                 lookupStarted.complete(null);
                 return metadataFuture;
