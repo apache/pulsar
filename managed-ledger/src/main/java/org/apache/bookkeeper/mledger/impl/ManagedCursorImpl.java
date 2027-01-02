@@ -1328,15 +1328,19 @@ public class ManagedCursorImpl implements ManagedCursor {
     private void recoveredCursor(Position position, Map<String, Long> properties,
                                  Map<String, String> cursorProperties,
                                  LedgerHandle recoveredFromCursorLedger) {
-        // if the position was at a ledger that didn't exist (since it will be deleted if it was previously empty),
-        // we need to move to the next existing ledger
-        if (position.getEntryId() == -1L && !ledger.ledgerExists(position.getLedgerId())) {
+        // An empty ledger can disappear. A shadow can also lose a ledger before its cursor has consumed it.
+        // Move past it so acknowledgments of deleted entries don't count against the remaining backlog.
+        if ((position.getEntryId() == -1L || !ledger.ownsLedgerData())
+                && !ledger.ledgerExists(position.getLedgerId())) {
             Long nextExistingLedger = ledger.getNextValidLedger(position.getLedgerId());
             if (nextExistingLedger == null) {
                 log.info().attr("position", position).log("Couldn't find next valid ledger for recovery");
+            } else {
+                // Compacted reads must distinguish an acknowledged entry from an initial position at entry -1.
+                boolean acknowledged = position.isAcknowledgedLedgerBoundary()
+                        || (isDurable() && position.getEntryId() >= 0);
+                position = new ImmutablePositionImpl(nextExistingLedger, -1, acknowledged);
             }
-            position = nextExistingLedger != null ? new ImmutablePositionImpl(nextExistingLedger, -1,
-                    position.isAcknowledgedLedgerBoundary()) : position;
         }
         Pair<Position, Long> lastPositionAndCounter = ledger.getLastPositionAndCounter();
         Position lastPosition = lastPositionAndCounter.getLeft();

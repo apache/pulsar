@@ -519,6 +519,55 @@ public class ShadowManagedLedgerImplTest extends MockedBookKeeperTestCase {
         assertEquals(readPositions, positions.subList(storedEntries, positions.size()));
     }
 
+    @DataProvider(name = "shadowLoaded")
+    public Object[][] shadowLoaded() {
+        return new Object[][] {{false}, {true}};
+    }
+
+    @Test(timeOut = 30000, dataProvider = "shadowLoaded")
+    public void testReopenedShadowSkipsLedgersDeletedBySource(boolean shadowLoaded) throws Exception {
+        String suffix = shadowLoaded ? "_loaded" : "_unloaded";
+        ManagedLedgerImpl source = openSourceManagedLedgerWithClosedLedgers("source_deleted" + suffix);
+        ShadowManagedLedgerImpl shadow = openShadowManagedLedger("shadow_deleted" + suffix, source.getName());
+        shadow.openCursor("unread", InitialPosition.Earliest);
+        // This cursor has acknowledged an entry in each of the ledgers that the source deletes
+        long firstLedgerId = source.ledgers.firstKey();
+        ManagedCursor partlyAcked = shadow.openCursor("partly_acked", InitialPosition.Earliest);
+        partlyAcked.markDelete(PositionFactory.create(firstLedgerId, 0));
+        partlyAcked.delete(PositionFactory.create(source.ledgers.higherKey(firstLedgerId), 0));
+        if (!shadowLoaded) {
+            shadow.close();
+        }
+
+        // The source deletes its closed ledgers and keeps the current one, which has one entry
+        source.asyncTruncate().get(5, TimeUnit.SECONDS);
+        assertEquals(source.ledgers.size(), 1);
+        if (shadowLoaded) {
+            Awaitility.await().untilAsserted(() -> assertEquals(ledgerIds(shadow), ledgerIds(source)));
+            shadow.close();
+        }
+
+        ShadowManagedLedgerImpl reopened = openShadowManagedLedger(shadow.getName(), source.getName());
+        assertEquals(ledgerIds(reopened), ledgerIds(source));
+        assertEquals(reopened.getNumberOfEntries(), 1);
+        if (!shadowLoaded) {
+            // Compacted reads must distinguish a recovered acknowledgment from an unread subscription.
+            assertTrue(reopened.openCursor("partly_acked").getMarkDeletedPosition().isAcknowledgedLedgerBoundary());
+            assertFalse(reopened.openCursor("unread").getMarkDeletedPosition().isAcknowledgedLedgerBoundary());
+        }
+        for (String cursorName : List.of("unread", "partly_acked", "new")) {
+            ManagedCursor cursor = reopened.openCursor(cursorName, InitialPosition.Earliest);
+            assertEquals(cursor.getNumberOfEntriesInBacklog(false), 1, cursorName);
+            // A consumer can still acknowledge a deleted entry that it received before the shadow was reopened
+            cursor.delete(PositionFactory.create(firstLedgerId, 1));
+            assertEquals(cursor.getNumberOfEntriesInBacklog(false), 1, cursorName);
+            List<Entry> entries = cursor.readEntries(10);
+            List<Position> positions = entries.stream().map(Entry::getPosition).toList();
+            entries.forEach(Entry::release);
+            assertEquals(positions, List.of(source.getLastConfirmedEntry()), cursorName);
+        }
+    }
+
     @Test
     public void testShadowSourcePropertyCannotBeRemoved() throws Exception {
         openSourceManagedLedgerWithClosedLedgers("source_ML_property");
