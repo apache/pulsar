@@ -140,7 +140,7 @@ public class PersistentSubscription extends AbstractSubscription {
 
     private volatile ReplicatedSubscriptionSnapshotCache replicatedSubscriptionSnapshotCache;
     @Getter
-    private final PendingAckHandle pendingAckHandle;
+    private volatile PendingAckHandle pendingAckHandle;
     private volatile CompletableFuture<Void> fenceFuture;
     private volatile CompletableFuture<Void> inProgressResetCursorFuture;
     private volatile CompletableFuture<Void> inProgressBacklogClearFuture;
@@ -152,6 +152,8 @@ public class PersistentSubscription extends AbstractSubscription {
     private volatile CompletableFuture<Void> lastCursorResetFuture;
     // Guarded by this; unlike the reset fence, retirement must never reopen this subscription.
     private boolean nonDurableCursorCleanupStarted;
+    /** The deletions of this subscription that have started and haven't failed. Guarded by this. */
+    private int startedDeletions;
     private volatile Boolean replicatedControlled;
     private final ServiceConfiguration config;
     /** Held by tests between the cursor delete and the delete of the txn ack records, see {@link #unsubscribe}. */
@@ -298,8 +300,13 @@ public class PersistentSubscription extends AbstractSubscription {
     }
 
     private CompletableFuture<Void> addConsumerInternal(Consumer consumer) {
-        return pendingAckHandle.pendingAckHandleFuture().thenCompose(future -> {
+        PendingAckHandle recoveredHandle = pendingAckHandle;
+        return recoveredHandle.pendingAckHandleFuture().thenCompose(future -> {
             synchronized (PersistentSubscription.this) {
+                if (recoveredHandle != pendingAckHandle) {
+                    // The handle was replaced in the meantime, and the new one may still be recovering.
+                    return addConsumerInternal(consumer);
+                }
                 if (nonDurableCursorCleanupStarted) {
                     return FutureUtil.failedFuture(new SubscriptionFencedException("Subscription is fenced"));
                 }
@@ -314,7 +321,8 @@ public class PersistentSubscription extends AbstractSubscription {
                     cursor.setActive();
                 }
 
-                if (IS_FENCED_UPDATER.get(this) == TRUE) {
+                // The dispatcher needs a handle that knows the pending acks, to not deliver those messages again.
+                if (IS_FENCED_UPDATER.get(this) == TRUE || needsNewPendingAckHandle()) {
                     log.warn().attr("consumer", consumer).log("Attempting to add consumer on a fenced subscription");
                     return FutureUtil.failedFuture(new SubscriptionFencedException("Subscription is fenced"));
                 }
@@ -1477,8 +1485,11 @@ public class PersistentSubscription extends AbstractSubscription {
      * Resume subscription after topic deletion or close failure.
      */
     public synchronized void resumeAfterFence() {
-        // If "fenceFuture" is null, it means that "close" has never been called.
-        if (fenceFuture != null) {
+        // If "fenceFuture" is null, it means that "close" has never been called, or that it failed and this
+        // subscription has already resumed. If the topic was closing then, the handle is still to be replaced.
+        if (fenceFuture == null) {
+            replaceClosedPendingAckHandle();
+        } else {
             fenceFuture.whenComplete((ignore, ignoreEx) -> {
                 synchronized (PersistentSubscription.this) {
                     try {
@@ -1488,6 +1499,7 @@ public class PersistentSubscription extends AbstractSubscription {
                             }
                         }
                         fenceFuture = null;
+                        replaceClosedPendingAckHandle();
                     } catch (Exception ex) {
                         log.error()
                                 .exception(ex)
@@ -1496,6 +1508,40 @@ public class PersistentSubscription extends AbstractSubscription {
                 }
             });
         }
+    }
+
+    /**
+     * Whether the pending ack handle is closed and has to be replaced to put this subscription back into service. That
+     * isn't the case after a failed transfer: the topic still rejects acks, and the close that completes the transfer
+     * doesn't close the subscriptions again.
+     */
+    private synchronized boolean needsNewPendingAckHandle() {
+        return pendingAckHandle instanceof PendingAckHandleImpl handle && handle.checkIfClose()
+                && fenceFuture == null && !nonDurableCursorCleanupStarted && !topic.isTransferring();
+    }
+
+    /**
+     * Replaces the pending ack handle if it is closed, because a closed handle can't be used again. The new handle
+     * recovers the pending acks from the store, and new consumers wait for that, as when the topic is loaded.
+     */
+    private synchronized void replaceClosedPendingAckHandle() {
+        // Don't open the store again while the topic or this subscription is being closed or deleted: nothing would
+        // close it, and it could fence the store of the broker that takes over the topic.
+        if (!needsNewPendingAckHandle() || topic.isClosingOrDeleting() || startedDeletions > 0) {
+            return;
+        }
+        // Replace the handle only after a cursor reset in progress, so that the new handle doesn't replay the log while
+        // the cursor is being reset. A commit in that replay can still undo the reset later, as after a topic load.
+        CompletableFuture<Void> reset = lastCursorResetFuture;
+        if (reset != null && !reset.isDone()) {
+            reset.whenComplete((__, ___) -> replaceClosedPendingAckHandle());
+            return;
+        }
+        PendingAckHandleImpl closedHandle = (PendingAckHandleImpl) pendingAckHandle;
+        pendingAckHandle = new PendingAckHandleImpl(this);
+        // The consumers that still wait for the closed handle continue with the new one. Otherwise they would wait
+        // until the closed handle ends its recovery, which can be waiting for a retry, and then be rejected.
+        closedHandle.completeHandleFuture();
     }
 
     /**
@@ -1537,6 +1583,9 @@ public class PersistentSubscription extends AbstractSubscription {
         // Without force, a failure must not open a fence that a cursor reset or a close holds
         AtomicBoolean unfenceOnFailure = new AtomicBoolean(closeIfConsumersConnected);
 
+        synchronized (this) {
+            startedDeletions++;
+        }
         if (closeIfConsumersConnected) {
             this.close(true, Optional.empty()).thenRun(() -> {
                 closeSubscriptionFuture.complete(null);
@@ -1578,12 +1627,16 @@ public class PersistentSubscription extends AbstractSubscription {
                 });
             }
         }).exceptionally(exception -> {
-            if (closeIfConsumersConnected) {
-                // The dispatcher was closed too, and it disconnects every new consumer until it is reset
-                resumeAfterFence();
-            }
-            if (unfenceOnFailure.get()) {
-                IS_FENCED_UPDATER.set(this, FALSE);
+            synchronized (this) {
+                startedDeletions--;
+                if (closeIfConsumersConnected) {
+                    // The dispatcher was closed too, and it disconnects every new consumer until it is reset
+                    resumeAfterFence();
+                }
+                if (unfenceOnFailure.get()) {
+                    IS_FENCED_UPDATER.set(this, FALSE);
+                }
+                replaceClosedPendingAckHandle();
             }
             logDeleteFailure("Error deleting subscription", exception, false);
             deleteFuture.completeExceptionally(exception);
