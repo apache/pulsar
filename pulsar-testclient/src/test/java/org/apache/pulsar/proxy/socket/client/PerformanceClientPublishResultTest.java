@@ -307,10 +307,15 @@ public class PerformanceClientPublishResultTest {
                 }
                 frame.write(payload);
                 synchronized (socket) {
-                    output.write(frame.toByteArray());
-                    output.flush();
+                    responsesSent.incrementAndGet();
+                    try {
+                        output.write(frame.toByteArray());
+                        output.flush();
+                    } catch (IOException e) {
+                        responsesSent.decrementAndGet();
+                        throw e;
+                    }
                 }
-                responsesSent.incrementAndGet();
             } catch (IOException e) {
                 // The connection closed while a delayed response was pending.
             }
