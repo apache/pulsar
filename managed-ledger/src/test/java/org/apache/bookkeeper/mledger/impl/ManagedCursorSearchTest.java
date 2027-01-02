@@ -80,6 +80,44 @@ public class ManagedCursorSearchTest extends MockedBookKeeperTestCase {
         assertThat(closed.get(5, TimeUnit.SECONDS)).isEqualTo(tail);
     }
 
+    @Test(timeOut = 20000, dataProvider = "searchPaths")
+    public void testActiveSearchStartsAfterMarkDelete(boolean fromLedger) throws Exception {
+        @Cleanup ManagedLedger ledger = factory.open("search-before-mark-" + fromLedger, searchConfig(3));
+        @Cleanup ManagedCursor cursor = ledger.openCursor("c", InitialPosition.Earliest);
+        List<Position> entries = append(ledger, 5);
+        var probes = new ConcurrentLinkedQueue<Position>();
+        var active = FindPositionConstraint.SearchActiveEntries;
+
+        // At a ledger boundary the mark can be represented as the next ledger's entry -1.
+        // Use an interior entry to exercise exact equality with the stored mark.
+        Position inside = entries.get(1);
+        cursor.markDelete(inside);
+        assertThat(cursor.getMarkDeletedPosition()).isEqualTo(inside);
+        assertThat(find(cursor, active, inside, inside, inside, fromLedger, probes).get(5, TimeUnit.SECONDS)).isNull();
+        assertThat(probes).isEmpty();
+
+        Position start = entries.getFirst();
+        Position mark = entries.get(2);
+        cursor.markDelete(mark);
+        // The requested range ends at the last acknowledged entry, so no entry is eligible.
+        assertThat(find(cursor, active, start, mark, mark, fromLedger, probes).get(5, TimeUnit.SECONDS)).isNull();
+        assertThat(find(cursor, active, mark, mark, mark, fromLedger, probes).get(5, TimeUnit.SECONDS)).isNull();
+        assertThat(probes).isEmpty();
+
+        Position next = entries.get(3);
+        assertThat(find(cursor, active, mark, next, next, fromLedger, probes).get(5, TimeUnit.SECONDS))
+                .isEqualTo(next);
+        assertThat(probes).containsExactly(next);
+
+        probes.clear();
+        assertThat(find(cursor, active, start, null, next, fromLedger, probes).get(5, TimeUnit.SECONDS))
+                .isEqualTo(next);
+        assertThat(probes).allMatch(position -> position.compareTo(mark) > 0);
+        assertThat(find(cursor, active, entries.getLast(), null, next, fromLedger, probes).get(5, TimeUnit.SECONDS))
+                .isNull();
+        assertThat(find(cursor, start, mark, mark, fromLedger, probes).get(5, TimeUnit.SECONDS)).isEqualTo(mark);
+    }
+
     @Test(timeOut = 20000)
     public void testTrimDuringSearch() throws Exception {
         ManagedLedgerConfig config = searchConfig(5);
@@ -245,8 +283,14 @@ public class ManagedCursorSearchTest extends MockedBookKeeperTestCase {
     private static CompletableFuture<Position> find(ManagedCursor cursor, Position start, Position end,
                                                     Position target, boolean fromLedger,
                                                     ConcurrentLinkedQueue<Position> probes) {
+        return find(cursor, FindPositionConstraint.SearchAllAvailableEntries, start, end, target, fromLedger, probes);
+    }
+
+    private static CompletableFuture<Position> find(ManagedCursor cursor, FindPositionConstraint constraint,
+                                                    Position start, Position end, Position target, boolean fromLedger,
+                                                    ConcurrentLinkedQueue<Position> probes) {
         CompletableFuture<Position> found = new CompletableFuture<>();
-        cursor.asyncFindNewestMatching(FindPositionConstraint.SearchAllAvailableEntries, entry -> {
+        cursor.asyncFindNewestMatching(constraint, entry -> {
             try {
                 Position position = entry.getPosition();
                 probes.add(position);
