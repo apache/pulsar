@@ -1753,6 +1753,43 @@ public class MultiTopicsConsumerImplTest {
         assertEquals(secondBatch.get().size(), 4);
     }
 
+    @Test(timeOut = 10000)
+    public void testArrivingMessageCompletingBatchResumesPausedConsumers() throws Exception {
+        String topic0 = "persistent://public/default/topic-partition-0";
+        String topic1 = "persistent://public/default/topic-partition-1";
+        ConsumerConfigurationData<byte[]> conf = new ConsumerConfigurationData<>();
+        conf.setSubscriptionName("subscriptionName");
+        conf.setReceiverQueueSize(2);
+        conf.setBatchReceivePolicy(BatchReceivePolicy.builder().maxNumBytes(3).build());
+        MultiTopicsConsumerImpl<byte[]> impl = createMultiTopicsConsumer(conf);
+        ConsumerImpl<byte[]> consumer0 = addPartitionConsumer(impl, topic0, null, 2);
+        ConsumerImpl<byte[]> consumer1 = addPartitionConsumer(impl, topic1, null, 2);
+        List<CompletableFuture<?>> receives0 = recordReceives(consumer0);
+        List<CompletableFuture<?>> receives1 = recordReceives(consumer1);
+        impl.receiveMessageFromConsumer(consumer0, false);
+        impl.receiveMessageFromConsumer(consumer1, true);
+
+        // Two one-byte messages fill the shared queue and pause partition 0, but the batch needs one more byte.
+        completeBatchReceive(receives1.get(0), topic1, 1, 1);
+        completeReceive(receives0.get(0), newMessage(topic0, 1, 0, 0));
+        CompletableFuture<Messages<byte[]>> batch = impl.batchReceiveAsync();
+        impl.internalPinnedExecutor.submit(() -> { }).get();
+        assertThat(batch).isNotDone();
+        assertThat(impl.pausedConsumers).containsExactly(consumer0);
+
+        // Partition 1 completes the batch. Let the handover and any receive tasks it schedules both run.
+        completeReceive(receives1.get(1), newMessage(topic1, 1, 1, 1));
+        assertThat(batch.get().size()).isEqualTo(3);
+        impl.internalPinnedExecutor.submit(() -> { }).get();
+        impl.internalPinnedExecutor.submit(() -> { }).get();
+        assertThat(impl.incomingMessages).isEmpty();
+        assertThat(receives0).as("receive requests on partition 0 after the batch drained the queue").hasSize(2);
+
+        CompletableFuture<Message<byte[]>> next = impl.receiveAsync();
+        completeBatchReceive(receives0.get(1), topic0, 0, 1);
+        assertThat(next.get().getTopicName()).isEqualTo(topic0);
+    }
+
     @SuppressWarnings("unchecked")
     private static void completeBatchReceive(CompletableFuture<?> receive, String topic, int partitionIndex,
                                              int numMessages) {
