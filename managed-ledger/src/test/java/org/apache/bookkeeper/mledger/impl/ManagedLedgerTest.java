@@ -6032,25 +6032,24 @@ public class ManagedLedgerTest extends MockedBookKeeperTestCase {
                 .until(() -> firstLedgerId != ml.addEntry("test".getBytes()).getLedgerId());
     }
 
-    @Test(groups = "flaky")
+    @Test
     public void testLedgerNotRolloverWithoutOpenState() throws Exception {
         ManagedLedgerConfig config = defaultConfig();
         initManagedLedgerConfig(config);
-        config.setMaxEntriesPerLedger(2);
+        config.setMaxEntriesPerLedger(1);
 
-        ManagedLedgerImpl ml = spy((ManagedLedgerImpl) factory.open("ledger-not-rollover-without-open-state", config));
-        ml.addEntry("test1".getBytes()).getLedgerId();
-        long ledgerId2 = ml.addEntry("test2".getBytes()).getLedgerId();
-        Field stateUpdater = ManagedLedgerImpl.class.getDeclaredField("state");
-        stateUpdater.setAccessible(true);
-        // Set state to CreatingLedger to avoid rollover
-        stateUpdater.set(ml, ManagedLedgerImpl.State.CreatingLedger);
+        ManagedLedgerImpl ml = (ManagedLedgerImpl) factory.open("ledger-not-rollover-without-open-state", config);
+        // The add and the close of the full ledger take the first 2 steps of the mock BookKeeper client: hold the
+        // 3rd one, the creation of the next ledger, so that the rollover check runs while it is in progress
+        CompletableFuture<Void> createLedgerGate = bkc.promiseAfter(2);
+        ml.addEntry("test".getBytes());
+        assertThat(ml.getState()).isEqualTo(ManagedLedgerImpl.State.CreatingLedger);
+        PulsarMockLedgerHandle lh = (PulsarMockLedgerHandle) ml.currentLedger;
+
         ml.rollCurrentLedgerIfFull();
-        Field currentLedger = ManagedLedgerImpl.class.getDeclaredField("currentLedger");
-        currentLedger.setAccessible(true);
-        LedgerHandle lh = (LedgerHandle) currentLedger.get(ml);
-        Awaitility.await()
-                .until(() -> ledgerId2 == lh.getId());
+
+        assertThat(lh.getAsyncCloseCount()).as("close calls on the full ledger").hasValue(1);
+        createLedgerGate.complete(null);
     }
 
     @Test
