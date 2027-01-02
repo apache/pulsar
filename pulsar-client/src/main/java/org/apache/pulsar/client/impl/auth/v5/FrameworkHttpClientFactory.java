@@ -209,13 +209,15 @@ public final class FrameworkHttpClientFactory implements PulsarHttpClientFactory
     /**
      * The synthesis spec used when a custom factory supplies only the JDK {@code SSLContext} for the
      * instance's purpose. Cluster traffic ({@link TlsPurpose#CLIENT_DEFAULT}) carries the client's
-     * {@code tlsHostnameVerificationEnable} flag, mirroring the legacy path; other trust domains (the OAuth2
-     * IdP) verify hostnames — the AsyncHttpClient default and the v5 {@code TlsPolicy} secure default.
+     * {@code tlsHostnameVerificationEnable} flag and {@code tlsNamedGroups}, mirroring the legacy path;
+     * other trust domains (the OAuth2 IdP) verify hostnames — the AsyncHttpClient default and the v5
+     * {@code TlsPolicy} secure default — and keep the TLS engine's default groups.
      */
     private TlsSynthesisSpec clientSynthesisSpec(PulsarHttpClientConfig config) {
-        boolean enableHostnameVerification = !TlsPurpose.CLIENT_DEFAULT.equals(config.tlsPurpose())
-                || conf.isTlsHostnameVerificationEnable();
-        return TlsSynthesisSpec.client(enableHostnameVerification);
+        if (!TlsPurpose.CLIENT_DEFAULT.equals(config.tlsPurpose())) {
+            return TlsSynthesisSpec.client(true);
+        }
+        return TlsSynthesisSpec.client(conf.isTlsHostnameVerificationEnable(), conf.getTlsNamedGroups());
     }
 
     private void configureSocks5(DefaultAsyncHttpClientConfig.Builder builder) {

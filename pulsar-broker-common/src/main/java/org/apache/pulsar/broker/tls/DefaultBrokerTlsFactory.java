@@ -137,7 +137,20 @@ public class DefaultBrokerTlsFactory extends FileBasedTlsFactory {
                 // Web listeners only: unset means Conscrypt when it is usable on this platform.
                 TlsFactorySupport.resolveWebJsseProvider(conf.getJsseProvider(), provider),
                 firstNonEmpty(conf.getWebServiceTlsProtocols(), conf.getTlsProtocols()),
-                firstNonEmpty(conf.getWebServiceTlsCiphers(), conf.getTlsCiphers()));
+                firstNonEmpty(conf.getWebServiceTlsCiphers(), conf.getTlsCiphers()),
+                webNamedGroups(conf));
+    }
+
+    /**
+     * The TLS key exchange groups of the web listener: {@code webServiceTlsNamedGroups} when set, else
+     * {@code tlsNamedGroups}.
+     *
+     * @param conf the broker configuration
+     * @return the named groups, empty for the TLS engine defaults
+     */
+    public static List<String> webNamedGroups(ServiceConfiguration conf) {
+        List<String> web = conf.getWebServiceTlsNamedGroups();
+        return web != null && !web.isEmpty() ? web : conf.getTlsNamedGroups();
     }
 
     @VisibleForTesting
@@ -146,7 +159,7 @@ public class DefaultBrokerTlsFactory extends FileBasedTlsFactory {
         // behaviour, restored from 4.x where only the web keys carried it.
         return serverPolicy(conf, conf.getTlsProvider(),
                 TlsFactorySupport.resolveJsseProvider(conf.getJsseProvider(), conf.getTlsProvider()),
-                conf.getTlsProtocols(), conf.getTlsCiphers());
+                conf.getTlsProtocols(), conf.getTlsCiphers(), conf.getTlsNamedGroups());
     }
 
     private static String firstNonBlank(String preferred, String fallback) {
@@ -158,7 +171,8 @@ public class DefaultBrokerTlsFactory extends FileBasedTlsFactory {
     }
 
     private static TlsPolicy serverPolicy(ServiceConfiguration conf, String provider, String jsseProvider,
-                                          Set<String> protocols, Set<String> ciphers) {
+                                          Set<String> protocols, Set<String> ciphers,
+                                          List<String> namedGroups) {
         // enableHostnameVerification is pinned OFF on server-role policies rather than mapped from
         // tlsHostnameVerificationEnabled. That key is the broker's OUTBOUND setting ("whether the hostname
         // is validated when the broker creates a TLS connection with other brokers"), and every existing
@@ -176,6 +190,7 @@ public class DefaultBrokerTlsFactory extends FileBasedTlsFactory {
                 .enableHostnameVerification(false)
                 .protocols(toList(protocols))
                 .ciphers(toList(ciphers))
+                .namedGroups(namedGroups)
                 // v4 parity: the provider key is overloaded. An engine literal (JDK/OPENSSL/OPENSSL_REFCNT)
                 // selects the Netty engine above and yields null on the JSSE axis; any other value is a JSSE
                 // provider name (e.g. Conscrypt), which v4 used to build the SSLContext. Resolved by the
@@ -209,6 +224,7 @@ public class DefaultBrokerTlsFactory extends FileBasedTlsFactory {
                 .enableHostnameVerification(conf.isTlsHostnameVerificationEnabled())
                 .protocols(toList(conf.getBrokerClientTlsProtocols()))
                 .ciphers(toList(conf.getBrokerClientTlsCiphers()))
+                .namedGroups(conf.getBrokerClientTlsNamedGroups())
                 // The outbound leg has its own provider setting, on the same two axes as tlsProvider above.
                 .jsseProvider(TlsFactorySupport.resolveJsseProvider(conf.getBrokerClientJsseProvider(),
                         conf.getBrokerClientSslProvider()))

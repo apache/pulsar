@@ -358,7 +358,7 @@ public class WorkerServer {
                     scheduledExecutorService,
                     config.getTlsProvider(), config.resolveTlsClientAuthMode(),
                     config.isTlsAllowInsecureConnection(), config.getWebServiceTlsCiphers(),
-                    config.getWebServiceTlsProtocols());
+                    config.getWebServiceTlsProtocols(), config.getWebServiceTlsNamedGroups());
             return this.reloadableServerTls.sslContextFactory();
         } catch (Exception e) {
             if (this.reloadableServerTls != null) {
@@ -379,6 +379,7 @@ public class WorkerServer {
                 .allowInsecureConnection(config.isTlsAllowInsecureConnection())
                 .protocols(toList(config.getWebServiceTlsProtocols()))
                 .ciphers(toList(config.getWebServiceTlsCiphers()))
+                .namedGroups(config.getWebServiceTlsNamedGroups())
                 // PIP-478: pin the JSSE (SSLContext) provider for the functions-worker web listener (Goal #5). A
                 // non-engine tlsProvider value (e.g. Conscrypt) is also routed here for v4 keystore parity,
                 // and an unset value falls back to Conscrypt when it is usable (web-listener default).

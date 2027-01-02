@@ -961,6 +961,7 @@ public class ProxyConnection extends PulsarHandler {
             if (isNotBlank(proxyConfig.getBrokerClientJcaProvider())) {
                 clientConf.setJcaProvider(proxyConfig.getBrokerClientJcaProvider());
             }
+            clientConf.setTlsNamedGroups(proxyConfig.getBrokerClientTlsNamedGroups());
             // PIP-478: propagate the broker-client custom TLS factory selection so resolveClientTlsFactory
             // (run by ProxyService over the representative config built here) instantiates the named factory
             // for the lookup path's shared CLIENT_DEFAULT factory instead of silently defaulting to the

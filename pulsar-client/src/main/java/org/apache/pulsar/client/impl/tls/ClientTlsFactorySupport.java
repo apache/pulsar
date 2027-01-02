@@ -178,6 +178,7 @@ public final class ClientTlsFactorySupport {
                 .enableHostnameVerification(conf.isTlsHostnameVerificationEnable())
                 .protocols(toList(conf.getTlsProtocols()))
                 .ciphers(toList(conf.getTlsCiphers()))
+                .namedGroups(conf.getTlsNamedGroups())
                 .jsseProvider(resolveClientJsseProvider(conf))
                 .jcaProvider(conf.getJcaProvider());
         if (conf.isUseKeyStoreTls()) {
@@ -285,7 +286,8 @@ public final class ClientTlsFactorySupport {
             // A plaintext transport does not need CLIENT_DEFAULT; an adopted factory may serve only CLIENT_OAUTH2.
             if (v5BuilderPath && conf.isUseTls()) {
                 probe(factory, TlsPurpose.CLIENT_DEFAULT,
-                        TlsSynthesisSpec.client(conf.isTlsHostnameVerificationEnable()));
+                        TlsSynthesisSpec.client(conf.isTlsHostnameVerificationEnable(),
+                                conf.getTlsNamedGroups()));
             }
         } catch (Throwable t) {
             // This method initialized the factory, so this method cleans it up when initialization itself or

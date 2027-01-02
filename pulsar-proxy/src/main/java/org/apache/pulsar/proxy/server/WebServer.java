@@ -447,7 +447,7 @@ public class WebServer {
                     sslRefreshScheduledExecutor,
                     config.getTlsProvider(), config.resolveTlsClientAuthMode(),
                     config.isTlsAllowInsecureConnection(), config.getWebServiceTlsCiphers(),
-                    config.getWebServiceTlsProtocols());
+                    config.getWebServiceTlsProtocols(), ProxyTlsFactories.webNamedGroups(config));
             return this.reloadableServerTls.sslContextFactory();
         } catch (Exception e) {
             releaseTlsResources();

@@ -46,10 +46,12 @@ import javax.net.ssl.SSLParameters;
 import org.apache.pulsar.common.tls.TlsClientAuthMode;
 import org.apache.pulsar.common.util.tls.JdkSslContexts;
 import org.apache.pulsar.common.util.tls.PemReader;
+import org.apache.pulsar.common.util.tls.TlsNamedGroups;
 import org.apache.pulsar.tls.PulsarTlsFactory;
 import org.apache.pulsar.tls.TlsFactoryInitContext;
 import org.apache.pulsar.tls.TlsHandle;
 import org.apache.pulsar.tls.TlsPurpose;
+import org.testng.SkipException;
 import org.testng.annotations.Test;
 
 /**
@@ -448,6 +450,268 @@ public class SslParametersSynthesisTest {
         server.dispose();
         clientWithCert.dispose();
         clientNoCert.dispose();
+    }
+
+    // ---- consumer TLS named groups: carried through the synthesis when the factory supplies only an
+    // SSLContext, with the companion's named groups taking precedence ----
+
+    private static void requireNamedGroupsApi() {
+        if (!TlsNamedGroups.isSslParametersNamedGroupsSupported()) {
+            throw new SkipException("SSLParameters named groups need Java 20+");
+        }
+    }
+
+    private static SSLParameters namedGroups(String... namedGroups) {
+        SSLParameters params = new SSLParameters();
+        TlsNamedGroups.setNamedGroups(params, namedGroups);
+        return params;
+    }
+
+    private static String[] engineNamedGroups(TlsHandle<SslContext> handle) {
+        return TlsNamedGroups.getNamedGroups(handle.get().newEngine(ByteBufAllocator.DEFAULT).getSSLParameters());
+    }
+
+    @Test
+    public void consumerNamedGroupsApplyWhenTheFactorySuppliesNoCompanion() throws Exception {
+        requireNamedGroupsApi();
+        TlsHandle<SslContext> server = TlsContextAcquisition.acquireNettyContext(
+                new CompanionFactory(serverJdkContext(), null), TlsPurpose.BROKER,
+                TlsSynthesisSpec.server(TlsClientAuthMode.OPTIONAL, List.of("NoSuchGroup", "secp384r1"))).join()
+                .orElseThrow();
+        TlsHandle<SslContext> client = TlsContextAcquisition.acquireNettyContext(
+                new CompanionFactory(clientJdkContextTrustOnly(), null), TlsPurpose.CLIENT_DEFAULT,
+                TlsSynthesisSpec.client(false, List.of("secp384r1", "NoSuchGroup"))).join().orElseThrow();
+
+        assertThat(engineNamedGroups(server)).as("the groups the provider supports").containsExactly("secp384r1");
+        assertThat(engineNamedGroups(client)).containsExactly("secp384r1");
+        server.dispose();
+        client.dispose();
+    }
+
+    @Test
+    public void consumerNamedGroupsEnforcedAtHandshake() throws Exception {
+        requireNamedGroupsApi();
+        TlsHandle<SslContext> server = TlsContextAcquisition.acquireNettyContext(
+                new CompanionFactory(serverJdkContext(), null), TlsPurpose.BROKER,
+                TlsSynthesisSpec.server(TlsClientAuthMode.OPTIONAL, List.of("secp384r1"))).join().orElseThrow();
+        TlsHandle<SslContext> matching = TlsContextAcquisition.acquireNettyContext(
+                new CompanionFactory(clientJdkContextTrustOnly(), null), TlsPurpose.CLIENT_DEFAULT,
+                TlsSynthesisSpec.client(false, List.of("secp384r1"))).join().orElseThrow();
+        handshake(matching.get().newEngine(ByteBufAllocator.DEFAULT),
+                server.get().newEngine(ByteBufAllocator.DEFAULT));
+
+        TlsHandle<SslContext> other = TlsContextAcquisition.acquireNettyContext(
+                new CompanionFactory(clientJdkContextTrustOnly(), null), TlsPurpose.CLIENT_DEFAULT,
+                TlsSynthesisSpec.client(false, List.of("x25519"))).join().orElseThrow();
+        assertThatThrownBy(() -> handshake(other.get().newEngine(ByteBufAllocator.DEFAULT),
+                server.get().newEngine(ByteBufAllocator.DEFAULT)))
+                .as("a client restricted to another group shares no key exchange group with the server")
+                .isInstanceOf(SSLException.class);
+
+        server.dispose();
+        matching.dispose();
+        other.dispose();
+    }
+
+    @Test
+    public void companionNamedGroupsWinOverConsumerNamedGroups() throws Exception {
+        requireNamedGroupsApi();
+        TlsHandle<SslContext> server = TlsContextAcquisition.acquireNettyContext(
+                new CompanionFactory(serverJdkContext(), namedGroups("secp521r1", "NoSuchGroup")),
+                TlsPurpose.BROKER, TlsSynthesisSpec.server(TlsClientAuthMode.OPTIONAL, List.of("secp384r1")))
+                .join().orElseThrow();
+        assertThat(engineNamedGroups(server))
+                .as("the companion's named groups, checked against the provider like the consumer's")
+                .containsExactly("secp521r1");
+        server.dispose();
+    }
+
+    @Test
+    public void consumerNamedGroupsApplyOnEveryDelivery() throws Exception {
+        requireNamedGroupsApi();
+        CompanionFactory factory = new CompanionFactory(serverJdkContext(), null);
+        TlsHandle<SslContext> handle = TlsContextAcquisition.acquireNettyContext(factory, TlsPurpose.BROKER,
+                TlsSynthesisSpec.server(TlsClientAuthMode.OPTIONAL, List.of("secp384r1")), ctx -> { })
+                .join().orElseThrow();
+        assertThat(engineNamedGroups(handle)).containsExactly("secp384r1");
+
+        // A rotation that brings a companion with named groups: the companion wins.
+        factory.rotate(serverJdkContext(), namedGroups("secp521r1"));
+        assertThat(engineNamedGroups(handle)).containsExactly("secp521r1");
+
+        // The next rotation drops the companion: the consumer's groups apply again, not the engine defaults.
+        factory.rotate(serverJdkContext(), null);
+        assertThat(engineNamedGroups(handle)).containsExactly("secp384r1");
+        handle.dispose();
+    }
+
+    @Test
+    public void unsupportedConsumerNamedGroupsFailTheAcquisition() throws Exception {
+        requireNamedGroupsApi();
+        CompanionFactory oneShot = new CompanionFactory(serverJdkContext(), null);
+        assertThatThrownBy(() -> TlsContextAcquisition.acquireNettyContext(oneShot, TlsPurpose.BROKER,
+                TlsSynthesisSpec.server(TlsClientAuthMode.OPTIONAL, List.of("NoSuchGroup"))).join())
+                .hasRootCauseInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("NoSuchGroup");
+
+        // The subscribing form synthesizes inside the first delivery: its failure must fail the acquisition
+        // too, rather than leave the consumer with a handle that holds no context.
+        CompanionFactory subscribing = new CompanionFactory(serverJdkContext(), null);
+        assertThatThrownBy(() -> TlsContextAcquisition.acquireNettyContext(subscribing, TlsPurpose.BROKER,
+                TlsSynthesisSpec.server(TlsClientAuthMode.OPTIONAL, List.of("NoSuchGroup")), ctx -> { }).join())
+                .hasRootCauseInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("NoSuchGroup");
+        assertThat(subscribing.jdkHandleDisposals).as("the SSLContext subscription is released").hasValue(1);
+    }
+
+    // ---- named groups that exist only in TLS 1.3 limit a synthesized context to TLS 1.3 ----
+
+    private static final String HYBRID = "X25519MLKEM768";
+
+    private static void requireHybrid() throws Exception {
+        requireNamedGroupsApi();
+        try {
+            TlsNamedGroups.filterSupported(serverJdkContext(), List.of(HYBRID));
+        } catch (IllegalArgumentException e) {
+            throw new SkipException("The JDK TLS provider has no " + HYBRID + " support (Java "
+                    + Runtime.version() + ")");
+        }
+    }
+
+    private static String[] engineProtocols(SslContext context) {
+        return context.newEngine(ByteBufAllocator.DEFAULT).getEnabledProtocols();
+    }
+
+    private static SSLParameters namedGroupsAndProtocols(String namedGroup, String... protocols) {
+        SSLParameters params = namedGroups(namedGroup);
+        params.setProtocols(protocols);
+        return params;
+    }
+
+    /**
+     * TLS 1.2 has no post-quantum key exchange, so a synthesized context restricted to the hybrid group
+     * drops TLS 1.2 from the default floor, whether the groups are the consumer's or the companion's, and a
+     * TLS 1.2 peer cannot connect.
+     */
+    @Test
+    public void hybridOnlyNamedGroupsLimitTheDefaultProtocolsToTls13() throws Exception {
+        requireHybrid();
+        SslContext consumerServer = TlsContexts.synthesizeNettyServerFromJdk(serverJdkContext(),
+                TlsClientAuthMode.NONE, null, List.of(HYBRID, "NoSuchGroup"));
+        assertThat(engineProtocols(consumerServer)).containsExactly("TLSv1.3");
+        SslContext companionServer = TlsContexts.synthesizeNettyServerFromJdk(serverJdkContext(),
+                TlsClientAuthMode.NONE, namedGroups(HYBRID), List.of("secp384r1"));
+        assertThat(engineProtocols(companionServer)).containsExactly("TLSv1.3");
+        SslContext client = TlsContexts.synthesizeNettyClientFromJdk(clientJdkContextTrustOnly(), false, null,
+                List.of(HYBRID));
+        assertThat(engineProtocols(client)).containsExactly("TLSv1.3");
+
+        SslContext tls12Client = TlsContexts.synthesizeNettyClientFromJdk(clientJdkContextTrustOnly(), false,
+                protocols("TLSv1.2"));
+        SSLEngine clientEngine = tls12Client.newEngine(ByteBufAllocator.DEFAULT);
+        SSLEngine serverEngine = consumerServer.newEngine(ByteBufAllocator.DEFAULT);
+        assertThatThrownBy(() -> handshake(clientEngine, serverEngine)).isInstanceOf(SSLException.class);
+    }
+
+    /** The default floor is unchanged without named groups, and with a classical group among them. */
+    @Test
+    public void defaultProtocolsKeepTls12WithoutNamedGroupsOrWithAClassicalGroup() throws Exception {
+        requireHybrid();
+        assertThat(engineProtocols(TlsContexts.synthesizeNettyServerFromJdk(serverJdkContext(),
+                TlsClientAuthMode.NONE, null)))
+                .containsExactly("TLSv1.3", "TLSv1.2");
+        SslContext withFallback = TlsContexts.synthesizeNettyServerFromJdk(serverJdkContext(),
+                TlsClientAuthMode.NONE, null, List.of(HYBRID, "secp256r1"));
+        assertThat(engineProtocols(withFallback)).containsExactly("TLSv1.3", "TLSv1.2");
+
+        SslContext tls12Client = TlsContexts.synthesizeNettyClientFromJdk(clientJdkContextTrustOnly(), false,
+                protocols("TLSv1.2"));
+        SSLEngine clientEngine = tls12Client.newEngine(ByteBufAllocator.DEFAULT);
+        SSLEngine serverEngine = withFallback.newEngine(ByteBufAllocator.DEFAULT);
+        handshake(clientEngine, serverEngine);
+        assertThat(clientEngine.getSession().getProtocol()).isEqualTo("TLSv1.2");
+    }
+
+    /**
+     * A companion that enables TLS 1.2 while the groups in force are the hybrid only asks for two things that
+     * exclude each other. The synthesis fails rather than dropping one of them; a companion that pins TLS 1.3
+     * is fine.
+     */
+    @Test
+    public void companionProtocolsBeforeTls13AreRejectedWithHybridOnlyNamedGroups() throws Exception {
+        requireHybrid();
+        assertThatThrownBy(() -> TlsContexts.synthesizeNettyServerFromJdk(serverJdkContext(),
+                TlsClientAuthMode.NONE, protocols("TLSv1.3", "TLSv1.2"), List.of(HYBRID)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining(HYBRID)
+                .hasMessageContaining("TLSv1.2");
+        assertThatThrownBy(() -> TlsContexts.synthesizeNettyClientFromJdk(clientJdkContextTrustOnly(), false,
+                namedGroupsAndProtocols(HYBRID, "TLSv1.2")))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThat(engineProtocols(TlsContexts.synthesizeNettyServerFromJdk(serverJdkContext(),
+                TlsClientAuthMode.NONE, protocols("TLSv1.3"), List.of(HYBRID))))
+                .containsExactly("TLSv1.3");
+
+        // On a rotation the rejected delivery publishes nothing and the last-good context stays.
+        CompanionFactory factory = new CompanionFactory(serverJdkContext(), namedGroups(HYBRID));
+        List<SslContext> deliveries = new ArrayList<>();
+        TlsHandle<SslContext> handle = TlsContextAcquisition.acquireNettyContext(factory, TlsPurpose.BROKER,
+                TlsSynthesisSpec.server(TlsClientAuthMode.OPTIONAL), deliveries::add).join().orElseThrow();
+        SslContext lastGood = handle.get();
+        factory.rotate(serverJdkContext(), namedGroupsAndProtocols(HYBRID, "TLSv1.2"));
+        assertThat(handle.get()).isSameAs(lastGood);
+        assertThat(deliveries).containsExactly(lastGood);
+        assertThat(engineProtocols(handle.get())).containsExactly("TLSv1.3");
+        handle.dispose();
+    }
+
+    /**
+     * An empty named-groups array is not "the defaults" for {@code SSLParameters}: it leaves an engine
+     * without any key exchange group. A companion carrying one is rejected, on a first delivery and on a
+     * rotation, where the last-good context stays.
+     */
+    @Test
+    public void emptyCompanionNamedGroupsAreRejected() throws Exception {
+        requireNamedGroupsApi();
+        assertThatThrownBy(() -> TlsContexts.synthesizeNettyServerFromJdk(serverJdkContext(),
+                TlsClientAuthMode.NONE, namedGroups(), List.of("secp384r1")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("empty array of named groups");
+        assertThatThrownBy(() -> TlsContexts.synthesizeNettyClientFromJdk(clientJdkContextTrustOnly(), false,
+                namedGroups()))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("empty array of named groups");
+
+        CompanionFactory factory = new CompanionFactory(serverJdkContext(), namedGroups("secp384r1"));
+        List<SslContext> deliveries = new ArrayList<>();
+        TlsHandle<SslContext> handle = TlsContextAcquisition.acquireNettyContext(factory, TlsPurpose.BROKER,
+                TlsSynthesisSpec.server(TlsClientAuthMode.OPTIONAL), deliveries::add).join().orElseThrow();
+        SslContext lastGood = handle.get();
+        factory.rotate(serverJdkContext(), namedGroups());
+        assertThat(handle.get()).as("the rejected rotation publishes nothing").isSameAs(lastGood);
+        assertThat(deliveries).containsExactly(lastGood);
+        assertThat(engineNamedGroups(handle)).containsExactly("secp384r1");
+
+        // The rejected companion is not retained either: a rotation that cannot fetch its companion falls
+        // back to the last one that produced a context.
+        factory.failCompanionRequests();
+        factory.rotate(serverJdkContext(), null);
+        assertThat(handle.get()).as("the next rotation is published").isNotSameAs(lastGood);
+        assertThat(engineNamedGroups(handle)).containsExactly("secp384r1");
+        handle.dispose();
+    }
+
+    @Test
+    public void synthesisSpecWithoutNamedGroupsKeepsTheEngineDefaults() throws Exception {
+        assertThat(TlsSynthesisSpec.client(true).namedGroups()).isEmpty();
+        assertThat(TlsSynthesisSpec.server(TlsClientAuthMode.REQUIRE).namedGroups()).isEmpty();
+        assertThat(new TlsSynthesisSpec(true, TlsClientAuthMode.NONE).namedGroups()).isEmpty();
+        assertThat(TlsSynthesisSpec.client(true, null).namedGroups()).isEmpty();
+
+        TlsHandle<SslContext> server = acquireServer(serverJdkContext(), null);
+        SSLParameters defaults = serverJdkContext().createSSLEngine().getSSLParameters();
+        assertThat(engineNamedGroups(server)).isEqualTo(TlsNamedGroups.getNamedGroups(defaults));
+        server.dispose();
     }
 
     private static TlsHandle<SslContext> acquireServer(SSLContext jdkContext, SSLParameters companion)

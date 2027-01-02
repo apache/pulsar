@@ -125,6 +125,9 @@ public class CompactorTool {
             if (isNotBlank(brokerConfig.getBrokerClientJcaProvider())) {
                 clientConf.setJcaProvider(brokerConfig.getBrokerClientJcaProvider());
             }
+            if (!brokerConfig.getBrokerClientTlsNamedGroups().isEmpty()) {
+                clientConf.setTlsNamedGroups(brokerConfig.getBrokerClientTlsNamedGroups());
+            }
             // PIP-478: and the broker-client TLS factory selection, mirroring BrokerService.configTlsSettings.
             // 4.x propagated the PIP-337 equivalent here (sslFactoryPlugin / sslFactoryPluginParams); without
             // its successor an operator who sources broker-client TLS material from an HSM/KMS factory gets a

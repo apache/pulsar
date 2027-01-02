@@ -31,6 +31,7 @@ import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
 import lombok.Cleanup;
@@ -68,6 +69,29 @@ public class PulsarAdminBuilderImplTest {
     public void testBuildFailsWhenServiceUrlNotSet() {
         assertThatIllegalArgumentException().isThrownBy(() -> PulsarAdmin.builder().build())
                         .withMessageContaining("Service URL needs to be specified");
+    }
+
+    @Test
+    public void testTlsNamedGroups() {
+        PulsarAdminBuilderImpl builder = (PulsarAdminBuilderImpl) PulsarAdmin.builder();
+        assertThat(builder.getConf().getTlsNamedGroups()).isEmpty();
+
+        builder.tlsNamedGroups(List.of("X25519MLKEM768", "x25519"));
+        assertThat(builder.getConf().getTlsNamedGroups()).containsExactly("X25519MLKEM768", "x25519");
+        assertThat(((PulsarAdminBuilderImpl) builder.clone()).getConf().getTlsNamedGroups())
+                .containsExactly("X25519MLKEM768", "x25519");
+
+        builder.tlsNamedGroups(null);
+        assertThat(builder.getConf().getTlsNamedGroups()).isEmpty();
+    }
+
+    /** client.conf values reach loadConf as strings, as the pulsar-admin CLI passes them. */
+    @Test
+    public void testTlsNamedGroupsFromClientConfString() {
+        PulsarAdminBuilderImpl builder = (PulsarAdminBuilderImpl) PulsarAdmin.builder()
+                .loadConf(Map.of("tlsNamedGroups", "X25519MLKEM768,x25519", "tlsProtocols", "TLSv1.3"));
+        assertThat(builder.getConf().getTlsNamedGroups()).containsExactly("X25519MLKEM768", "x25519");
+        assertThat(builder.getConf().getTlsProtocols()).containsExactly("TLSv1.3");
     }
 
     @Test

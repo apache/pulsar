@@ -19,15 +19,24 @@
 package org.apache.pulsar.proxy.server;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.doReturn;
 import io.netty.buffer.ByteBufAllocator;
 import io.netty.handler.ssl.SslContext;
+import java.net.URI;
 import java.time.Duration;
+import java.util.List;
 import java.util.Optional;
+import java.util.concurrent.TimeUnit;
+import javax.net.ssl.SSLContext;
+import javax.net.ssl.SSLException;
+import javax.net.ssl.SSLParameters;
+import javax.net.ssl.SSLSocket;
 import lombok.Cleanup;
 import org.apache.pulsar.broker.auth.MockedPulsarServiceBaseTest;
 import org.apache.pulsar.broker.authentication.AuthenticationService;
 import org.apache.pulsar.client.admin.PulsarAdmin;
+import org.apache.pulsar.client.admin.PulsarAdminException;
 import org.apache.pulsar.client.api.Authentication;
 import org.apache.pulsar.client.api.AuthenticationFactory;
 import org.apache.pulsar.client.api.v5.Message;
@@ -36,8 +45,12 @@ import org.apache.pulsar.client.api.v5.PulsarClient;
 import org.apache.pulsar.client.api.v5.QueueConsumer;
 import org.apache.pulsar.client.api.v5.schema.Schema;
 import org.apache.pulsar.common.configuration.PulsarConfigurationLoader;
+import org.apache.pulsar.common.util.tls.JdkSslContexts;
+import org.apache.pulsar.common.util.tls.PemReader;
+import org.apache.pulsar.common.util.tls.TlsNamedGroups;
 import org.apache.pulsar.metadata.impl.ZKMetadataStore;
 import org.mockito.Mockito;
+import org.testng.SkipException;
 import org.testng.annotations.AfterClass;
 import org.testng.annotations.BeforeClass;
 import org.testng.annotations.Test;
@@ -56,10 +69,18 @@ import org.testng.annotations.Test;
  * independently of this change (reproduced by {@code ProxyKeyStoreTlsTransportTest.testProducer} on this
  * branch). Instead the proxy's server (PROXY) and broker-client (BROKER_CLIENT) synthesized contexts are
  * verified at proxy startup and via {@link ProxyService#getBrokerClientSslContext()}.
+ *
+ * <p>The factory knows nothing of the components' {@code tlsNamedGroups} settings, so the synthesized
+ * contexts are also where the framework has to apply them: the broker and the proxy are restricted to one
+ * key exchange group that no TLS engine picks first, and the scenarios at the end verify each leg uses it.
  */
 public class SslContextFallbackSynthesisTest extends MockedPulsarServiceBaseTest {
 
     private static final String FACTORY = SslContextOnlyTlsFactory.class.getName();
+    // Configuring named groups on a JSSE engine needs SSLParameters.setNamedGroups (Java 20+).
+    private static final boolean NAMED_GROUPS_API = TlsNamedGroups.isSslParametersNamedGroupsSupported();
+    private static final String NAMED_GROUP = "secp384r1";
+    private static final String OTHER_NAMED_GROUP = "x25519";
 
     private ProxyService proxyService;
     private final ProxyConfiguration proxyConfig = new ProxyConfiguration();
@@ -81,6 +102,10 @@ public class SslContextFallbackSynthesisTest extends MockedPulsarServiceBaseTest
         conf.setBrokerClientTlsEnabled(true);
         conf.setBrokerClientTlsFactoryClassName(FACTORY);
         conf.setBrokerClientTlsFactoryConfig(pemParams(BROKER_CERT_FILE_PATH, BROKER_KEY_FILE_PATH));
+        if (NAMED_GROUPS_API) {
+            conf.setTlsNamedGroups(List.of(NAMED_GROUP));
+            conf.setBrokerClientTlsNamedGroups(List.of(NAMED_GROUP));
+        }
 
         internalSetup();
         setupDefaultTenantAndNamespace();
@@ -105,6 +130,10 @@ public class SslContextFallbackSynthesisTest extends MockedPulsarServiceBaseTest
         proxyConfig.setTlsEnabledWithBroker(true);
         proxyConfig.setBrokerClientTlsFactoryClassName(FACTORY);
         proxyConfig.setBrokerClientTlsFactoryConfig(pemParams(BROKER_CERT_FILE_PATH, BROKER_KEY_FILE_PATH));
+        if (NAMED_GROUPS_API) {
+            proxyConfig.setTlsNamedGroups(List.of(NAMED_GROUP));
+            proxyConfig.setBrokerClientTlsNamedGroups(List.of(NAMED_GROUP));
+        }
         proxyConfig.setMetadataStoreUrl(DUMMY_VALUE);
         proxyConfig.setConfigurationMetadataStoreUrl(GLOBAL_DUMMY_VALUE);
         proxyConfig.setClusterName(configClusterName);
@@ -206,6 +235,107 @@ public class SslContextFallbackSynthesisTest extends MockedPulsarServiceBaseTest
         assertThat(brokerClientContext.isClient()).isTrue();
         // Building an SslHandler proves the synthesized context is a functional client context.
         assertThat(brokerClientContext.newHandler(ByteBufAllocator.DEFAULT, "localhost", 6651)).isNotNull();
+    }
+
+    private static void requireNamedGroupsApi() {
+        if (!NAMED_GROUPS_API) {
+            throw new SkipException("SSLParameters named groups need Java 20+");
+        }
+    }
+
+    /**
+     * The broker's and the proxy's {@code tlsNamedGroups} restrict their synthesized binary listeners: a
+     * handshake offering only the configured group succeeds, one offering only another group fails.
+     */
+    @Test
+    public void synthesizedListenersApplyConfiguredNamedGroups() throws Exception {
+        requireNamedGroupsApi();
+        for (URI listener : List.of(URI.create(pulsar.getBrokerServiceUrlTls()),
+                URI.create(proxyService.getServiceUrlTls()))) {
+            handshake(listener, NAMED_GROUP);
+            assertThatThrownBy(() -> handshake(listener, OTHER_NAMED_GROUP))
+                    .as("%s must reject a client that offers only %s", listener, OTHER_NAMED_GROUP)
+                    .isInstanceOf(SSLException.class);
+        }
+    }
+
+    /** The proxy's {@code brokerClientTlsNamedGroups} restrict its synthesized broker-client context. */
+    @Test
+    public void proxyBrokerClientContextAppliesConfiguredNamedGroups() {
+        requireNamedGroupsApi();
+        SSLParameters parameters = proxyService.getBrokerClientSslContext().newEngine(ByteBufAllocator.DEFAULT)
+                .getSSLParameters();
+        assertThat(TlsNamedGroups.getNamedGroups(parameters)).containsExactly(NAMED_GROUP);
+    }
+
+    /**
+     * A client's {@code tlsNamedGroups} restrict its synthesized context: with the broker's group the client
+     * connects, with another group it shares no key exchange group with the broker.
+     */
+    @Test
+    public void clientSynthesizedContextAppliesConfiguredNamedGroups() throws Exception {
+        requireNamedGroupsApi();
+        String topic = "persistent://public/default/f1-named-groups-topic";
+        // The v4 builder: the less used of the two PulsarClient types in this file stays qualified.
+        @Cleanup
+        org.apache.pulsar.client.api.PulsarClient matching = namedGroupsClient(NAMED_GROUP);
+        assertThat(matching.getPartitionsForTopic(topic).get(30, TimeUnit.SECONDS)).isNotEmpty();
+
+        @Cleanup
+        org.apache.pulsar.client.api.PulsarClient other = namedGroupsClient(OTHER_NAMED_GROUP);
+        assertThatThrownBy(() -> other.getPartitionsForTopic(topic).get(30, TimeUnit.SECONDS))
+                .as("the TLS handshake with the broker must fail")
+                .hasRootCauseInstanceOf(SSLException.class);
+    }
+
+    private org.apache.pulsar.client.api.PulsarClient namedGroupsClient(String namedGroup) throws Exception {
+        return org.apache.pulsar.client.api.PulsarClient.builder()
+                .serviceUrl(pulsar.getBrokerServiceUrlTls())
+                .tlsFactoryClassName(FACTORY)
+                .tlsFactoryConfig("trust=" + CA_CERT_FILE_PATH)
+                .tlsNamedGroups(List.of(namedGroup))
+                .operationTimeout(5, TimeUnit.SECONDS)
+                .build();
+    }
+
+    /** The same for an admin client, against the broker's web listener. */
+    @Test
+    public void adminSynthesizedContextAppliesConfiguredNamedGroups() throws Exception {
+        requireNamedGroupsApi();
+        @Cleanup
+        PulsarAdmin matching = namedGroupsAdmin(NAMED_GROUP);
+        assertThat(matching.clusters().getClusters()).contains(configClusterName);
+
+        @Cleanup
+        PulsarAdmin other = namedGroupsAdmin(OTHER_NAMED_GROUP);
+        assertThatThrownBy(() -> other.clusters().getClusters())
+                .as("the TLS handshake with the broker's web listener must fail")
+                .isInstanceOf(PulsarAdminException.class)
+                .hasRootCauseInstanceOf(SSLException.class);
+    }
+
+    private PulsarAdmin namedGroupsAdmin(String namedGroup) throws Exception {
+        return PulsarAdmin.builder()
+                .serviceHttpUrl(pulsar.getWebServiceAddressTls())
+                .tlsFactoryClassName(FACTORY)
+                .tlsFactoryConfig("trust=" + CA_CERT_FILE_PATH)
+                .tlsNamedGroups(List.of(namedGroup))
+                .build();
+    }
+
+    // Complete a TLS 1.3 handshake with the JDK's own TLS stack, offering only the given group.
+    private static void handshake(URI listener, String namedGroup) throws Exception {
+        SSLContext context = JdkSslContexts.createSslContext(false,
+                PemReader.loadCertificatesFromPemFile(CA_CERT_FILE_PATH), null);
+        try (SSLSocket socket = (SSLSocket) context.getSocketFactory()
+                .createSocket(listener.getHost(), listener.getPort())) {
+            SSLParameters parameters = socket.getSSLParameters();
+            parameters.setProtocols(new String[] {"TLSv1.3"});
+            TlsNamedGroups.setNamedGroups(parameters, new String[] {namedGroup});
+            socket.setSSLParameters(parameters);
+            socket.setSoTimeout(10_000);
+            socket.startHandshake();
+        }
     }
 
     private static void assertProduceConsume(PulsarClient client, String topic, String payload) throws Exception {
