@@ -18,6 +18,7 @@
  */
 package org.apache.pulsar.client.impl;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
@@ -43,6 +44,7 @@ import org.apache.pulsar.client.api.TopicMetadata;
 import org.apache.pulsar.client.impl.customroute.PartialRoundRobinMessageRouterImpl;
 import org.apache.pulsar.common.naming.TopicName;
 import org.awaitility.Awaitility;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 @CustomLog
@@ -218,6 +220,43 @@ public class PartialPartitionedProducerTest extends SharedPulsarBaseTest {
                 .create();
 
         assertEquals(producerImplWaitForExclusive.getProducers().size(), 10);
+    }
+
+    @DataProvider
+    public Object[][] lazyStart() {
+        return new Object[][] {{false}, {true}};
+    }
+
+    @SuppressWarnings("deprecation")
+    @Test(dataProvider = "lazyStart", timeOut = 60_000)
+    public void testPendingMessageLimitAfterPartitionIncrease(boolean lazyStart) throws Exception {
+        String topic = newTopicName();
+        admin.topics().createPartitionedTopic(topic, 2);
+        @Cleanup
+        PartitionedProducerImpl<byte[]> producer = (PartitionedProducerImpl<byte[]>) pulsarClient.newProducer()
+                .topic(topic)
+                .maxPendingMessagesAcrossPartitions(100)
+                .enableLazyStartPartitionedProducers(lazyStart)
+                .enableBatching(false)
+                .autoUpdatePartitionsInterval(1, TimeUnit.SECONDS)
+                .create();
+
+        // One round of unbatched sends starts every partition even with lazy start enabled.
+        for (int i = 0; i < 2; i++) {
+            producer.send(new byte[1]);
+        }
+        assertThat(producer.getProducers()).extracting(ProducerImpl::availableSendPermitsForTesting)
+                .containsExactly(50, 50);
+
+        admin.topics().updatePartitionedTopic(topic, 4);
+        Awaitility.await().untilAsserted(() -> assertThat(producer.getNumOfPartitions()).isEqualTo(4));
+        for (int i = 0; i < 4; i++) {
+            producer.send(new byte[1]);
+        }
+        assertThat(producer.getProducers()).extracting(ProducerImpl::availableSendPermitsForTesting)
+                .containsExactly(50, 50, 25, 25);
+        assertThat(producer.getProducers()).extracting(p -> p.getConfiguration().getMaxPendingMessages())
+                .containsExactly(50, 50, 25, 25);
     }
 
     // AddPartitionAndLimitTest
