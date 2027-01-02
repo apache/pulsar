@@ -89,6 +89,11 @@ final class QueueConsumerBuilderV5<T> implements QueueConsumerBuilder<T> {
         // again meanwhile. It has no topic names: the consumer of each segment sets its own.
         ConsumerConfigurationData<T> consumerConf = conf.cloneForSubscribe(new LinkedHashSet<>());
         DeadLetterPolicy dlqPolicy = this.dlqPolicy;
+        if (dlqPolicy != null && dlqPolicy.retryLetterTopic() != null) {
+            return CompletableFuture.failedFuture(
+                    new PulsarClientException.InvalidConfigurationException(
+                            "V5 queue consumers do not support deadLetterPolicy.retryLetterTopic"));
+        }
         // An explicit dead-letter topic that cannot be produced to (unparseable name or
         // non-persistent domain) must fail here: otherwise the DLQ producer creation throws
         // inside the per-message receive loop, the message is never acked, and the same

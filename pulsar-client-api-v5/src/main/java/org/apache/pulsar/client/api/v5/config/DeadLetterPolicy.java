@@ -57,7 +57,7 @@ public final class DeadLetterPolicy {
     }
 
     /**
-     * @return the custom retry letter topic, or {@code null} for the auto-generated default
+     * @return the configured retry letter topic, or {@code null} if unset
      */
     public String retryLetterTopic() {
         return retryLetterTopic;
@@ -109,9 +109,10 @@ public final class DeadLetterPolicy {
         }
 
         /**
-         * Custom retry letter topic. {@code null} (default) auto-generates the name.
+         * V5 queue consumers do not support retry letter topics. Setting a non-null value
+         * causes subscription to fail with {@code InvalidConfigurationException}.
          *
-         * @param retryLetterTopic the retry letter topic name
+         * @param retryLetterTopic the retry letter topic name, or {@code null} (the default) to leave it unset
          * @return this builder
          */
         public Builder retryLetterTopic(String retryLetterTopic) {
