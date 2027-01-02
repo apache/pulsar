@@ -68,3 +68,14 @@ variable "instance_types" {
 variable "base_cidr_block" {
   description = "The baseline CIDR block to be used by network assets for the Pulsar cluster"
 }
+
+variable "ssh_cidr_blocks" {
+  description = <<DESCRIPTION
+The CIDR blocks outside of the VPC that can connect to the nodes with SSH, for example the public IP
+address of the machine that runs the Ansible playbook: ["203.0.113.10/32"]
+
+Use [] to allow SSH only from within the VPC. The Ansible playbook then has to run on a machine in the
+VPC and connect to the private IP addresses, with TF_KEY_NAME=private_ip set for terraform-inventory.
+DESCRIPTION
+  type        = list(string)
+}

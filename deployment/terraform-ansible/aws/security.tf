@@ -47,12 +47,16 @@ resource "aws_security_group" "default" {
   name   = "pulsar-terraform"
   vpc_id = aws_vpc.pulsar_vpc.id
 
-  # SSH access from anywhere
-  ingress {
-    from_port   = 22
-    to_port     = 22
-    protocol    = "tcp"
-    cidr_blocks = ["0.0.0.0/0"]
+  # SSH access from outside the VPC, only from the configured addresses. Within the VPC, SSH is
+  # allowed by the rule below.
+  dynamic "ingress" {
+    for_each = length(var.ssh_cidr_blocks) > 0 ? [1] : []
+    content {
+      from_port   = 22
+      to_port     = 22
+      protocol    = "tcp"
+      cidr_blocks = var.ssh_cidr_blocks
+    }
   }
 
   # All ports open within the VPC
