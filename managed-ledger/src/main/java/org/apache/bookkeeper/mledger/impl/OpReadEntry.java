@@ -249,9 +249,12 @@ class OpReadEntry implements ReadEntriesCallback {
                 Position nexReadPosition;
                 Long lostLedger = null;
                 if (exception instanceof ManagedLedgerException.LedgerNotExistException) {
-                    // try to find and move to next valid ledger
-                    nexReadPosition = cursor.getNextLedgerPosition(readPosition.getLedgerId());
                     lostLedger = readPosition.getLedgerId();
+                    nexReadPosition = cursor.getNextLedgerPosition(lostLedger);
+                    if (nexReadPosition == null) {
+                        // A terminated managed ledger has no successor for its last ledger.
+                        nexReadPosition = ledger.getPositionAfterTerminatedLedger(lostLedger);
+                    }
                 } else {
                     // Skip this read operation
                     nexReadPosition = ledger.getValidPositionAfterSkippedEntries(readPosition, count);

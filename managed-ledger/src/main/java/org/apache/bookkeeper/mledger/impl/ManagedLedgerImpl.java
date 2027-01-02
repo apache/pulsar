@@ -6986,6 +6986,12 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
         return ledgers.ceilingKey(ledgerId + 1);
     }
 
+    Position getPositionAfterTerminatedLedger(long ledgerId) {
+        // State.Terminated is set before the final ledger is closed and its entry count is known.
+        Position end = persistedTerminationPosition;
+        return isTerminated() && end != null && end.getLedgerId() == ledgerId ? end.getNext() : null;
+    }
+
     @Override
     public Position getNextValidPosition(final Position position) {
         return getValidPositionAfterSkippedEntries(position, 1);

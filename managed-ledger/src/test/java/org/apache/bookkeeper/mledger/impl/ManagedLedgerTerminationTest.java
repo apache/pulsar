@@ -661,6 +661,50 @@ public class ManagedLedgerTerminationTest extends MockedBookKeeperTestCase {
         }
     }
 
+    @DataProvider(name = "reopenBeforeRead")
+    public Object[][] reopenBeforeRead() {
+        return new Object[][] {{false}, {true}};
+    }
+
+    @Test(timeOut = 20000, dataProvider = "reopenBeforeRead")
+    public void skipLostLastLedgerAfterTermination(boolean reopen) throws Exception {
+        String name = "terminated-lost-last-ledger";
+        ManagedLedgerConfig config = initManagedLedgerConfig(defaultConfig());
+        config.setAutoSkipNonRecoverableData(true);
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open(name, config);
+        try {
+            ledger.openCursor("c");
+            for (int i = 0; i < 3; i++) {
+                ledger.addEntry(new byte[1]);
+            }
+            Position lastPosition = ledger.terminate();
+            ledger.entryCache.clear();
+            bkc.setReadHandleInterceptor((ledgerId, first, last, entries) -> {
+                if (ledgerId == lastPosition.getLedgerId()) {
+                    entries.close();
+                    return CompletableFuture.failedFuture(new BKException.BKNoSuchLedgerExistsException());
+                }
+                return CompletableFuture.completedFuture(entries);
+            });
+            if (reopen) {
+                ledger.close();
+                ledger = (ManagedLedgerImpl) factory.open(name, config);
+            }
+
+            ManagedCursor cursor = ledger.openCursor("c");
+            assertThat(cursor.getNumberOfEntriesInBacklog(true)).isEqualTo(3);
+            assertThat(cursor.readEntries(1)).isEmpty();
+            assertThat(cursor.getMarkDeletedPosition()).isEqualTo(lastPosition);
+            assertThat(cursor.getReadPosition()).isEqualTo(lastPosition.getNext());
+            assertThat(cursor.getNumberOfEntriesInBacklog(true)).isZero();
+            assertThat(cursor.hasMoreEntries()).isFalse();
+            assertThatThrownBy(() -> cursor.readEntriesOrWait(1)).isInstanceOf(NoMoreEntriesToReadException.class);
+        } finally {
+            bkc.setReadHandleInterceptor(null);
+            ledger.close();
+        }
+    }
+
     @Test(timeOut = 20000)
     public void terminateWithNonDurableCursor() throws Exception {
         ManagedLedger ledger = factory.open("my_test_ledger", initManagedLedgerConfig(defaultConfig()));
