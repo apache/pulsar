@@ -608,6 +608,30 @@ public class PulsarClientImplTest {
     }
 
     @Test
+    public void testCloseFailsPatternSubscribeWhileTopicListRetryIsQueued() throws Exception {
+        ClientConfigurationData conf = new ClientConfigurationData();
+        conf.setServiceUrl("pulsar://localhost:6650");
+        conf.setNumIoThreads(1);
+        ConnectionPool pool = mock(ConnectionPool.class);
+        when(pool.getConnection(any(ServiceNameResolver.class)))
+                .thenReturn(CompletableFuture.failedFuture(new PulsarClientException.ConnectException("Unavailable")));
+
+        CompletableFuture<?> subscription;
+        try (PulsarClientImpl client = new PulsarClientImpl(conf, null, pool)) {
+            // Keep the only scheduler thread busy until shutdownNow interrupts it and drops the queued retry.
+            client.getScheduledExecutorProvider().getExecutor().submit(
+                    () -> new CountDownLatch(1).await(30, TimeUnit.SECONDS));
+            subscription = client.newConsumer().topicsPattern("public/default/probe-.*")
+                    .subscriptionName("sub").subscribeAsync();
+            verify(pool).getConnection(any(ServiceNameResolver.class));
+            assertThat(subscription).isNotDone();
+        }
+
+        assertThat(subscription).isCompletedExceptionally();
+        assertFailsAsClosed(subscription);
+    }
+
+    @Test
     @SuppressWarnings("unchecked")
     public void testInterceptorIsClosedWhenPatternSubscribeFailsBeforeConsumerIsCreated() throws Exception {
         LookupService lookup = mock(LookupService.class);

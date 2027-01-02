@@ -520,6 +520,24 @@ public class BinaryProtoLookupServiceTest {
     }
 
     @Test
+    public void testGetTopicsDoesNotReconnectAfterClose() throws Exception {
+        GetTopicsFixture fixture = new GetTopicsFixture(30000);
+        CompletableFuture<GetTopicsResult> topics = fixture.getTopics();
+        fixture.readGetTopicsRequest();
+        EmbeddedChannel firstChannel = fixture.channel;
+        firstChannel.close().get();
+        assertThat(fixture.scheduledTasks).hasSize(1);
+
+        fixture.lookupService.close();
+        assertThat(topics).isCompletedExceptionally();
+
+        // A shared scheduler can run the retry even after the lookup service has closed.
+        fixture.runScheduledTasks();
+        assertThat(fixture.getTopics()).isCompletedExceptionally();
+        assertThat(fixture.channel).isSameAs(firstChannel);
+    }
+
+    @Test
     public void testGetTopicsFailsWithTimeoutWhenNoTimeIsLeftToRetry() throws Exception {
         // a zero operation timeout leaves no time for a retry after the first failure
         GetTopicsFixture fixture = new GetTopicsFixture(0);
