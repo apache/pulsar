@@ -43,6 +43,7 @@ public class WebSocketConsumerServlet extends JettyWebSocketServlet {
         factory.setCreator((request, response) -> {
             ConsumerHandler consumerHandler =
                     new ConsumerHandler(service, request.getHttpServletRequest(), response);
+            consumerHandler.closeIfUpgradeFails();
             return consumerHandler.isAllowConnect() && response.getStatusCode() < 400 ? consumerHandler : null;
         });
     }

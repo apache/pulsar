@@ -220,7 +220,7 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
 
     private final Map<String, byte[]> ledgerMetadata;
     protected final BookKeeper.DigestType digestType;
-    private final AtomicReference<Position> cacheEvictionPosition = new AtomicReference<>();
+    private final AtomicBoolean cacheEvictionScheduled = new AtomicBoolean();
 
     protected ManagedLedgerConfig config;
     protected volatile Map<String, String> propertiesMap;
@@ -340,9 +340,9 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
     // gets its callback when BookKeeper has closed the ledger, so the close of the managed ledger waits for this future
     private volatile CompletableFuture<Void> addsClosingTheirLedger = CompletableFuture.completedFuture(null);
 
-    // Guarded by this. State.Terminated rejects writes immediately, but termination is only durable when this
-    // future succeeds. A null future with State.Terminated means the terminated position was recovered from metadata.
-    private CompletableFuture<Position> terminationFuture;
+    // Replaced under the ledger lock and read by cursors without that lock. State.Terminated rejects writes
+    // immediately, but the final position is only safe to report to readers after this future succeeds.
+    private volatile CompletableFuture<Position> terminationFuture;
     // Guarded by this. Set when closing the current ledger to terminate failed: a BookKeeper write handle replays the
     // failure of its first close, so a retry recovers the ledger instead of closing that handle again.
     private boolean terminationLedgerCloseFailed;
@@ -1580,6 +1580,8 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
             } catch (Exception e) {
                 log.warn().attr("cursorName", consumerName).exception(e).log("Failed to close non-durable cursor");
             }
+            // close() can miss an activation that registered the cursor but has not published its active flag yet.
+            cursor.setAlwaysInactive();
             cursors.removeCursor(consumerName);
             callback.deleteCursorComplete(ctx);
             return;
@@ -1624,6 +1626,8 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
 
             @Override
             public void operationComplete(Void result, Stat stat) {
+                // Finish any concurrent activation before reusing the name. A failed delete can still reopen.
+                cursor.setAlwaysInactive();
                 cursor.asyncDeleteCursorLedger();
                 synchronized (ManagedLedgerImpl.this) {
                     // A new cursor with this name must never see the previous cursor's pending delete.
@@ -2405,6 +2409,9 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                         migrated = true;
                     }
                     terminationResult.complete(terminatedPosition);
+                    // A caught-up cursor can be waiting for an add that will never come. Publish completion
+                    // first so a read registering concurrently either sees it or gets this notification.
+                    notifyCursors();
                 };
                 try {
                     executor.execute(complete);
@@ -2475,6 +2482,16 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
     @Override
     public boolean isTerminated() {
         return state == State.Terminated;
+    }
+
+    @Override
+    public boolean isTerminationComplete() {
+        if (!isTerminated()) {
+            return false;
+        }
+        // A ledger reopened with a terminated position has no in-memory termination attempt.
+        CompletableFuture<Position> termination = terminationFuture;
+        return termination == null || (termination.isDone() && !termination.isCompletedExceptionally());
     }
 
     @Override
@@ -4793,38 +4810,25 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
     // slowest reader position is earliest mark delete position when cacheEvictionByMarkDeletedPosition=true
     // it is the earliest read position when cacheEvictionByMarkDeletedPosition=false
     private void invalidateEntriesUpToSlowestReaderPosition() {
-        if (entryCache.getSize() <= 0 || cacheEvictionByExpectedReadCount) {
+        if (entryCache.getSize() <= 0 || cacheEvictionByExpectedReadCount
+                || !cacheEvictionScheduled.compareAndSet(false, true)) {
             return;
         }
-        Position slowestReaderPosition = activeCursors.getSlowestCursorPosition();
-        Position evictionPos = slowestReaderPosition != null ? slowestReaderPosition : PositionFactory.LATEST;
-        Position currentEvictionPosition = cacheEvictionPosition.getAndUpdate(currentValue -> {
-            if (currentValue == null || currentValue == PositionFactory.LATEST
-                    || currentValue.compareTo(evictionPos) < 0) {
-                return evictionPos;
-            } else {
-                return currentValue;
-            }
-        });
-        // when currentEvictionPosition is null, it means there is no eviction task in progress
-        if (currentEvictionPosition == null) {
-            // start a new eviction task that will invalidate entries up to slowest reader position when the task
-            // gets executed. The cacheEvictionPosition could get updates by other threads before the task gets
-            // executed. This minimizes the number of eviction tasks that get executed.
-            try {
-                executor.execute(() -> {
-                    Position latestEvictionPosition = cacheEvictionPosition.getAndSet(null);
-                    if (latestEvictionPosition == PositionFactory.LATEST) {
-                        entryCache.clear();
-                    } else if (latestEvictionPosition != null) {
-                        entryCache.invalidateEntries(latestEvictionPosition);
-                    }
-                });
-            } catch (RejectedExecutionException rejected) {
-                // No task owns this slot. Keep publishing cursor positions during worker shutdown.
-                cacheEvictionPosition.set(null);
-                log.debug().exception(rejected).log("Could not schedule cache eviction");
-            }
+        try {
+            executor.execute(() -> {
+                // A rewind can supersede a forward move while this task is queued. Clear the flag before
+                // sampling so an update after the snapshot can schedule the next eviction.
+                cacheEvictionScheduled.set(false);
+                Position slowest = activeCursors.getSlowestCursorPosition();
+                if (slowest == null || slowest == PositionFactory.LATEST) {
+                    entryCache.clear();
+                } else {
+                    entryCache.invalidateEntries(slowest);
+                }
+            });
+        } catch (RejectedExecutionException rejected) {
+            cacheEvictionScheduled.set(false);
+            log.debug().exception(rejected).log("Could not schedule cache eviction");
         }
     }
 
@@ -4884,13 +4888,17 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
     }
 
     private void updateActiveCursorPosition(ManagedCursorImpl cursor, Position newPosition) {
-        if (cacheEvictionByExpectedReadCount) {
+        Pair<Position, Position> slowestPositions;
+        if (!config.isCacheEvictionByMarkDeletedPosition()) {
+            slowestPositions = activeCursors.refreshReadPosition(cursor);
+        } else if (cacheEvictionByExpectedReadCount) {
             activeCursors.updateCursor(cursor, newPosition);
+            return;
         } else {
-            Pair<Position, Position> slowestPositions = activeCursors.cursorUpdated(cursor, newPosition);
-            if (slowestPositions != null && !slowestPositions.getLeft().equals(slowestPositions.getRight())) {
-                invalidateEntriesUpToSlowestReaderPosition();
-            }
+            slowestPositions = activeCursors.cursorUpdated(cursor, newPosition);
+        }
+        if (slowestPositions != null && !slowestPositions.getLeft().equals(slowestPositions.getRight())) {
+            invalidateEntriesUpToSlowestReaderPosition();
         }
     }
 
@@ -4926,7 +4934,12 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                 break;
             }
             waitingCursor.notifyWaitingCursorDequeued();
-            executor.execute(waitingCursor::notifyEntriesAvailable);
+            try {
+                executor.execute(waitingCursor::notifyEntriesAvailable);
+            } catch (RejectedExecutionException e) {
+                // Termination can finish inline during shutdown. The cursor is already off the wait queue.
+                waitingCursor.notifyEntriesAvailable();
+            }
         }
     }
 
@@ -5956,7 +5969,7 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                         callback.deleteLedgerFailed(exception, ctx);
                     }
                 }
-            }, null);
+            }, ctx);
         }
     }
 
@@ -7081,19 +7094,15 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
 
     public void activateCursor(ManagedCursor cursor) {
         synchronized (activeCursors) {
-            if (!isCursorActive(cursor)) {
+            if (activeCursors.get(cursor.getName()) == null) {
                 activeCursors.add(cursor, getCursorPositionForCacheEviction(cursor));
             }
         }
     }
 
     public void deactivateCursor(ManagedCursor cursor) {
-        deactivateCursorByName(cursor.getName());
-    }
-
-    private void deactivateCursorByName(String cursorName) {
         synchronized (activeCursors) {
-            if (activeCursors.removeCursor(cursorName)) {
+            if (isCursorActive(cursor) && activeCursors.removeCursor(cursor.getName())) {
                 invalidateEntriesUpToSlowestReaderPosition();
             }
         }
@@ -7119,7 +7128,7 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
     }
 
     public boolean isCursorActive(ManagedCursor cursor) {
-        return activeCursors.get(cursor.getName()) != null;
+        return activeCursors.get(cursor.getName()) == cursor;
     }
 
     @VisibleForTesting
@@ -7138,7 +7147,7 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
         if (spaceQuotaReached || maxLedgerTimeReached) {
             if (config.getMinimumRolloverTimeMs() > 0) {
 
-                boolean switchLedger = timeSinceLedgerCreationMs > config.getMinimumRolloverTimeMs();
+                boolean switchLedger = timeSinceLedgerCreationMs >= config.getMinimumRolloverTimeMs();
                 log.debug().attr("diffMs", () -> clock.millis() - lastLedgerCreatedTimestamp)
                         .attr("thresholdMs", config.getMinimumRolloverTimeMs())
                         .attr("switchLedger", switchLedger).log("Checking ledger rollover");

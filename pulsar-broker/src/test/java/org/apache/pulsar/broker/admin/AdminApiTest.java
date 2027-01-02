@@ -334,13 +334,27 @@ public class AdminApiTest extends MockedPulsarServiceBaseTest {
         admin.namespaces().createNamespace("prop-xyz/ns1", Set.of("test"));
     }
 
+    @Override
+    protected void stopBroker() throws Exception {
+        super.stopBroker();
+        // PulsarService#start and WebService#start replace port 0 in conf with the kernel-assigned
+        // ephemeral ports; reset them so restarting the broker binds fresh ports instead of
+        // racing to rebind an ephemeral port that another concurrent test may have claimed.
+        conf.setBrokerServicePort(Optional.of(0));
+        conf.setBrokerServicePortTls(Optional.of(0));
+        conf.setWebServicePort(Optional.of(0));
+        conf.setWebServicePortTls(Optional.of(0));
+    }
+
     @AfterClass(alwaysRun = true)
     @Override
     public void cleanup() throws Exception {
-        pulsar.getConfiguration().setBrokerShutdownTimeoutMs(0);
-        super.internalCleanup();
+        if (pulsar != null) {
+            pulsar.getConfiguration().setBrokerShutdownTimeoutMs(0);
+        }
         // TestNG keeps this test instance until the run ends, and the factory references the closed broker
         bundleFactory = null;
+        super.internalCleanup();
     }
 
     @DataProvider(name = "numBundles")

@@ -28,7 +28,7 @@ public class PhaseReceiptsTest {
 
     @Test
     public void keepsTheEarliestAndTheLatestReceipt() {
-        PhaseReceipts receipts = new PhaseReceipts(new CatchUpTracker(1, 100), null, null, null);
+        PhaseReceipts receipts = new PhaseReceipts(new CatchUpTracker(1, 100), null, null, null, null);
         assertThat(receipts.firstEpochMs()).isZero();
         assertThat(receipts.lastEpochMs()).isZero();
 
@@ -44,8 +44,8 @@ public class PhaseReceiptsTest {
     @Test
     public void keepsThePhasesApart() {
         CatchUpTracker[] catchUps = {new CatchUpTracker(1, 100), new CatchUpTracker(1, 100)};
-        PhaseReceipts[] phases = {new PhaseReceipts(catchUps[0], null, null, null),
-                new PhaseReceipts(catchUps[1], null, null, null)};
+        PhaseReceipts[] phases = {new PhaseReceipts(catchUps[0], null, null, null, null),
+                new PhaseReceipts(catchUps[1], null, null, null, null)};
         for (PhaseReceipts phase : phases) {
             phase.joined(1_000);
         }
@@ -69,12 +69,76 @@ public class PhaseReceiptsTest {
     }
 
     @Test
+    public void theWarmupHasRecordsOfItsOwn() throws Exception {
+        CatchUpTracker catchUp = new CatchUpTracker(1, 100);
+        SourceGaps sourceGaps = new SourceGaps(1, 10);
+        DeliveryGaps gaps = new DeliveryGaps(500);
+        SegmentReceipts segments = new SegmentReceipts();
+        SlowMessages slowMessages = new SlowMessages(10);
+        PhaseReceipts[] phases = PhaseReceipts.ofPhases(catchUp, sourceGaps, gaps, segments, slowMessages, 1, 10,
+                500);
+        long now = System.currentTimeMillis();
+        for (PhaseReceipts phase : phases) {
+            phase.joined(now);
+        }
+        Path file = Files.createTempFile("segment-receipts", ".csv");
+        try {
+            for (int phase : new int[] {TelemetryMessage.WARMUP, TelemetryMessage.MEASUREMENT}) {
+                boolean measured = phase == TelemetryMessage.MEASUREMENT;
+                // The second one ends a time without messages, in which the warmup's second one would be
+                long received = now + (measured ? 520 : 20);
+                phases[phase].received(received);
+                phases[phase].receivedFrom(SOURCE, 0, received - 10, received, true, () -> 7);
+                phases[phase].receivedFrom(SOURCE, 0, received + 990, received + 1_000, true, () -> 8);
+                phases[phase].receivedFromSegment(SOURCE, received);
+                phases[phase].delivered(SOURCE, 0, 10, received);
+
+                segments.write(file);
+                assertThat(phases[TelemetryMessage.MEASUREMENT].firstEpochMs()).isEqualTo(measured ? now + 520 : 0);
+                assertThat(catchUp.caughtUpEpochMs() > 0).isEqualTo(measured);
+                assertThat(slowMessages.result().toJson()).contains("\"messages\": " + (measured ? 1 : 0));
+                assertThat(sourceGaps.recoveredEpochMs(now) > 0).isEqualTo(measured);
+                assertThat(Files.readAllLines(file)).hasSize(measured ? 2 : 1);
+            }
+        } finally {
+            Files.deleteIfExists(file);
+        }
+        assertThat(gaps.result().toJson()).contains("\"gaps\": 1", "\"longestMillis\": 1000");
+    }
+
+    @Test
+    public void recordsTheSlowMessagesOfEachPhaseInAListOfItsOwn() {
+        SlowMessages measured = new SlowMessages(10);
+        PhaseReceipts[] phases = PhaseReceipts.ofPhases(new CatchUpTracker(1, 100), null, null, null, measured, 1, 10,
+                null);
+        SlowMessages warmup = phases[TelemetryMessage.WARMUP].slowMessages();
+        phases[TelemetryMessage.WARMUP].delivered(SOURCE, 2, 10, 1_000);
+        assertThat(warmup.result().listed()).containsExactly(new SlowMessages.SlowMessage(SOURCE, 2, 10, 1_000));
+        assertThat(measured.result().listed()).isEmpty();
+
+        phases[TelemetryMessage.MEASUREMENT].delivered(SOURCE, 3, 20, 2_000);
+        assertThat(measured.result().listed()).containsExactly(new SlowMessages.SlowMessage(SOURCE, 3, 20, 2_000));
+        assertThat(warmup.result().listed()).hasSize(1);
+    }
+
+    @Test
+    public void countsOnlyFirstReceiptsForTheRecoveryOfASource() {
+        SourceGaps sourceGaps = new SourceGaps(1, 10);
+        PhaseReceipts receipts = new PhaseReceipts(new CatchUpTracker(1, 100), sourceGaps, null, null, null);
+        long now = System.currentTimeMillis();
+        receipts.receivedFrom(SOURCE, 0, now + 10, now + 20, false, () -> 7);
+        assertThat(sourceGaps.recoveredEpochMs(now)).isZero();
+        receipts.receivedFrom(SOURCE, 0, now + 10, now + 30, true, () -> 7);
+        assertThat(sourceGaps.recoveredEpochMs(now)).isEqualTo(now + 30);
+    }
+
+    @Test
     public void passesReceiptsToTheTrackersOfItsPhase() throws Exception {
         CatchUpTracker catchUp = new CatchUpTracker(1, 100);
         SourceGaps sourceGaps = new SourceGaps(1, 10);
         DeliveryGaps gaps = new DeliveryGaps(500);
         SegmentReceipts segments = new SegmentReceipts();
-        PhaseReceipts receipts = new PhaseReceipts(catchUp, sourceGaps, gaps, segments);
+        PhaseReceipts receipts = new PhaseReceipts(catchUp, sourceGaps, gaps, segments, null);
         long now = System.currentTimeMillis();
         receipts.joined(now);
 
@@ -99,7 +163,7 @@ public class PhaseReceiptsTest {
 
     @Test
     public void worksWithoutTheOptionalTrackers() {
-        PhaseReceipts receipts = new PhaseReceipts(new CatchUpTracker(0, 100), null, null, null);
+        PhaseReceipts receipts = new PhaseReceipts(new CatchUpTracker(0, 100), null, null, null, null);
 
         receipts.receivedFrom(SOURCE, 0, 1, 2, true, () -> 1);
         receipts.receivedFromSegment(SOURCE, 2);

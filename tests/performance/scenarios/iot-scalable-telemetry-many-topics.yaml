@@ -1,0 +1,39 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# Many small topics: 5,000 msg/s to 1,000 scalable topics of one segment, read by 4 applications of 2 pods with queue
+# consumers. It measures what a topic costs the brokers, the metadata store and the clients. With
+# --set workloads.iotTelemetry.rate=500, a topic has a message every 2 s, and nearly all of the cost is the topics'.
+# Creating the topics takes about 90 s.
+extends: iot-scalable-telemetry-many-topics-control.yaml
+workloads:
+  iotTelemetry:
+    topics:
+      partitions: null
+      prefix: topic://public/default/iot-fleet-telemetry-
+      scalable:
+        initialSegments: 1
+    gateways:
+      producer:
+        # The V5 client's own routing
+        keyRouting: null
+    applications:
+      # The type of the consumer decides what the subscription type does for the v4 client
+      subscriptionType: null
+      scalableConsumer: queue
+      client:
+        maxTotalReceiverQueueSize: null

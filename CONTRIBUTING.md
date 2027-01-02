@@ -356,6 +356,48 @@ fork. Once it is set up, the loop is:
 Once the PR to `apache/pulsar` has been opened, stop rebasing as part of this loop: step 1's rebase
 no longer applies — bring in upstream changes by merging instead (see [Pull requests](#pull-requests)).
 
+### Running CI in `apache/pulsar`
+
+The CI quota of `apache/pulsar` is shared by all contributors, and the very high number of automated issues
+and PRs overuses it. When the queue is full of small PRs for low priority issues, higher priority work has
+to wait. CI therefore runs in `apache/pulsar` after a PR has been reviewed, instead of running again after
+each review round. The main CI workflows fail in the `Preconditions` job until the PR is ready. A PR is
+ready when either
+
+- it has at least 2 approvals from committers, no committer is requesting changes, no review thread with
+  committer comments is unresolved, it isn't a draft, and it isn't stacked on top of another open PR, or
+- a committer has added the `ready-to-test` label to it.
+
+This also affects merging. Branch protection of `master` requires one approval, but it also requires the
+`Pulsar CI checks completed` check, which fails until the PR is ready. A PR with code changes therefore needs
+either 2 committer approvals or the `ready-to-test` label before it can be merged into `master`.
+
+Until a PR is ready, test the change with **Personal CI** (above) and link the PR in your fork in the PR
+description. The workflows don't restart on their own when the PR is approved, review threads are resolved
+or the label is added: comment `/pulsarbot rerun` on the PR to start them.
+
+A rerun tests the same merge commit as the original run, so it doesn't include changes made to `master` since
+the last push. When `master` has moved a lot since then, merge the latest `master` into the PR branch and push
+it once the PR is ready, instead of using `/pulsarbot rerun`. Do the same when the workflow run is older than
+30 days, since GitHub doesn't allow re-running it.
+
+Review threads that only have comments from the PR author don't count as unresolved, and documentation-only
+changes aren't subject to this check. If the check itself fails unexpectedly, for example because of a GitHub
+API error, it logs a warning and CI runs. The number of approvals and the other rules are configured with the
+inputs of the [`check-pr-ready-to-test`](.github/actions/check-pr-ready-to-test/action.yml) action.
+
+**Use the `ready-to-test` label only when you are sure that the PR needs a CI run in `apache/pulsar` before
+it has been reviewed, or when it has one committer approval and you consider it ready to be merged.** It
+isn't meant to be added by default.
+
+**A human must add the label in the GitHub UI, after inspecting the PR.** AI agents, bots and scripts must never
+add it, even if a committer asks them to or they run with a committer's credentials. The label shows that a
+human committer has made the decision, and it loses its meaning when automation adds it.
+
+**Pace your changes.** Committers should be aware of what CI runs cost and spend the shared resources in a
+reasonable way. Spread PRs for low priority issues over a longer period of time instead of opening or
+updating many of them at once, so that higher priority work doesn't have to wait in the queue.
+
 ### Retrying CI after flaky-test failures
 
 Pulsar has a large number of flaky tests, so GitHub Actions jobs on a PR sometimes fail for reasons

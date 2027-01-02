@@ -586,9 +586,16 @@ public interface ManagedLedger {
     ManagedCursor getSlowestConsumer();
 
     /**
-     * Returns whether the managed ledger was terminated.
+     * Returns whether termination has stopped new writes. Previously accepted writes may still complete.
      */
     boolean isTerminated();
+
+    /**
+     * Returns whether termination succeeded and readers can use the final position to detect the end of the ledger.
+     */
+    default boolean isTerminationComplete() {
+        return isTerminated();
+    }
 
     /**
      * Returns whether the managed ledger was migrated.

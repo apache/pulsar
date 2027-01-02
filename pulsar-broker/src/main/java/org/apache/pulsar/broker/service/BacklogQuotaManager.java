@@ -152,12 +152,17 @@ public class BacklogQuotaManager {
     }
 
     boolean shouldCheckAgeAfterSizeEviction(PersistentTopic topic) {
-        if (topic.getSubscription(COMPACTION_SUBSCRIPTION) == null || topic.isFenced()
-                || shouldStopEvictionOnTopicClose(topic)) {
+        if (topic.isFenced() || shouldStopEvictionOnTopicClose(topic)) {
             return false;
         }
         BacklogQuota sizeQuota = topic.getBacklogQuota(BacklogQuotaType.destination_storage);
+        boolean evictByAge = topic.getBacklogQuota(BacklogQuotaType.message_age).getPolicy()
+                == BacklogQuota.RetentionPolicy.consumer_backlog_eviction;
         if (sizeQuota.getPolicy() != BacklogQuota.RetentionPolicy.consumer_backlog_eviction) {
+            // Producer backpressure leaves the subscription backlog intact. Allow age eviction to clear it.
+            return evictByAge;
+        }
+        if (topic.getSubscription(COMPACTION_SUBSCRIPTION) == null) {
             return false;
         }
         ManagedLedger ledger = topic.getManagedLedger();
@@ -166,8 +171,7 @@ public class BacklogQuotaManager {
             return false;
         }
         // Producer policies do not evict messages and need not wait for size eviction to finish.
-        if (topic.getBacklogQuota(BacklogQuotaType.message_age).getPolicy()
-                != BacklogQuota.RetentionPolicy.consumer_backlog_eviction) {
+        if (!evictByAge) {
             return true;
         }
         ManagedCursor evictable = slowestEvictableCursor(ledger);

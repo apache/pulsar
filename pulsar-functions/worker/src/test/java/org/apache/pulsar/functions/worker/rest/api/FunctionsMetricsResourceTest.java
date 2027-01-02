@@ -25,6 +25,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertTrue;
+import io.netty.buffer.ByteBuf;
 import io.prometheus.client.CollectorRegistry;
 import io.prometheus.client.Gauge;
 import io.prometheus.metrics.model.registry.Collector;
@@ -38,6 +39,8 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import org.apache.pulsar.common.util.DirectMemoryUtils;
@@ -143,7 +146,27 @@ public class FunctionsMetricsResourceTest {
         }
     }
 
+    @Test
+    public void testResponseBodyDoesNotShareTheRenderBuffer() throws Exception {
+        AtomicReference<ByteBuf> renderBuffer = new AtomicReference<>();
+        Response response = getMetrics(false, out -> renderBuffer.set(out.getBuffer().retain()));
+        ByteBuf buf = renderBuffer.get();
+        try {
+            // The response body is written after getMetrics() has returned, when the buffer memory may be reused
+            buf.setBytes(0, "x".repeat(buf.capacity()).getBytes(StandardCharsets.UTF_8));
+            assertThat(writeBody(response)).isEqualTo(FUNCTIONS_MARKER);
+            assertThat(buf.refCnt()).as("only the reference retained by the test is left").isEqualTo(1);
+        } finally {
+            buf.release();
+        }
+    }
+
     private static String scrape(boolean includeStandardPrometheusMetrics) throws Exception {
+        return writeBody(getMetrics(includeStandardPrometheusMetrics, out -> { }));
+    }
+
+    private static Response getMetrics(boolean includeStandardPrometheusMetrics,
+                                       Consumer<SimpleTextOutputStream> afterRender) throws Exception {
         WorkerConfig workerConfig = new WorkerConfig();
         workerConfig.setIncludeStandardPrometheusMetrics(includeStandardPrometheusMetrics);
         WorkerService workerService = mock(WorkerService.class);
@@ -151,6 +174,7 @@ public class FunctionsMetricsResourceTest {
         doAnswer(invocation -> {
             SimpleTextOutputStream out = invocation.getArgument(0);
             out.write(FUNCTIONS_MARKER);
+            afterRender.accept(out);
             return null;
         }).when(workerService).generateFunctionsStats(any(SimpleTextOutputStream.class));
 
@@ -160,7 +184,10 @@ public class FunctionsMetricsResourceTest {
                 return workerService;
             }
         };
-        Response response = resource.getMetrics();
+        return resource.getMetrics();
+    }
+
+    private static String writeBody(Response response) throws Exception {
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         ((StreamingOutput) response.getEntity()).write(out);
         return out.toString(StandardCharsets.UTF_8);
