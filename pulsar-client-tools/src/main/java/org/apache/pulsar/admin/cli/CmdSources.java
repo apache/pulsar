@@ -27,6 +27,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
+import com.google.gson.ToNumberPolicy;
 import com.google.gson.reflect.TypeToken;
 import java.io.File;
 import java.io.IOException;
@@ -64,6 +65,10 @@ import picocli.CommandLine.Option;
 @Command(description = "Interface for managing Pulsar IO Sources (ingress data into Pulsar)", aliases = "source")
 @CustomLog
 public class CmdSources extends CmdBase {
+
+    private static final Gson CONFIG_GSON = new GsonBuilder()
+            .setObjectToNumberStrategy(ToNumberPolicy.LONG_OR_DOUBLE)
+            .create();
 
     private final CreateSource createSource;
     private final DeleteSource deleteSource;
@@ -421,7 +426,7 @@ public class CmdSources extends CmdBase {
             }
             if (null != producerConfig) {
                 Type type = new TypeToken<ProducerConfig>() {}.getType();
-                sourceConfig.setProducerConfig(new Gson().fromJson(producerConfig, type));
+                sourceConfig.setProducerConfig(CONFIG_GSON.fromJson(producerConfig, type));
             }
             if (null != deserializationClassName) {
                 sourceConfig.setSerdeClassName(deserializationClassName);
@@ -493,7 +498,7 @@ public class CmdSources extends CmdBase {
 
             if (secretsString != null) {
                 Type type = new TypeToken<Map<String, Object>>() {}.getType();
-                Map<String, Object> secretsMap = new Gson().fromJson(secretsString, type);
+                Map<String, Object> secretsMap = CONFIG_GSON.fromJson(secretsString, type);
                 if (secretsMap == null) {
                     secretsMap = Collections.emptyMap();
                 }
@@ -521,7 +526,7 @@ public class CmdSources extends CmdBase {
         }
 
         protected BatchSourceConfig parseBatchSourceConfigs(String str) {
-            return new Gson().fromJson(str, BatchSourceConfig.class);
+            return CONFIG_GSON.fromJson(str, BatchSourceConfig.class);
         }
 
         protected void validateSourceConfigs(SourceConfig sourceConfig) {

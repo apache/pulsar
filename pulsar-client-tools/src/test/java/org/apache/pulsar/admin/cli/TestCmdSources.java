@@ -20,7 +20,9 @@ package org.apache.pulsar.admin.cli;
 
 import static org.apache.pulsar.common.naming.TopicName.DEFAULT_NAMESPACE;
 import static org.apache.pulsar.common.naming.TopicName.PUBLIC_TENANT;
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.SoftAssertions.assertSoftly;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.spy;
@@ -48,6 +50,7 @@ import org.apache.pulsar.common.functions.UpdateOptionsImpl;
 import org.apache.pulsar.common.io.BatchSourceConfig;
 import org.apache.pulsar.common.io.SourceConfig;
 import org.apache.pulsar.common.util.ClassLoaderUtils;
+import org.mockito.ArgumentCaptor;
 import org.mockito.Mockito;
 import org.testng.Assert;
 import org.testng.annotations.AfterMethod;
@@ -698,6 +701,29 @@ public class TestCmdSources {
                 .name(updateSource.name)
                 .resources(new Resources(null, null, DISK))
                 .build()), eq(null), eq(new UpdateOptionsImpl()));
+    }
+
+    @Test
+    public void testCreateSourcePreservesJsonNumbers() throws Exception {
+        String values = "{\"pin\":5,\"id\":1234567890123456789,\"ratio\":0.5}";
+        String producerConfig = "{\"cryptoConfig\":{\"cryptoKeyReaderConfig\":" + values + "}}";
+        String batchConfig = "{\"discoveryTriggererClassName\":\"Trigger\","
+                + "\"discoveryTriggererConfig\":" + values + "}";
+        assertThat(cmdSources.run(new String[] {"create", "--name", NAME, "--archive", jarFilePath,
+                "--secrets", values, "--producer-config", producerConfig, "--batch-source-config", batchConfig}))
+                .isTrue();
+
+        ArgumentCaptor<SourceConfig> captor = ArgumentCaptor.forClass(SourceConfig.class);
+        verify(source).createSource(captor.capture(), eq(jarFilePath));
+        SourceConfig config = captor.getValue();
+        Map<String, Object> expected = Map.of("pin", 5L, "id", 1234567890123456789L, "ratio", 0.5);
+        assertSoftly(softly -> {
+            softly.assertThat(config.getSecrets()).as("--secrets").isEqualTo(expected);
+            softly.assertThat(config.getProducerConfig().getCryptoConfig().getCryptoKeyReaderConfig())
+                    .as("--producer-config crypto key reader").isEqualTo(expected);
+            softly.assertThat(config.getBatchSourceConfig().getDiscoveryTriggererConfig())
+                    .as("--batch-source-config discovery triggerer").isEqualTo(expected);
+        });
     }
 
     @Test
