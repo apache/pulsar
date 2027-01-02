@@ -29,11 +29,13 @@ import org.apache.pulsar.broker.transaction.TransactionTestBase;
 import org.apache.pulsar.client.api.Consumer;
 import org.apache.pulsar.client.api.Message;
 import org.apache.pulsar.client.api.Producer;
+import org.apache.pulsar.client.api.SubscriptionInitialPosition;
 import org.apache.pulsar.client.api.SubscriptionType;
 import org.apache.pulsar.client.api.transaction.Transaction;
 import org.awaitility.Awaitility;
 import org.testng.annotations.AfterClass;
 import org.testng.annotations.BeforeClass;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 @Test(groups = "broker")
@@ -126,6 +128,69 @@ public class PendingAckAbortRedeliveryToOtherConsumerTest extends TransactionTes
             assertEquals(brokerConsumerA.getPendingAcks().size(), 0, "A's stale pending ack");
             assertEquals(brokerConsumerA.getUnackedMessages(), 0, "A's stale unackedMessages");
         });
+    }
+
+    @DataProvider(name = "singleActiveConsumerTypes")
+    public Object[][] singleActiveConsumerTypes() {
+        return new Object[][] {{SubscriptionType.Exclusive}, {SubscriptionType.Failover}};
+    }
+
+    @Test(dataProvider = "singleActiveConsumerTypes")
+    public void testLowWaterMarkAbortRedeliversToActiveConsumer(SubscriptionType subscriptionType) throws Exception {
+        String topic = NAMESPACE1 + "/testLowWaterMarkAbortRedeliver-" + subscriptionType;
+        String subName = "sub";
+
+        @Cleanup
+        Consumer<byte[]> consumer = pulsarClient.newConsumer()
+                .topic(topic)
+                .subscriptionName(subName)
+                .subscriptionInitialPosition(SubscriptionInitialPosition.Earliest)
+                .subscriptionType(subscriptionType)
+                .subscribe();
+
+        @Cleanup
+        Producer<byte[]> producer = pulsarClient.newProducer()
+                .topic(topic)
+                .sendTimeout(0, TimeUnit.SECONDS)
+                .enableBatching(false)
+                .create();
+
+        List<String> sentMessages = List.of("m1", "m2", "m3", "m4", "m5", "m6", "m7", "m8");
+        for (String message : sentMessages) {
+            producer.send(message.getBytes());
+        }
+        List<Message<byte[]>> receivedMessages = new ArrayList<>();
+        for (String sentMessage : sentMessages) {
+            Message<byte[]> message = consumer.receive(10, TimeUnit.SECONDS);
+            assertNotNull(message);
+            assertEquals(new String(message.getValue()), sentMessage);
+            receivedMessages.add(message);
+        }
+
+        Transaction cumulativeTxn = pulsarClient.newTransaction()
+                .withTransactionTimeout(30, TimeUnit.SECONDS)
+                .build().get();
+        consumer.acknowledgeCumulativeAsync(receivedMessages.get(1).getMessageId(), cumulativeTxn).get();
+        consumer.acknowledgeAsync(receivedMessages.get(4).getMessageId(), cumulativeTxn).get();
+        consumer.acknowledgeAsync(receivedMessages.get(5).getMessageId(), cumulativeTxn).get();
+        cumulativeTxn.commit().get();
+
+        Transaction individualTxn = pulsarClient.newTransaction()
+                .withTransactionTimeout(30, TimeUnit.SECONDS)
+                .build().get();
+        consumer.acknowledgeAsync(receivedMessages.get(7).getMessageId(), individualTxn).get();
+        individualTxn.commit().get();
+
+        // The low water mark aborts the leftover individual acks of the first transaction. Its messages and
+        // the other unacknowledged messages must be redelivered to the connected consumer without resubscribing.
+        List<String> redeliveredMessages = new ArrayList<>();
+        for (int i = 0; i < 5; i++) {
+            Message<byte[]> message = consumer.receive(10, TimeUnit.SECONDS);
+            assertNotNull(message, "Expected redelivery " + (i + 1) + " after the low water mark abort");
+            redeliveredMessages.add(new String(message.getValue()));
+            consumer.acknowledge(message);
+        }
+        assertEquals(redeliveredMessages, List.of("m3", "m4", "m5", "m6", "m7"));
     }
 
     @Test

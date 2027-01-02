@@ -22,10 +22,12 @@ import static org.apache.pulsar.common.protocol.Commands.DEFAULT_CONSUMER_EPOCH;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.within;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -207,6 +209,45 @@ public class PersistentDispatcherSingleActiveConsumerTest extends SharedPulsarBa
     @DataProvider
     public static Object[][] singleActiveConsumerTypes() {
         return new Object[][] {{CommandSubscribe.SubType.Exclusive}, {CommandSubscribe.SubType.Failover}};
+    }
+
+    @Test(dataProvider = "singleActiveConsumerTypes")
+    public void testRedeliverUnacknowledgedMessagesWithNullConsumer(CommandSubscribe.SubType type) throws Exception {
+        String topicName = newTopicName();
+        admin.topics().createNonPartitionedTopic(topicName);
+        try {
+            admin.topics().createSubscription(topicName, "s1", MessageId.earliest);
+            PersistentTopic topic = (PersistentTopic) getTopic(topicName, false).join().orElseThrow();
+            PersistentSubscription sub = topic.getSubscription("s1");
+            ManagedCursor cursor = mock(ManagedCursor.class);
+            List<Consumer> readConsumers = new ArrayList<>();
+            var dispatcher = new PersistentDispatcherSingleActiveConsumer(cursor, type, 0, topic, sub) {
+                @Override
+                protected void scheduleReadOnActiveConsumer() {
+                }
+
+                @Override
+                void readMoreEntries(Consumer consumer) {
+                    readConsumers.add(consumer);
+                }
+            };
+
+            // With no active consumer the redelivery is ignored.
+            dispatcher.internalRedeliverUnacknowledgedMessages(null, DEFAULT_CONSUMER_EPOCH);
+            verify(cursor, never()).rewind(anyBoolean());
+            assertThat(readConsumers).isEmpty();
+
+            Consumer consumer = mock(Consumer.class);
+            when(consumer.getConsumerEpoch()).thenReturn(DEFAULT_CONSUMER_EPOCH);
+            dispatcher.addConsumer(consumer).join();
+
+            // A null consumer uses the current active consumer.
+            dispatcher.internalRedeliverUnacknowledgedMessages(null, DEFAULT_CONSUMER_EPOCH);
+            verify(cursor).rewind(false);
+            assertThat(readConsumers).containsExactly(consumer);
+        } finally {
+            admin.topics().delete(topicName, false);
+        }
     }
 
     @Test(dataProvider = "singleActiveConsumerTypes")
