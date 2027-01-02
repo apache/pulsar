@@ -26,6 +26,8 @@ import lombok.ToString;
  *
  * <p>When chunking is enabled, the producer splits a payload larger than the
  * configured chunk size into smaller pieces that are reassembled by the consumer.
+ * Enabling chunking disables batching by default. Producer creation fails if a
+ * {@link BatchingPolicy} explicitly enables batching as well.
  *
  * <p>Use {@link #ofDisabled()} to opt out, or {@link #builder()} to enable with a
  * specific chunk size.

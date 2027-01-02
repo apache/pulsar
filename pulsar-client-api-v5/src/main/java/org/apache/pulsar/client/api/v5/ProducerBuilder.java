@@ -168,6 +168,10 @@ public interface ProducerBuilder<T> {
     /**
      * Enable chunking for large messages that exceed the broker's max message size.
      *
+     * <p>Enabling chunking turns off the default batching policy. If you explicitly enable
+     * batching with {@link #batchingPolicy(BatchingPolicy)} as well, producer creation fails with
+     * {@link PulsarClientException.InvalidConfigurationException} regardless of the order of the calls.
+     *
      * @param policy the chunking policy
      * @return this builder instance for chaining
      */
