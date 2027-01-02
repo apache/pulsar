@@ -75,6 +75,7 @@ import org.apache.bookkeeper.client.BookKeeper;
 import org.apache.bookkeeper.client.LedgerHandle;
 import org.apache.bookkeeper.client.api.OpenBuilder;
 import org.apache.bookkeeper.mledger.AsyncCallbacks;
+import org.apache.bookkeeper.mledger.Entry;
 import org.apache.bookkeeper.mledger.ManagedCursor;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
 import org.apache.bookkeeper.mledger.ManagedLedgerInfo;
@@ -97,6 +98,7 @@ import org.apache.pulsar.broker.service.Topic;
 import org.apache.pulsar.broker.service.persistent.PersistentSubscription;
 import org.apache.pulsar.broker.service.persistent.PersistentTopic;
 import org.apache.pulsar.broker.service.persistent.SystemTopic;
+import org.apache.pulsar.broker.service.plugin.EntryFilter;
 import org.apache.pulsar.client.admin.LongRunningProcessStatus;
 import org.apache.pulsar.client.api.CompressionType;
 import org.apache.pulsar.client.api.Consumer;
@@ -115,6 +117,7 @@ import org.apache.pulsar.client.api.Range;
 import org.apache.pulsar.client.api.RawMessage;
 import org.apache.pulsar.client.api.RawReader;
 import org.apache.pulsar.client.api.Reader;
+import org.apache.pulsar.client.api.ReaderBuilder;
 import org.apache.pulsar.client.api.Schema;
 import org.apache.pulsar.client.api.SubscriptionInitialPosition;
 import org.apache.pulsar.client.api.SubscriptionMode;
@@ -135,6 +138,7 @@ import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.policies.data.BacklogQuota;
 import org.apache.pulsar.common.policies.data.BacklogQuota.BacklogQuotaType;
 import org.apache.pulsar.common.policies.data.ClusterData;
+import org.apache.pulsar.common.policies.data.DispatchRate;
 import org.apache.pulsar.common.policies.data.InactiveTopicDeleteMode;
 import org.apache.pulsar.common.policies.data.InactiveTopicPolicies;
 import org.apache.pulsar.common.policies.data.PersistentTopicInternalStats;
@@ -3593,6 +3597,317 @@ public class CompactionTest extends MockedPulsarServiceBaseTest {
                 assertEquals(((ReaderImpl<String>) reader).getConsumer().numMessagesInQueue(), 1));
         assertFalse(reader.hasReachedEndOfTopic(), "The message inside of the range is not read yet");
         assertEquals(reader.readNext(10, TimeUnit.SECONDS).getValue(), "inside");
+    }
+
+    @DataProvider(name = "maxReadBatchSize")
+    public Object[][] maxReadBatchSize() {
+        return new Object[][]{{1}, {100}};
+    }
+
+    @Test(timeOut = 60000, dataProvider = "maxReadBatchSize")
+    public void testEndOfTopicWhenLastCompactedMessageIsOutsideOfKeyHashRange(int maxReadBatchSize) throws Exception {
+        final var topic = newUniqueName("persistent://my-tenant/my-ns/compacted-key-hash-range-end-of-topic");
+        final var defaultMaxReadBatchSize = conf.getDispatcherMaxReadBatchSize();
+        conf.setDispatcherMaxReadBatchSize(maxReadBatchSize);
+        try {
+            @Cleanup final var producer = pulsarClient.newProducer(Schema.STRING).topic(topic).enableBatching(false)
+                    .create();
+            producer.newMessage().key(keyInLowerHashRange(true)).value("inside").send();
+            // The compaction removes this one. It stays in the backlog, but it is never read.
+            producer.newMessage().key(keyInLowerHashRange(false)).value("outside-1").send();
+            producer.newMessage().key(keyInLowerHashRange(false)).value("outside-2").send();
+            triggerAndWaitCompaction(topic);
+            admin.topics().terminateTopic(topic);
+
+            @Cleanup final var reader = createCompactedReaderOfLowerHashRange(topic);
+            assertEndOfTopicOnlyAfterReading(reader, "inside");
+            final var subscription = getSubscription(reader);
+            assertEquals(subscription.getNumberOfEntriesInBacklog(true), 0);
+        } finally {
+            conf.setDispatcherMaxReadBatchSize(defaultMaxReadBatchSize);
+        }
+    }
+
+    @Test(timeOut = 60000)
+    public void testEndOfTopicWhenLastMessageInKeyHashRangeIsTrimmed() throws Exception {
+        final var topic = newUniqueName("persistent://my-tenant/my-ns/compacted-key-hash-range-trimmed-ledger");
+        publishAndTrimMessageInLowerHashRange(topic);
+
+        @Cleanup final var reader = createCompactedReaderOfLowerHashRange(topic);
+        assertEndOfTopicOnlyAfterReading(reader, "inside");
+    }
+
+    /**
+     * Publishes "inside" and "outside", compacts and terminates the topic, and trims the ledger of "inside", so that
+     * this message is only left in the compacted ledger.
+     *
+     * @return the position of "outside"
+     */
+    private Position publishAndTrimMessageInLowerHashRange(String topic) throws Exception {
+        @Cleanup final var producer = pulsarClient.newProducer(Schema.STRING).topic(topic).enableBatching(false)
+                .create();
+        final var insideId = (MessageIdAdv) producer.newMessage().key(keyInLowerHashRange(true)).value("inside")
+                .send();
+        // Put the message outside of the range into a second ledger, and keep only this ledger after the compaction
+        final var ml = (ManagedLedgerImpl) getPersistentTopic(topic).getManagedLedger();
+        ml.getConfig().setMaxEntriesPerLedger(1);
+        ml.getConfig().setMinimumRolloverTime(0, TimeUnit.MILLISECONDS);
+        ml.rollCurrentLedgerIfFull();
+        Awaitility.await().untilAsserted(() -> assertEquals(ml.getLedgersInfo().size(), 2));
+        admin.topics().createSubscription(topic, "keep-second-ledger", MessageId.earliest);
+        final var outsideId = (MessageIdAdv) producer.newMessage().key(keyInLowerHashRange(false)).value("outside")
+                .send();
+        triggerAndWaitCompaction(topic);
+        getPersistentTopic(topic).getSubscription("keep-second-ledger").getCursor()
+                .markDelete(PositionFactory.create(insideId.getLedgerId(), insideId.getEntryId()));
+        Awaitility.await().untilAsserted(() -> {
+            final var trimFuture = new CompletableFuture<Void>();
+            ml.trimConsumedLedgersInBackground(trimFuture);
+            trimFuture.get();
+            assertFalse(ml.getLedgersInfo().containsKey(insideId.getLedgerId()));
+        });
+        assertTrue(ml.getLedgersInfo().containsKey(outsideId.getLedgerId()));
+        admin.topics().terminateTopic(topic);
+        return PositionFactory.create(outsideId.getLedgerId(), outsideId.getEntryId());
+    }
+
+    @Test(timeOut = 60000)
+    public void testRescheduledMessageIsNotSkippedWhenLastMessageIsOutsideOfKeyHashRange() throws Exception {
+        final var topic = newUniqueName("persistent://my-tenant/my-ns/compacted-key-hash-range-rescheduled");
+        @Cleanup final var producer = pulsarClient.newProducer(Schema.STRING).topic(topic).enableBatching(false)
+                .create();
+        @Cleanup final var reader = createCompactedReaderOfLowerHashRange(topic);
+        final var rescheduled = new AtomicBoolean();
+        final var filter = Mockito.mock(EntryFilter.class);
+        Mockito.when(filter.filterEntry(Mockito.any(), Mockito.any())).thenAnswer(__ ->
+                rescheduled.compareAndSet(false, true) ? EntryFilter.FilterResult.RESCHEDULE
+                        : EntryFilter.FilterResult.ACCEPT);
+        final var subscription = getSubscription(reader);
+        FieldUtils.writeField(subscription.getDispatcher(), "entryFilters", List.of(filter), true);
+
+        producer.newMessage().key(keyInLowerHashRange(true)).value("inside").send();
+        producer.newMessage().key(keyInLowerHashRange(false)).value("outside").send();
+        admin.topics().terminateTopic(topic);
+        assertEndOfTopicOnlyAfterReading(reader, "inside");
+        assertTrue(rescheduled.get());
+    }
+
+    @Test(timeOut = 60000)
+    public void testEndOfTopicIsNotReportedBeforeRescheduledMessageOfTrimmedLedgerIsRedelivered() throws Exception {
+        final var topic = newUniqueName("persistent://my-tenant/my-ns/compacted-key-hash-range-rescheduled-trimmed");
+        final var outsidePosition = publishAndTrimMessageInLowerHashRange(topic);
+        final var filter = Mockito.mock(EntryFilter.class);
+        Mockito.when(filter.filterEntry(Mockito.any(), Mockito.any()))
+                .thenReturn(EntryFilter.FilterResult.RESCHEDULE, EntryFilter.FilterResult.ACCEPT);
+        final var defaultRescheduleDelay = conf.getDispatcherEntryFilterRescheduledMessageDelay();
+        // Trigger redelivery explicitly after checking that the reader hasn't reached the end.
+        conf.setDispatcherEntryFilterRescheduledMessageDelay(120_000);
+        try {
+            @Cleanup final var reader = createCompactedReaderOfLowerHashRange(topic, filter);
+            final var subscription = getSubscription(reader);
+            Awaitility.await().untilAsserted(() ->
+                    assertTrue(subscription.getCursor().getReadPosition().compareTo(outsidePosition) > 0));
+            Mockito.verify(filter).filterEntry(Mockito.any(), Mockito.any());
+            Awaitility.await().during(1, TimeUnit.SECONDS).atMost(5, TimeUnit.SECONDS).untilAsserted(() -> {
+                assertFalse(reader.hasReachedEndOfTopic());
+                assertEquals(subscription.getNumberOfEntriesInBacklog(true), 1);
+            });
+            ((ReaderImpl<String>) reader).getConsumer().redeliverUnacknowledgedMessages();
+            assertEndOfTopicOnlyAfterReading(reader, "inside");
+        } finally {
+            conf.setDispatcherEntryFilterRescheduledMessageDelay(defaultRescheduleDelay);
+        }
+    }
+
+    @Test(timeOut = 60000)
+    public void testRescheduledMessageIsNotSkippedAfterFilterFailure() throws Exception {
+        final var topic = newUniqueName("persistent://my-tenant/my-ns/compacted-key-hash-range-filter-failure");
+        @Cleanup final var producer = pulsarClient.newProducer(Schema.STRING).topic(topic).enableBatching(false)
+                .create();
+        producer.newMessage().key(keyInLowerHashRange(true)).value("rescheduled").send();
+        producer.newMessage().key(keyInLowerHashRange(true)).value("rejected").send();
+        producer.newMessage().key(keyInLowerHashRange(false)).value("outside").send();
+        admin.topics().terminateTopic(topic);
+
+        // The filter fails for the second message in the same read in which it reschedules the first one. The read is
+        // retried from the second message on before the first one is redelivered.
+        final var filter = Mockito.mock(EntryFilter.class);
+        Mockito.when(filter.filterEntry(Mockito.any(), Mockito.any()))
+                .thenReturn(EntryFilter.FilterResult.RESCHEDULE)
+                .thenThrow(new RuntimeException("filter failure"))
+                .thenReturn(EntryFilter.FilterResult.REJECT, EntryFilter.FilterResult.ACCEPT);
+        final var defaultMaxReadBatchSize = conf.getDispatcherMaxReadBatchSize();
+        final var defaultReadFailureBackoff = conf.getDispatcherReadFailureBackoffInitialTimeInMs();
+        conf.setDispatcherMaxReadBatchSize(100);
+        conf.setDispatcherReadFailureBackoffInitialTimeInMs(10);
+        try {
+            @Cleanup final var reader = createCompactedReaderOfLowerHashRange(topic, filter);
+            assertEndOfTopicOnlyAfterReading(reader, "rescheduled");
+        } finally {
+            conf.setDispatcherMaxReadBatchSize(defaultMaxReadBatchSize);
+            conf.setDispatcherReadFailureBackoffInitialTimeInMs(defaultReadFailureBackoff);
+        }
+    }
+
+    @Test(timeOut = 60000)
+    public void testRedeliveredMessageIsNotSkippedWhenLastMessageIsOutsideOfKeyHashRange() throws Exception {
+        final var topic = newUniqueName("persistent://my-tenant/my-ns/compacted-key-hash-range-redelivery");
+        @Cleanup final var producer = pulsarClient.newProducer(Schema.STRING).topic(topic).enableBatching(false)
+                .create();
+        producer.newMessage().key(keyInLowerHashRange(true)).value("inside-1").send();
+        producer.newMessage().key(keyInLowerHashRange(true)).value("inside-2").send();
+        producer.newMessage().key(keyInLowerHashRange(false)).value("outside").send();
+        admin.topics().terminateTopic(topic);
+
+        @Cleanup final var reader = compactedReaderOfLowerHashRange(topic).receiverQueueSize(3).create();
+        final var consumer = ((ReaderImpl<String>) reader).getConsumer();
+        final var subscription = getSubscription(reader);
+        final var lastPosition = getPersistentTopic(topic).getLastPosition();
+        Awaitility.await().untilAsserted(() -> {
+            assertEquals(consumer.numMessagesInQueue(), 2);
+            assertTrue(subscription.getCursor().getReadPosition().compareTo(lastPosition) > 0);
+        });
+
+        // The two messages used two of the three permits, and the paused consumer doesn't add new ones. So only the
+        // first message is sent again.
+        consumer.pause();
+        consumer.redeliverUnacknowledgedMessages();
+        assertEquals(reader.readNext(10, TimeUnit.SECONDS).getValue(), "inside-1");
+        Awaitility.await().during(1, TimeUnit.SECONDS).atMost(5, TimeUnit.SECONDS)
+                .until(() -> subscription.getNumberOfEntriesInBacklog(true) == 2);
+
+        consumer.resume();
+        assertEndOfTopicOnlyAfterReading(reader, "inside-2");
+    }
+
+    @Test(timeOut = 60000)
+    public void testReadStartedBeforeRedeliveryDoesNotSkipRedeliveredMessage() throws Exception {
+        final var topic = newUniqueName("persistent://my-tenant/my-ns/compacted-key-hash-range-read-before-redelivery");
+        @Cleanup final var producer = pulsarClient.newProducer(Schema.STRING).topic(topic).enableBatching(false)
+                .create();
+        final var insideId = (MessageIdAdv) producer.newMessage().key(keyInLowerHashRange(true)).value("inside")
+                .send();
+        producer.newMessage().key(keyInLowerHashRange(false)).value("outside").send();
+        triggerAndWaitCompaction(topic);
+        admin.topics().terminateTopic(topic);
+
+        // Hold back the second read of the compacted ledger, which reads the message outside of the range
+        final var persistentTopic = getPersistentTopic(topic);
+        final var compactionService = spy(persistentTopic.getTopicCompactionService());
+        FieldUtils.writeDeclaredField(persistentTopic, "topicCompactionService", compactionService, true);
+        final var reads = new AtomicInteger();
+        final var heldRead = new CompletableFuture<Void>();
+        doAnswer(invocation -> {
+            @SuppressWarnings("unchecked")
+            final var read = (CompletableFuture<List<Entry>>) invocation.callRealMethod();
+            return reads.incrementAndGet() == 2 ? read.thenCombine(heldRead, (entries, __) -> entries) : read;
+        }).when(compactionService).readCompactedEntries(any(), anyInt());
+
+        final var namespace = "my-tenant/my-ns";
+        final var defaultMaxReadBatchSize = conf.getDispatcherMaxReadBatchSize();
+        conf.setDispatcherMaxReadBatchSize(1);
+        try {
+            @Cleanup final var reader = createCompactedReaderOfLowerHashRange(topic);
+            final var consumer = ((ReaderImpl<String>) reader).getConsumer();
+            final var subscription = getSubscription(reader);
+            Awaitility.await().untilAsserted(() -> {
+                assertEquals(consumer.numMessagesInQueue(), 1);
+                assertEquals(reads.get(), 2);
+            });
+
+            // Use up the dispatch quota, so that the redelivery doesn't start a new read
+            admin.namespaces().setSubscriptionDispatchRate(namespace, DispatchRate.builder()
+                    .dispatchThrottlingRateInMsg(1).ratePeriodInSecond(3600).build());
+            final var dispatcher = subscription.getDispatcher();
+            Awaitility.await().until(() -> dispatcher.getRateLimiter().isPresent()
+                    && dispatcher.getRateLimiter().get().getDispatchRateOnMsg() == 1);
+            dispatcher.getRateLimiter().get().consumeDispatchQuota(1, 0);
+            consumer.redeliverUnacknowledgedMessages();
+            final var insidePosition = PositionFactory.create(insideId.getLedgerId(), insideId.getEntryId());
+            Awaitility.await().until(() ->
+                    subscription.getCursor().getReadPosition().compareTo(insidePosition) <= 0);
+
+            // The held read completes after the redelivery rewound the cursor. "inside" is not sent again yet.
+            heldRead.complete(null);
+            Awaitility.await().during(1, TimeUnit.SECONDS).atMost(5, TimeUnit.SECONDS).untilAsserted(() -> {
+                assertFalse(reader.hasReachedEndOfTopic());
+                assertEquals(subscription.getNumberOfEntriesInBacklog(true), 2);
+            });
+
+            admin.namespaces().removeSubscriptionDispatchRate(namespace);
+            assertEndOfTopicOnlyAfterReading(reader, "inside");
+        } finally {
+            heldRead.complete(null);
+            admin.namespaces().removeSubscriptionDispatchRate(namespace);
+            conf.setDispatcherMaxReadBatchSize(defaultMaxReadBatchSize);
+        }
+    }
+
+    @Test(timeOut = 60000)
+    public void testEndOfTopicIsNotReportedBeforeLastBatchInKeyHashRangeIsRead() throws Exception {
+        final var topic = newUniqueName("persistent://my-tenant/my-ns/compacted-key-hash-range-partial-batch");
+        @Cleanup final var producer = pulsarClient.newProducer(Schema.STRING).topic(topic)
+                .batchingMaxPublishDelay(1, TimeUnit.HOURS).create();
+        producer.newMessage().key(keyInLowerHashRange(true)).value("inside-1").sendAsync();
+        producer.newMessage().key(keyInLowerHashRange(true)).value("inside-2").sendAsync();
+        producer.flush();
+        producer.newMessage().key(keyInLowerHashRange(false)).value("outside").sendAsync();
+        producer.flush();
+        admin.topics().terminateTopic(topic);
+
+        @Cleanup final var reader = createCompactedReaderOfLowerHashRange(topic);
+        final var message = reader.readNext(10, TimeUnit.SECONDS);
+        assertEquals(message.getValue(), "inside-1");
+        assertEquals(((MessageIdAdv) message.getMessageId()).getBatchSize(), 2);
+        assertEndOfTopicOnlyAfterReading(reader, "inside-2");
+    }
+
+    private static String keyInLowerHashRange(boolean inside) {
+        return IntStream.range(0, 100).mapToObj(i -> "key-" + i).collect(Collectors.partitioningBy(
+                key -> Murmur3_32Hash.getInstance().makeHash(key.getBytes(StandardCharsets.UTF_8))
+                        % StickyKeyConsumerSelector.DEFAULT_RANGE_SIZE
+                        <= StickyKeyConsumerSelector.DEFAULT_RANGE_SIZE / 2)).get(inside).get(0);
+    }
+
+    private ReaderBuilder<String> compactedReaderOfLowerHashRange(String topic) {
+        return pulsarClient.newReader(Schema.STRING).topic(topic).startMessageId(MessageId.earliest)
+                .readCompacted(true).keyHashRange(Range.of(0, StickyKeyConsumerSelector.DEFAULT_RANGE_SIZE / 2));
+    }
+
+    private Reader<String> createCompactedReaderOfLowerHashRange(String topic) throws PulsarClientException {
+        return compactedReaderOfLowerHashRange(topic).create();
+    }
+
+    /**
+     * Creates a reader whose dispatcher has the entry filter from its first read on.
+     */
+    private Reader<String> createCompactedReaderOfLowerHashRange(String topic, EntryFilter filter) throws Exception {
+        final var entryFilterProvider = pulsar.getBrokerService().getEntryFilterProvider();
+        FieldUtils.writeField(entryFilterProvider, "brokerEntryFilters", List.of(filter), true);
+        try {
+            return createCompactedReaderOfLowerHashRange(topic);
+        } finally {
+            FieldUtils.writeField(entryFilterProvider, "brokerEntryFilters", List.of(), true);
+        }
+    }
+
+    private PersistentTopic getPersistentTopic(String topic) throws Exception {
+        return (PersistentTopic) pulsar.getBrokerService().getTopicIfExists(topic).get().orElseThrow();
+    }
+
+    private PersistentSubscription getSubscription(Reader<String> reader) throws Exception {
+        return getPersistentTopic(reader.getTopic())
+                .getSubscription(((ReaderImpl<String>) reader).getConsumer().getSubscription());
+    }
+
+    private void assertEndOfTopicOnlyAfterReading(Reader<String> reader, String value) throws PulsarClientException {
+        Awaitility.await().untilAsserted(() ->
+                assertEquals(((ReaderImpl<String>) reader).getConsumer().numMessagesInQueue(), 1));
+        // Leave the broker some time to read the message outside of the range as well
+        Awaitility.await().during(1, TimeUnit.SECONDS).atMost(5, TimeUnit.SECONDS)
+                .until(() -> !reader.hasReachedEndOfTopic());
+        assertEquals(reader.readNext(10, TimeUnit.SECONDS).getValue(), value);
+        Awaitility.await().atMost(10, TimeUnit.SECONDS).until(reader::hasReachedEndOfTopic);
     }
 
     @Test(timeOut = 60000)
