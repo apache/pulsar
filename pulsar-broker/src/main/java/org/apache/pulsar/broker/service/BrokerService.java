@@ -286,9 +286,24 @@ public class BrokerService implements Closeable {
     private final Map<String, CompletableFuture<Optional<Topic>>> topics = new ConcurrentHashMap<>();
 
     // A topic can reach the cache-cleanup path through both its close callback and bundle cleanup.
-    // Keep only one cleanup active for a topic future so re-entrant unload listeners cannot duplicate side effects.
-    private final Set<CompletableFuture<Optional<Topic>>> topicCacheRemovalsInProgress =
-            ConcurrentHashMap.newKeySet();
+    // Keep only one cleanup active for a topic future so re-entrant unload listeners cannot duplicate side effects,
+    // while non-reentrant callers asynchronously join the in-progress removal completion future.
+    private final ConcurrentHashMap<CompletableFuture<Optional<Topic>>, InProgressTopicCacheRemoval>
+            topicCacheRemovalsInProgress = new ConcurrentHashMap<>();
+
+    private static final class InProgressTopicCacheRemoval {
+        private final CompletableFuture<Void> completionFuture = new CompletableFuture<>();
+        private final Thread ownerThread;
+        private boolean notifyingUnloadListeners;
+
+        private InProgressTopicCacheRemoval(Thread ownerThread) {
+            this.ownerThread = ownerThread;
+        }
+
+        private boolean isReentrantListenerCall() {
+            return Thread.currentThread() == ownerThread && notifyingUnloadListeners;
+        }
+    }
 
     private final Map<String, PulsarClient> replicationClients = new ConcurrentHashMap<>();
     // PIP-478: clusters already warned about a stale PIP-337 factory selection, so the WARN fires once.
@@ -3994,16 +4009,41 @@ public class BrokerService implements Closeable {
                 return;
             }
             boolean fenced = topicRef.get() instanceof AbstractTopic abstractTopic && abstractTopic.isFenced();
-            if (closeFailedTopics ? !fenced : topicRef.get().isTransferring()) {
-                forceCloseTopicThatFailedToUnload(serviceUnit, topic, topicRef.get());
-            } else if (!fenced) {
+            boolean shouldForceClose = closeFailedTopics ? !fenced : topicRef.get().isTransferring();
+            if (!shouldForceClose && !fenced) {
                 return;
             }
-            log.info()
-                    .attr("value", serviceUnit.toString())
-                    .attr("topic", topic)
-                    .log("Clean unloaded topic from cache.");
-            removeTopicFromCache(topic, serviceUnit, topicFuture);
+            // Claim removal before starting force-close so its callback cannot take over cache cleanup and let
+            // cleanUnloadedTopicFromCache() return while topicFuture is still cached. Keep the topic cached while
+            // starting the close to avoid exposing the old managed ledger to a concurrent reload; any
+            // removeTopicFromCache() call from close() joins this removal's completion future so closeFuture still
+            // completes after cache eviction.
+            InProgressTopicCacheRemoval removal = new InProgressTopicCacheRemoval(Thread.currentThread());
+            if (topicCacheRemovalsInProgress.putIfAbsent(topicFuture, removal) != null) {
+                log.debug()
+                        .attr("topic", topic)
+                        .log("Skip removing topic from cache since cleanup is already in progress.");
+                return;
+            }
+            Throwable failure = null;
+            try {
+                if (topics.get(topic) != topicFuture) {
+                    return;
+                }
+                if (shouldForceClose) {
+                    forceCloseTopicThatFailedToUnload(serviceUnit, topic, topicRef.get());
+                }
+                log.info()
+                        .attr("value", serviceUnit.toString())
+                        .attr("topic", topic)
+                        .log("Clean unloaded topic from cache.");
+                removeTopicFromCacheClaimed(topic, serviceUnit, topicFuture, removal);
+            } catch (Throwable t) {
+                failure = t;
+                throw t;
+            } finally {
+                completeTopicCacheRemoval(topicFuture, removal, failure);
+            }
         });
     }
 
@@ -4051,78 +4091,136 @@ public class BrokerService implements Closeable {
      * @return A CompletableFuture that completes when the operation is done.
      */
     public CompletableFuture<Void> removeTopicFromCache(AbstractTopic topic) {
+        CompletableFuture<Optional<Topic>> createTopicFuture = topic.getCreateFuture();
+        if (createTopicFuture == null) {
+            log.debug()
+                    .attr("topic", topic.getName())
+                    .log("Skip removing topic from cache without its expected future.");
+            return CompletableFuture.completedFuture(null);
+        }
+        InProgressTopicCacheRemoval inProgress = topicCacheRemovalsInProgress.get(createTopicFuture);
+        if (inProgress != null) {
+            if (inProgress.isReentrantListenerCall()) {
+                log.debug()
+                        .attr("topic", topic.getName())
+                        .log("Skip removing topic from cache during reentrant unload listener.");
+                return CompletableFuture.completedFuture(null);
+            }
+            log.debug()
+                    .attr("topic", topic.getName())
+                    .log("Join in-progress topic cache removal.");
+            return inProgress.completionFuture.copy();
+        }
         TopicName topicName = TopicName.get(topic.getName());
         return pulsar.getNamespaceService().getBundleAsync(topicName)
-                .thenAccept(namespaceBundle -> {
-                    removeTopicFromCache(topic.getName(), namespaceBundle, topic.getCreateFuture());
-                });
+                .thenCompose(namespaceBundle ->
+                        removeTopicFromCache(topic.getName(), namespaceBundle, createTopicFuture));
     }
 
-    private void removeTopicFromCache(String topic, NamespaceBundle namespaceBundle,
-                                     CompletableFuture<Optional<Topic>> createTopicFuture) {
+    private CompletableFuture<Void> removeTopicFromCache(String topic, NamespaceBundle namespaceBundle,
+                                                         CompletableFuture<Optional<Topic>> createTopicFuture) {
         if (createTopicFuture == null) {
             log.debug()
                     .attr("topic", topic)
                     .log("Skip removing topic from cache without its expected future.");
-            return;
+            return CompletableFuture.completedFuture(null);
         }
-        if (!topicCacheRemovalsInProgress.add(createTopicFuture)) {
+        InProgressTopicCacheRemoval removal = new InProgressTopicCacheRemoval(Thread.currentThread());
+        InProgressTopicCacheRemoval existing = topicCacheRemovalsInProgress.putIfAbsent(createTopicFuture, removal);
+        if (existing != null) {
+            if (existing.isReentrantListenerCall()) {
+                log.debug()
+                        .attr("topic", topic)
+                        .log("Skip removing topic from cache during reentrant unload listener.");
+                return CompletableFuture.completedFuture(null);
+            }
             log.debug()
                     .attr("topic", topic)
-                    .log("Skip removing topic from cache since cleanup is already in progress.");
+                    .log("Join in-progress topic cache removal.");
+            return existing.completionFuture.copy();
+        }
+        Throwable failure = null;
+        try {
+            removeTopicFromCacheClaimed(topic, namespaceBundle, createTopicFuture, removal);
+        } catch (Throwable t) {
+            failure = t;
+            throw t;
+        } finally {
+            completeTopicCacheRemoval(createTopicFuture, removal, failure);
+        }
+        return removal.completionFuture.copy();
+    }
+
+    private void completeTopicCacheRemoval(CompletableFuture<Optional<Topic>> topicFuture,
+                                           InProgressTopicCacheRemoval removal,
+                                           Throwable failure) {
+        topicCacheRemovalsInProgress.remove(topicFuture, removal);
+        if (failure != null) {
+            removal.completionFuture.completeExceptionally(failure);
+        } else {
+            removal.completionFuture.complete(null);
+        }
+    }
+
+    private void removeTopicFromCacheClaimed(String topic, NamespaceBundle namespaceBundle,
+                                             CompletableFuture<Optional<Topic>> createTopicFuture,
+                                             InProgressTopicCacheRemoval removal) {
+        if (topics.get(topic) != createTopicFuture) {
+            // A stale close/unload callback must not emit unload side effects for a superseded topic future.
+            log.debug()
+                    .attr("topic", topic)
+                    .log("Skip removing topic from cache since it was already removed or superseded.");
             return;
         }
-        try {
-            if (topics.get(topic) != createTopicFuture) {
-                // A stale close/unload callback must not emit unload side effects for a superseded topic future.
-                log.debug()
-                        .attr("topic", topic)
-                        .log("Skip removing topic from cache since it was already removed or superseded.");
-                return;
-            }
-            String bundleName = namespaceBundle.toString();
-            String namespaceName = TopicName.get(topic).getNamespaceObject().toString();
+        String bundleName = namespaceBundle.toString();
+        String namespaceName = TopicName.get(topic).getNamespaceObject().toString();
 
-            topicEventsDispatcher.notify(topic, TopicEvent.UNLOAD, EventStage.BEFORE);
+        notifyUnloadStage(removal, topic, EventStage.BEFORE);
 
-            synchronized (multiLayerTopicsMap) {
-                final var namespaceMap = multiLayerTopicsMap.get(namespaceName);
-                if (namespaceMap != null) {
-                    final var bundleMap = namespaceMap.get(bundleName);
-                    if (bundleMap != null) {
-                        bundleMap.remove(topic);
-                        if (bundleMap.isEmpty()) {
-                            namespaceMap.remove(bundleName);
-                        }
-                    }
-
-                    if (namespaceMap.isEmpty()) {
-                        multiLayerTopicsMap.remove(namespaceName);
-                        final ClusterReplicationMetrics clusterReplicationMetrics = pulsarStats
-                                .getClusterReplicationMetrics();
-                        replicationClients.forEach((cluster, client) -> {
-                            clusterReplicationMetrics.remove(clusterReplicationMetrics.getKeyName(namespaceName,
-                                    cluster));
-                        });
+        synchronized (multiLayerTopicsMap) {
+            final var namespaceMap = multiLayerTopicsMap.get(namespaceName);
+            if (namespaceMap != null) {
+                final var bundleMap = namespaceMap.get(bundleName);
+                if (bundleMap != null) {
+                    bundleMap.remove(topic);
+                    if (bundleMap.isEmpty()) {
+                        namespaceMap.remove(bundleName);
                     }
                 }
-            }
 
-            Compactor compactor = pulsar.getNullableCompactor();
-            if (compactor != null) {
-                compactor.getStats().removeTopic(topic);
+                if (namespaceMap.isEmpty()) {
+                    multiLayerTopicsMap.remove(namespaceName);
+                    final ClusterReplicationMetrics clusterReplicationMetrics = pulsarStats
+                            .getClusterReplicationMetrics();
+                    replicationClients.forEach((cluster, client) -> {
+                        clusterReplicationMetrics.remove(clusterReplicationMetrics.getKeyName(namespaceName,
+                                cluster));
+                    });
+                }
             }
-            forgetSegmentLoad(topic);
+        }
 
-            if (!topics.remove(topic, createTopicFuture)) {
-                log.debug()
-                        .attr("topic", topic)
-                        .log("Skip unload success because the cache entry was already removed or superseded.");
-                return;
-            }
-            topicEventsDispatcher.notify(topic, TopicEvent.UNLOAD, EventStage.SUCCESS);
+        Compactor compactor = pulsar.getNullableCompactor();
+        if (compactor != null) {
+            compactor.getStats().removeTopic(topic);
+        }
+        forgetSegmentLoad(topic);
+
+        if (!topics.remove(topic, createTopicFuture)) {
+            log.debug()
+                    .attr("topic", topic)
+                    .log("Skip unload success because the cache entry was already removed or superseded.");
+            return;
+        }
+        notifyUnloadStage(removal, topic, EventStage.SUCCESS);
+    }
+
+    private void notifyUnloadStage(InProgressTopicCacheRemoval removal, String topic, EventStage stage) {
+        removal.notifyingUnloadListeners = true;
+        try {
+            topicEventsDispatcher.notify(topic, TopicEvent.UNLOAD, stage);
         } finally {
-            topicCacheRemovalsInProgress.remove(createTopicFuture);
+            removal.notifyingUnloadListeners = false;
         }
     }
 
