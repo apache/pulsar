@@ -48,6 +48,7 @@ import io.netty.channel.ChannelPromise;
 import io.netty.util.ReferenceCountUtil;
 import io.netty.util.Timeout;
 import io.netty.util.Timer;
+import io.netty.util.TimerTask;
 import io.netty.util.concurrent.EventExecutor;
 import io.netty.util.concurrent.ImmediateEventExecutor;
 import java.nio.charset.StandardCharsets;
@@ -2468,6 +2469,99 @@ public class ConsumerImplTest {
         } finally {
             message.release();
         }
+    }
+
+    private List<MessageId> splitChunkedPayload() {
+        consumer.expireTimeOfIncompleteChunkedMessageMillis = 0L;
+        ClientCnx cnx = consumer.getClientCnx();
+        deliverChunk(cnx, "split", 0, 2, 4, CompressionType.NONE, 4, new byte[]{0, 1});
+        deliverChunk(cnx, "split", 1, 2, 4, CompressionType.NONE, 4, new byte[]{2, 3});
+        Awaitility.await().untilAsserted(() -> assertThat(consumer.numMessagesInQueue()).isOne());
+
+        // Use the assembled message as the input to getMessageAt, as a custom payload processor would.
+        @Cleanup("release")
+        MessageImpl<byte[]> assembled = (MessageImpl<byte[]>) consumer.incomingMessages.poll();
+        @Cleanup("recycle")
+        MessagePayloadContextImpl context = MessagePayloadContextImpl.get(null, assembled.getMessageBuilder(),
+                (ChunkMessageIdImpl) assembled.getMessageId(), consumer, 0, null, DEFAULT_CONSUMER_EPOCH);
+        byte[] data = assembled.getData();
+        List<MessageId> ids = new ArrayList<>();
+        for (int i = 0; i < data.length; i++) {
+            @Cleanup("release")
+            MessagePayload part = MessagePayloadImpl.create(Unpooled.wrappedBuffer(data, i, 1));
+            @Cleanup("release")
+            Message<byte[]> message = context.getMessageAt(i, data.length, part, false, Schema.BYTES);
+            ids.add(message.getMessageId());
+        }
+        return ids;
+    }
+
+    @Test
+    public void testSplitChunkedPayloadAcknowledgesAllChunks() throws Exception {
+        consumerConf.setAcknowledgementsGroupTimeMicros(0);
+        setupReadySharedConsumer(PERSISTENT_TOPIC, consumerConf);
+        List<MessageId> ids = splitChunkedPayload();
+        List<BaseCommand> commands = captureWrittenCommands();
+        for (int i = 0; i < ids.size() - 1; i++) {
+            consumer.acknowledge(ids.get(i));
+            assertThat(consumer.unAckedChunkedMessageIdSequenceMap).as("partially acknowledged payload").hasSize(1);
+        }
+        consumer.acknowledge(ids.get(ids.size() - 1));
+        assertThat(commands.get(commands.size() - 1).getAck().getMessageIdsList())
+                .as("the final acknowledgment must cover both chunks")
+                .extracting(MessageIdData::getEntryId).containsExactlyInAnyOrder(0L, 1L);
+        assertThat(consumer.unAckedChunkedMessageIdSequenceMap).isEmpty();
+    }
+
+    @Test
+    public void testSplitChunkedPayloadNegativeAckRedeliversAllChunks() throws Exception {
+        consumerConf.setNegativeAckRedeliveryBackoff(count -> 0);
+        setupReadySharedConsumer(PERSISTENT_TOPIC, consumerConf);
+        List<MessageId> ids = splitChunkedPayload();
+        List<BaseCommand> commands = captureWrittenCommands();
+        Timer timer = consumer.getClient().timer();
+        Timeout timeout = mock(Timeout.class);
+        ArgumentCaptor<TimerTask> task = ArgumentCaptor.forClass(TimerTask.class);
+        when(timer.newTimeout(task.capture(), Mockito.eq(0L), Mockito.eq(TimeUnit.MILLISECONDS))).thenReturn(timeout);
+        ids.forEach(consumer::negativeAcknowledge);
+        task.getValue().run(timeout);
+        assertThat(commands).hasSize(1);
+        assertThat(commands.get(0).getRedeliverUnacknowledgedMessages().getMessageIdsList())
+                .as("negative acknowledgment must redeliver both chunks")
+                .extracting(MessageIdData::getEntryId).containsExactlyInAnyOrder(0L, 1L);
+        assertThat(consumer.unAckedChunkedMessageIdSequenceMap).isEmpty();
+    }
+
+    @Test
+    public void testSplitChunkedPayloadAckTimeoutRedeliversAllChunks() throws Exception {
+        consumerConf.setAckTimeoutMillis(1000);
+        consumerConf.setTickDurationMillis(1000);
+        setupReadySharedConsumer(PERSISTENT_TOPIC, consumerConf);
+        List<MessageId> ids = splitChunkedPayload();
+        List<BaseCommand> commands = captureWrittenCommands();
+        ids.forEach(id -> consumer.trackMessage(id, 0));
+        ArgumentCaptor<TimerTask> task = ArgumentCaptor.forClass(TimerTask.class);
+        verify(consumer.getClient().timer()).newTimeout(task.capture(), Mockito.eq(1000L),
+                Mockito.eq(TimeUnit.MILLISECONDS));
+        Timeout timeout = mock(Timeout.class);
+        task.getValue().run(timeout);
+        task.getValue().run(timeout);
+        assertThat(commands).hasSize(1);
+        assertThat(commands.get(0).getRedeliverUnacknowledgedMessages().getMessageIdsList())
+                .as("ack timeout must redeliver both chunks")
+                .extracting(MessageIdData::getEntryId).containsExactlyInAnyOrder(0L, 1L);
+        assertThat(consumer.unAckedChunkedMessageIdSequenceMap).isEmpty();
+    }
+
+    @Test
+    public void testSplitChunkedPayloadMessageIdRoundTrip() throws Exception {
+        setupReadySharedConsumer(PERSISTENT_TOPIC);
+        MessageId id = splitChunkedPayload().get(2);
+        MessageIdAdv decoded = (MessageIdAdv) MessageId.fromByteArray(id.toByteArray());
+        assertThat(decoded.getBatchIndex()).isEqualTo(2);
+        assertThat(decoded.getBatchSize()).isEqualTo(4);
+        assertThat(decoded.getFirstChunkMessageId()).isEqualTo(new MessageIdImpl(1, 0, -1));
+        assertThat(consumer.unAckedChunkedMessageIdSequenceMap).containsKey(MessageIdAdvUtils.discardBatch(decoded));
     }
 
     /**

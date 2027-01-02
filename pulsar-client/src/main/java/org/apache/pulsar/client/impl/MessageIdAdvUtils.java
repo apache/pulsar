@@ -72,12 +72,19 @@ public class MessageIdAdvUtils {
         return msgId.getBatchIndex() >= 0 && msgId.getBatchSize() > 0;
     }
 
-    static MessageIdAdv discardBatch(MessageId messageId) {
-        if (messageId instanceof ChunkMessageIdImpl) {
-            return (MessageIdAdv) messageId;
+    static boolean isChunkedBatch(MessageIdAdv id) {
+        return id.getBatchIndex() >= 0 && id.getFirstChunkMessageId() != null;
+    }
+
+    static MessageIdImpl discardBatch(MessageId messageId) {
+        if (messageId instanceof ChunkMessageIdImpl chunk) {
+            return chunk;
         }
         MessageIdAdv msgId = (MessageIdAdv) messageId;
-        return new MessageIdImpl(msgId.getLedgerId(), msgId.getEntryId(), msgId.getPartitionIndex());
+        MessageIdImpl entry = new MessageIdImpl(msgId.getLedgerId(), msgId.getEntryId(), msgId.getPartitionIndex());
+        // A processor can split an assembled payload. Dropping the index must still identify the whole delivery.
+        return msgId.getFirstChunkMessageId() instanceof MessageIdImpl firstChunk
+                ? new ChunkMessageIdImpl(firstChunk, entry) : entry;
     }
 
     static MessageIdAdv prevMessageId(MessageIdAdv msgId) {
