@@ -19,6 +19,7 @@
 package org.apache.pulsar.functions.utils;
 
 import static org.apache.commons.lang3.StringUtils.isEmpty;
+import java.util.Locale;
 import java.util.Map;
 import lombok.CustomLog;
 import net.bytebuddy.description.type.TypeDefinition;
@@ -59,7 +60,7 @@ public class ValidatorUtils {
 
     private static SchemaType getBuiltinSchemaType(String schemaTypeOrClassName) {
         try {
-            return SchemaType.valueOf(schemaTypeOrClassName.toUpperCase());
+            return SchemaType.valueOf(schemaTypeOrClassName.toUpperCase(Locale.ROOT));
         } catch (IllegalArgumentException e) {
             // schemaType is not referring to builtin type
             return null;
