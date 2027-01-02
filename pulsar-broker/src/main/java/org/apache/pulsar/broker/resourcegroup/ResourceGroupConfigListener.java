@@ -21,12 +21,14 @@ package org.apache.pulsar.broker.resourcegroup;
 import static org.apache.pulsar.common.util.Runnables.catchingAndLoggingThrowables;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.Sets;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 import lombok.CustomLog;
@@ -34,6 +36,7 @@ import org.apache.pulsar.broker.PulsarService;
 import org.apache.pulsar.broker.resources.ResourceGroupResources;
 import org.apache.pulsar.client.admin.PulsarAdminException;
 import org.apache.pulsar.common.policies.data.ResourceGroup;
+import org.apache.pulsar.common.util.Backoff;
 import org.apache.pulsar.common.util.FutureUtil;
 import org.apache.pulsar.metadata.api.Notification;
 import org.apache.pulsar.metadata.api.NotificationType;
@@ -53,6 +56,10 @@ public class ResourceGroupConfigListener implements Consumer<Notification>, Auto
     private final PulsarService pulsarService;
     private final ResourceGroupResources rgResources;
     private final Runnable cancelListener;
+    private final FutureUtil.Sequencer<Void> loadSequencer = FutureUtil.Sequencer.create();
+    private final Backoff retryBackoff = Backoff.builder().initialDelay(Duration.ofMillis(500)).build();
+    // Guarded by this
+    private ScheduledFuture<?> loadRetry;
     // Guarded by this
     private ResourceGroupNamespaceConfigListener rgNamespaceConfigListener;
     // Guarded by this, together with deleteResourceGroup and the retry after the last unregister.
@@ -65,27 +72,59 @@ public class ResourceGroupConfigListener implements Consumer<Notification>, Auto
         this.pulsarService = pulsarService;
         this.rgResources = pulsarService.getPulsarResources().getResourcegroupResources();
         cancelListener = this.rgResources.getStore().registerCancellableListener(this);
-        execute(() -> loadAllResourceGroupsWithRetryAsync(0));
+        execute(this::loadAllResourceGroupsWithRetryAsync);
     }
 
-    private void loadAllResourceGroupsWithRetryAsync(long retry) {
-        loadAllResourceGroupsAsync().thenAccept(__ -> {
+    private void loadAllResourceGroupsWithRetryAsync() {
+        // A successful load must not clear a failure from a newer notification.
+        loadSequencer.sequential(() -> {
             synchronized (this) {
-                if (rgNamespaceConfigListener == null && !closed) {
-                    rgNamespaceConfigListener =
-                            new ResourceGroupNamespaceConfigListener(rgService, pulsarService, this);
+                if (closed) {
+                    return CompletableFuture.completedFuture(null);
                 }
             }
-        }).exceptionally(e -> {
-            long nextRetry = retry + 1;
-            long delay = 500 * nextRetry;
-            log.error()
-                    .attr("afterMs", delay)
-                    .exception(e)
-                    .log("Failed to load all resource groups during initialization, retrying later");
-            schedule(() -> loadAllResourceGroupsWithRetryAsync(nextRetry), delay);
-            return null;
+            return FutureUtil.supplySafely(this::loadAllResourceGroupsAsync)
+                    .thenRun(this::onResourceGroupsLoaded)
+                    .exceptionally(e -> {
+                        scheduleLoadRetry(e);
+                        return null;
+                    });
         });
+    }
+
+    private void onResourceGroupsLoaded() {
+        ResourceGroupNamespaceConfigListener listener;
+        synchronized (this) {
+            if (closed) {
+                return;
+            }
+            listener = rgNamespaceConfigListener;
+            if (listener == null) {
+                rgNamespaceConfigListener = new ResourceGroupNamespaceConfigListener(rgService, pulsarService, this);
+            }
+            if (loadRetry == null) {
+                return;
+            }
+            loadRetry.cancel(false);
+            loadRetry = null;
+            retryBackoff.reset();
+        }
+        // A new listener already loads all namespaces. An existing one may have missed registrations.
+        if (listener != null) {
+            listener.reloadAllNamespaceResourceGroups();
+        }
+    }
+
+    private synchronized void scheduleLoadRetry(Throwable error) {
+        if (closed) {
+            return;
+        }
+        if (loadRetry != null) {
+            loadRetry.cancel(false);
+        }
+        long delay = retryBackoff.next().toMillis();
+        log.error().attr("afterMs", delay).exception(error).log("Failed to load resource groups, retrying later");
+        schedule(this::loadAllResourceGroupsWithRetryAsync, delay);
     }
 
     private CompletableFuture<Void> loadAllResourceGroupsAsync() {
@@ -148,7 +187,7 @@ public class ResourceGroupConfigListener implements Consumer<Notification>, Auto
     }
 
     public synchronized void createResourceGroup(String rgName, ResourceGroup rg) {
-        if (rgService.resourceGroupGet(rgName) == null) {
+        if (!closed && rgService.resourceGroupGet(rgName) == null) {
             log.info().attr("resourceGroup", rgName).attr("value", rg).log("Creating resource group");
             try {
                 rgService.resourceGroupCreate(rgName, rg);
@@ -190,10 +229,7 @@ public class ResourceGroupConfigListener implements Consumer<Notification>, Auto
         Optional<String> rgName = ResourceGroupResources.resourceGroupNameFromPath(notifyPath);
         if ((notification.getType() == NotificationType.ChildrenChanged)
             || (notification.getType() == NotificationType.Created)) {
-            loadAllResourceGroupsAsync().exceptionally((ex) -> {
-                log.error().exception(ex).log("Exception when fetching resource groups");
-                return null;
-            });
+            loadAllResourceGroupsWithRetryAsync();
         } else if (rgName.isPresent()) {
             switch (notification.getType()) {
             case Modified:
@@ -209,8 +245,9 @@ public class ResourceGroupConfigListener implements Consumer<Notification>, Auto
         pulsarService.getExecutor().execute(catchingAndLoggingThrowables(runnable));
     }
 
-    protected void schedule(Runnable runnable, long delayMs) {
-        pulsarService.getExecutor().schedule(catchingAndLoggingThrowables(runnable), delayMs, TimeUnit.MILLISECONDS);
+    protected synchronized void schedule(Runnable runnable, long delayMs) {
+        loadRetry = pulsarService.getExecutor().schedule(
+                catchingAndLoggingThrowables(runnable), delayMs, TimeUnit.MILLISECONDS);
     }
 
     @VisibleForTesting
@@ -224,6 +261,10 @@ public class ResourceGroupConfigListener implements Consumer<Notification>, Auto
     @Override
     public synchronized void close() {
         closed = true;
+        if (loadRetry != null) {
+            loadRetry.cancel(false);
+            loadRetry = null;
+        }
         pendingDeletes.clear();
         cancelListener.run();
         if (rgNamespaceConfigListener != null) {

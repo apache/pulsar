@@ -29,7 +29,9 @@ import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertTrue;
+import io.netty.channel.embedded.EmbeddedChannel;
 import java.util.Collections;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
@@ -55,9 +57,11 @@ import org.apache.pulsar.broker.resources.TenantResources;
 import org.apache.pulsar.common.naming.NamespaceName;
 import org.apache.pulsar.common.policies.data.Policies;
 import org.apache.pulsar.metadata.api.MetadataStore;
+import org.apache.pulsar.metadata.api.MetadataStoreException;
 import org.apache.pulsar.metadata.api.Notification;
 import org.apache.pulsar.metadata.api.NotificationType;
 import org.awaitility.Awaitility;
+import org.mockito.ArgumentCaptor;
 import org.testng.annotations.Test;
 
 public class ResourceGroupConcurrencyTest {
@@ -235,6 +239,104 @@ public class ResourceGroupConcurrencyTest {
         } finally {
             executor.shutdownNow();
         }
+    }
+
+    @Test
+    public void testRetryResourceGroupLoadRegistersNamespace() throws Exception {
+        MetadataStore store = mock(MetadataStore.class);
+        when(store.registerCancellableListener(any())).thenReturn(() -> { });
+        PulsarResources resources = mockPulsarResources(store);
+        EmbeddedChannel channel = new EmbeddedChannel();
+        channel.freezeTime();
+        PulsarService pulsar = mockPulsarService(channel.eventLoop(), resources);
+        try (ResourceGroupService service = new ResourceGroupService(pulsar, TimeUnit.SECONDS,
+                mock(ResourceUsageTopicTransportManager.class), new ResourceQuotaCalculatorImpl())) {
+            ArgumentCaptor<ResourceGroupConfigListener> listener = ArgumentCaptor.forClass(
+                    ResourceGroupConfigListener.class);
+            verify(store).registerCancellableListener(listener.capture());
+            channel.runPendingTasks();
+
+            ResourceGroupResources groups = resources.getResourcegroupResources();
+            when(groups.listResourceGroupsAsync())
+                    .thenReturn(CompletableFuture.failedFuture(new MetadataStoreException("list failed")))
+                    .thenReturn(CompletableFuture.completedFuture(List.of("rg-new")));
+            when(groups.getResourceGroupAsync("rg-new"))
+                    .thenReturn(CompletableFuture.failedFuture(new MetadataStoreException("read failed")))
+                    .thenReturn(CompletableFuture.completedFuture(
+                            Optional.of(new org.apache.pulsar.common.policies.data.ResourceGroup())));
+            listener.getValue().accept(new Notification(NotificationType.Created, "/admin/resourcegroups/rg-new"));
+
+            // The namespace policy arrives while the group is missing on this broker.
+            NamespaceName ns = NamespaceName.get("test-tenant/test-namespace");
+            Policies policies = new Policies();
+            policies.resource_group_name = "rg-new";
+            NamespaceResources namespaces = resources.getNamespaceResources();
+            when(resources.getTenantResources().listTenantsAsync())
+                    .thenReturn(CompletableFuture.completedFuture(List.of(ns.getTenant())));
+            when(namespaces.listNamespacesAsync(ns.getTenant()))
+                    .thenReturn(CompletableFuture.completedFuture(List.of(ns.getLocalName())));
+            when(namespaces.namespaceExistsAsync(ns)).thenReturn(CompletableFuture.completedFuture(true));
+            when(namespaces.getPoliciesAsync(ns)).thenReturn(CompletableFuture.completedFuture(Optional.of(policies)));
+            listener.getValue().getRgNamespaceConfigListener().accept(
+                    new Notification(NotificationType.Modified, "/admin/policies/" + ns));
+            channel.runPendingTasks();
+            verify(namespaces).getPoliciesAsync(ns);
+            assertNull(service.getNamespaceResourceGroup(ns));
+
+            // Recover both reads without sending another notification.
+            runResourceGroupRetry(channel);
+            verify(groups).getResourceGroupAsync("rg-new");
+            assertNull(service.resourceGroupGet("rg-new"));
+            runResourceGroupRetry(channel);
+            assertNotNull(service.resourceGroupGet("rg-new"));
+            assertNotNull(service.getNamespaceResourceGroup(ns));
+            assertEquals(service.getNamespaceResourceGroup(ns).resourceGroupName, "rg-new");
+        } finally {
+            channel.finishAndReleaseAll();
+        }
+    }
+
+    @Test
+    public void testRetryResourceGroupLoadSupersededByNotificationOrClose() {
+        MetadataStore store = mock(MetadataStore.class);
+        when(store.registerCancellableListener(any())).thenReturn(() -> { });
+        PulsarResources resources = mockPulsarResources(store);
+        ResourceGroupResources groups = resources.getResourcegroupResources();
+        EmbeddedChannel channel = new EmbeddedChannel();
+        channel.freezeTime();
+        PulsarService pulsar = mockPulsarService(channel.eventLoop(), resources);
+        Notification changed = new Notification(NotificationType.ChildrenChanged, "/admin/resourcegroups");
+        try {
+            try (var listener = new ResourceGroupConfigListener(mock(ResourceGroupService.class), pulsar)) {
+                channel.runPendingTasks();
+                CompletableFuture<List<String>> pending = new CompletableFuture<>();
+                when(groups.listResourceGroupsAsync()).thenReturn(pending)
+                        .thenReturn(CompletableFuture.completedFuture(List.of()));
+
+                // A second notification can recover the failed load before its retry fires.
+                listener.accept(changed);
+                listener.accept(changed);
+                pending.completeExceptionally(new MetadataStoreException("list failed"));
+                channel.runPendingTasks();
+                verify(resources.getTenantResources(), times(2)).listTenantsAsync();
+                runResourceGroupRetry(channel);
+                verify(groups, times(3)).listResourceGroupsAsync();
+
+                when(groups.listResourceGroupsAsync())
+                        .thenReturn(CompletableFuture.failedFuture(new MetadataStoreException("list failed")));
+                listener.accept(changed);
+            }
+            runResourceGroupRetry(channel);
+            verify(groups, times(4)).listResourceGroupsAsync();
+        } finally {
+            channel.finishAndReleaseAll();
+        }
+    }
+
+    private static void runResourceGroupRetry(EmbeddedChannel channel) {
+        channel.advanceTimeBy(1, TimeUnit.MINUTES);
+        channel.runScheduledPendingTasks();
+        channel.runPendingTasks();
     }
 
     @Test(timeOut = 30000)
