@@ -38,6 +38,44 @@ public class SubscriptionStatsImplTest {
     }
 
     @Test
+    public void testAddKeepsLatestSubscriptionTimestampsAcrossPartitions() {
+        SubscriptionStatsImpl first = new SubscriptionStatsImpl();
+        first.lastExpireTimestamp = 10L;
+        first.lastConsumedFlowTimestamp = 40L;
+        first.lastConsumedTimestamp = 50L;
+        first.lastAckedTimestamp = 80L;
+        first.lastMarkDeleteAdvancedTimestamp = 90L;
+        SubscriptionStatsImpl second = new SubscriptionStatsImpl();
+        second.lastExpireTimestamp = 20L;
+        second.lastConsumedFlowTimestamp = 30L;
+        second.lastConsumedTimestamp = 60L;
+        second.lastAckedTimestamp = 70L;
+        second.lastMarkDeleteAdvancedTimestamp = 100L;
+
+        SubscriptionStatsImpl aggregate = new SubscriptionStatsImpl();
+        aggregate.add(first).add(second).add(new SubscriptionStatsImpl());
+        assertLatestTimestamps(aggregate);
+
+        aggregate.reset();
+        assertEquals(aggregate.getLastExpireTimestamp(), 0L);
+        assertEquals(aggregate.getLastConsumedFlowTimestamp(), 0L);
+        assertEquals(aggregate.getLastConsumedTimestamp(), 0L);
+        assertEquals(aggregate.getLastAckedTimestamp(), 0L);
+        assertEquals(aggregate.getLastMarkDeleteAdvancedTimestamp(), 0L);
+
+        aggregate.add(second).add(first);
+        assertLatestTimestamps(aggregate);
+    }
+
+    private static void assertLatestTimestamps(SubscriptionStatsImpl aggregate) {
+        assertEquals(aggregate.getLastExpireTimestamp(), 20L);
+        assertEquals(aggregate.getLastConsumedFlowTimestamp(), 40L);
+        assertEquals(aggregate.getLastConsumedTimestamp(), 60L);
+        assertEquals(aggregate.getLastAckedTimestamp(), 80L);
+        assertEquals(aggregate.getLastMarkDeleteAdvancedTimestamp(), 100L);
+    }
+
+    @Test
     public void testAddReportsBlockedSubscriptionIfAnyPartitionIsBlocked() {
         SubscriptionStatsImpl aggregate = new SubscriptionStatsImpl();
         SubscriptionStatsImpl unblocked = new SubscriptionStatsImpl();
