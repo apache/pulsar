@@ -618,6 +618,10 @@ public class SnapshotSegmentAbortedTxnProcessorImpl extends AbstractSnapshotAbor
                                         .log("Failed to update index snapshot");
                             }
                             STATE_UPDATER.compareAndSet(this, OperationState.Operating, OperationState.None);
+                            if (!taskQueue.isEmpty()) {
+                                topic.getBrokerService().getPulsar().getTransactionExecutorProvider()
+                                        .getExecutor(this).submit(this::executeTask);
+                            }
                         });
                     } else {
                         return cancelUpdateIndexTask();
