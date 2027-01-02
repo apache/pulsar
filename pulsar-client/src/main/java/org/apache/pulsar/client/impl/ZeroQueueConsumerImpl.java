@@ -19,11 +19,13 @@
 package org.apache.pulsar.client.impl;
 
 import static java.lang.String.format;
+import static org.apache.pulsar.common.protocol.Commands.DEFAULT_CONSUMER_EPOCH;
 import io.netty.buffer.ByteBuf;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.atomic.AtomicIntegerFieldUpdater;
 import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReentrantLock;
 import org.apache.commons.lang3.NotImplementedException;
@@ -36,17 +38,38 @@ import org.apache.pulsar.client.api.PulsarClientException;
 import org.apache.pulsar.client.api.Schema;
 import org.apache.pulsar.client.impl.conf.ConsumerConfigurationData;
 import org.apache.pulsar.client.util.ExecutorProvider;
+import org.apache.pulsar.common.api.EncryptionContext;
 import org.apache.pulsar.common.api.proto.BrokerEntryMetadata;
+import org.apache.pulsar.common.api.proto.CommandSubscribe;
 import org.apache.pulsar.common.api.proto.MessageIdData;
 import org.apache.pulsar.common.api.proto.MessageMetadata;
 import org.apache.pulsar.common.util.CompletableFutureCancellationHandler;
 
 public class ZeroQueueConsumerImpl<T> extends ConsumerImpl<T> {
 
+    @SuppressWarnings("rawtypes")
+    private static final AtomicIntegerFieldUpdater<ZeroQueueConsumerImpl> IN_FLIGHT_ZERO_QUEUE_LISTENER_TASKS_UPDATER =
+            AtomicIntegerFieldUpdater.newUpdater(ZeroQueueConsumerImpl.class, "inFlightZeroQueueListenerTasks");
+
     private final Lock zeroQueueLock = new ReentrantLock();
 
     private volatile boolean waitingOnReceiveForZeroQueueSize = false;
-    private volatile boolean waitingOnListenerForZeroQueueSize = false;
+    // Rely on JVM default zero-initialization (no explicit '= 0'/'= false' initializer) so any
+    // callback triggered by super-constructor grabCnx() is never overwritten after super() returns.
+    private volatile int inFlightZeroQueueListenerTasks;
+    // Guarded by synchronized (ZeroQueueConsumerImpl.this): whether an in-flight listener task owns
+    // the current connection's single permit (e.g. deferred by reconnect or handed off across queued tasks).
+    private boolean listenerOwnsCurrentPermit;
+    private volatile boolean closingByClose;
+    // The following temporary handoff fields are confined to the single-threaded internalPinnedExecutor
+    // across onArrival() -> enqueueMessageAndCheckBatchReceive() -> triggerZeroQueueSizeListener().
+    private ArrivalTransportMetadata lastArrivalMetadata;
+    private Message<T> failedListenerSubmissionMessage;
+    private ClientCnx failedListenerSubmissionCnx;
+
+    private record ArrivalTransportMetadata(Message<?> interceptedMessage, long consumerEpoch, ClientCnx cnx,
+                                            MessageId messageId) {
+    }
 
     public ZeroQueueConsumerImpl(PulsarClientImpl client, String topic, ConsumerConfigurationData<T> conf,
              ExecutorProvider executorProvider, int partitionIndex, boolean hasParentConsumer,
@@ -185,9 +208,11 @@ public class ZeroQueueConsumerImpl<T> extends ConsumerImpl<T> {
                 pendingAsyncReceives++;
             }
         }
+        boolean deferListenerPermit = listener != null && inFlightZeroQueueListenerTasks > 0;
+        listenerOwnsCurrentPermit = deferListenerPermit;
         boolean shouldSendPermit = waitingOnReceiveForZeroQueueSize
                 || currentQueueSize > 0
-                || (listener != null && !waitingOnListenerForZeroQueueSize);
+                || (listener != null && !deferListenerPermit);
         int permits = pendingAsyncReceives + (shouldSendPermit ? 1 : 0);
         if (permits > 0) {
             increaseAvailablePermits(cnx, permits);
@@ -208,41 +233,216 @@ public class ZeroQueueConsumerImpl<T> extends ConsumerImpl<T> {
         Objects.requireNonNull(listener, "listener can't be null");
         Objects.requireNonNull(message, "unqueued message can't be null");
 
-        externalPinnedExecutor.get().execute(() -> {
-            stats.updateNumMsgsReceived(message);
-            try {
-                    log.debug().attr("messageId", message.getMessageId())
-                            .log("Calling message listener for unqueued message");
-                waitingOnListenerForZeroQueueSize = true;
-                trackMessage(message);
-                if (isAckTimeoutTrackingEnabled()) {
-                    unAckedMessageTracker.add(
-                            MessageIdAdvUtils.discardBatch(message.getMessageId()), message.getRedeliveryCount());
+        ArrivalTransportMetadata arrivalMeta = lastArrivalMetadata;
+        lastArrivalMetadata = null;
+        final long msgEpoch;
+        final ClientCnx msgCnx;
+        final MessageId msgId;
+        if (arrivalMeta != null && arrivalMeta.interceptedMessage() == message) {
+            msgEpoch = arrivalMeta.consumerEpoch();
+            msgCnx = arrivalMeta.cnx();
+            msgId = arrivalMeta.messageId();
+        } else {
+            MessageImpl<?> msgImpl = unwrapMessageImpl(message);
+            msgEpoch = msgImpl != null ? msgImpl.getConsumerEpoch() : DEFAULT_CONSUMER_EPOCH;
+            msgCnx = msgImpl != null ? msgImpl.getCnx() : null;
+            msgId = message.getMessageId();
+        }
+
+        // Claim the listener permit slot before submitting to externalPinnedExecutor (without taking
+        // synchronized (this), since canEnqueueMessage() runs under incomingQueueLock).
+        IN_FLIGHT_ZERO_QUEUE_LISTENER_TASKS_UPDATER.incrementAndGet(this);
+        try {
+            externalPinnedExecutor.get().execute(new ZeroQueueListenerTask(message, msgEpoch, msgCnx, msgId));
+        } catch (Throwable t) {
+            // Defer message release and permit accounting until enqueueMessageAndCheckBatchReceive()
+            // unlocks incomingQueueLock, avoiding lock-order inversion from custom Message.release().
+            failedListenerSubmissionMessage = message;
+            failedListenerSubmissionCnx = msgCnx;
+            throw t;
+        }
+    }
+
+    @Override
+    protected boolean enqueueMessageAndCheckBatchReceive(Message<T> message) {
+        try {
+            return super.enqueueMessageAndCheckBatchReceive(message);
+        } finally {
+            lastArrivalMetadata = null;
+            Message<T> failedMessage = failedListenerSubmissionMessage;
+            ClientCnx failedCnx = failedListenerSubmissionCnx;
+            failedListenerSubmissionMessage = null;
+            failedListenerSubmissionCnx = null;
+            if (failedMessage != null) {
+                try {
+                    failedMessage.release();
+                } catch (Throwable releaseError) {
+                    log.warn().exception(releaseError)
+                            .log("Failed to release unqueued message after listener submission failure");
+                } finally {
+                    // Do not grant a new permit after submission failure: doing so would either advance
+                    // a later message past this undelivered message or loop on persistent rejection.
+                    finishZeroQueueListenerTask(failedCnx, false);
                 }
-                if (decryptFailListener != null
-                        && message.getEncryptionCtx().isPresent()
-                        && message.getEncryptionCtx().get().isEncrypted()
-                ) {
-                    decryptFailListener.received(ZeroQueueConsumerImpl.this, beforeConsume(message));
+            }
+        }
+    }
+
+    @Override
+    synchronized CompletableFuture<Void> closeAsync(boolean closeSchema) {
+        if (getState() != State.Closing && getState() != State.Closed) {
+            closingByClose = true;
+        }
+        return super.closeAsync(closeSchema);
+    }
+
+    private void finishZeroQueueListenerTask(ClientCnx msgCnx, boolean returnPermit) {
+        synchronized (ZeroQueueConsumerImpl.this) {
+            boolean taskOwnsCurrentPermit = returnPermit && (msgCnx == null || msgCnx == cnx());
+            boolean shouldReturnPermit = listenerOwnsCurrentPermit || taskOwnsCurrentPermit;
+            if (IN_FLIGHT_ZERO_QUEUE_LISTENER_TASKS_UPDATER.decrementAndGet(this) == 0) {
+                listenerOwnsCurrentPermit = false;
+                if (shouldReturnPermit && !executorProvider.isShutdown()
+                        && !externalPinnedExecutor.get().isShutdown()) {
+                    // A reconnect replaces old credits with its initial grant after flushing pending ACKs.
+                    // A failed unsubscribe keeps the subscription and must return any deferred credit instead.
+                    if (isConnected()) {
+                        increaseAvailablePermits(cnx());
+                    } else if (getState() == State.Closing && !closingByClose) {
+                        addAvailablePermits(1);
+                    }
+                }
+            } else {
+                listenerOwnsCurrentPermit = shouldReturnPermit;
+            }
+        }
+    }
+
+    private final class ZeroQueueListenerTask implements ExecutorProvider.CleanupTask {
+        private final Message<T> message;
+        private final long msgEpoch;
+        private final ClientCnx msgCnx;
+        private final MessageId msgId;
+
+        private ZeroQueueListenerTask(Message<T> message, long msgEpoch, ClientCnx msgCnx, MessageId msgId) {
+            this.message = message;
+            this.msgEpoch = msgEpoch;
+            this.msgCnx = msgCnx;
+            this.msgId = msgId;
+        }
+
+        @Override
+        public void run() {
+            Message<T> activeMessage = message;
+            boolean releaseUndeliveredMessage = true;
+            boolean returnPermit = true;
+            try {
+                if (getState() == State.Closed || closingByClose || executorProvider.isShutdown()
+                        || externalPinnedExecutor.get().isShutdown()) {
+                    log.debug().attr("messageId", msgId)
+                            .log("Consumer is closing or closed. Skipping unqueued message.");
+                    returnPermit = false;
+                    return;
+                }
+                if (isStaleConsumerEpoch(msgEpoch)) {
+                    log.debug().attr("messageId", msgId)
+                            .attr("messageConsumerEpoch", msgEpoch)
+                            .attr("consumerEpoch", CONSUMER_EPOCH.get(ZeroQueueConsumerImpl.this))
+                            .log("Consumer filter old epoch message");
+                    return;
+                }
+                // Capture decrypt-fail routing before beforeConsume() can wrap or replace the message.
+                boolean deliverToDecryptFailListener = decryptFailListener != null
+                        && activeMessage.getEncryptionCtx()
+                                .filter(EncryptionContext::isEncrypted)
+                                .isPresent();
+                activeMessage = beforeConsume(activeMessage);
+                if (getState() == State.Closed || closingByClose) {
+                    log.debug().attr("messageId", msgId)
+                            .log("Consumer closed during beforeConsume. Skipping unqueued message.");
+                    returnPermit = false;
+                    return;
+                }
+                if (isStaleConsumerEpoch(msgEpoch)) {
+                    log.debug().attr("messageId", msgId)
+                            .attr("messageConsumerEpoch", msgEpoch)
+                            .attr("consumerEpoch", CONSUMER_EPOCH.get(ZeroQueueConsumerImpl.this))
+                            .log("Consumer filter old epoch message after beforeConsume");
+                    return;
+                }
+                if (activeMessage != null) {
+                    stats.updateNumMsgsReceived(activeMessage);
+                    log.debug().attr("messageId", msgId)
+                            .log("Calling message listener for unqueued message");
+                    trackMessage(activeMessage);
+                    if (isAckTimeoutTrackingEnabled() && msgId != null) {
+                        unAckedMessageTracker.add(
+                                MessageIdAdvUtils.discardBatch(msgId), activeMessage.getRedeliveryCount());
+                    }
+                }
+                releaseUndeliveredMessage = false;
+                if (deliverToDecryptFailListener) {
+                    decryptFailListener.received(ZeroQueueConsumerImpl.this, activeMessage);
                 } else {
-                    listener.received(ZeroQueueConsumerImpl.this, beforeConsume(message));
+                    listener.received(ZeroQueueConsumerImpl.this, activeMessage);
                 }
             } catch (Throwable t) {
-                log.error().attr("messageId", message.getMessageId())
+                log.error().attr("messageId", msgId)
                         .exception(t)
                         .log("Message listener error in processing unqueued message");
-            }
-            synchronized (ZeroQueueConsumerImpl.this) {
-                waitingOnListenerForZeroQueueSize = false;
-                // A reconnect replaces old credits with its initial grant after flushing pending ACKs.
-                // A failed unsubscribe keeps the subscription and must return any deferred credit instead.
-                if (isConnected()) {
-                    increaseAvailablePermits(cnx());
-                } else {
-                    addAvailablePermits(1);
+                if (releaseUndeliveredMessage) {
+                    // Do not grant a new permit after an internal pre-delivery failure: doing so would either
+                    // let a later message advance a cumulative ACK over this undelivered message or risk an
+                    // infinite redelivery loop on persistent failures.
+                    returnPermit = false;
                 }
+            } finally {
+                if (releaseUndeliveredMessage && activeMessage != null) {
+                    releaseUndeliveredMessage = false;
+                    try {
+                        activeMessage.release();
+                    } catch (Throwable releaseError) {
+                        log.warn().attr("messageId", msgId)
+                                .exception(releaseError)
+                                .log("Failed to release undelivered unqueued message");
+                    }
+                }
+                finishZeroQueueListenerTask(msgCnx, returnPermit);
             }
-        });
+        }
+    }
+
+    @Override
+    protected Message<T> onArrival(Message<T> message) {
+        MessageImpl<?> rawImpl = unwrapMessageImpl(message);
+        long msgEpoch = rawImpl != null ? rawImpl.getConsumerEpoch() : DEFAULT_CONSUMER_EPOCH;
+        ClientCnx msgCnx = rawImpl != null ? rawImpl.getCnx() : null;
+        MessageId msgId = message != null ? message.getMessageId() : null;
+        Message<T> intercepted = super.onArrival(message);
+        if (listener != null && intercepted != null && intercepted != message) {
+            lastArrivalMetadata = new ArrivalTransportMetadata(intercepted, msgEpoch, msgCnx, msgId);
+        } else {
+            lastArrivalMetadata = null;
+        }
+        return intercepted;
+    }
+
+    private boolean isStaleConsumerEpoch(long messageConsumerEpoch) {
+        return (getSubType() == CommandSubscribe.SubType.Failover
+                || getSubType() == CommandSubscribe.SubType.Exclusive)
+                && messageConsumerEpoch != DEFAULT_CONSUMER_EPOCH
+                && messageConsumerEpoch < CONSUMER_EPOCH.get(this);
+    }
+
+    private static MessageImpl<?> unwrapMessageImpl(Message<?> message) {
+        if (message instanceof MessageImpl<?> msgImpl) {
+            return msgImpl;
+        }
+        if (message instanceof TopicMessageImpl<?> topicMessage
+                && topicMessage.getMessage() instanceof MessageImpl<?> inner) {
+            return inner;
+        }
+        return null;
     }
 
     @Override
