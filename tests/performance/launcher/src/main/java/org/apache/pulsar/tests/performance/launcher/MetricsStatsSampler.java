@@ -25,6 +25,10 @@ import java.net.http.HttpClient;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Collection;
+import java.util.Comparator;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -33,6 +37,8 @@ import java.util.Set;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import org.apache.pulsar.common.naming.TopicName;
+import org.apache.pulsar.common.scalable.SegmentTopicName;
 import org.apache.pulsar.tests.performance.report.RunReport;
 
 /**
@@ -52,6 +58,10 @@ import org.apache.pulsar.tests.performance.report.RunReport;
  * reads the layouts. A round in which a topic's layout changed since the last one, or couldn't be read, has nothing of
  * the topic, since the metrics may lack some of its segments. A failed sample is reported; sampling never fails the
  * run.
+ *
+ * <p>With more than {@value #MAX_LAYOUTS_PER_ROUND} topics, reading all the layouts would load the brokers and delay
+ * the rounds. Then a round reads only so many, of the topics whose segments in the metrics aren't those that are known.
+ * So it notices a new segment when a broker has loaded it, and a removed one when none has it any more.
  */
 final class MetricsStatsSampler implements AutoCloseable {
     /** Reads the names of a topic's partitions or segments. */
@@ -63,6 +73,7 @@ final class MetricsStatsSampler implements AutoCloseable {
     record Sampling(int intervalSeconds, int samples, int failures, long meanMillis, long maxMillis, long meanBytes) {
     }
 
+    static final int MAX_LAYOUTS_PER_ROUND = 64;
     private static final long CLOSE_TIMEOUT_MILLIS = 10_000;
 
     private final HttpClient http = BrokerMetrics.httpClient();
@@ -74,6 +85,9 @@ final class MetricsStatsSampler implements AutoCloseable {
     private final Map<String, List<String>> names;
     // The topics whose latest names couldn't be read
     private final Set<String> unknown = new LinkedHashSet<>();
+    // The round in which each topic's layout was last read
+    private final Map<String, Integer> lastRead = new HashMap<>();
+    private int round;
     private final List<String> subscriptions;
     private final Path runDirectory;
     private final long closeTimeoutMillis;
@@ -144,7 +158,7 @@ final class MetricsStatsSampler implements AutoCloseable {
             long millis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started);
             long endedEpochMs = System.currentTimeMillis();
             // After the metrics, so that a change before or while they were read shows
-            Set<String> changed = currentNames != null ? readNames() : Set.of();
+            Set<String> changed = currentNames != null ? readNames(metrics) : Set.of();
             // Closing the sampler interrupts a request, whose missing stats say nothing about the topics
             synchronized (this) {
                 if (!executor.isShutdown()) {
@@ -168,25 +182,67 @@ final class MetricsStatsSampler implements AutoCloseable {
     }
 
     // The topics whose partitions or segments aren't those of the latest round, or aren't known
-    private Set<String> readNames() throws InterruptedException {
+    Set<String> readNames(BrokerMetrics metrics) throws InterruptedException {
         Set<String> changed = new LinkedHashSet<>();
-        for (Map.Entry<String, List<String>> topic : names.entrySet()) {
+        Map<String, Set<String>> unlisted = new LinkedHashMap<>();
+        Collection<String> toRead = List.copyOf(names.keySet());
+        if (names.size() > MAX_LAYOUTS_PER_ROUND) {
+            unlisted = unlistedSegments(metrics);
+            // The round has nothing of them, whether it gets to them or not
+            unknown.addAll(unlisted.keySet());
+            changed.addAll(unknown);
+            toRead = layoutsToRead(metrics);
+        }
+        round++;
+        for (String topic : toRead) {
+            lastRead.put(topic, round);
             try {
-                List<String> current = currentNames.read(topic.getKey());
+                List<String> current = currentNames.read(topic);
                 // After a failed read, the round before may have missed a change
-                if (unknown.remove(topic.getKey()) || !current.equals(topic.getValue())) {
-                    changed.add(topic.getKey());
-                    topic.setValue(current);
+                if (unknown.remove(topic) || !current.equals(names.get(topic))) {
+                    changed.add(topic);
+                    names.put(topic, current);
+                }
+                if (!current.containsAll(unlisted.getOrDefault(topic, Set.of()))) {
+                    // The broker that answered has an older layout
+                    unknown.add(topic);
                 }
             } catch (InterruptedException e) {
                 throw e;
             } catch (Exception e) {
-                changed.add(topic.getKey());
-                unknown.add(topic.getKey());
-                failed("layout of " + topic.getKey(), e);
+                changed.add(topic);
+                unknown.add(topic);
+                failed("layout of " + topic, e);
             }
         }
         return changed;
+    }
+
+    // The segments in the metrics that the topics' known layouts don't have, by their topics
+    private Map<String, Set<String>> unlistedSegments(BrokerMetrics metrics) {
+        Map<String, Set<String>> unlisted = new LinkedHashMap<>();
+        Set<String> known = new HashSet<>();
+        names.values().forEach(known::addAll);
+        for (String name : metrics.topics()) {
+            if (name.startsWith("segment://") && !known.contains(name)) {
+                String topic = SegmentTopicName.getParentTopicName(TopicName.get(name)).toString();
+                if (names.containsKey(topic)) {
+                    unlisted.computeIfAbsent(topic, ignored -> new HashSet<>()).add(name);
+                }
+            }
+        }
+        return unlisted;
+    }
+
+    // The unknown layouts and those with a segment that the metrics lack, which may have been removed. The ones that
+    // were read the longest time ago come first, so that none waits behind others that fail in each round
+    private List<String> layoutsToRead(BrokerMetrics metrics) {
+        return names.entrySet().stream()
+                .filter(topic -> unknown.contains(topic.getKey()) || !metrics.topics().containsAll(topic.getValue()))
+                .map(Map.Entry::getKey)
+                .sorted(Comparator.<String>comparingInt(topic -> lastRead.getOrDefault(topic, 0))
+                        .thenComparing(topic -> !unknown.contains(topic)))
+                .limit(MAX_LAYOUTS_PER_ROUND).toList();
     }
 
     /** Writes a round's rows, all with the time of its end; those of the {@code changed} topics have no stats. */

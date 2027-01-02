@@ -995,6 +995,26 @@ public class BrokerServiceTopicDeletionTest {
     }
 
     @Test
+    public void testFailedCleanupOfCursorLedgersKeepsManagedLedgerForRetry() throws Exception {
+        String name = "persistent://public/default/failed-cursor-ledger-cleanup";
+        String ledgerName = TopicName.get(name).getPersistenceNamingEncoding();
+        String path = "/managed-ledgers/" + ledgerName;
+        context.getLocalMetadataStore().put(path, new byte[0], Optional.empty()).get(5, TimeUnit.SECONDS);
+        context.getLocalMetadataStore().put(path + "/sub", new byte[0], Optional.empty()).get(5, TimeUnit.SECONDS);
+        ManagedLedgerFactory factory = context.getDefaultManagedLedgerFactory();
+        ManagedLedgerException failure = new ManagedLedgerException("Injected cursor read failure");
+        doReturn(CompletableFuture.failedFuture(failure)).doReturn(CompletableFuture.completedFuture(Map.of()))
+                .when(factory).getCursorPropertiesAsync(anyString(), eq("sub"));
+
+        assertThatThrownBy(() -> broker.deleteTopic(name, true).get(5, TimeUnit.SECONDS)).hasRootCause(failure);
+        // The same factory also deletes pending ack stores. Only the topic ledger holds the cursors needed for retry.
+        verify(factory, never()).asyncDelete(eq(ledgerName), any(), any(), any());
+
+        broker.deleteTopic(name, true).get(5, TimeUnit.SECONDS);
+        verify(factory).asyncDelete(eq(ledgerName), any(), any(), any());
+    }
+
+    @Test
     public void testMetadataDeletionBlocksNewLoadAndConcurrentDeleteAndBundleUnload() throws Exception {
         String name = "persistent://public/default/load-during-delete";
         CompletableFuture<Void> deleting = new CompletableFuture<>();

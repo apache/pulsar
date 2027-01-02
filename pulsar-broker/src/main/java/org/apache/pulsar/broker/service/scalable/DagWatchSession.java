@@ -306,6 +306,21 @@ public class DagWatchSession implements ScalableTopicResources.MetadataPathListe
             return;
         }
         // Metadata changed — reload and push update
+        reload();
+    }
+
+    /**
+     * The topic may have changed while the metadata store was disconnected, and no event will tell:
+     * reload the layout and push it, as for a change.
+     */
+    @Override
+    public void onReconnected() {
+        if (!closed) {
+            reload();
+        }
+    }
+
+    private void reload() {
         CompletableFuture<Optional<ScalableTopicMetadata>> metadata;
         try {
             metadata = resources.getScalableTopicMetadataAsync(topicName, true);

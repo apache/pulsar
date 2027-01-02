@@ -43,6 +43,7 @@ public class WebSocketMultiTopicConsumerServlet extends JettyWebSocketServlet {
         factory.setCreator((request, response) -> {
             MultiTopicConsumerHandler multiTopicConsumerHandler =
                     new MultiTopicConsumerHandler(service, request.getHttpServletRequest(), response);
+            multiTopicConsumerHandler.closeIfUpgradeFails();
             return multiTopicConsumerHandler.isAllowConnect() && response.getStatusCode() < 400
                     ? multiTopicConsumerHandler : null;
         });
