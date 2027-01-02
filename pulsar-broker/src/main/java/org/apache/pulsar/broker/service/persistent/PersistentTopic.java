@@ -1463,8 +1463,9 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                 Position startPosition = PositionFactory.create(ledgerId, entryId);
                 ManagedCursor cursor = null;
                 try {
-                    cursor = ledger.newNonDurableCursor(startPosition, subscriptionName, initialPosition,
-                            isReadCompacted);
+                    // Use the same cursor naming convention as durable subscriptions
+                    cursor = ledger.newNonDurableCursor(startPosition, Codec.encode(subscriptionName),
+                            initialPosition, isReadCompacted);
                 } catch (ManagedLedgerException e) {
                     return FutureUtil.failedFuture(e);
                 }
@@ -1941,6 +1942,10 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
             //  3. We want to kick out everyone and forcefully delete the topic.
             //     In this case, we shouldn't care if the usageCount is 0 or not, just proceed
             if (!closeIfClientsConnected) {
+                // A shadow policy may have been added since the inactivity check. Only GC sets these flags.
+                if ((failIfHasSubscriptions || failIfHasBacklogs) && hasConfiguredShadowTopics()) {
+                    return FutureUtil.failedFuture(new TopicBusyException("Topic has configured shadow topics"));
+                }
                 if (failIfHasSubscriptions && !subscriptions.isEmpty()) {
                     return FutureUtil.failedFuture(new TopicBusyException("Topic has subscriptions: "
                             + subscriptions.keySet().stream().toList()));
@@ -4008,6 +4013,10 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
     }
 
     public boolean isActive(InactiveTopicDeleteMode deleteMode) {
+        // Shadows share the source ledgers. Closing keeps the ledgers but can interrupt replication.
+        if (hasConfiguredShadowTopics() && (!isCloseWhileInactive() || hasShadowReplicatorBacklog())) {
+            return true;
+        }
         switch (deleteMode) {
             case delete_when_no_subscriptions:
                 if (!subscriptions.isEmpty()) {
@@ -4022,6 +4031,19 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
         }
         // no local producers
         return hasProducersActive() || hasActiveReplicators();
+    }
+
+    private boolean hasConfiguredShadowTopics() {
+        return CollectionUtils.isNotEmpty(shadowTopics);
+    }
+
+    private boolean hasShadowReplicatorBacklog() {
+        for (Replicator replicator : shadowReplicators.values()) {
+            if (replicator.hasBacklog()) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private boolean hasBacklogForInactiveTopicDeletion(PersistentSubscription sub) {

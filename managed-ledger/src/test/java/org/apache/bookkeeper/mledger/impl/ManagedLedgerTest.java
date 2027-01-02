@@ -23,6 +23,8 @@ import static org.apache.bookkeeper.mledger.util.ManagedLedgerTestUtil.defaultCo
 import static org.apache.bookkeeper.mledger.util.ManagedLedgerUtils.NO_MAX_SIZE_LIMIT;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.AdditionalAnswers.delegatesTo;
+import static org.mockito.AdditionalMatchers.geq;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
@@ -149,6 +151,7 @@ import org.apache.bookkeeper.mledger.ManagedLedgerException.ManagedLedgerAlready
 import org.apache.bookkeeper.mledger.ManagedLedgerException.ManagedLedgerFencedException;
 import org.apache.bookkeeper.mledger.ManagedLedgerException.ManagedLedgerNotFoundException;
 import org.apache.bookkeeper.mledger.ManagedLedgerException.MetaStoreException;
+import org.apache.bookkeeper.mledger.ManagedLedgerException.NoMoreEntriesToReadException;
 import org.apache.bookkeeper.mledger.ManagedLedgerFactory;
 import org.apache.bookkeeper.mledger.ManagedLedgerFactoryConfig;
 import org.apache.bookkeeper.mledger.ManagedLedgerFactoryMXBean;
@@ -165,6 +168,7 @@ import org.apache.bookkeeper.mledger.proto.ManagedLedgerInfo;
 import org.apache.bookkeeper.mledger.proto.ManagedLedgerInfo.LedgerInfo;
 import org.apache.bookkeeper.mledger.util.Futures;
 import org.apache.bookkeeper.mledger.util.ManagedLedgerUtils;
+import org.apache.bookkeeper.mledger.util.MockClock;
 import org.apache.bookkeeper.net.BookieId;
 import org.apache.bookkeeper.net.BookieSocketAddress;
 import org.apache.bookkeeper.test.MockedBookKeeperTestCase;
@@ -2465,13 +2469,40 @@ public class ManagedLedgerTest extends MockedBookKeeperTestCase {
         return result;
     }
 
+    @Test(timeOut = 20000)
+    public void testTerminationWakesReadRegisteredDuringClose() throws Exception {
+        ManagedLedgerConfig config = initManagedLedgerConfig(defaultConfig());
+        config.setNewEntriesCheckDelayInMillis(0);
+        @Cleanup
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open("termination-waiting-read", config);
+        @Cleanup
+        ManagedCursor cursor = ledger.openCursor("cursor");
+        CompletableFuture<Integer> closeResult = new CompletableFuture<>();
+        RecordingReadEntriesCallback read = new RecordingReadEntriesCallback();
+        try {
+            CompletableFuture<Position> termination = asyncTerminateWithBlockedLedgerClose(ledger, closeResult);
+            cursor.asyncReadEntriesOrWait(1, read, null, PositionFactory.LATEST);
+            assertThat(ledger.getWaitingCursorsCount()).isOne();
+            assertThat(read.latch.getCount()).isOne();
+
+            closeResult.complete(BKException.Code.OK);
+            termination.get(5, TimeUnit.SECONDS);
+            assertThat(read.await()).as("No further add can wake the read after termination").isTrue();
+            assertThat(read.failure.get()).isInstanceOf(NoMoreEntriesToReadException.class);
+            assertThat(ledger.getWaitingCursorsCount()).isZero();
+        } finally {
+            closeResult.complete(BKException.Code.OK);
+            read.entries.forEach(Entry::release);
+        }
+    }
+
     @DataProvider
     public Object[][] terminationRecoveryAddsEntry() {
         return new Object[][] {{false}, {true}};
     }
 
     @Test(timeOut = 60000, dataProvider = "terminationRecoveryAddsEntry")
-    public void testTerminationRetryWakesWaitingReadOnlyForRecoveredEntry(boolean recoverEntry) throws Exception {
+    public void testTerminationRetryWakesWaitingRead(boolean recoverEntry) throws Exception {
         ManagedLedgerConfig config = initManagedLedgerConfig(defaultConfig());
         config.setNewEntriesCheckDelayInMillis(0);
         @Cleanup
@@ -2496,14 +2527,15 @@ public class ManagedLedgerTest extends MockedBookKeeperTestCase {
             bkc.failNow(BKException.Code.WriteException);
             assertThatThrownBy(ledger::terminate).isInstanceOf(ManagedLedgerException.class);
             assertThat(ledger.getLastConfirmedEntry()).isEqualTo(first);
+            assertThat(ledger.getWaitingCursorsCount()).isOne();
+            assertThat(read.latch.getCount()).isOne();
             assertThat(ledger.terminate()).isEqualTo(recoverEntry ? first.getNext() : first);
+            assertThat(read.await()).as("Termination must wake the read before the add callback").isTrue();
             if (recoverEntry) {
-                assertThat(read.await()).as("Recovery must wake the waiting read before the add callback").isTrue();
                 assertThat(read.failure.get()).isNull();
                 assertThat(read.entries).extracting(Entry::getPosition).containsExactly(first.getNext());
             } else {
-                assertThat(ledger.getWaitingCursorsCount()).isOne();
-                assertThat(read.latch.getCount()).isOne();
+                assertThat(read.failure.get()).isInstanceOf(NoMoreEntriesToReadException.class);
             }
         } finally {
             cursor.cancelPendingReadRequest();
@@ -3539,6 +3571,96 @@ public class ManagedLedgerTest extends MockedBookKeeperTestCase {
         ledger.addEntry("data".getBytes());
 
         assertEquals(ledger.getLedgersInfoAsList().size(), 2);
+    }
+
+    @Test
+    public void testRolloverTimeExactBoundary() throws Exception {
+        MockClock clock = new MockClock();
+        ManagedLedgerConfig conf = defaultConfig();
+        initManagedLedgerConfig(conf);
+        conf.setClock(clock);
+        conf.setMaxEntriesPerLedger(5);
+        conf.setMinimumRolloverTime(60, TimeUnit.SECONDS);
+        conf.setMaximumRolloverTime(60, TimeUnit.SECONDS);
+
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open("my_test_equal_rollover_boundary", conf);
+        ledger.openCursor("c1");
+        ledger.addEntry("data".getBytes());
+
+        clock.advance(59_999, TimeUnit.MILLISECONDS);
+        assertFalse(ledger.currentLedgerIsFull());
+
+        clock.advance(1, TimeUnit.MILLISECONDS);
+        assertTrue(ledger.currentLedgerIsFull());
+
+        ledger.rollCurrentLedgerIfFull();
+        Awaitility.await().untilAsserted(() -> {
+            assertEquals(ledger.getLedgersInfoAsList().size(), 2);
+        });
+        ledger.close();
+
+        // Also verify space-quota rollover at the exact minimum rollover time boundary
+        MockClock spaceQuotaClock = new MockClock();
+        ManagedLedgerConfig spaceQuotaConf = defaultConfig();
+        initManagedLedgerConfig(spaceQuotaConf);
+        spaceQuotaConf.setClock(spaceQuotaClock);
+        spaceQuotaConf.setMaxEntriesPerLedger(1);
+        spaceQuotaConf.setMinimumRolloverTime(60, TimeUnit.SECONDS);
+        spaceQuotaConf.setMaximumRolloverTime(240, TimeUnit.SECONDS);
+
+        ManagedLedgerImpl spaceQuotaLedger =
+                (ManagedLedgerImpl) factory.open("my_test_min_rollover_boundary", spaceQuotaConf);
+        spaceQuotaLedger.openCursor("c1");
+        spaceQuotaLedger.addEntry("data".getBytes());
+
+        spaceQuotaClock.advance(59_999, TimeUnit.MILLISECONDS);
+        assertFalse(spaceQuotaLedger.currentLedgerIsFull());
+
+        spaceQuotaClock.advance(1, TimeUnit.MILLISECONDS);
+        assertTrue(spaceQuotaLedger.currentLedgerIsFull());
+
+        spaceQuotaLedger.rollCurrentLedgerIfFull();
+        Awaitility.await().untilAsserted(() -> {
+            assertEquals(spaceQuotaLedger.getLedgersInfoAsList().size(), 2);
+        });
+        spaceQuotaLedger.close();
+    }
+
+    @Test
+    public void testEqualRolloverTimeScheduledRollover() throws Exception {
+        MockClock clock = new MockClock();
+        ManagedLedgerConfig conf = defaultConfig();
+        initManagedLedgerConfig(conf);
+        conf.setClock(clock);
+        conf.setMaxEntriesPerLedger(5);
+        conf.setMinimumRolloverTime(1, TimeUnit.SECONDS);
+        conf.setMaximumRolloverTime(1, TimeUnit.SECONDS);
+
+        // Hold the one-shot rollover check until the mock clock reaches the exact boundary.
+        ArgumentCaptor<Runnable> rollover = ArgumentCaptor.forClass(Runnable.class);
+        @Cleanup("shutdown")
+        ManagedLedgerFactoryImpl testFactory = new ManagedLedgerFactoryImpl(metadataStore, bkc) {
+            @Override
+            protected ManagedLedgerImpl createManagedLedger(BookKeeper bk, MetaStore store, String name,
+                                                            ManagedLedgerConfig config,
+                                                            Supplier<CompletableFuture<Boolean>> mlOwnershipChecker) {
+                OrderedScheduler scheduler = mock(OrderedScheduler.class, delegatesTo(scheduledExecutor));
+                // The rollover delay includes non-negative jitter.
+                doReturn(mock(ScheduledFuture.class)).when(scheduler).schedule(
+                        rollover.capture(), geq(config.getMaximumRolloverTimeMs()), eq(TimeUnit.MILLISECONDS));
+                return new ManagedLedgerImpl(this, bk, store, config, scheduler, name, mlOwnershipChecker);
+            }
+        };
+        @Cleanup ManagedLedgerImpl ledger =
+                (ManagedLedgerImpl) testFactory.open("my_test_equal_rollover_scheduled", conf);
+        ledger.openCursor("c1");
+        ledger.addEntry("data".getBytes());
+
+        assertThat(rollover.getAllValues()).hasSize(1);
+        clock.advance(1, TimeUnit.SECONDS);
+        rollover.getValue().run();
+
+        Awaitility.await().untilAsserted(() -> assertThat(ledger.getLedgersInfoAsList()).hasSize(2));
     }
 
     @Test

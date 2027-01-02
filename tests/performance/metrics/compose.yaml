@@ -35,6 +35,9 @@ services:
       # The launcher adds a run's scrape configuration to /etc/victoriametrics/runs when the run's cluster has started,
       # and removes it when the run ends; VictoriaMetrics notices the changes within a second
       - -promscrape.configCheckInterval=1s
+      # A broker with 1,000 topics of 4 subscriptions has 36 MB of metrics, more than the default limit of 16 MiB, above
+      # which nothing is stored
+      - -promscrape.maxScrapeSize=256MiB
       # Queries see the data 2 s after it was scraped rather than 30 s, so that the panels that a run renders into its
       # report right after it ends show its end
       - -search.latencyOffset=2s

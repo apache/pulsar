@@ -37,6 +37,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.function.Function;
+import java.util.function.Predicate;
 import org.apache.pulsar.client.api.KeySharedPolicy;
 import org.apache.pulsar.client.api.Range;
 import org.apache.pulsar.client.api.SubscriptionType;
@@ -307,11 +308,33 @@ final class ScalableStreamConsumer<T>
             String topicName,
             List<ActiveSegment> initialAssignment,
             StreamMessageSink<T> messageSink) {
+        return createAsyncImpl(client, v5Schema, consumerConf, session, topicName, initialAssignment,
+                messageSink, __ -> true);
+    }
+
+    /**
+     * Publish the consumer for ack routing once every initial subscribe has succeeded, before any receive
+     * loop can deliver a message. If the topic left the matching set or the namespace consumer is closing,
+     * close the per-topic consumer without starting delivery.
+     */
+    static <T> CompletableFuture<ScalableStreamConsumer<T>> createAsyncImpl(
+            PulsarClientV5 client,
+            Schema<T> v5Schema,
+            ConsumerConfigurationData<T> consumerConf,
+            ScalableConsumerClient session,
+            String topicName,
+            List<ActiveSegment> initialAssignment,
+            StreamMessageSink<T> messageSink,
+            Predicate<ScalableStreamConsumer<T>> publish) {
         ScalableStreamConsumer<T> consumer = new ScalableStreamConsumer<>(
                 client, v5Schema, consumerConf, session, topicName, messageSink);
         consumer.latestAssignment = initialAssignment;
         return consumer.subscribeInitialWithRetry(initialAssignment)
                 .thenApply(__ -> {
+                    if (!publish.test(consumer)) {
+                        consumer.closeAsync();
+                        return consumer;
+                    }
                     consumer.startDelivery();
                     session.setListener(consumer);
                     return consumer;

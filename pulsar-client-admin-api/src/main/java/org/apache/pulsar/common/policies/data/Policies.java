@@ -190,7 +190,8 @@ public class Policies {
         return Objects.hash(auth_policies, replication_clusters, allowed_clusters,
                 backlog_quota_map, publishMaxMessageRate, clusterDispatchRate,
                 topicDispatchRate, subscriptionDispatchRate, replicatorDispatchRate,
-                clusterSubscribeRate, deduplicationEnabled, autoTopicCreationOverride,
+                clusterSubscribeRate, deduplicationEnabled, deduplicationSnapshotIntervalSeconds,
+                autoTopicCreationOverride,
                 autoSubscriptionCreationOverride, scalableTopicAutoScalePolicy, persistence,
                 bundles, latency_stats_sample_rate,
                 message_ttl_in_seconds, subscription_expiration_time_minutes, retention_policies,
@@ -199,6 +200,7 @@ public class Policies {
                 max_producers_per_topic,
                 max_consumers_per_topic, max_consumers_per_subscription,
                 max_unacked_messages_per_consumer, max_unacked_messages_per_subscription,
+                max_subscriptions_per_topic, max_topics_per_namespace,
                 compaction_threshold, offload_threshold, offload_threshold_in_seconds,
                 offload_deletion_lag_ms,
                 schema_auto_update_compatibility_strategy,
@@ -231,6 +233,7 @@ public class Policies {
                     && Objects.equals(clusterSubscribeRate, other.clusterSubscribeRate)
                     && Objects.equals(publishMaxMessageRate, other.publishMaxMessageRate)
                     && Objects.equals(deduplicationEnabled, other.deduplicationEnabled)
+                    && Objects.equals(deduplicationSnapshotIntervalSeconds, other.deduplicationSnapshotIntervalSeconds)
                     && Objects.equals(autoTopicCreationOverride, other.autoTopicCreationOverride)
                     && Objects.equals(autoSubscriptionCreationOverride, other.autoSubscriptionCreationOverride)
                     && Objects.equals(scalableTopicAutoScalePolicy, other.scalableTopicAutoScalePolicy)
@@ -250,6 +253,8 @@ public class Policies {
                     && Objects.equals(max_unacked_messages_per_subscription,
                         other.max_unacked_messages_per_subscription)
                     && Objects.equals(max_consumers_per_subscription, other.max_consumers_per_subscription)
+                    && Objects.equals(max_subscriptions_per_topic, other.max_subscriptions_per_topic)
+                    && Objects.equals(max_topics_per_namespace, other.max_topics_per_namespace)
                     && Objects.equals(compaction_threshold, other.compaction_threshold)
                     && offload_threshold == other.offload_threshold
                     && offload_threshold_in_seconds == other.offload_threshold_in_seconds

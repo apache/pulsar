@@ -1999,7 +1999,7 @@ public class PersistentSubscription extends AbstractSubscription {
     }
 
     public void checkEndOfTopic() {
-        if (topic.getManagedLedger().isTerminated()) {
+        if (topic.getManagedLedger().isTerminationComplete()) {
             topicTerminated();
         }
     }
