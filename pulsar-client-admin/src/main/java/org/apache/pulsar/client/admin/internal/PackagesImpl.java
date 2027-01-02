@@ -31,6 +31,7 @@ import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.nio.file.StandardCopyOption;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import org.apache.pulsar.client.admin.Packages;
@@ -132,12 +133,24 @@ public class PackagesImpl extends ComponentResource implements Packages {
         try {
             // build the request before opening the file: adding the auth headers can fail
             Request request = addAuthHeaders(webTarget, get(webTarget.getUri().toASCIIString())).build();
-            Path destinyPath = Paths.get(path);
+            Path destinyPath = Paths.get(path).toAbsolutePath();
             if (destinyPath.getParent() != null) {
                 Files.createDirectories(destinyPath.getParent());
             }
 
-            FileChannel os = new FileOutputStream(destinyPath.toFile()).getChannel();
+            File tempFile = File.createTempFile(".pulsar-download-", ".tmp", destinyPath.getParent().toFile());
+            Path tempPath = tempFile.toPath();
+            FileChannel os;
+            try {
+                os = new FileOutputStream(tempFile).getChannel();
+            } catch (Exception e) {
+                try {
+                    Files.deleteIfExists(tempPath);
+                } catch (IOException deleteException) {
+                    e.addSuppressed(deleteException);
+                }
+                throw e;
+            }
 
             CompletableFuture<org.asynchttpclient.Response> responseFuture;
             try {
@@ -157,31 +170,52 @@ public class PackagesImpl extends ComponentResource implements Packages {
                 } catch (IOException closeException) {
                     e.addSuppressed(closeException);
                 }
+                try {
+                    Files.deleteIfExists(tempPath);
+                } catch (IOException deleteException) {
+                    e.addSuppressed(deleteException);
+                }
                 throw e;
             }
-            responseFuture
-                .whenComplete((response, throwable) -> {
+            responseFuture.whenComplete((response, throwable) -> {
+                Throwable failure = throwable;
+                try {
                     try {
                         os.close();
-                    } catch (IOException e) {
-                        future.completeExceptionally(getApiException(throwable));
+                    } catch (IOException closeException) {
+                        if (failure != null) {
+                            failure.addSuppressed(closeException);
+                        } else {
+                            failure = closeException;
+                        }
                     }
-                })
-                .thenAccept(response -> {
-                    if (response.getStatusCode() < 200 || response.getStatusCode() >= 300) {
-                        future.completeExceptionally(
-                            getApiException(Response
+                    if (failure == null && (response.getStatusCode() < 200 || response.getStatusCode() >= 300)) {
+                        failure = getApiException(Response
                                 .status(response.getStatusCode())
                                 .entity(response.getStatusText())
-                                .build()));
-                    } else {
-                        future.complete(null);
+                                .build());
                     }
-                })
-                .exceptionally(throwable -> {
-                    future.completeExceptionally(getApiException(throwable));
-                    return null;
-                });
+                    if (failure == null) {
+                        Files.move(tempPath, destinyPath, StandardCopyOption.REPLACE_EXISTING);
+                    }
+                } catch (Exception e) {
+                    if (failure == null) {
+                        failure = e;
+                    } else {
+                        failure.addSuppressed(e);
+                    }
+                }
+                if (failure == null) {
+                    future.complete(null);
+                } else {
+                    try {
+                        Files.deleteIfExists(tempPath);
+                    } catch (IOException deleteException) {
+                        failure.addSuppressed(deleteException);
+                    }
+                    future.completeExceptionally(getApiException(failure));
+                }
+            });
         } catch (Exception e) {
             future.completeExceptionally(getApiException(e));
         }
