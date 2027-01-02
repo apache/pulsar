@@ -18,7 +18,9 @@
  */
 package org.apache.pulsar.broker.service;
 
+import static java.nio.charset.StandardCharsets.UTF_8;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 import lombok.Cleanup;
 import lombok.CustomLog;
 import org.apache.pulsar.client.admin.PulsarAdminException;
@@ -53,8 +55,7 @@ public class NullValueTest extends SharedPulsarBaseTest {
     }
 
     @Test(dataProvider = "partitions")
-    public void nullValueBytesSchemaTest(int partitions)
-            throws PulsarClientException, PulsarAdminException {
+    public void nullValueBytesSchemaTest(int partitions) throws Exception {
         String topic = newTopicName();
         admin.topics().createPartitionedTopic(topic, partitions);
 
@@ -72,59 +73,45 @@ public class NullValueTest extends SharedPulsarBaseTest {
 
         int numMessage = 10;
         for (int i = 0; i < numMessage; i++) {
-            if (i % 2 == 0) {
-                producer.newMessage().value("not null".getBytes()).send();
-            } else {
-                producer.newMessage().value(null).send();
-            }
+            producer.newMessage().value(i % 2 == 0 ? "not null".getBytes(UTF_8) : null).send();
         }
 
         for (int i = 0; i < numMessage; i++) {
-            Message<byte[]> message = consumer.receive();
-            if (i % 2 == 0) {
-                Assert.assertNotNull(message.getData());
-                Assert.assertNotNull(message.getValue());
-                Assert.assertEquals(new String(message.getData()), "not null");
-            } else {
-                Assert.assertNull(message.getData());
-                Assert.assertNull(message.getValue());
-            }
+            Message<byte[]> message = consumer.receive(10, TimeUnit.SECONDS);
+            assertBytesMessage(message, i);
             consumer.acknowledge(message);
         }
 
+        CompletableFuture<?>[] sends = new CompletableFuture<?>[numMessage];
         for (int i = 0; i < numMessage; i++) {
-            if (i % 2 == 0) {
-                producer.newMessage().value("not null".getBytes()).sendAsync();
-            } else {
-                producer.newMessage().value(null).sendAsync();
-            }
+            sends[i] = producer.newMessage().value(i % 2 == 0 ? "not null".getBytes(UTF_8) : null).sendAsync();
         }
 
+        CompletableFuture<?>[] receives = new CompletableFuture<?>[numMessage];
         for (int i = 0; i < numMessage; i++) {
-            CompletableFuture<Message<byte[]>> completableFuture = consumer.receiveAsync();
             final int index = i;
-            completableFuture.whenComplete((message, throwable) -> {
-                Assert.assertNull(throwable);
-                if (index % 2 == 0) {
-                    Assert.assertNotNull(message.getData());
-                    Assert.assertNotNull(message.getValue());
-                    Assert.assertEquals(new String(message.getData()), "not null");
-                } else {
-                    Assert.assertNull(message.getData());
-                    Assert.assertNull(message.getValue());
-                }
-                try {
-                    consumer.acknowledge(message);
-                } catch (PulsarClientException e) {
-                    Assert.assertNull(e);
-                }
+            receives[i] = consumer.receiveAsync().thenCompose(message -> {
+                assertBytesMessage(message, index);
+                return consumer.acknowledgeAsync(message);
             });
+        }
+        CompletableFuture.allOf(sends).get(10, TimeUnit.SECONDS);
+        CompletableFuture.allOf(receives).get(10, TimeUnit.SECONDS);
+    }
+
+    private static void assertBytesMessage(Message<byte[]> message, int index) {
+        Assert.assertNotNull(message, "Missing message at index " + index);
+        if (index % 2 == 0) {
+            Assert.assertEquals(message.getData(), "not null".getBytes(UTF_8));
+            Assert.assertEquals(message.getValue(), "not null".getBytes(UTF_8));
+        } else {
+            Assert.assertNull(message.getData());
+            Assert.assertNull(message.getValue());
         }
     }
 
     @Test(dataProvider = "partitions")
-    public void nullValueBooleanSchemaTest(int partitions)
-            throws PulsarClientException, PulsarAdminException {
+    public void nullValueBooleanSchemaTest(int partitions) throws Exception {
         String topic = newTopicName();
         admin.topics().createPartitionedTopic(topic, partitions);
 
@@ -141,12 +128,15 @@ public class NullValueTest extends SharedPulsarBaseTest {
                 .subscribe();
 
         int numMessage = 10;
+        CompletableFuture<?>[] sends = new CompletableFuture<?>[numMessage];
         for (int i = 0; i < numMessage; i++) {
-            producer.newMessage().value(null).sendAsync();
+            sends[i] = producer.newMessage().value(null).sendAsync();
         }
+        CompletableFuture.allOf(sends).get(10, TimeUnit.SECONDS);
 
         for (int i = 0; i < numMessage; i++) {
-            Message<Boolean> message = consumer.receive();
+            Message<Boolean> message = consumer.receive(10, TimeUnit.SECONDS);
+            Assert.assertNotNull(message, "Missing message at index " + i);
             Assert.assertNull(message.getValue());
             Assert.assertNull(message.getData());
         }
