@@ -58,6 +58,7 @@ import org.apache.pulsar.client.admin.PulsarAdminException;
 import org.apache.pulsar.client.api.Consumer;
 import org.apache.pulsar.client.api.Message;
 import org.apache.pulsar.client.api.MessageId;
+import org.apache.pulsar.client.api.MessageIdAdv;
 import org.apache.pulsar.client.api.Producer;
 import org.apache.pulsar.client.api.PulsarClient;
 import org.apache.pulsar.client.api.PulsarClientException;
@@ -223,6 +224,28 @@ public class AdminTopicApiTest extends SharedPulsarBaseTest {
         Assert.assertEquals(new String(messages.get(2).getValue(), UTF_8), "value-2");
         Assert.assertEquals(new String(messages.get(3).getValue(), UTF_8), "value-3");
         Assert.assertEquals(new String(messages.get(4).getValue(), UTF_8), "value-4");
+    }
+
+    @Test
+    public void testPeekMessagesWithNonAsciiKeyAndProperties() throws Exception {
+        String topic = newTopicName();
+        admin.topics().createNonPartitionedTopic(topic);
+        admin.topics().createSubscription(topic, "my-sub", MessageId.earliest);
+        byte[] orderingKey = "序é".getBytes(UTF_8);
+        @Cleanup
+        Producer<String> producer = pulsarClient.newProducer(Schema.STRING).topic(topic).enableBatching(false).create();
+        MessageIdAdv id = (MessageIdAdv) producer.newMessage().key("中文é").orderingKey(orderingKey)
+                .property("属性é", "值é").property("ascii", "plain").value("message").send();
+
+        for (Message<byte[]> message : List.of(
+                admin.topics().peekMessages(topic, "my-sub", 1).get(0),
+                admin.topics().getMessageById(topic, id.getLedgerId(), id.getEntryId()),
+                admin.topics().examineMessage(topic, "earliest", 1))) {
+            assertThat(message.getOrderingKey()).isEqualTo(orderingKey);
+            assertThat(message.hasBase64EncodedKey()).isFalse();
+            assertThat(message).extracting(Message::getKey, m -> m.getProperty("属性é"), m -> m.getProperty("ascii"))
+                    .containsExactly("中文é", "值é", "plain");
+        }
     }
 
     @DataProvider

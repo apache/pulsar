@@ -18,6 +18,7 @@
  */
 package org.apache.pulsar.broker.admin.impl;
 
+import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.apache.bookkeeper.mledger.ManagedCursor.CURSOR_INTERNAL_PROPERTY_PREFIX;
 import static org.apache.bookkeeper.mledger.ManagedLedgerConfig.PROPERTY_SOURCE_TOPIC_KEY;
 import static org.apache.pulsar.common.api.proto.CompressionType.NONE;
@@ -3698,6 +3699,14 @@ public class PersistentTopicsBase extends AdminResource {
         });
     }
 
+    private static void addMessageStringHeader(ResponseBuilder builder, String name, String value) {
+        // Keep the original header for older clients. HTTP headers cannot carry arbitrary Unicode.
+        builder.header("X-Pulsar-" + name, value);
+        if (!StringUtils.isAsciiPrintable(value)) {
+            builder.header("X-Pulsar-Base64-" + name, Base64.getEncoder().encodeToString(value.getBytes(UTF_8)));
+        }
+    }
+
     private Response generateResponseWithEntry(Entry entry, PersistentTopic persistentTopic) throws IOException {
         checkNotNull(entry);
         Position pos = entry.getPosition();
@@ -3718,7 +3727,7 @@ public class PersistentTopicsBase extends AdminResource {
 
         Map<String, String> properties = metadata.getPropertiesList().stream()
                 .collect(Collectors.toMap(KeyValue::getKey, KeyValue::getValue, (v1, v2) -> v2));
-        responseBuilder.header("X-Pulsar-PROPERTY", new Gson().toJson(properties));
+        addMessageStringHeader(responseBuilder, "PROPERTY", new Gson().toJson(properties));
 
         if (brokerEntryMetadata != null) {
             if (brokerEntryMetadata.hasBrokerTimestamp()) {
@@ -3765,7 +3774,7 @@ public class PersistentTopicsBase extends AdminResource {
             responseBuilder.header("X-Pulsar-replicated-to", replicatedTo);
         }
         if (metadata.hasPartitionKey()) {
-            responseBuilder.header("X-Pulsar-partition-key", metadata.getPartitionKey());
+            addMessageStringHeader(responseBuilder, "partition-key", metadata.getPartitionKey());
         }
         if (metadata.hasCompression()) {
             responseBuilder.header("X-Pulsar-compression", metadata.getCompression());
