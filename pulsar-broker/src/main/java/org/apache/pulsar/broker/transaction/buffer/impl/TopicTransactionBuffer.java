@@ -758,7 +758,9 @@ public class TopicTransactionBuffer extends TopicTransactionBufferState implemen
     }
 
     private void checkAppendMarkerException(ManagedLedgerException exception) {
-        if (exception instanceof ManagedLedgerException.ManagedLedgerAlreadyClosedException) {
+        if (exception instanceof ManagedLedgerException.ManagedLedgerAlreadyClosedException
+                && topic.getPendingWriteOps().get() == 0) {
+            // Let in-flight message writes fail and be retried before the ledger accepts writes again.
             topic.getManagedLedger().readyToCreateNewLedger();
         }
     }
