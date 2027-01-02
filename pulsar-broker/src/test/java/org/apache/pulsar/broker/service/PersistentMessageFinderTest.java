@@ -329,6 +329,42 @@ public class PersistentMessageFinderTest extends MockedBookKeeperTestCase {
     }
 
     @Test
+    void testPositionExpiryAtLedgerGapWithAcknowledgedTail() throws Exception {
+        var config = new ManagedLedgerConfig().setMaxEntriesPerLedger(3).setThrottleMarkDelete(0);
+        config.setMinimumRolloverTime(0, TimeUnit.MILLISECONDS);
+        @Cleanup ManagedLedger ledger = factory.open("position-expiry-tail", config);
+        @Cleanup ManagedCursor cursor = ledger.openCursor("reader");
+        var log = new ArrayList<Position>();
+        for (int id = 1; id <= 6; id++) {
+            log.add(ledger.addEntry(createMessageWrittenToLedger("m" + id, id * 100L)));
+        }
+        cursor.markDelete(log.getFirst());
+        cursor.delete(log.getLast());
+        PersistentTopic topic = mockPersistentTopic("position-expiry-tail");
+        when(topic.getLastPosition()).thenReturn(log.getLast());
+        var boundary = new CompletableFuture<Position>();
+        var monitor = new PersistentMessageExpiryMonitor(topic, cursor.getName(), cursor, null) {
+            @Override
+            protected void beforeCursorMarkDelete(Position position) {
+                boundary.complete(position);
+            }
+        };
+        // One past the closed segment is not an entry. The fallback must find the preceding position.
+        assertThat(log.get(2).getLedgerId()).isNotEqualTo(log.get(3).getLedgerId());
+        assertThat(monitor.expireMessages(log.get(2).getNext())).isTrue();
+        assertThat(boundary.get(5, TimeUnit.SECONDS)).isEqualTo(log.get(2));
+        Awaitility.await().untilAsserted(() -> assertThat(monitor.getTotalMessageExpired()).isEqualTo(2));
+        assertThat(cursor.getNumberOfEntriesInBacklog(true)).isEqualTo(2);
+        assertThat(cursor.getNumberOfEntriesInBacklog(false)).isEqualTo(2);
+        List<Entry> remaining = cursor.readEntries(3);
+        try {
+            assertThat(remaining).extracting(Entry::getPosition).containsExactly(log.get(3), log.get(4));
+        } finally {
+            remaining.forEach(Entry::release);
+        }
+    }
+
+    @Test
     void testPersistentMessageFinderMetricsWhenFound() throws Exception {
         String name = "testPersistentMessageFinderMetricsWhenFound";
         ManagedLedgerConfig config = new ManagedLedgerConfig().setMaxEntriesPerLedger(2);

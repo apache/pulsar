@@ -56,6 +56,68 @@ public class ManagedCursorSearchTest extends MockedBookKeeperTestCase {
     }
 
     @Test(timeOut = 20000, dataProvider = "searchPaths")
+    public void testIndividualAckDoesNotChangeSearchRange(boolean fromLedger) throws Exception {
+        @Cleanup ManagedLedger ledger = factory.open("search-acked-tail-" + fromLedger, searchConfig(4));
+        @Cleanup ManagedCursor cursor = ledger.openCursor("c", InitialPosition.Earliest);
+        List<Position> entries = append(ledger, 6);
+        cursor.markDelete(entries.getFirst());
+        Position tail = entries.getLast();
+        cursor.delete(tail);
+        var probes = new ConcurrentLinkedQueue<Position>();
+        // Even the first probe can be an individually acknowledged entry in an explicit closed range.
+        Position before = find(cursor, tail, tail, tail, fromLedger, probes).get(5, TimeUnit.SECONDS);
+        ledger.addEntry(new byte[1]);
+        Position after = find(cursor, tail, tail, tail, fromLedger, probes).get(5, TimeUnit.SECONDS);
+        assertThat(before).isEqualTo(tail);
+        assertThat(after).isEqualTo(tail);
+        assertThat(probes).containsExactly(tail, tail);
+        assertThat(cursor.isMessageDeleted(tail)).isTrue();
+    }
+
+    @Test(timeOut = 20000)
+    public void testSearchAcrossAcknowledgedSuffix() throws Exception {
+        @Cleanup ManagedLedger ledger = factory.open("search-acked-suffix", searchConfig(3));
+        @Cleanup ManagedCursor cursor = ledger.openCursor("c", InitialPosition.Earliest);
+        List<Position> entries = append(ledger, 11);
+        cursor.markDelete(entries.get(2));
+        // Leave entries 4 and 5 outstanding. The acknowledged suffix spans three ledgers.
+        for (Position position : entries.subList(5, entries.size())) {
+            cursor.delete(position);
+        }
+        Position mark = cursor.getMarkDeletedPosition();
+        assertThat(ledger.getNextValidPosition(mark)).isEqualTo(entries.get(3));
+        assertThat(cursor.getNumberOfEntriesInBacklog(true)).isEqualTo(2);
+        assertMatchesAcrossSuffix(cursor, entries);
+
+        ledger.addEntry(new byte[1]);
+        assertMatchesAcrossSuffix(cursor, entries);
+        assertThat(cursor.getMarkDeletedPosition()).isEqualTo(mark);
+        assertThat(cursor.getNumberOfEntriesInBacklog(true)).isEqualTo(3);
+    }
+
+    private static void assertMatchesAcrossSuffix(ManagedCursor cursor, List<Position> entries) throws Exception {
+        Position start = entries.get(3);
+        Position end = entries.getLast();
+        // Check the last outstanding entry and every cutoff inside the acknowledged suffix.
+        for (Position target : entries.subList(4, entries.size())) {
+            Position active = cursor.findNewestMatching(entry -> {
+                try {
+                    return entry.getPosition().compareTo(target) <= 0;
+                } finally {
+                    entry.release();
+                }
+            });
+            assertThat(active).as("active search up to %s", target).isEqualTo(target);
+            for (boolean fromLedger : List.of(false, true)) {
+                var probes = new ConcurrentLinkedQueue<Position>();
+                Position bounded = find(cursor, start, end, target, fromLedger, probes).get(5, TimeUnit.SECONDS);
+                assertThat(bounded).as("fromLedger=%s, probes=%s", fromLedger, probes).isEqualTo(target);
+                assertThat(probes).allMatch(p -> p.compareTo(start) >= 0 && p.compareTo(end) <= 0);
+            }
+        }
+    }
+
+    @Test(timeOut = 20000, dataProvider = "searchPaths")
     public void testInclusiveEnd(boolean fromLedger) throws Exception {
         @Cleanup ManagedLedger ledger = factory.open("search-end-" + fromLedger, searchConfig(3));
         @Cleanup ManagedCursor cursor = ledger.openCursor("c", InitialPosition.Earliest);

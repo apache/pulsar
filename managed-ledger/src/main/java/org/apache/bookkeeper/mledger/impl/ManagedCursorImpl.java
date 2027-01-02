@@ -2147,8 +2147,8 @@ public class ManagedCursorImpl implements ManagedCursor {
             callback.findEntryComplete(null, ctx);
             return;
         }
-        new OpFindNewest(ledger, isFindFromLedger ? null : this, startPosition, endPosition,
-                condition, count - 1, callback, ctx).find();
+        // The count and the probes must use the same physical range, even for a cursor search.
+        new OpFindNewest(ledger, startPosition, endPosition, condition, count - 1, callback, ctx).find();
     }
 
     @Override

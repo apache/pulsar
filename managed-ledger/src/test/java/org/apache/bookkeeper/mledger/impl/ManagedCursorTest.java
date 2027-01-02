@@ -5324,6 +5324,29 @@ public class ManagedCursorTest extends MockedBookKeeperTestCase {
                 lastPosition);
     }
 
+    @Test(timeOut = 20000)
+    void testFindNewestMatchingStableAcrossNonMatchingAppend() throws Exception {
+        @Cleanup ManagedLedger ledger = factory.open("search-acked-tail", defaultConfig());
+        @Cleanup ManagedCursor cursor = ledger.openCursor("reader");
+        Position first = ledger.addEntry(new byte[] {1});
+        ledger.addEntry(new byte[] {2});
+        ledger.addEntry(new byte[] {3});
+        ledger.addEntry(new byte[] {4});
+        Position fifth = ledger.addEntry(new byte[] {5});
+        Position tail = ledger.addEntry(new byte[] {6});
+        cursor.markDelete(first);
+        cursor.delete(tail);
+
+        // A deleted tail must not stop the search before it reaches a matching unacknowledged entry.
+        assertThat(cursor.findNewestMatching(entry -> entry.getDataAndRelease()[0] <= 5)).isEqualTo(fifth);
+        Predicate<Entry> matches = entry -> entry.getDataAndRelease()[0] <= 6;
+        assertThat(cursor.findNewestMatching(matches)).isEqualTo(tail);
+        ledger.addEntry(new byte[] {7});
+        assertThat(cursor.findNewestMatching(matches)).isEqualTo(tail);
+        assertThat(cursor.getMarkDeletedPosition()).isEqualTo(first);
+        assertThat(cursor.getNumberOfEntriesInBacklog(true)).isEqualTo(5);
+    }
+
     @Test(timeOut = 20000, dataProvider = "useOpenRangeSet")
     void testIndividuallyDeletedMessages(boolean useOpenRangeSet) throws Exception {
         ManagedLedger ledger = factory.open("testIndividuallyDeletedMessages",

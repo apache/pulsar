@@ -38,7 +38,6 @@ import org.apache.pulsar.common.util.FutureUtil;
 
 @CustomLog
 class OpFindNewest implements ReadEntryCallback {
-    private final ManagedCursorImpl cursor;
     private final ManagedLedgerImpl ledger;
     private final Position endPosition;
     private final FindEntryCallback callback;
@@ -60,13 +59,12 @@ class OpFindNewest implements ReadEntryCallback {
 
     OpFindNewest(ManagedLedgerImpl ledger, Position startPosition, Predicate<Entry> condition,
                  long lastOffset, FindEntryCallback callback, Object ctx) {
-        this(ledger, null, startPosition, getSearchEnd(ledger, null),
+        this(ledger, startPosition, getSearchEnd(ledger, null),
                 condition, lastOffset, callback, ctx);
     }
 
-    OpFindNewest(ManagedLedgerImpl ledger, ManagedCursorImpl cursor, Position startPosition, Position endPosition,
+    OpFindNewest(ManagedLedgerImpl ledger, Position startPosition, Position endPosition,
                  Predicate<Entry> condition, long lastOffset, FindEntryCallback callback, Object ctx) {
-        this.cursor = cursor;
         this.ledger = ledger;
         this.endPosition = endPosition;
         this.callback = new OnceFindEntryCallback(callback);
@@ -235,7 +233,8 @@ class OpFindNewest implements ReadEntryCallback {
      * Find the largest entry that matches the given predicate.
      */
     public void find() {
-        if (hasMoreEntries(searchPosition)) {
+        // A cursor can have no messages left to deliver from a probe that is still a readable entry.
+        if (ledger.hasMoreEntries(searchPosition)) {
             ledger.asyncReadEntry(searchPosition, this, null);
         } else {
             callback.findEntryComplete(lastMatchedPosition, OpFindNewest.this.ctx);
@@ -268,7 +267,7 @@ class OpFindNewest implements ReadEntryCallback {
     }
 
     private void findAtOrNear(Position midPosition) {
-        if (!hasMoreEntries(midPosition)) {
+        if (!ledger.hasMoreEntries(midPosition)) {
             // Completes the search without reading, and without opening the read handle of the ledger
             searchPosition = midPosition;
             find();
@@ -344,10 +343,6 @@ class OpFindNewest implements ReadEntryCallback {
         }
         mid = bestMid;
         searchPosition = PositionFactory.create(midPosition.getLedgerId(), bestEntryId);
-    }
-
-    private boolean hasMoreEntries(Position position) {
-        return cursor != null ? cursor.hasMoreEntries(position) : ledger.hasMoreEntries(position);
     }
 
     private long mid() {
