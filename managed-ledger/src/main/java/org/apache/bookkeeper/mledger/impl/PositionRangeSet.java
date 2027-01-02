@@ -85,9 +85,8 @@ class PositionRangeSet implements LongPairRangeSet<Position> {
     private final LongBitmap dirtyLedgers = LongBitmaps.create();
 
     private int cachedSize = 0;
-    private String cachedToString = "[]";
+    private String cachedToString;
     private boolean updatedAfterCachedForSize = true;
-    private boolean updatedAfterCachedForToString = true;
 
     PositionRangeSet(LongPairConsumer<Position> consumer, boolean enableMultiEntry) {
         this.consumer = consumer;
@@ -418,9 +417,16 @@ class PositionRangeSet implements LongPairRangeSet<Position> {
         return this.rangeBitmapMap.equals(other.rangeBitmapMap);
     }
 
+    @VisibleForTesting
+    String getCachedToString() {
+        return cachedToString;
+    }
+
     @Override
     public String toString() {
-        if (updatedAfterCachedForToString) {
+        // Concurrent readers under the cursor read lock may compute the same immutable snapshot.
+        String value = cachedToString;
+        if (value == null) {
             StringBuilder sb = new StringBuilder();
             sb.append("[");
             AtomicBoolean first = new AtomicBoolean(true);
@@ -433,10 +439,10 @@ class PositionRangeSet implements LongPairRangeSet<Position> {
                 return true;
             });
             sb.append("]");
-            cachedToString = sb.toString();
-            updatedAfterCachedForToString = false;
+            value = sb.toString();
+            cachedToString = value;
         }
-        return cachedToString;
+        return value;
     }
 
     @VisibleForTesting
@@ -566,6 +572,6 @@ class PositionRangeSet implements LongPairRangeSet<Position> {
 
     private void invalidateCaches() {
         updatedAfterCachedForSize = true;
-        updatedAfterCachedForToString = true;
+        cachedToString = null;
     }
 }
