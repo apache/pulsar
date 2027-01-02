@@ -276,13 +276,8 @@ public class ModularLoadManagerImpl implements ModularLoadManager {
         filterPipeline.add(new BrokerLoadManagerClassFilter());
         filterPipeline.add(new BrokerVersionFilter());
 
-        LoadManagerShared.refreshBrokerToFailureDomainMap(pulsar, brokerToFailureDomainMap);
-        // register listeners for domain changes
-        metadataStoreListenerCleanups.add(pulsarResources.getClusterResources().getFailureDomainResources()
-                .registerCancellableListener(__ -> {
-                    executors.execute(
-                            () -> LoadManagerShared.refreshBrokerToFailureDomainMap(pulsar, brokerToFailureDomainMap));
-                }));
+        metadataStoreListenerCleanups.add(
+                LoadManagerShared.listenForFailureDomainUpdates(pulsar, brokerToFailureDomainMap, executors));
     }
 
     /**

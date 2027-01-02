@@ -62,13 +62,8 @@ public class AntiAffinityGroupPolicyHelper {
     }
 
     public void listenFailureDomainUpdate() {
-        LoadManagerShared.refreshBrokerToFailureDomainMap(pulsar, brokerToFailureDomainMap);
-        // register listeners for domain changes
-        cancelFailureDomainListener = pulsar.getPulsarResources().getClusterResources().getFailureDomainResources()
-                .registerCancellableListener(__ -> {
-                    pulsar.getLoadManagerExecutor().execute(() ->
-                            LoadManagerShared.refreshBrokerToFailureDomainMap(pulsar, brokerToFailureDomainMap));
-                });
+        cancelFailureDomainListener = LoadManagerShared.listenForFailureDomainUpdates(
+                pulsar, brokerToFailureDomainMap, pulsar.getLoadManagerExecutor());
     }
 
     /**

@@ -18,29 +18,106 @@
  */
 package org.apache.pulsar.broker.loadbalance.impl;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.RETURNS_DEEP_STUBS;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 import com.google.common.collect.Sets;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
+import lombok.Cleanup;
 import org.apache.pulsar.broker.PulsarService;
+import org.apache.pulsar.broker.loadbalance.extensions.channel.ServiceUnitState;
+import org.apache.pulsar.broker.loadbalance.extensions.channel.ServiceUnitStateChannel;
+import org.apache.pulsar.broker.loadbalance.extensions.channel.ServiceUnitStateData;
+import org.apache.pulsar.broker.loadbalance.extensions.data.BrokerLookupData;
+import org.apache.pulsar.broker.loadbalance.extensions.policies.AntiAffinityGroupPolicyHelper;
 import org.apache.pulsar.broker.resources.NamespaceResources.IsolationPolicyResources;
+import org.apache.pulsar.broker.testcontext.PulsarTestContext;
 import org.apache.pulsar.common.naming.NamespaceName;
 import org.apache.pulsar.common.policies.data.AutoFailoverPolicyData;
 import org.apache.pulsar.common.policies.data.AutoFailoverPolicyType;
+import org.apache.pulsar.common.policies.data.FailureDomainImpl;
+import org.apache.pulsar.common.policies.data.LocalPolicies;
 import org.apache.pulsar.common.policies.data.NamespaceIsolationDataImpl;
 import org.apache.pulsar.common.policies.impl.NamespaceIsolationPolicies;
+import org.apache.pulsar.metadata.api.MetadataStoreConfig;
+import org.apache.pulsar.metadata.api.Notification;
+import org.apache.pulsar.metadata.api.extended.SessionEvent;
+import org.apache.pulsar.metadata.impl.LocalMemoryMetadataStore;
+import org.apache.pulsar.metadata.impl.MetadataStoreSessionEventsForTest;
 import org.testng.Assert;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 @Test(groups = "broker")
 public class LoadManagerSharedTest {
+
+    @DataProvider
+    public Object[][] reconnectEvents() {
+        return new Object[][]{{SessionEvent.Reconnected}, {SessionEvent.SessionReestablished}};
+    }
+
+    @Test(dataProvider = "reconnectEvents")
+    public void testFailureDomainRefreshAfterReconnect(SessionEvent event) throws Exception {
+        // Simulate a configuration store that misses path notifications during the disconnect.
+        @Cleanup
+        var store = new LocalMemoryMetadataStore("memory:local", MetadataStoreConfig.builder().build()) {
+            @Override
+            protected CompletableFuture<Void> receivedNotification(Notification notification) {
+                return CompletableFuture.completedFuture(null);
+            }
+        };
+        @Cleanup
+        var context = PulsarTestContext.builderForNonStartableContext()
+                .configurationMetadataStore(store)
+                .configCustomizer(conf -> conf.setFailureDomainsEnabled(true))
+                .build();
+        var pulsar = context.getPulsarService();
+        var resources = pulsar.getPulsarResources();
+        var domains = resources.getClusterResources().getFailureDomainResources();
+        String cluster = pulsar.getConfiguration().getClusterName();
+        domains.setFailureDomainWithCreate(cluster, "zone", __ -> new FailureDomainImpl(Set.of("a", "b")));
+        for (String ns : List.of("tenant/owned", "tenant/new")) {
+            resources.getLocalPolicies().setLocalPoliciesWithCreate(NamespaceName.get(ns),
+                    __ -> new LocalPolicies(null, null, "group"));
+        }
+        var channel = mock(ServiceUnitStateChannel.class);
+        when(channel.getOwnershipEntrySet()).thenReturn(Set.of(Map.entry("tenant/owned/0x00000000_0xffffffff",
+                new ServiceUnitStateData(ServiceUnitState.Owned, "a", 1))));
+        @Cleanup
+        var helper = new AntiAffinityGroupPolicyHelper(pulsar, channel);
+        helper.listenFailureDomainUpdate();
+        var data = mock(BrokerLookupData.class);
+        var brokers = Map.of("a", data, "b", data, "c", data);
+        String bundle = "tenant/new/0x00000000_0xffffffff";
+        assertThat(helper.filterAsync(new HashMap<>(brokers), bundle).get(10, TimeUnit.SECONDS))
+                .containsOnlyKeys("c");
+
+        MetadataStoreSessionEventsForTest.send(store, SessionEvent.ConnectionLost);
+        domains.setFailureDomainWithCreate(cluster, "zone", __ -> new FailureDomainImpl(Set.of("a", "c")));
+        // Wait for the session listeners and then any work they submitted to the load manager.
+        var reconnected = new CompletableFuture<Void>();
+        @Cleanup("run")
+        var cancel = store.registerCancellableSessionListener(e -> {
+            if (e == event) {
+                reconnected.complete(null);
+            }
+        });
+        MetadataStoreSessionEventsForTest.send(store, event);
+        reconnected.get(10, TimeUnit.SECONDS);
+        pulsar.getLoadManagerExecutor().submit(() -> { }).get(10, TimeUnit.SECONDS);
+
+        assertThat(helper.filterAsync(new HashMap<>(brokers), bundle).get(10, TimeUnit.SECONDS))
+                .as("only b is now outside the domain of the owner a").containsOnlyKeys("b");
+    }
 
     @Test
     public void testRemoveMostServicingBrokersForNamespace() {

@@ -31,6 +31,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 import lombok.CustomLog;
@@ -48,6 +49,7 @@ import org.apache.pulsar.common.policies.data.FailureDomainImpl;
 import org.apache.pulsar.common.util.DirectMemoryUtils;
 import org.apache.pulsar.common.util.FutureUtil;
 import org.apache.pulsar.metadata.api.MetadataStoreException;
+import org.apache.pulsar.metadata.api.extended.MetadataStoreExtended;
 import org.apache.pulsar.policies.data.loadbalancer.BrokerData;
 import org.apache.pulsar.policies.data.loadbalancer.ResourceUsage;
 import org.apache.pulsar.policies.data.loadbalancer.SystemResourceUsage;
@@ -746,6 +748,34 @@ public class LoadManagerShared {
         if (!filteredBrokerCandidates.isEmpty()) {
             brokerCandidateCache.clear();
             brokerCandidateCache.addAll(filteredBrokerCandidates);
+        }
+    }
+
+    /**
+     * Load the failure domains and keep them up to date until the returned callback is run.
+     */
+    public static Runnable listenForFailureDomainUpdates(PulsarService pulsar,
+                                                         Map<String, String> brokerToFailureDomainMap,
+                                                         Executor executor) {
+        var domains = pulsar.getPulsarResources().getClusterResources().getFailureDomainResources();
+        Runnable refresh = () -> refreshBrokerToFailureDomainMap(pulsar, brokerToFailureDomainMap);
+        List<Runnable> listeners = new ArrayList<>(2);
+        Runnable cancel = () -> listeners.forEach(Runnable::run);
+        try {
+            listeners.add(domains.registerCancellableListener(__ -> executor.execute(refresh)));
+            // The configuration store may be separate from the local store. It doesn't replay missed changes.
+            if (domains.getStore() instanceof MetadataStoreExtended store) {
+                listeners.add(store.registerCancellableSessionListener(event -> {
+                    if (event.isConnected()) {
+                        executor.execute(refresh);
+                    }
+                }));
+            }
+            refresh.run();
+            return cancel;
+        } catch (RuntimeException e) {
+            cancel.run();
+            throw e;
         }
     }
 
