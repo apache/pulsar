@@ -281,7 +281,7 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
 
     private Optional<DispatchRateLimiter> dispatchRateLimiter = Optional.empty();
     private final Object dispatchRateLimiterLock = new Object();
-    private Optional<SubscribeRateLimiter> subscribeRateLimiter = Optional.empty();
+    private volatile Optional<SubscribeRateLimiter> subscribeRateLimiter = Optional.empty();
     private final Object subscribeRateLimiterLock = new Object();
     @Getter
     private final long backloggedCursorThresholdEntries;
@@ -1135,19 +1135,21 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
             // the compaction, which in turn blocks forced topic/namespace deletion waiting on the in-flight
             // compaction. System topics are exempt as well, consistent with the publish/dispatch rate limiters,
             // since throttling broker-internal readers (e.g. on __change_events) can stall topic policy updates.
-            if (subscribeRateLimiter.isPresent()
+            SubscribeRateLimiter currentSubscribeRateLimiter = getSubscribeRateLimiter().orElse(null);
+            if (currentSubscribeRateLimiter != null
                     && !isSystemTopic()
                     && !isCompactionSubscription(subscriptionName)
                     && cnx.clientAddress() != null && cnx.clientAddress().toString().contains(":")) {
                 SubscribeRateLimiter.ConsumerIdentifier consumer = new SubscribeRateLimiter.ConsumerIdentifier(
                         cnx.clientAddress().toString().split(":")[0], consumerName, consumerId);
-                if (!subscribeRateLimiter.get().subscribeAvailable(consumer)
-                        || !subscribeRateLimiter.get().tryAcquire(consumer)) {
+                if (!currentSubscribeRateLimiter.subscribeAvailable(consumer)
+                        || !currentSubscribeRateLimiter.tryAcquire(consumer)) {
                     log.warn()
                             .attr("subscription", subscriptionName)
                             .attr("consumer", consumer)
-                            .attr("subscribeRate", subscribeRateLimiter.get().getSubscribeRate())
-                            .attr("arg4", subscribeRateLimiter.get().getAvailableSubscribeRateLimit(consumer))
+                            .attr("subscribeRate", currentSubscribeRateLimiter.getSubscribeRate())
+                            .attr("availableSubscribeRateLimit",
+                                    currentSubscribeRateLimiter.getAvailableSubscribeRateLimit(consumer))
                             .log("Failed to create subscription for limited by, available");
                     return FutureUtil.failedFuture(
                             new NotAllowedException("Subscribe limited by subscribe rate limit per consumer."));

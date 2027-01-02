@@ -128,6 +128,7 @@ import org.apache.pulsar.broker.service.persistent.PersistentReplicator;
 import org.apache.pulsar.broker.service.persistent.PersistentSubscription;
 import org.apache.pulsar.broker.service.persistent.PersistentTopic;
 import org.apache.pulsar.broker.service.persistent.PulsarCompactorSubscription;
+import org.apache.pulsar.broker.service.persistent.SubscribeRateLimiter.ConsumerIdentifier;
 import org.apache.pulsar.broker.testcontext.PulsarTestContext;
 import org.apache.pulsar.broker.transaction.buffer.TransactionBuffer;
 import org.apache.pulsar.broker.transaction.buffer.TransactionBufferProvider;
@@ -158,6 +159,7 @@ import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.partition.PartitionedTopicMetadata;
 import org.apache.pulsar.common.policies.data.ClusterData;
 import org.apache.pulsar.common.policies.data.Policies;
+import org.apache.pulsar.common.policies.data.SubscribeRate;
 import org.apache.pulsar.common.policies.data.TopicPolicies;
 import org.apache.pulsar.common.policies.data.stats.SubscriptionStatsImpl;
 import org.apache.pulsar.common.protocol.ByteBufPair;
@@ -807,6 +809,41 @@ public class PersistentTopicTest extends MockedBookKeeperTestCase {
                 .initialPosition(InitialPosition.Latest).subscriptionProperties(Optional.empty())
                 .startMessageRollbackDurationSec(0).replicatedSubscriptionStateArg(false).keySharedMeta(null)
                 .build();
+    }
+
+    @Test
+    public void testSubscribeConsumesPermitWhenRateLimitIsDisabledMidRequest() throws Exception {
+        PersistentTopic topic = newTopicWithSubscribeRate(5);
+        var originalLimiter = topic.getSubscribeRateLimiter().orElseThrow();
+        String host = serverCnx.clientAddress().toString().split(":")[0];
+        var consumerIdentifier = new ConsumerIdentifier(host, "consumer-1", 1);
+
+        disableSubscribeRateAfterNextLimiterLookup(topic);
+        subscribe(topic, SubType.Exclusive, 1).close();
+
+        verify(topic).getSubscribeRateLimiter();
+        assertThat(topic.getSubscribeRateLimiter()).isEmpty();
+        assertThat(originalLimiter.getAvailableSubscribeRateLimit(consumerIdentifier)).isEqualTo(4);
+    }
+
+    @Test
+    public void testSubscribeHonorsExhaustedRateLimitOnlyForInFlightRequest() throws Exception {
+        PersistentTopic topic = newTopicWithSubscribeRate(1);
+        var originalLimiter = topic.getSubscribeRateLimiter().orElseThrow();
+        String host = serverCnx.clientAddress().toString().split(":")[0];
+        var consumerIdentifier = new ConsumerIdentifier(host, "consumer-1", 1);
+
+        subscribe(topic, SubType.Exclusive, 1).close();
+        assertThat(originalLimiter.getAvailableSubscribeRateLimit(consumerIdentifier)).isZero();
+
+        disableSubscribeRateAfterNextLimiterLookup(topic);
+        assertThatThrownBy(() -> subscribe(topic, SubType.Exclusive, 1).close())
+                .isInstanceOf(ExecutionException.class)
+                .hasCauseInstanceOf(BrokerServiceException.NotAllowedException.class);
+        verify(topic).getSubscribeRateLimiter();
+        assertThat(topic.getSubscribeRateLimiter()).isEmpty();
+
+        subscribe(topic, SubType.Exclusive, 1).close();
     }
 
     @Test
@@ -3280,4 +3317,27 @@ public class PersistentTopicTest extends MockedBookKeeperTestCase {
         verify(ledgerSpy, times(0)).getEstimatedBacklogSize(any(Position.class));
     }
 
+    private PersistentTopic newTopicWithSubscribeRate(int ratePerConsumer) throws Exception {
+        // Keep the token bucket from refilling between subscriptions.
+        when(pulsarTestContext.getPulsarService().getMonotonicClock()).thenReturn(() -> 0L);
+        PersistentTopic topic =
+                ownMock(spyWithClassAndConstructorArgsRecordingInvocations(PersistentTopic.class, successTopicName,
+                        ledgerMock, brokerService));
+        topic.initialize().get(30, TimeUnit.SECONDS);
+        topic.getHierarchyTopicPolicies().getSubscribeRate().updateBrokerValue(new SubscribeRate(ratePerConsumer, 30));
+        topic.updateSubscribeRateLimiter();
+        return topic;
+    }
+
+    private void disableSubscribeRateAfterNextLimiterLookup(PersistentTopic topic) {
+        // Count only lookups made by the subscription under test.
+        Mockito.clearInvocations(topic);
+        doAnswer(invocation -> {
+            // Disable the policy after reading the limiter but before the caller checks the quota.
+            var originalLimiter = invocation.callRealMethod();
+            topic.getHierarchyTopicPolicies().getSubscribeRate().updateBrokerValue(new SubscribeRate(0, 30));
+            topic.updateSubscribeRateLimiter();
+            return originalLimiter;
+        }).doCallRealMethod().when(topic).getSubscribeRateLimiter();
+    }
 }
