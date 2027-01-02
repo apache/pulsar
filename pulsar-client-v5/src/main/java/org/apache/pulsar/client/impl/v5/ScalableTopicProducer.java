@@ -240,22 +240,19 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
     private final Set<PendingDispatch<T>> pendingChainHeads = ConcurrentHashMap.newKeySet();
 
     /**
-     * Currently in-flight sends. {@link #flushAsync()} snapshots and
-     * awaits these (each user-visible send future completes on broker ack —
-     * exactly the flush guarantee).
+     * Futures awaited by {@link #flushAsync()}, mapped to the send's flush flag so that tracking
+     * a pending completion doesn't retain the message payload.
      *
-     * <p>These are the very futures handed back to the caller by
-     * {@code AsyncMessageBuilder.send()}, not upstream stages of them. Tracking an
+     * <p>Track the exact future returned by {@code AsyncMessageBuilder.send()}. Tracking an
      * upstream stage instead would break the flush contract: {@code allOf} and the
      * caller-facing stage would both be dependents of that upstream future, and the JDK
      * fires dependents of a completing future in unspecified order — so flush() could
      * complete while a send future the caller holds is still not {@code isDone()}.
      *
      * <p>A send with a sequence ID is sent even if the caller completes its future, so a second future
-     * is tracked for it, which only this layer completes.
+     * is tracked for it, which only this layer completes. Both futures share the same flush flag.
      */
-    private final Set<CompletableFuture<MessageId>> inFlightSends =
-            ConcurrentHashMap.newKeySet();
+    private final Map<CompletableFuture<MessageId>, AtomicBoolean> inFlightSends = new ConcurrentHashMap<>();
 
     /**
      * Terminal results awaiting caller-visible completion. An executor can accept a task and then
@@ -475,6 +472,8 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
          * the callback registration) is being delivered on the dispatch thread.
          */
         volatile boolean dispatching;
+        /** Flush on handoff, including retries on a new layout. */
+        final AtomicBoolean flushRequested = new AtomicBoolean();
 
         // Ordering state of a send, guarded by orderLock.
         /** Position in call order. */
@@ -812,13 +811,13 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
     /** Shared lifecycle; synchronous results never wait for a user completion executor. */
     private void startSend(PendingSend<T> send) {
         CompletableFuture<MessageId> result = send.userFuture;
-        inFlightSends.add(result);
+        inFlightSends.put(result, send.flushRequested);
         // Tracked until the caller-visible future is done, whichever side completes it. Registered
         // before the future is handed out, so it runs after the caller's own continuations.
         result.whenComplete((__, ___) -> inFlightSends.remove(result));
         CompletableFuture<MessageId> settled = send.settled;
         if (settled != null) {
-            inFlightSends.add(settled);
+            inFlightSends.put(settled, send.flushRequested);
             settled.whenComplete((__, ___) -> inFlightSends.remove(settled));
         }
         send.order = sendOrder.getAndIncrement();
@@ -984,8 +983,7 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
                             // Handed over: the v4 producer accounts for the payload from here on. A
                             // send whose result is already in keeps its share until finish().
                             releasePayloadShare(queuedSend);
-                            if (queuedSend.synchronousResult != null) {
-                                // Match blocking send's immediate flush even when batching is on.
+                            if (queuedSend.synchronousResult != null || queuedSend.flushRequested.get()) {
                                 producer.flushAsync();
                             }
                         }
@@ -1789,14 +1787,22 @@ final class ScalableTopicProducer<T> implements Producer<T>, DagWatchClient.Layo
     }
 
     /**
-     * Flush all in-flight sends. The tracked futures of a send complete
-     * on broker ack (see {@link #inFlightSends}), so awaiting them is exactly the "all sends so far have
-     * landed" guarantee flush() owes the caller. Snapshotting the set means
-     * sends issued *after* this call aren't waited on (matches v4 contract).
+     * Mark queued sends before flushing ready producers so a concurrent handoff is covered by
+     * either the dispatch link or this flush. Await only the tracked futures in the snapshot
+     * because a segment producer's flush future can include later sends.
      */
     CompletableFuture<Void> flushAsync() {
-        var pending = inFlightSends.toArray(CompletableFuture[]::new);
-        return CompletableFuture.allOf(pending);
+        List<CompletableFuture<MessageId>> pending = new ArrayList<>(inFlightSends.size());
+        inFlightSends.forEach((future, flushRequested) -> {
+            flushRequested.set(true);
+            pending.add(future);
+        });
+        for (var future : segmentProducers.values()) {
+            if (future.isDone() && !future.isCompletedExceptionally()) {
+                future.join().flushAsync();
+            }
+        }
+        return CompletableFuture.allOf(pending.toArray(CompletableFuture[]::new));
     }
 
     /**
