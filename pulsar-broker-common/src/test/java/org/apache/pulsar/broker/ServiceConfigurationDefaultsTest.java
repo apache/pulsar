@@ -18,7 +18,9 @@
  */
 package org.apache.pulsar.broker;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.testng.Assert.assertEquals;
+import org.apache.pulsar.common.configuration.FieldContext;
 import org.testng.annotations.Test;
 
 public class ServiceConfigurationDefaultsTest {
@@ -45,5 +47,14 @@ public class ServiceConfigurationDefaultsTest {
     public void numIOThreadsDefaultsToDefaultNumIOThreadsOfTheAvailableProcessors() {
         assertEquals(new ServiceConfiguration().getNumIOThreads(),
                 ServiceConfiguration.defaultNumIOThreads(Runtime.getRuntime().availableProcessors()));
+    }
+
+    @Test
+    public void schemaLedgerForceRecoveryDefaultsToFalseAndWarnsAboutSchemaLoss() throws NoSuchFieldException {
+        assertThat(new ServiceConfiguration().isSchemaLedgerForceRecovery()).isFalse();
+        FieldContext context = ServiceConfiguration.class.getDeclaredField("schemaLedgerForceRecovery")
+                .getAnnotation(FieldContext.class);
+        assertThat(context.doc()).as("schemaLedgerForceRecovery warning")
+                .contains("BookKeeper", "no stored schema", "permanent", "schema history");
     }
 }

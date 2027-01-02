@@ -3127,7 +3127,9 @@ public class ServiceConfiguration implements PulsarConfiguration {
     @FieldContext(
         dynamic = true,
         category = CATEGORY_STORAGE_ML,
-        doc = "Skip schema ledger failure to forcefully recover topic successfully."
+        doc = "If BookKeeper cannot read a schema ledger, enabling this option lets the broker recover the topic"
+            + " as if it had no stored schema. This can permanently erase schema history, even if the read"
+            + " error is temporary."
     )
     private boolean schemaLedgerForceRecovery = false;
     @FieldContext(
