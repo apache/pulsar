@@ -230,6 +230,7 @@ import org.apache.pulsar.common.semaphore.AsyncDualMemoryLimiter;
 import org.apache.pulsar.common.semaphore.AsyncDualMemoryLimiterImpl;
 import org.apache.pulsar.common.semaphore.AsyncSemaphore;
 import org.apache.pulsar.common.stats.Metrics;
+import org.apache.pulsar.common.stats.MetricsUtil;
 import org.apache.pulsar.common.util.FieldParser;
 import org.apache.pulsar.common.util.FutureUtil;
 import org.apache.pulsar.common.util.GracefulExecutorServicesShutdown;
@@ -3718,17 +3719,28 @@ public class BrokerService implements Closeable {
     }
 
     public void monitorBacklogQuota() {
-        long startTimeMillis = System.currentTimeMillis();
-        forEachPersistentTopic(topic -> checkBacklogQuota(topic).whenComplete((unused, throwable) -> {
+        monitorBacklogQuota(backlogQuotaCheckDuration);
+    }
+
+    @VisibleForTesting
+    void monitorBacklogQuota(Histogram durationHistogram) {
+        long startTimeMillis = getClock().millis();
+        List<CompletableFuture<Void>> quotaChecks = new ArrayList<>();
+        forEachPersistentTopic(topic -> quotaChecks.add(checkBacklogQuota(topic).whenComplete((unused, throwable) -> {
             if (throwable != null) {
                 log.error()
                         .attr("topic", topic.getName())
                         .exception(throwable)
                         .log("Error when checkBacklogQuota() in monitorBacklogQuota");
             }
-            backlogQuotaCheckDuration.observe(
-                    MILLISECONDS.toSeconds(System.currentTimeMillis() - startTimeMillis));
-        }));
+        })));
+        if (!quotaChecks.isEmpty()) {
+            // Record only completed scans. A pending topic check keeps the entire scan unreported.
+            FutureUtil.waitForAll(quotaChecks).whenComplete((unused, throwable) -> {
+                long elapsedMillis = getClock().millis() - startTimeMillis;
+                durationHistogram.observe(MetricsUtil.convertToSeconds(elapsedMillis, MILLISECONDS));
+            });
+        }
     }
 
     @VisibleForTesting
