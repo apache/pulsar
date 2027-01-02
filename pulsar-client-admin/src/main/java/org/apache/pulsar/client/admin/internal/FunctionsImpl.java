@@ -18,7 +18,6 @@
  */
 package org.apache.pulsar.client.admin.internal;
 
-import static org.asynchttpclient.Dsl.get;
 import static org.asynchttpclient.Dsl.post;
 import static org.asynchttpclient.Dsl.put;
 import com.google.gson.Gson;
@@ -30,8 +29,6 @@ import jakarta.ws.rs.core.MediaType;
 import jakarta.ws.rs.core.Response;
 import java.io.File;
 import java.io.FileOutputStream;
-import java.io.IOException;
-import java.nio.channels.FileChannel;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
@@ -54,9 +51,7 @@ import org.apache.pulsar.common.policies.data.FunctionInstanceStatsDataImpl;
 import org.apache.pulsar.common.policies.data.FunctionStats;
 import org.apache.pulsar.common.policies.data.FunctionStatsImpl;
 import org.apache.pulsar.common.policies.data.FunctionStatus;
-import org.asynchttpclient.AsyncCompletionHandlerBase;
-import org.asynchttpclient.HttpResponseBodyPart;
-import org.asynchttpclient.Request;
+import org.apache.pulsar.common.util.FutureUtil;
 import org.asynchttpclient.RequestBuilder;
 import org.asynchttpclient.request.body.multipart.ByteArrayPart;
 import org.asynchttpclient.request.body.multipart.FilePart;
@@ -172,7 +167,8 @@ public class FunctionsImpl extends ComponentResource implements Functions {
                 // If the function code is built in, we don't need to submit here
                 builder.addBodyPart(new FilePart("data", new File(fileName), MediaType.APPLICATION_OCTET_STREAM));
             }
-            asyncHttpRequestExecutor.executeRequest(addAuthHeaders(functions, builder).build())
+            addAuthHeaders(functions, builder)
+                    .thenCompose(request -> asyncHttpRequestExecutor.executeRequest(request.build()))
                     .thenAccept(response -> {
                         if (response.getStatusCode() < 200 || response.getStatusCode() >= 300) {
                             future.completeExceptionally(
@@ -185,7 +181,7 @@ public class FunctionsImpl extends ComponentResource implements Functions {
                         }
                     })
                     .exceptionally(throwable -> {
-                        future.completeExceptionally(getApiException(throwable));
+                        future.completeExceptionally(getApiException(FutureUtil.unwrapCompletionException(throwable)));
                         return null;
                     });
 
@@ -263,7 +259,8 @@ public class FunctionsImpl extends ComponentResource implements Functions {
                 builder.addBodyPart(new FilePart("data", new File(fileName), MediaType.APPLICATION_OCTET_STREAM));
             }
 
-            asyncHttpRequestExecutor.executeRequest(addAuthHeaders(functions, builder).build())
+            addAuthHeaders(functions, builder)
+                    .thenCompose(request -> asyncHttpRequestExecutor.executeRequest(request.build()))
                     .thenAccept(response -> {
                         if (response.getStatusCode() < 200 || response.getStatusCode() >= 300) {
                             future.completeExceptionally(
@@ -276,7 +273,7 @@ public class FunctionsImpl extends ComponentResource implements Functions {
                         }
                     })
                     .exceptionally(throwable -> {
-                        future.completeExceptionally(getApiException(throwable));
+                        future.completeExceptionally(getApiException(FutureUtil.unwrapCompletionException(throwable)));
                         return null;
                     });
         } catch (Exception e) {
@@ -355,8 +352,8 @@ public class FunctionsImpl extends ComponentResource implements Functions {
         WebTarget path = functions.path(tenant).path(namespace).path(function).path("trigger");
 
         final CompletableFuture<String> future = new CompletableFuture<>();
-        try {
-            request(path).async().post(Entity.entity(mp, MediaType.MULTIPART_FORM_DATA),
+        withAuthentication(path, future, builder -> builder.async()
+                .post(Entity.entity(mp, MediaType.MULTIPART_FORM_DATA),
                     new InvocationCallback<String>() {
                         @Override
                         public void completed(String response) {
@@ -370,10 +367,7 @@ public class FunctionsImpl extends ComponentResource implements Functions {
                                     .log("Failed to perform http post request");
                             future.completeExceptionally(getApiException(throwable.getCause()));
                         }
-                    });
-        } catch (PulsarAdminException cae) {
-            future.completeExceptionally(cae);
-        }
+                    }));
         return future;
     }
 
@@ -464,7 +458,8 @@ public class FunctionsImpl extends ComponentResource implements Functions {
                     .addBodyPart(new FilePart("data", new File(sourceFile), MediaType.APPLICATION_OCTET_STREAM))
                     .addBodyPart(new StringPart("path", path, MediaType.TEXT_PLAIN));
 
-            asyncHttpRequestExecutor.executeRequest(addAuthHeaders(functions, builder).build())
+            addAuthHeaders(functions, builder)
+                    .thenCompose(request -> asyncHttpRequestExecutor.executeRequest(request.build()))
                     .thenAccept(response -> {
                         if (response.getStatusCode() < 200 || response.getStatusCode() >= 300) {
                             future.completeExceptionally(
@@ -477,7 +472,7 @@ public class FunctionsImpl extends ComponentResource implements Functions {
                         }
                     })
                     .exceptionally(throwable -> {
-                        future.completeExceptionally(getApiException(throwable));
+                        future.completeExceptionally(getApiException(FutureUtil.unwrapCompletionException(throwable)));
                         return null;
                     });
         } catch (Exception e) {
@@ -530,68 +525,20 @@ public class FunctionsImpl extends ComponentResource implements Functions {
     }
 
     private CompletableFuture<Void> downloadFileAsync(String destinationPath, WebTarget target) {
-        final CompletableFuture<Void> future = new CompletableFuture<>();
         try {
-            String url = requestUrl(target);
-            // build the request before opening the file: adding the auth headers can fail
-            Request request = addAuthHeaders(functions, get(url)).build();
-            File file = new File(destinationPath);
-            if (!file.exists()) {
-                if (file.getParentFile() != null && !file.getParentFile().exists()) {
-                    file.getParentFile().mkdirs();
+            return downloadToFile(asyncHttpRequestExecutor, functions, requestUrl(target), () -> {
+                File file = new File(destinationPath);
+                if (!file.exists()) {
+                    if (file.getParentFile() != null && !file.getParentFile().exists()) {
+                        file.getParentFile().mkdirs();
+                    }
+                    file.createNewFile();
                 }
-                file.createNewFile();
-            }
-            FileChannel os = new FileOutputStream(new File(destinationPath)).getChannel();
-
-            CompletableFuture<org.asynchttpclient.Response> responseFuture;
-            try {
-                responseFuture = asyncHttpRequestExecutor.executeRequest(request,
-                        () -> new AsyncCompletionHandlerBase() {
-
-                            @Override
-                            public State onBodyPartReceived(HttpResponseBodyPart bodyPart) throws Exception {
-                                os.write(bodyPart.getBodyByteBuffer());
-                                return State.CONTINUE;
-                            }
-                        });
-            } catch (Exception e) {
-                // the response future, which closes the file, does not exist: close it here
-                try {
-                    os.close();
-                } catch (IOException closeException) {
-                    e.addSuppressed(closeException);
-                }
-                throw e;
-            }
-
-            responseFuture
-                    .whenComplete((response, throwable) -> {
-                        try {
-                            os.close();
-                        } catch (IOException e) {
-                            future.completeExceptionally(getApiException(e));
-                        }
-                    })
-                    .thenAccept(response -> {
-                        if (response.getStatusCode() < 200 || response.getStatusCode() >= 300) {
-                            future.completeExceptionally(
-                                    getApiException(Response
-                                            .status(response.getStatusCode())
-                                            .entity(response.getStatusText())
-                                            .build()));
-                        } else {
-                            future.complete(null);
-                        }
-                    })
-                    .exceptionally(throwable -> {
-                        future.completeExceptionally(getApiException(throwable));
-                        return null;
-                    });
+                return new FileOutputStream(file).getChannel();
+            });
         } catch (Exception e) {
-            future.completeExceptionally(getApiException(e));
+            return FutureUtil.failedFuture(getApiException(e));
         }
-        return future;
     }
 
     @SuppressWarnings("deprecation")
@@ -690,8 +637,8 @@ public class FunctionsImpl extends ComponentResource implements Functions {
                             .path("state").path(state.getKey())));
             builder.addBodyPart(new StringPart("state", objectWriter()
                     .writeValueAsString(state), MediaType.APPLICATION_JSON));
-            asyncHttpRequestExecutor.executeRequest(addAuthHeaders(functions, builder).build())
-                    .toCompletableFuture()
+            addAuthHeaders(functions, builder)
+                    .thenCompose(request -> asyncHttpRequestExecutor.executeRequest(request.build()))
                     .thenAccept(response -> {
                         if (response.getStatusCode() < 200 || response.getStatusCode() >= 300) {
                             future.completeExceptionally(getApiException(
@@ -702,7 +649,7 @@ public class FunctionsImpl extends ComponentResource implements Functions {
                         }
                     })
                     .exceptionally(throwable -> {
-                        future.completeExceptionally(getApiException(throwable));
+                        future.completeExceptionally(getApiException(FutureUtil.unwrapCompletionException(throwable)));
                         return null;
                     });
 
@@ -730,8 +677,8 @@ public class FunctionsImpl extends ComponentResource implements Functions {
                             .addBodyPart(new ByteArrayPart("functionMetaData", functionMetaData))
                     .addBodyPart(new StringPart("delete", Boolean.toString(delete)));
 
-            asyncHttpRequestExecutor.executeRequest(addAuthHeaders(functions, builder).build())
-                    .toCompletableFuture()
+            addAuthHeaders(functions, builder)
+                    .thenCompose(request -> asyncHttpRequestExecutor.executeRequest(request.build()))
                     .thenAccept(response -> {
                         if (response.getStatusCode() < 200 || response.getStatusCode() >= 300) {
                             future.completeExceptionally(
@@ -744,7 +691,7 @@ public class FunctionsImpl extends ComponentResource implements Functions {
                         }
                     })
                     .exceptionally(throwable -> {
-                        future.completeExceptionally(getApiException(throwable));
+                        future.completeExceptionally(getApiException(FutureUtil.unwrapCompletionException(throwable)));
                         return null;
                     });
 

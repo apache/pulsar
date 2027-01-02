@@ -18,17 +18,24 @@
  */
 package org.apache.pulsar.client.admin.internal;
 
+import static org.asynchttpclient.Dsl.get;
 import com.fasterxml.jackson.databind.ObjectReader;
 import com.fasterxml.jackson.databind.ObjectWriter;
 import jakarta.ws.rs.client.WebTarget;
+import jakarta.ws.rs.core.Response;
+import java.io.IOException;
 import java.net.URI;
-import java.util.Map;
-import java.util.Map.Entry;
-import java.util.Set;
+import java.nio.channels.FileChannel;
+import java.util.concurrent.CompletableFuture;
 import org.apache.pulsar.client.admin.PulsarAdminException;
 import org.apache.pulsar.client.admin.internal.http.AsyncHttpConnector;
+import org.apache.pulsar.client.admin.internal.http.AsyncHttpRequestExecutor;
 import org.apache.pulsar.client.api.Authentication;
+import org.apache.pulsar.common.util.FutureUtil;
 import org.apache.pulsar.common.util.ObjectMapperFactory;
+import org.asynchttpclient.AsyncCompletionHandlerBase;
+import org.asynchttpclient.HttpResponseBodyPart;
+import org.asynchttpclient.Request;
 import org.asynchttpclient.RequestBuilder;
 
 /**
@@ -52,29 +59,136 @@ public class ComponentResource extends BaseResource {
         return uri.toASCIIString();
     }
 
-    public RequestBuilder addAuthHeaders(WebTarget target, RequestBuilder requestBuilder) throws PulsarAdminException {
-
-        try {
-            if (auth != null) {
-                Set<Entry<String, String>> headers = getAuthHeaders(target);
-                if (headers != null && !headers.isEmpty()) {
-                    headers.forEach(header -> requestBuilder.addHeader(header.getKey(), header.getValue()));
-                }
-            }
-            return requestBuilder;
-        } catch (Throwable t) {
-            throw new PulsarAdminException.GettingAuthenticationDataException(t);
+    /**
+     * Attach the authentication headers for {@code target} to {@code requestBuilder}, completing once they
+     * are known.
+     *
+     * <p>Composing them asynchronously keeps the operations that submit over the raw AsyncHttpClient off the
+     * blocking path the v4 hooks used to take here. It matters since the v5 SASL warmup goes over the same
+     * connector those operations submit over (PIP-478): waiting for it on the calling thread deadlocks a
+     * caller that chains an admin operation onto a previous admin future, because that continuation runs on
+     * the connector's IO thread and the warmup needs the very loop it would hold.
+     *
+     * <p>Headers that only arrive after the request timeout fail the future instead, as in
+     * {@link BaseResource#withAuthentication}, so a synchronous wrapper that has already reported the
+     * timeout does not see its upload sent afterwards.
+     */
+    public CompletableFuture<RequestBuilder> addAuthHeaders(WebTarget target, RequestBuilder requestBuilder) {
+        if (auth == null) {
+            return CompletableFuture.completedFuture(requestBuilder);
         }
+        CompletableFuture<RequestBuilder> future = new CompletableFuture<>();
+        final long authStartNanos = System.nanoTime();
+        try {
+            computeAuthHeaders(target.getUri()).whenComplete((headers, ex) -> {
+                if (ex != null) {
+                    future.completeExceptionally(new PulsarAdminException.GettingAuthenticationDataException(
+                            FutureUtil.unwrapCompletionException(ex)));
+                    return;
+                }
+                if (authenticationOutlivedRequestTimeout(authStartNanos)) {
+                    future.completeExceptionally(authenticationTimedOut());
+                    return;
+                }
+                try {
+                    if (headers != null) {
+                        headers.forEach(requestBuilder::addHeader);
+                    }
+                    future.complete(requestBuilder);
+                } catch (Throwable t) {
+                    future.completeExceptionally(new PulsarAdminException.GettingAuthenticationDataException(t));
+                }
+            });
+        } catch (Throwable t) {
+            future.completeExceptionally(new PulsarAdminException.GettingAuthenticationDataException(t));
+        }
+        return future;
     }
 
-    private Set<Entry<String, String>> getAuthHeaders(WebTarget target) throws Exception {
-        // The blocking get() runs on the caller's admin/application thread (addAuthHeaders is invoked
-        // synchronously from the raw-AsyncHttpClient admin operations), never the Netty event loop, and the
-        // SASL warmup completes on the plugin's own JAX-RS client pool — so this cannot deadlock. This
-        // mirrors the blocking authFuture.get() it replaces, now routed through the shared HTTP auth driver
-        // (PIP-478) when the plugin exposes the v5 SASL-over-HTTP capability.
-        Map<String, String> headers = computeAuthHeaders(target.getUri()).get();
-        return (headers == null || headers.isEmpty()) ? null : headers.entrySet();
+    /**
+     * Opens the destination file of a download.
+     */
+    @FunctionalInterface
+    protected interface DownloadDestination {
+        FileChannel open() throws IOException;
+    }
+
+    /**
+     * Download {@code url} into the file that {@code destination} opens, authenticating for {@code authTarget}.
+     *
+     * <p>The file is opened only once the auth headers are known, since adding them can fail and nothing would
+     * close a file opened before. It is opened on {@link #blockingExecutor()}: the auth headers can arrive on
+     * the connector's IO thread, after a SASL warmup over that connector, and creating directories and opening
+     * a file there would stall every request that loop serves. The file is closed once the response completes,
+     * or right away if the request cannot be sent. A download whose turn on that executor comes only after the
+     * request timeout fails there, before the file is opened, so a caller told it timed out does not see its
+     * file truncated and the request sent afterwards.
+     */
+    protected CompletableFuture<Void> downloadToFile(AsyncHttpRequestExecutor executor, WebTarget authTarget,
+                                                     String url, DownloadDestination destination) {
+        final CompletableFuture<Void> future = new CompletableFuture<>();
+        final long authStartNanos = System.nanoTime();
+        try {
+            addAuthHeaders(authTarget, get(url))
+                    .thenComposeAsync(builder -> authenticationOutlivedRequestTimeout(authStartNanos)
+                                    ? CompletableFuture.failedFuture(authenticationTimedOut())
+                                    : openAndSend(executor, builder.build(), destination, future),
+                            blockingExecutor())
+                    .thenAccept(response -> {
+                        if (response.getStatusCode() < 200 || response.getStatusCode() >= 300) {
+                            future.completeExceptionally(
+                                    getApiException(Response
+                                            .status(response.getStatusCode())
+                                            .entity(response.getStatusText())
+                                            .build()));
+                        } else {
+                            future.complete(null);
+                        }
+                    })
+                    .exceptionally(throwable -> {
+                        future.completeExceptionally(getApiException(FutureUtil.unwrapCompletionException(throwable)));
+                        return null;
+                    });
+        } catch (Exception e) {
+            future.completeExceptionally(getApiException(e));
+        }
+        return future;
+    }
+
+    private CompletableFuture<org.asynchttpclient.Response> openAndSend(AsyncHttpRequestExecutor executor,
+            Request request, DownloadDestination destination, CompletableFuture<Void> future) {
+        FileChannel os;
+        try {
+            os = destination.open();
+        } catch (IOException e) {
+            return CompletableFuture.failedFuture(e);
+        }
+        CompletableFuture<org.asynchttpclient.Response> responseFuture;
+        try {
+            responseFuture = executor.executeRequest(request, () -> new AsyncCompletionHandlerBase() {
+
+                @Override
+                public State onBodyPartReceived(HttpResponseBodyPart bodyPart) throws Exception {
+                    os.write(bodyPart.getBodyByteBuffer());
+                    return State.CONTINUE;
+                }
+            });
+        } catch (Exception e) {
+            // the response future, which closes the file, does not exist: close it here
+            try {
+                os.close();
+            } catch (IOException closeException) {
+                e.addSuppressed(closeException);
+            }
+            return CompletableFuture.failedFuture(e);
+        }
+        return responseFuture.whenComplete((response, throwable) -> {
+            try {
+                os.close();
+            } catch (IOException e) {
+                future.completeExceptionally(getApiException(e));
+            }
+        });
     }
 
     protected ObjectWriter objectWriter() {
