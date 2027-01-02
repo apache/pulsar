@@ -2428,7 +2428,9 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                             + expireTimeOfIncompleteChunkedMessageMillis)) {
                 deferredAcks.add(msgId);
             } else {
-                trackMessage(msgId);
+                // Request redelivery after a delay through the negative-ack tracker so the chunk is also
+                // redelivered without ack timeout and when this consumer has a parent consumer.
+                negativeAcksTracker.add(msgId);
             }
             return null;
         }
@@ -4604,7 +4606,9 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                     log.info().attr("messageId", msgId).log("Removing chunk message-id");
                     deferredAcks.add(msgId);
                 } else {
-                    trackMessage(msgId);
+                    // Request redelivery after a delay through the negative-ack tracker so evicted chunks are also
+                    // redelivered without ack timeout and when this consumer has a parent consumer.
+                    negativeAcksTracker.add(msgId);
                 }
             }
         }
