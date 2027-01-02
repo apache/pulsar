@@ -2081,6 +2081,117 @@ public class ReplicatorTest extends ReplicatorTestBase {
         }
     }
 
+    @Test
+    public void testReplicatorMsgExpiredCountInStats() throws Exception {
+        final String topicName = BrokerTestUtil.newUniqueName("persistent://pulsar/ns/replicatorExpiredStats");
+        admin1.topics().createNonPartitionedTopic(topicName);
+
+        @Cleanup
+        PulsarClient client = PulsarClient.builder().serviceUrl(url1.toString())
+                .statsInterval(0, TimeUnit.SECONDS).build();
+        @Cleanup
+        Producer<byte[]> producer = client.newProducer().topic(topicName).enableBatching(false).create();
+
+        PersistentTopic topic =
+                (PersistentTopic) pulsar1.getBrokerService().getTopicReference(topicName).get();
+        PersistentReplicator replicator = awaitConnectedReplicator(topic, cluster2);
+        Runnable resumeReplicator = PersistentReplicatorInflightTaskTest.pauseReplicator(replicator);
+
+        producer.send("expired-1".getBytes());
+        producer.send("expired-2".getBytes());
+        Position lastPosition = topic.getLastPosition();
+        Awaitility.await().untilAsserted(() -> {
+            replicator.expireMessages(lastPosition);
+            assertEquals(replicator.getMessageExpiredCount(), 2);
+        });
+        resumeReplicator.run();
+
+        TopicStats stats = admin1.topics().getStats(topicName, true);
+        assertEquals(stats.getReplication().get(cluster2).getMsgExpiredCount(), 2);
+    }
+
+    @Test
+    public void testReplicatorMsgExpiredCountInPartitionedStats() throws Exception {
+        final String topicName = BrokerTestUtil.newUniqueName("persistent://pulsar/ns/replicatorExpiredPartitioned");
+        admin1.topics().createPartitionedTopic(topicName, 2);
+
+        @Cleanup
+        PulsarClient client = PulsarClient.builder().serviceUrl(url1.toString())
+                .statsInterval(0, TimeUnit.SECONDS).build();
+
+        int totalExpired = 0;
+        for (int partitionIndex = 0; partitionIndex < 2; partitionIndex++) {
+            String partitionName = topicName + "-partition-" + partitionIndex;
+            int expiredCount = partitionIndex + 1;
+            @Cleanup
+            Producer<byte[]> producer = client.newProducer().topic(partitionName).enableBatching(false).create();
+            PersistentTopic topic =
+                    (PersistentTopic) pulsar1.getBrokerService().getTopicReference(partitionName).get();
+            PersistentReplicator replicator = awaitConnectedReplicator(topic, cluster2);
+            Runnable resumeReplicator = PersistentReplicatorInflightTaskTest.pauseReplicator(replicator);
+
+            for (int i = 0; i < expiredCount; i++) {
+                producer.send(("expired-" + i).getBytes());
+            }
+            Position lastPosition = topic.getLastPosition();
+            Awaitility.await().untilAsserted(() -> {
+                replicator.expireMessages(lastPosition);
+                assertEquals(replicator.getMessageExpiredCount(), expiredCount);
+            });
+            resumeReplicator.run();
+
+            TopicStats partitionStats = admin1.topics().getStats(partitionName, true);
+            assertEquals(partitionStats.getReplication().get(cluster2).getMsgExpiredCount(), expiredCount);
+            totalExpired += expiredCount;
+        }
+
+        PartitionedTopicStats stats = admin1.topics().getPartitionedStats(topicName, true);
+        assertEquals(stats.getReplication().get(cluster2).getMsgExpiredCount(), totalExpired);
+    }
+
+    @Test
+    public void testReplicatorMsgExpiredCountOnExpiredRead() throws Exception {
+        final String topicName = BrokerTestUtil.newUniqueName("persistent://pulsar/ns/replicatorExpiredRead");
+        admin1.topics().createNonPartitionedTopic(topicName);
+        admin1.topicPolicies().setMessageTTL(topicName, 1);
+
+        PersistentTopic topic =
+                (PersistentTopic) pulsar1.getBrokerService().getTopicReference(topicName).get();
+        Awaitility.await().untilAsserted(() ->
+                assertEquals(topic.getHierarchyTopicPolicies().getMessageTTLInSeconds().get().intValue(), 1));
+        topic.checkReplication().get();
+        // Flush the expiry check scheduled by the TTL policy update before publishing messages.
+        pulsar1.getBrokerService().getMessageExpiryMonitor().submit(() -> { }).get();
+        PersistentReplicator replicator = awaitConnectedReplicator(topic, cluster2);
+
+        Runnable resumeReplicator = PersistentReplicatorInflightTaskTest.pauseReplicator(replicator);
+        @Cleanup
+        PulsarClient client = PulsarClient.builder().serviceUrl(url1.toString())
+                .statsInterval(0, TimeUnit.SECONDS).build();
+        @Cleanup
+        Producer<byte[]> producer = client.newProducer().topic(topicName).enableBatching(false).create();
+        producer.send("expired-1".getBytes());
+        producer.send("expired-2".getBytes());
+        Awaitility.await().pollDelay(1100, TimeUnit.MILLISECONDS)
+                .until(() -> true);
+        resumeReplicator.run();
+
+        Awaitility.await().untilAsserted(() -> {
+            assertEquals(replicator.getMessageExpiredCount(), 2);
+            TopicStats stats = admin1.topics().getStats(topicName, true);
+            assertEquals(stats.getReplication().get(cluster2).getMsgExpiredCount(), 2);
+        });
+    }
+
+    private static PersistentReplicator awaitConnectedReplicator(PersistentTopic topic, String remoteCluster) {
+        Awaitility.await().until(() -> {
+            Replicator replicator = topic.getPersistentReplicator(remoteCluster);
+            return replicator instanceof PersistentReplicator persistentReplicator
+                    && persistentReplicator.isConnected();
+        });
+        return (PersistentReplicator) topic.getPersistentReplicator(remoteCluster);
+    }
+
     @SuppressWarnings("deprecation")
     @Test
     public void testEnableReplicationWithNamespaceAllowedClustersPolices() throws Exception {

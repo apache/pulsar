@@ -61,6 +61,9 @@ public class ReplicatorStatsImpl implements ReplicatorStats {
     /** Total rate of messages expired (msg/s). */
     public double msgRateExpired;
 
+    @JsonIgnore
+    private final LongAdder msgExpiredCount = new LongAdder();
+
     /** Number of messages pending to be replicated to remote cluster. */
     public long replicationBacklog;
 
@@ -111,6 +114,7 @@ public class ReplicatorStatsImpl implements ReplicatorStats {
         this.msgOutCount.add(stats.getMsgOutCount());
         this.bytesOutCount.add(stats.getBytesOutCount());
         this.msgRateExpired += stats.msgRateExpired;
+        this.msgExpiredCount.add(stats.getMsgExpiredCount());
         this.replicationBacklog += stats.replicationBacklog;
         this.connected &= stats.connected;
         this.replicationDelayInSeconds = Math.max(this.replicationDelayInSeconds, stats.replicationDelayInSeconds);
@@ -181,6 +185,20 @@ public class ReplicatorStatsImpl implements ReplicatorStats {
     @Override
     @JsonProperty
     public long getMsgExpiredCount() {
-        return 0;
+        return msgExpiredCount.sum();
+    }
+
+    @JsonProperty
+    private void setMsgExpiredCount(long count) {
+        msgExpiredCount.reset();
+        msgExpiredCount.add(count);
+    }
+
+    public void incrementMsgExpiredCount() {
+        msgExpiredCount.increment();
+    }
+
+    public void addMsgExpiredCount(long count) {
+        msgExpiredCount.add(count);
     }
 }
