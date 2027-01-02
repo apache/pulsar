@@ -820,22 +820,48 @@ public class PulsarClientBuilderV5Test {
         builder.connectionPolicy(ConnectionPolicy.builder()
                 .connectionTimeout(Duration.ofNanos(500_000))
                 .keepAliveInterval(Duration.ofMillis(500))
-                .connectionMaxIdleTime(Duration.ofMillis(500))
                 .build());
 
         ClientConfigurationData conf = builder.getConfForTesting();
         assertThat(conf.getConnectionTimeoutMs()).as("connection timeout in ms").isEqualTo(1);
         assertThat(conf.getKeepAliveIntervalSeconds()).as("keep-alive interval in seconds").isEqualTo(1);
-        assertThat(conf.getConnectionMaxIdleSeconds()).as("max idle time in seconds").isEqualTo(1);
 
         builder.connectionPolicy(ConnectionPolicy.builder()
                 .connectionTimeout(Duration.ZERO)
                 .keepAliveInterval(Duration.ZERO)
-                .connectionMaxIdleTime(Duration.ZERO)
                 .build());
         assertThat(conf.getConnectionTimeoutMs()).as("explicit zero connection timeout").isZero();
         assertThat(conf.getKeepAliveIntervalSeconds()).as("explicit zero keep-alive interval").isZero();
-        assertThat(conf.getConnectionMaxIdleSeconds()).as("explicit zero max idle time").isZero();
+    }
+
+    @DataProvider
+    public Object[][] invalidConnectionMaxIdleTimes() {
+        return new Object[][]{
+                {Duration.ZERO},
+                {Duration.ofMillis(500)},
+                {Duration.ofSeconds(15).minusNanos(1)},
+                {Duration.ofSeconds(Integer.MIN_VALUE - 1L)},
+                {Duration.ofSeconds(Integer.MAX_VALUE + 1L)}
+        };
+    }
+
+    @Test(dataProvider = "invalidConnectionMaxIdleTimes")
+    public void testRejectsInvalidConnectionMaxIdleTime(Duration idleTime) {
+        assertThatThrownBy(() -> ConnectionPolicy.builder().connectionMaxIdleTime(idleTime).build())
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("connectionMaxIdleTime");
+    }
+
+    @Test
+    public void testConnectionMaxIdleTimeBoundaries() {
+        PulsarClientBuilderV5 builder = new PulsarClientBuilderV5();
+        for (int seconds : new int[]{Integer.MIN_VALUE, -1, 15, Integer.MAX_VALUE}) {
+            builder.connectionPolicy(ConnectionPolicy.builder()
+                    .connectionMaxIdleTime(Duration.ofSeconds(seconds))
+                    .build());
+            assertThat(builder.getConfForTesting().getConnectionMaxIdleSeconds())
+                    .as("max idle time in seconds").isEqualTo(seconds);
+        }
     }
 
     @Test

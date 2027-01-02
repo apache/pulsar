@@ -370,7 +370,7 @@ final class PulsarClientBuilderV5 implements PulsarClientBuilder {
         conf.setConnectionsPerBroker(policy.connectionsPerBroker());
         conf.setUseTcpNoDelay(policy.enableTcpNoDelay());
         conf.setKeepAliveIntervalSeconds((int) V5Utils.toSecondsKeepingPositive(policy.keepAliveInterval()));
-        conf.setConnectionMaxIdleSeconds((int) V5Utils.toSecondsKeepingPositive(policy.connectionMaxIdleTime()));
+        conf.setConnectionMaxIdleSeconds(Math.toIntExact(policy.connectionMaxIdleTime().toSeconds()));
         conf.setNumIoThreads(policy.ioThreads());
         conf.setNumListenerThreads(policy.callbackThreads());
         if (policy.proxyServiceUrl() != null) {

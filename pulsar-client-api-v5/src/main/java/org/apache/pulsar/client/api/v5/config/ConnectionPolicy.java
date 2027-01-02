@@ -35,6 +35,9 @@ import lombok.ToString;
 @ToString
 public final class ConnectionPolicy {
 
+    // Match the minimum idle detection interval in ConnectionPool.
+    private static final int MIN_IDLE_TIME_SECONDS = 15;
+
     private final Duration connectionTimeout;
     private final int connectionsPerBroker;
     private final boolean enableTcpNoDelay;
@@ -65,6 +68,14 @@ public final class ConnectionPolicy {
         }
         if (connectionsPerBroker < 1) {
             throw new IllegalArgumentException("connectionsPerBroker must be >= 1");
+        }
+        long idleSeconds = connectionMaxIdleTime.toSeconds();
+        if (idleSeconds < Integer.MIN_VALUE || idleSeconds > Integer.MAX_VALUE) {
+            throw new IllegalArgumentException("connectionMaxIdleTime in seconds must fit in an int");
+        }
+        if (idleSeconds >= 0 && idleSeconds < MIN_IDLE_TIME_SECONDS) {
+            throw new IllegalArgumentException("connectionMaxIdleTime must be negative or at least "
+                    + MIN_IDLE_TIME_SECONDS + " seconds");
         }
         if (ioThreads < 1) {
             throw new IllegalArgumentException("ioThreads must be >= 1");
@@ -225,7 +236,9 @@ public final class ConnectionPolicy {
         }
 
         /**
-         * Maximum idle time before a connection is closed.
+         * Maximum idle time before a connection is closed. A negative duration disables automatic
+         * release of idle connections. Otherwise, the duration must be at least 15 seconds.
+         * The number of whole seconds must fit in an {@code int}.
          *
          * @param connectionMaxIdleTime the maximum idle duration
          * @return this builder
