@@ -1,0 +1,53 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+
+# The control of iot-scalable-telemetry-namespace-consumers.yaml: applications that discover their topics by a pattern,
+# on 200 partitioned topics of one partition with Shared subscriptions, while each of two brokers is stopped once and
+# started again. The launcher creates an empty topic at the start and after each restart, and measures how long it takes
+# until every pod has a consumer on it. iot-scalable-telemetry-namespace-consumers.yaml extends it and changes only the
+# topics' type and the client.
+extends: iot-scalable-telemetry-broker-restarts-control.yaml
+cluster:
+  brokers:
+    env:
+      # The launcher turns it off for the topics of the workload, but not for the new ones, which should keep their one
+      # segment too. conf/broker.conf doesn't have the setting, which the prefix adds.
+      PULSAR_PREFIX_scalableTopicAutoScaleEnabled: "false"
+workloads:
+  iotTelemetry:
+    rate: 5000
+    measurement:
+      seconds: 380
+    timeoutSeconds: 800
+    topics:
+      count: 200
+      partitions: 1
+      # The client's default, on top of the broker's topic list watcher
+      patternDiscoverySeconds: 60
+    gateways:
+      # Each has a producer for every topic
+      count: 5
+    applications:
+      podsPerApplication: 2
+      clientCount: 8
+    behaviors:
+      brokerRestarts:
+        # Time for a new topic before and after each restart, for which the launcher waits 70 s at most
+        startSeconds: 120
+        intervalSeconds: 120
+        newTopics: true

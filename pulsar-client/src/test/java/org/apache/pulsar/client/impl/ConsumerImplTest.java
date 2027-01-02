@@ -1365,6 +1365,39 @@ public class ConsumerImplTest {
         assertThat(consumer.batchReceivePolicy.getTimeoutMs()).isEqualTo(expectedTimeoutMs);
     }
 
+    @DataProvider
+    public Object[][] batchReceiveByteLimits() {
+        return new Object[][] {{-1, 2000}, {5, 2000}, {5, 1000}, {5, 999}};
+    }
+
+    @Test(dataProvider = "batchReceiveByteLimits")
+    public void testPendingBatchReceiveAfterByteLimit(int maxNumMessages, int secondSize) {
+        consumerConf.setReceiverQueueSize(10);
+        consumerConf.setBatchReceivePolicy(BatchReceivePolicy.builder()
+                .maxNumMessages(maxNumMessages).maxNumBytes(1000).build());
+        setupDirectSharedConsumer(PERSISTENT_TOPIC, consumerConf);
+        ClientCnx cnx = consumer.getClientCnx();
+        var first = consumer.batchReceiveAsync();
+        var second = consumer.batchReceiveAsync();
+
+        deliverValidMessage(cnx, 1, 1, "a".repeat(100));
+        assertThat(first).isNotDone();
+        deliverValidMessage(cnx, 1, 2, "b".repeat(secondSize));
+
+        assertThat(first).isCompleted();
+        assertThat(first.join()).extracting(Message::size).containsExactly(100);
+        if (secondSize < 1000) {
+            assertThat(second).isNotDone();
+            deliverValidMessage(cnx, 1, 3, "c");
+            assertThat(second).isCompleted();
+            assertThat(second.join()).extracting(Message::size).containsExactly(secondSize, 1);
+        } else {
+            assertThat(second).as("queued bytes: %d", consumer.getIncomingMessageSize()).isCompleted();
+            assertThat(second.join()).extracting(Message::size).containsExactly(secondSize);
+        }
+        assertThat(consumer.getIncomingMessageSize()).isZero();
+    }
+
     @Test(timeOut = 30000)
     public void testBatchReceiveChecksAndDequeuesMessageAtomically() throws Exception {
         // A batch receive checks whether the message at the head of the queue fits in the batch before dequeuing
@@ -1704,6 +1737,74 @@ public class ConsumerImplTest {
         assertThat(seek).isCompleted();
 
         assertThat(startPositions).as("start position of each subscribe").containsExactly("5:7", "6:2", "9:3");
+    }
+
+    @DataProvider
+    public Object[][] multiConsumerSubscriptionTypes() {
+        return new Object[][] {{SubscriptionType.Shared}, {SubscriptionType.Key_Shared}, {SubscriptionType.Failover}};
+    }
+
+    @Test(dataProvider = "multiConsumerSubscriptionTypes", timeOut = 30000)
+    public void testNonDurableReconnectKeepsRedeliveryBeforeQueuedMessage(SubscriptionType type) throws Exception {
+        consumerConf.setSubscriptionType(type);
+        consumer = createNonDurableConsumer(mock(ScheduledExecutorService.class), null);
+        ClientCnx initial = ClientTestFixtures.mockClientCnx();
+        when(initial.getMaxMessageSize()).thenReturn(Commands.DEFAULT_MAX_MESSAGE_SIZE);
+        consumer.connectionOpened(initial).join();
+
+        // On Shared and Key_Shared a peer received entry 1. On Failover the active consumer read it without acking.
+        if (type == SubscriptionType.Failover) {
+            deliverValidMessage(initial, 1, 1, "unacked");
+            assertReceivesPayload("unacked", "before reconnect");
+        }
+        deliverValidMessage(initial, 1, 2, "queued");
+        Awaitility.await().untilAsserted(() -> assertThat(consumer.numMessagesInQueue()).isOne());
+        consumer.connectionClosed(initial, Optional.of(0L), Optional.empty());
+        List<String> startPositions = new ArrayList<>();
+        ClientCnx reconnected = mockSeekConnection(startPositions, new CompletableFuture<>());
+        when(reconnected.getMaxMessageSize()).thenReturn(Commands.DEFAULT_MAX_MESSAGE_SIZE);
+        consumer.connectionOpened(reconnected).join();
+
+        // A peer kept the cursor alive, so the broker can still redeliver entry 1.
+        if (type == SubscriptionType.Failover) {
+            deliverValidMessage(reconnected, 1, 1, "unacked");
+            deliverValidMessage(reconnected, 1, 2, "queued");
+        } else {
+            deliverValidMessage(reconnected, 1, 2, "queued");
+            deliverValidMessage(reconnected, 1, 1, "unacked");
+        }
+        deliverValidMessage(reconnected, 1, 3, "new");
+        assertReceivesPayload(type == SubscriptionType.Failover ? "unacked" : "queued", "first redelivery");
+        assertReceivesPayload(type == SubscriptionType.Failover ? "queued" : "unacked", "second redelivery");
+        assertReceivesPayload("new", "after reconnect");
+        assertThat(startPositions).as("a new cursor must start at the first unread entry").containsExactly("1:2");
+    }
+
+    @Test(timeOut = 30000)
+    public void testNonDurableReconnectWithEmptyQueueKeepsRedeliveryUntilSeek() throws Exception {
+        consumerConf.setSubscriptionType(SubscriptionType.Shared);
+        consumerConf.setPayloadProcessor(MessagePayloadProcessor.DEFAULT);
+        consumer = createNonDurableConsumer(mock(ScheduledExecutorService.class), null);
+        ClientCnx initial = ClientTestFixtures.mockClientCnx();
+        consumer.connectionOpened(initial).join();
+        deliverSingleMessage(initial, 1);
+        assertThat(consumer.receive(5, TimeUnit.SECONDS)).isNotNull();
+        consumer.connectionClosed(initial, Optional.of(0L), Optional.empty());
+
+        List<String> startPositions = new ArrayList<>();
+        ClientCnx reconnected = mockSeekConnection(startPositions, CompletableFuture.completedFuture(null));
+        consumer.connectionOpened(reconnected).join();
+        deliverSingleMessage(reconnected, 1);
+        deliverSingleMessage(reconnected, 2);
+        assertThat(consumer.receive(5, TimeUnit.SECONDS).getMessageId()).isEqualTo(new MessageIdImpl(1, 1, -1));
+        assertThat(consumer.receive(5, TimeUnit.SECONDS).getMessageId()).isEqualTo(new MessageIdImpl(1, 2, -1));
+        assertThat(startPositions).as("a new cursor must start after the last read entry").containsExactly("1:2");
+
+        consumer.seek(new MessageIdImpl(1, 1, -1));
+        deliverSingleMessage(reconnected, 1);
+        deliverSingleMessage(reconnected, 2);
+        assertThat(consumer.receive(5, TimeUnit.SECONDS).getMessageId())
+                .as("an explicit seek still excludes its start entry").isEqualTo(new MessageIdImpl(1, 2, -1));
     }
 
     private ConsumerImpl<byte[]> createNonDurableConsumer(ScheduledExecutorService scheduler,
@@ -3158,6 +3259,31 @@ public class ConsumerImplTest {
                 .as("the redelivery request must cover every chunk, not only the last chunk the id carries")
                 .extracting(id -> id.getLedgerId() + ":" + id.getEntryId())
                 .containsExactlyInAnyOrder("4:40", "4:41", "4:42");
+    }
+
+    @DataProvider
+    public static Object[][] compactedReadSubscriptions() {
+        return new Object[][] {{"__compaction", 0}, {"test-sub", 1}};
+    }
+
+    @Test(dataProvider = "compactedReadSubscriptions")
+    public void testSeekAcknowledgmentsOnCompactedReads(String subscription, int expectedAcks) {
+        var conf = new ConsumerConfigurationData<byte[]>();
+        conf.setSubscriptionName(subscription);
+        conf.setReadCompacted(true);
+        consumer = ConsumerImpl.newConsumerImpl(consumer.client, PERSISTENT_TOPIC, conf,
+                executorProvider, -1, false, new CompletableFuture<>(), MessageId.earliest, Schema.BYTES, null, true);
+        ClientCnx cnx = ClientTestFixtures.mockClientCnx();
+        consumer.setClientCnx(cnx);
+        consumer.setState(HandlerState.State.Ready);
+
+        assertThat(consumer.seekAsync(new MessageIdImpl(1L, 2L, -1))).isCompleted();
+        List<BaseCommand> commands = captureWrittenCommands();
+        deliverSingleMessage(cnx, 2L);
+
+        assertThat(consumer.getAvailablePermits()).as("the skipped message returns its permit").isOne();
+        assertThat(commands).filteredOn(BaseCommand::hasAck)
+                .as("only the compactor can acknowledge its cursor when it publishes a ledger").hasSize(expectedAcks);
     }
 
     @DataProvider

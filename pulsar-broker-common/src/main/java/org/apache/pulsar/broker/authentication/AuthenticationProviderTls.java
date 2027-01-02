@@ -19,14 +19,20 @@
 package org.apache.pulsar.broker.authentication;
 
 import java.io.IOException;
+import java.net.SocketAddress;
 import java.security.cert.Certificate;
 import java.security.cert.X509Certificate;
+import java.util.concurrent.CompletableFuture;
 import javax.naming.AuthenticationException;
+import javax.net.ssl.SSLSession;
 import org.apache.pulsar.broker.ServiceConfiguration;
 import org.apache.pulsar.broker.authentication.metrics.AuthenticationMetrics;
+import org.apache.pulsar.common.api.AuthData;
 
 @SuppressWarnings("deprecation")
 public class AuthenticationProviderTls implements AuthenticationProvider {
+
+    private static final AuthData EMPTY_AUTH_DATA = AuthData.of(new byte[0]);
 
     private AuthenticationMetrics authenticationMetrics;
 
@@ -55,6 +61,21 @@ public class AuthenticationProviderTls implements AuthenticationProvider {
     @Override
     public String getAuthMethodName() {
         return "tls";
+    }
+
+    /**
+     * Creates a state that authenticates the client with the certificate of its TLS session. This provider doesn't use
+     * the auth data of the command, so the command data of the resulting {@link AuthenticationDataSource} is empty.
+     */
+    @Override
+    public AuthenticationState newAuthState(AuthData authData, SocketAddress remoteAddress, SSLSession sslSession)
+            throws AuthenticationException {
+        return new OneStageAuthenticationState(EMPTY_AUTH_DATA, remoteAddress, sslSession, this) {
+            @Override
+            public CompletableFuture<AuthData> authenticateAsync(AuthData ignored) {
+                return super.authenticateAsync(EMPTY_AUTH_DATA);
+            }
+        };
     }
 
     @Override

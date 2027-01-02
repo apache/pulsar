@@ -147,7 +147,7 @@ public class PulsarCompactorSubscription extends PersistentSubscription {
             return null;
         });
 
-        if (topic.getManagedLedger().isTerminated() && !cursor.hasBacklog(false)) {
+        if (topic.getManagedLedger().isTerminationComplete() && !cursor.hasBacklog(false)) {
             // Notify all consumer that the end of topic was reached
             checkAndApplyReachedEndOfTopicOrTopicMigration(topic, dispatcher.getConsumers());
         }

@@ -99,7 +99,6 @@ import org.apache.bookkeeper.mledger.ManagedLedgerException;
 import org.apache.bookkeeper.mledger.ManagedLedgerException.CursorAlreadyClosedException;
 import org.apache.bookkeeper.mledger.ManagedLedgerException.ManagedLedgerFencedException;
 import org.apache.bookkeeper.mledger.ManagedLedgerException.MetaStoreException;
-import org.apache.bookkeeper.mledger.ManagedLedgerException.NoMoreEntriesToReadException;
 import org.apache.bookkeeper.mledger.Position;
 import org.apache.bookkeeper.mledger.PositionBound;
 import org.apache.bookkeeper.mledger.PositionFactory;
@@ -1243,7 +1242,7 @@ public class ManagedCursorImpl implements ManagedCursor {
         individualDeletedMessagesSerializedSize = serializedSize;
     }
 
-    private static Map<String, Long> recoverProperties(int count, IntFunction<LongProperty> accessor) {
+    static Map<String, Long> recoverProperties(int count, IntFunction<LongProperty> accessor) {
         Map<String, Long> properties = Collections.emptyMap();
         if (count > 0) {
             // Recover properties map
@@ -1710,11 +1709,11 @@ public class ManagedCursorImpl implements ManagedCursor {
             // Check again for new entries after the configured time, then if still no entries are available register
             // to be notified
             if (getConfig().getNewEntriesCheckDelayInMillis() > 0) {
-                ledger.scheduleNewEntriesCheck(() -> checkForNewEntries(waitingRead, callback, ctx),
+                ledger.scheduleNewEntriesCheck(() -> checkForNewEntries(waitingRead),
                         getConfig().getNewEntriesCheckDelayInMillis());
             } else {
                 // If there's no delay, check directly from the same thread
-                checkForNewEntries(waitingRead, callback, ctx);
+                checkForNewEntries(waitingRead);
             }
         }
     }
@@ -1722,7 +1721,7 @@ public class ManagedCursorImpl implements ManagedCursor {
     // Once registered, the OpReadEntry may be claimed, completed and recycled by another thread, and the pool may
     // hand the same instance to a later registration. Its fields can only be accessed after this check has claimed
     // its own registration by removing exactly this WaitingRead from waitingReadOp.
-    private void checkForNewEntries(WaitingRead waitingRead, ReadEntriesCallback callback, Object ctx) {
+    private void checkForNewEntries(WaitingRead waitingRead) {
         int opReadId = waitingRead.opReadId;
         try {
             log.debug().attr("opReadId", opReadId).log("Re-trying the read for op id");
@@ -1734,6 +1733,7 @@ public class ManagedCursorImpl implements ManagedCursor {
 
             // Without a registration, the read has to start even if these entries are acknowledged meanwhile, for
             // example because the backlog is cleared: nothing else would wake it up. It then ends without entries.
+            boolean terminationComplete = false;
             boolean moreEntries = hasMoreEntries();
             if (moreEntries) {
                 log.debug("Skipping notification registering, entries available");
@@ -1741,6 +1741,8 @@ public class ManagedCursorImpl implements ManagedCursor {
                 log.debug("Still no entries available, registering for notification");
                 // Let the managed ledger know we want to be notified whenever a new entry is published
                 ledger.addWaitingCursor(this);
+                // Observe termination before the final check so it cannot use a stale view of the last entry.
+                terminationComplete = ledger.isTerminationComplete();
                 // Check again the entries count, since an entry could have been written between the time we
                 // checked and the time we've asked to be notified by managed ledger
                 moreEntries = hasMoreEntries();
@@ -1760,7 +1762,7 @@ public class ManagedCursorImpl implements ManagedCursor {
                 } else {
                     log.debug().attr("opReadId", opReadId).log("Notification was already cancelled for op id");
                 }
-            } else if (ledger.isTerminated()) {
+            } else if (terminationComplete) {
                 synchronized (registerToWaitingCursorsLock) {
                     if (!WAITING_READ_OP_UPDATER.compareAndSet(this, waitingRead, null)) {
                         return;
@@ -1768,15 +1770,7 @@ public class ManagedCursorImpl implements ManagedCursor {
                     // Remove this registration before another read can register the same cursor.
                     ledger.removeWaitingCursor(this);
                 }
-                // This wait-only read never incremented pendingReadOps. Release it directly,
-                // before a callback can reenter and reuse this OpReadEntry for a new registration.
-                waitingRead.op.recycle();
-                try {
-                    callback.readEntriesFailed(new NoMoreEntriesToReadException("Topic was terminated"), ctx);
-                } catch (Throwable error) {
-                    // An observer failure is not a second completion of the terminal read.
-                    log.debug().exception(error).log("Terminal read callback failed");
-                }
+                waitingRead.op.endOfTopic();
             }
         } catch (Throwable t) {
             failWaitingRead(waitingRead, new ManagedLedgerException(t));
@@ -5642,6 +5636,10 @@ public class ManagedCursorImpl implements ManagedCursor {
                 // If the cursor is closed, we should not read any more entries
                 log.debug("Cursor is already closed, ignoring notification");
                 opReadEntry.failWaitingRead(new CursorAlreadyClosedException("Cursor was already closed"));
+                return;
+            }
+            if (ledger.isTerminationComplete() && !hasMoreEntries()) {
+                opReadEntry.endOfTopic();
                 return;
             }
             readOperationStarted();
