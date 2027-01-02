@@ -21,8 +21,12 @@ package org.apache.pulsar.common.policies.data.stats;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import lombok.AccessLevel;
 import lombok.Data;
+import lombok.Getter;
+import lombok.Setter;
 import lombok.SneakyThrows;
+import lombok.ToString;
 import org.apache.pulsar.common.policies.data.ConsumerStats;
 import org.apache.pulsar.common.policies.data.DrainingHash;
 import org.apache.pulsar.common.util.DateFormatter;
@@ -74,8 +78,19 @@ public class ConsumerStatsImpl implements ConsumerStats, Cloneable {
      */
     public int unackedMessages;
 
-    /** Number of average messages per entry for the consumer consumed. */
+    /** Estimated messages per entry, or zero if no estimate is available. */
     public int avgMessagesPerEntry;
+
+    // Keep the original estimates so rounding the reported mean does not affect subsequent additions.
+    @Getter(AccessLevel.NONE)
+    @Setter(AccessLevel.NONE)
+    @ToString.Exclude
+    private transient long messagesPerEntrySum;
+
+    @Getter(AccessLevel.NONE)
+    @Setter(AccessLevel.NONE)
+    @ToString.Exclude
+    private transient int messagesPerEntryCount;
 
     /** Flag to verify if consumer is blocked due to reaching threshold of unacked messages. */
     public boolean blockedConsumerOnUnackedMsgs;
@@ -151,6 +166,7 @@ public class ConsumerStatsImpl implements ConsumerStats, Cloneable {
         this.unackedMessages += stats.unackedMessages;
         // Subscription stats can combine different consumers at the same list position.
         boolean sameConsumer = this.consumerName != null && this.consumerName.equals(stats.consumerName);
+        addAvgMessagesPerEntry(stats.avgMessagesPerEntry, sameConsumer);
         this.blockedConsumerOnUnackedMsgs = stats.blockedConsumerOnUnackedMsgs
                 || (sameConsumer && this.blockedConsumerOnUnackedMsgs);
         this.drainingHashesCount = stats.drainingHashesCount;
@@ -162,6 +178,23 @@ public class ConsumerStatsImpl implements ConsumerStats, Cloneable {
         this.firstMessagesSentTimestamp = stats.firstMessagesSentTimestamp;
         this.firstConsumedFlowTimestamp = stats.firstConsumedFlowTimestamp;
         return this;
+    }
+
+    private void addAvgMessagesPerEntry(int estimate, boolean sameConsumer) {
+        if (!sameConsumer) {
+            messagesPerEntrySum = 0;
+            messagesPerEntryCount = 0;
+        } else if (messagesPerEntryCount == 0 && avgMessagesPerEntry > 0) {
+            // The receiver may already contain a single partition's stats.
+            messagesPerEntrySum = avgMessagesPerEntry;
+            messagesPerEntryCount = 1;
+        }
+        if (estimate > 0) {
+            messagesPerEntrySum += estimate;
+            messagesPerEntryCount++;
+        }
+        avgMessagesPerEntry = messagesPerEntryCount == 0 ? 0
+                : (int) Math.round((double) messagesPerEntrySum / messagesPerEntryCount);
     }
 
     public String getAddress() {

@@ -75,6 +75,40 @@ public class PartitionedTopicStatsTest {
     }
 
     @Test
+    public void testConsumerAvgMessagesPerEntryAcrossPartitions() {
+        PartitionedTopicStatsImpl aggregate = new PartitionedTopicStatsImpl();
+        aggregate.add(partitionWithAvgMessagesPerEntry("c", 2));
+        ConsumerStatsImpl consumer = aggregate.subscriptions.get("sub").consumers.get(0);
+        assertEquals(consumer.getAvgMessagesPerEntry(), 2);
+
+        aggregate.add(partitionWithAvgMessagesPerEntry("c", 0));
+        assertEquals(consumer.getAvgMessagesPerEntry(), 2, "A partition without an estimate should be ignored");
+        aggregate.add(partitionWithAvgMessagesPerEntry("c", 3));
+        assertEquals(consumer.getAvgMessagesPerEntry(), 3, "Round the mean of 2 and 3");
+        aggregate.add(partitionWithAvgMessagesPerEntry("c", 5));
+        assertEquals(consumer.getAvgMessagesPerEntry(), 3, "Use the original estimates 2, 3 and 5");
+    }
+
+    @Test
+    public void testAvgMessagesPerEntryDoesNotTransferToAnotherConsumer() {
+        PartitionedTopicStatsImpl aggregate = new PartitionedTopicStatsImpl();
+        aggregate.add(partitionWithAvgMessagesPerEntry("first", 8));
+        aggregate.add(partitionWithAvgMessagesPerEntry("other", 0));
+        aggregate.add(partitionWithAvgMessagesPerEntry("other", 4));
+
+        ConsumerStatsImpl other = aggregate.subscriptions.get("sub").consumers.stream()
+                .filter(consumer -> "other".equals(consumer.consumerName))
+                .findFirst().orElseThrow();
+        assertEquals(other.getAvgMessagesPerEntry(), 4);
+    }
+
+    private static TopicStatsImpl partitionWithAvgMessagesPerEntry(String name, int avgMessagesPerEntry) {
+        TopicStatsImpl partition = partitionWithConsumer(name, 0, false);
+        partition.subscriptions.get("sub").consumers.get(0).avgMessagesPerEntry = avgMessagesPerEntry;
+        return partition;
+    }
+
+    @Test
     public void testConsumerChunkedMessageRateAndByteCountersAcrossPartitions() {
         TopicStatsImpl first = partitionWithConsumer("c", 0, false);
         first.subscriptions.get("sub").consumers.get(0).chunkedMessageRate = 0.25;
