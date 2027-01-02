@@ -40,6 +40,7 @@ import io.netty.buffer.Unpooled;
 import io.netty.channel.ChannelPromise;
 import java.util.ArrayList;
 import java.util.List;
+import lombok.Cleanup;
 import org.apache.bookkeeper.mledger.Entry;
 import org.apache.bookkeeper.mledger.impl.EntryImpl;
 import org.apache.pulsar.broker.PulsarService;
@@ -53,10 +54,12 @@ import org.apache.pulsar.broker.service.HashRangeAutoSplitStickyKeyConsumerSelec
 import org.apache.pulsar.broker.service.RedeliveryTracker;
 import org.apache.pulsar.broker.service.StickyKeyConsumerSelector;
 import org.apache.pulsar.broker.service.Subscription;
+import org.apache.pulsar.broker.service.plugin.EntryFilter;
 import org.apache.pulsar.common.api.proto.MessageMetadata;
 import org.apache.pulsar.common.policies.data.HierarchyTopicPolicies;
 import org.apache.pulsar.common.protocol.Commands;
 import org.testng.annotations.BeforeMethod;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 public class NonPersistentStickyKeyDispatcherMultipleConsumersTest {
@@ -145,8 +148,8 @@ public class NonPersistentStickyKeyDispatcherMultipleConsumersTest {
         nonpersistentDispatcher.addConsumer(consumerMock);
 
         List<Entry> entries = new ArrayList<>();
-        entries.add(EntryImpl.create(1, 1, createMessage("message1", 1)));
-        entries.add(EntryImpl.create(1, 2, createMessage("message2", 2)));
+        entries.add(createEntry(1));
+        entries.add(createEntry(2));
         doAnswer(invocationOnMock -> {
             ChannelPromise mockPromise = mock(ChannelPromise.class);
             List<Entry> receivedEntries = invocationOnMock.getArgument(0, List.class);
@@ -158,6 +161,8 @@ public class NonPersistentStickyKeyDispatcherMultipleConsumersTest {
                 MessageMetadata messageMetadata = Commands.parseMessageMetadata(byteBuf);
                 assertEquals(byteBuf.toString(UTF_8), "message" + index);
             }
+            receivedEntries.forEach(Entry::release);
+            invocationOnMock.getArgument(2, EntryBatchSizes.class).recyle();
             return mockPromise;
         }).when(consumerMock).sendMessages(any(List.class), any(List.class), any(EntryBatchSizes.class), any(),
                 anyInt(), anyLong(), anyLong(), any(RedeliveryTracker.class), anyLong());
@@ -170,36 +175,58 @@ public class NonPersistentStickyKeyDispatcherMultipleConsumersTest {
                 eq(null), anyInt(), anyLong(), anyLong(), any(RedeliveryTracker.class), anyLong());
     }
 
-    @Test(timeOut = 10000)
-    @SuppressWarnings("unchecked")
-    public void testSendMessageRespectFlowControl() throws BrokerServiceException {
-        Consumer consumerMock = mock(Consumer.class);
-        nonpersistentDispatcher.addConsumer(consumerMock);
+    @DataProvider
+    public Object[][] blockedConsumers() {
+        return new Object[][] {
+                {0, true},
+                {2, false}
+        };
+    }
 
-        List<Entry> entries = new ArrayList<>();
-        entries.add(EntryImpl.create(1, 1, createMessage("message1", 1)));
-        entries.add(EntryImpl.create(1, 2, createMessage("message2", 2)));
-        doAnswer(invocationOnMock -> {
-            ChannelPromise mockPromise = mock(ChannelPromise.class);
-            List<Entry> receivedEntries = invocationOnMock.getArgument(0, List.class);
-            for (int index = 1; index <= receivedEntries.size(); index++) {
-                Entry entry = receivedEntries.get(index - 1);
-                assertEquals(entry.getLedgerId(), 1);
-                assertEquals(entry.getEntryId(), index);
-                ByteBuf byteBuf = entry.getDataBuffer();
-                MessageMetadata messageMetadata = Commands.parseMessageMetadata(byteBuf);
-                assertEquals(byteBuf.toString(UTF_8), "message" + index);
-            }
-            return mockPromise;
-        }).when(consumerMock).sendMessages(any(List.class), any(EntryBatchSizes.class), any(),
-                anyInt(), anyLong(), anyLong(), any(RedeliveryTracker.class));
-        try {
-            nonpersistentDispatcher.sendMessages(entries);
-        } catch (Exception e) {
-            fail("Failed to sendMessages.", e);
-        }
-        verify(consumerMock, times(0)).sendMessages(any(List.class), any(EntryBatchSizes.class),
-                eq(null), anyInt(), anyLong(), anyLong(), any(RedeliveryTracker.class));
+    @Test(dataProvider = "blockedConsumers", timeOut = 10000)
+    public void testSendMessageRespectFlowControl(int permits, boolean writable) {
+        Consumer consumer = mock(Consumer.class);
+        when(consumer.getAvailablePermits()).thenReturn(permits);
+        when(consumer.isWritable()).thenReturn(writable);
+        nonpersistentDispatcher.addConsumer(consumer).join();
+        nonpersistentDispatcher.consumerFlow(consumer, permits);
+
+        EntryImpl first = createEntry(1);
+        EntryImpl second = createEntry(2);
+        nonpersistentDispatcher.sendMessages(List.of(first, second));
+
+        verify(consumer, never()).sendMessages(any(), any(), any(), any(),
+                anyInt(), anyLong(), anyLong(), any(), anyLong());
+        assertEquals(first.refCnt(), 0);
+        assertEquals(second.refCnt(), 0);
+        assertEquals(nonpersistentDispatcher.getMessageDropRate().getTotalValue(), 2);
+        assertEquals(NonPersistentDispatcherMultipleConsumers.TOTAL_AVAILABLE_PERMITS_UPDATER
+                .get(nonpersistentDispatcher), permits);
+    }
+
+    @Test(dataProvider = "blockedConsumers", timeOut = 10000)
+    public void testRejectedEntryWithBlockedConsumer(int permits, boolean writable) {
+        EntryFilter filter = mock(EntryFilter.class);
+        when(filter.filterEntry(any(), any())).thenReturn(EntryFilter.FilterResult.REJECT);
+        when(subscriptionMock.getTopic()).thenReturn(topicMock);
+        when(configMock.isAllowOverrideEntryFilters()).thenReturn(true);
+        when(topicMock.getEntryFilters()).thenReturn(List.of(filter));
+        var dispatcher = new NonPersistentStickyKeyDispatcherMultipleConsumers(topicMock, subscriptionMock, selector);
+        Consumer consumer = mock(Consumer.class);
+        when(consumer.getAvailablePermits()).thenReturn(permits);
+        when(consumer.isWritable()).thenReturn(writable);
+        dispatcher.addConsumer(consumer).join();
+        dispatcher.consumerFlow(consumer, permits);
+
+        // NonPersistentTopic publishes one entry at a time. REJECT has already released it before flow control.
+        EntryImpl entry = createEntry(1);
+        dispatcher.sendMessages(List.of(entry));
+
+        verify(consumer, never()).sendMessages(any(), any(), any(), any(),
+                anyInt(), anyLong(), anyLong(), any(), anyLong());
+        assertEquals(entry.refCnt(), 0);
+        assertEquals(dispatcher.getFilterRejectedMsgCount(), 1);
+        assertEquals(dispatcher.getMessageDropRate().getTotalValue(), 0);
     }
 
     /**
@@ -221,8 +248,8 @@ public class NonPersistentStickyKeyDispatcherMultipleConsumersTest {
         when(consumerMock.isWritable()).thenReturn(true);
         nonpersistentDispatcher.addConsumer(consumerMock);
 
-        EntryImpl entry1 = EntryImpl.create(1, 1, createMessage("message1", 1));
-        EntryImpl entry2 = EntryImpl.create(1, 2, createMessage("message2", 2));
+        EntryImpl entry1 = createEntry(1);
+        EntryImpl entry2 = createEntry(2);
         List<Entry> entries = new ArrayList<>();
         entries.add(entry1);
         entries.add(entry2);
@@ -238,19 +265,17 @@ public class NonPersistentStickyKeyDispatcherMultipleConsumersTest {
                 any(), anyInt(), anyLong(), anyLong(), any(RedeliveryTracker.class), anyLong());
     }
 
-    private ByteBuf createMessage(String message, int sequenceId) {
-        return createMessage(message, sequenceId, "testKey");
-    }
-
-    private ByteBuf createMessage(String message, int sequenceId, String key) {
+    private static EntryImpl createEntry(int sequenceId) {
         MessageMetadata messageMetadata = new MessageMetadata()
                 .setSequenceId(sequenceId)
                 .setProducerName("testProducer")
-                .setPartitionKey(key)
+                .setPartitionKey("testKey")
                 .setPartitionKeyB64Encoded(false)
                 .setPublishTime(System.currentTimeMillis());
-        return serializeMetadataAndPayload(Commands.ChecksumType.Crc32c, messageMetadata,
-                Unpooled.copiedBuffer(message.getBytes(UTF_8)));
+        @Cleanup("release")
+        ByteBuf payload = Unpooled.copiedBuffer("message" + sequenceId, UTF_8);
+        @Cleanup("release")
+        ByteBuf data = serializeMetadataAndPayload(Commands.ChecksumType.Crc32c, messageMetadata, payload);
+        return EntryImpl.create(1, sequenceId, data);
     }
-
 }
