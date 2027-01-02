@@ -291,6 +291,185 @@ public class ManagedLedgerTerminationTest extends MockedBookKeeperTestCase {
         assertThat(reopened.getPositionAfterN(first, 3, PositionBound.startExcluded)).isEqualTo(last);
     }
 
+    @DataProvider
+    public Object[][] terminalLedgerOpenFailures() {
+        return new Object[][] {
+                {BKException.Code.NoSuchLedgerExistsException, false},
+                {BKException.Code.LedgerRecoveryException, true}
+        };
+    }
+
+    @Test(dataProvider = "terminalLedgerOpenFailures", timeOut = 20000)
+    public void skipDoesNotAcknowledgeMissingTerminalLedger(int error, boolean forceRecovery) throws Exception {
+        String name = "skip-missing-terminal-ledger";
+        ManagedLedgerConfig config = initManagedLedgerConfig(defaultConfig()).setMaxEntriesPerLedger(3)
+                .setRetentionTime(-1, TimeUnit.HOURS).setRetentionSizeInMB(-1);
+        ManagedLedger writer = factory.open(name, config);
+        Position tail;
+        Position first;
+        Position last;
+        try {
+            writer.addEntry(new byte[1]);
+            writer.addEntry(new byte[1]);
+            tail = writer.addEntry(new byte[1]);
+            first = writer.addEntry(new byte[1]);
+            last = writer.addEntry(new byte[1]);
+            assertThat(first.getLedgerId()).isGreaterThan(tail.getLedgerId());
+            assertThat(writer.terminate()).isEqualTo(last);
+        } finally {
+            writer.close();
+        }
+
+        // Only this open fails. Recovery drops the ledger from the list but keeps the termination position.
+        config.setLedgerForceRecovery(forceRecovery);
+        bkc.failNow(error);
+        ManagedLedgerImpl recovered = (ManagedLedgerImpl) factory.open(name, config);
+        try {
+            assertThat(recovered.ledgerExists(last.getLedgerId())).isFalse();
+            assertThat(recovered.getLastConfirmedEntry()).isEqualTo(last);
+            ManagedCursor cursor = recovered.openCursor("cursor", InitialPosition.Earliest);
+            cursor.markDelete(tail);
+            assertThat(cursor.getNumberOfEntriesInBacklog(true)).isZero();
+            cursor.skipEntries(1, IndividualDeletedEntries.Exclude);
+            assertThat(cursor.getPersistentMarkDeletedPosition()).isEqualTo(tail);
+            assertThat(recovered.getPositionAfterN(tail, 0, PositionBound.startExcluded)).isEqualTo(tail);
+            assertThat(recovered.getPositionAfterN(PositionFactory.LATEST, 1, PositionBound.startIncluded))
+                    .isEqualTo(tail);
+        } finally {
+            recovered.close();
+        }
+
+        config.setLedgerForceRecovery(false);
+        @Cleanup ManagedLedger reopened = factory.open(name, config);
+        List<Entry> entries = reopened.openCursor("cursor").readEntries(5);
+        try {
+            assertThat(entries).extracting(Entry::getPosition).containsExactly(first, last);
+        } finally {
+            entries.forEach(Entry::release);
+        }
+    }
+
+    @Test(timeOut = 20000)
+    public void resetPastEndOfReopenedTerminatedLedgerDoesNotReplayLastLedger() throws Exception {
+        String name = "terminated-reset-past-end";
+        ManagedLedgerConfig config = initManagedLedgerConfig(defaultConfig()).setMaxEntriesPerLedger(3)
+                .setRetentionTime(-1, TimeUnit.HOURS).setRetentionSizeInMB(-1);
+        ManagedLedger ledger = factory.open(name, config);
+        Position last;
+        try {
+            for (int i = 0; i < 5; i++) {
+                ledger.addEntry(new byte[] {(byte) i});
+            }
+            last = ledger.terminate();
+        } finally {
+            ledger.close();
+        }
+
+        @Cleanup
+        ManagedLedger reopened = factory.open(name, config);
+        @Cleanup
+        ManagedCursor cursor = reopened.openCursor("cursor", InitialPosition.Earliest);
+        // LAC + 1 is already a valid read position. Go further to exercise the end-of-ledger fallback.
+        cursor.resetCursor(last.getPositionAfterEntries(2));
+
+        assertThat(cursor.getReadPosition()).isEqualTo(last.getNext());
+        assertThat(cursor.getMarkDeletedPosition()).isEqualTo(last);
+        List<Entry> entries = cursor.readEntries(5);
+        try {
+            assertThat(entries).isEmpty();
+        } finally {
+            entries.forEach(Entry::release);
+        }
+    }
+
+    @DataProvider
+    public Object[][] failedFirstWriteCases() {
+        return new Object[][] {{false, false}, {false, true}, {true, false}, {true, true}};
+    }
+
+    @Test(dataProvider = "failedFirstWriteCases", timeOut = 30000)
+    public void testCursorDuringFailedFirstWrite(boolean trim, boolean reset) throws Exception {
+        String name = "failed-first-write-" + trim + "-" + reset;
+        ManagedLedgerConfig config = defaultConfig().setMaxEntriesPerLedger(2);
+        if (!trim) {
+            config.setRetentionTime(-1, TimeUnit.HOURS).setRetentionSizeInMB(-1);
+        }
+        Position replacement;
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open(name, config);
+        try {
+            ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("cursor");
+            ledger.addEntry(new byte[] {0});
+            Position tail = ledger.addEntry(new byte[] {1});
+            Awaitility.await().until(() -> ledger.getCurrentLedger().getId() > tail.getLedgerId());
+            long emptyLedger = ledger.getCurrentLedger().getId();
+            cursor.markDelete(tail);
+            Position boundary = PositionFactory.create(emptyLedger, -1);
+            assertThat(cursor.getMarkDeletedPosition()).isEqualTo(boundary);
+            if (trim) {
+                CompletableFuture<Void> trimmed = new CompletableFuture<>();
+                ledger.trimConsumedLedgersInBackground(trimmed);
+                trimmed.get(5, TimeUnit.SECONDS);
+                Awaitility.await().until(() -> !bkc.getLedgers().contains(tail.getLedgerId()));
+            }
+
+            // The add has its own failure queue. Allow the failed handle to close, then hold the next create.
+            bkc.addEntryFailAfter(0, BKException.Code.BookieHandleNotAvailableException);
+            CompletableFuture<Void> createGate = bkc.promiseAfter(1);
+            CompletableFuture<Position> retry;
+            CompletableFuture<Void> responseGate;
+            try {
+                retry = addEntryAsync(ledger, "retry");
+                Awaitility.await().until(() -> createGate.getNumberOfDependents() > 0
+                        && !ledger.ledgerExists(emptyLedger));
+                assertThat(retry).isNotDone();
+                cursor.rewind();
+                // The exact wait position can change, but rewind must not move behind the ACK boundary.
+                assertThat(cursor.getReadPosition()).isGreaterThan(boundary);
+                if (reset) {
+                    cursor.resetCursor(PositionFactory.LATEST);
+                }
+                assertThat(cursor.getPersistentMarkDeletedPosition()).isIn(tail, boundary);
+                assertThat(cursor.hasMoreEntries()).isFalse();
+                assertThat(cursor.getNumberOfEntriesInBacklog(true)).isZero();
+                responseGate = bkc.addEntryResponseGate();
+            } finally {
+                createGate.complete(null);
+            }
+            try {
+                // The failed ledger is gone. The replacement has stored the entry but the managed
+                // ledger has not confirmed it yet, so the old ACK boundary can still be ahead of LAC.
+                Awaitility.await().until(() -> responseGate.getNumberOfDependents() > 0);
+                assertThat(ledger.getCurrentLedger().getId()).isGreaterThan(emptyLedger);
+                assertThat(retry).isNotDone();
+                assertThat(cursor.getNumberOfEntriesInStorage()).isZero();
+                assertThat(cursor.getEstimatedSizeSinceMarkDeletePosition()).isZero();
+            } finally {
+                responseGate.complete(null);
+            }
+            replacement = retry.get(5, TimeUnit.SECONDS);
+            assertThat(replacement.getLedgerId()).isGreaterThan(emptyLedger);
+            assertThat(ledger.isConfirmedEntry(boundary.getNext())).isFalse();
+            assertThat(ledger.isConfirmedEntry(replacement)).isTrue();
+            // Do not rewind again. The waiting cursor must deliver the retry on its own.
+            assertOnlyRetriedEntry(cursor, replacement);
+        } finally {
+            ledger.close();
+        }
+        @Cleanup ManagedLedger reopened = factory.open(name, config);
+        assertOnlyRetriedEntry(reopened.openCursor("cursor"), replacement);
+    }
+
+    private static void assertOnlyRetriedEntry(ManagedCursor cursor, Position expected) throws Exception {
+        List<Entry> entries = cursor.readEntries(2);
+        try {
+            assertThat(entries).extracting(Entry::getPosition).containsExactly(expected);
+            assertThat(entries.get(0).getData()).isEqualTo("retry".getBytes());
+            assertThat(cursor.hasMoreEntries()).isFalse();
+        } finally {
+            entries.forEach(Entry::release);
+        }
+    }
+
     @DataProvider(name = "reopenedEmptyTerminatedLedgers")
     public Object[][] reopenedEmptyTerminatedLedgers() {
         return new Object[][] {{true, false}, {false, false}, {true, true}, {false, true}};

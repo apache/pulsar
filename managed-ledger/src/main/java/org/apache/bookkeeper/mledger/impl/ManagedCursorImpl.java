@@ -1884,8 +1884,7 @@ public class ManagedCursorImpl implements ManagedCursor {
             return 0;
         }
         if (markDeletePosition.compareTo(lastPosition) > 0) {
-            if (!ledger.ledgerExists(lastPosition.getLedgerId())
-                    || isMarkDeletePositionAtStartOfCurrentLedger(markDeletePosition)) {
+            if (isValidMarkDeleteAheadOfLac(markDeletePosition, lastPosition)) {
                 return 0;
             }
             throw new IllegalArgumentException(String.format(
@@ -1948,14 +1947,37 @@ public class ManagedCursorImpl implements ManagedCursor {
         return adjustedSize;
     }
 
-    private boolean isMarkDeletePositionAtStartOfCurrentLedger(Position markDeletePosition) {
-        // The caller has already checked that mark-delete is ahead of the last confirmed position.
-        // Rollover can move the cursor to this sentinel while the first add is still pending;
-        // currentLedgerEntries includes pending adds, so it cannot identify this state.
-        LedgerHandle currentLedger = ledger.currentLedger;
-        return currentLedger != null
-                && markDeletePosition.getLedgerId() == currentLedger.getId()
-                && markDeletePosition.getEntryId() == -1;
+    private boolean isValidMarkDeleteAheadOfLac(Position markDelete, Position lac) {
+        return !ledger.ledgerExists(lac.getLedgerId())
+                || isMarkDeleteAtRolloverBoundary(markDelete)
+                || isShadowPositionAheadOfLac(markDelete, lac);
+    }
+
+    private boolean isMarkDeleteAtRolloverBoundary(Position markDelete) {
+        LedgerHandle current = ledger.currentLedger;
+        if (current == null || markDelete.getEntryId() != -1) {
+            return false;
+        }
+        // Rollover can move the cursor to this boundary before the first add is confirmed.
+        // A failed first add removes the empty ledger, but its boundary survives until the retry.
+        long id = markDelete.getLedgerId();
+        return id == current.getId() || (id < current.getId() && !ledger.ledgerExists(id));
+    }
+
+    private boolean isShadowPositionAheadOfLac(Position markDelete, Position lac) {
+        if (!(ledger instanceof ShadowManagedLedgerImpl)) {
+            return false;
+        }
+        // While the next handle opens, a cumulative ACK can move to its start, and a reset can
+        // already use the final entry count published by the source for the previous ledger.
+        if (markDelete.getEntryId() == -1) {
+            return Objects.equals(ledger.getNextValidLedger(lac.getLedgerId()), markDelete.getLedgerId());
+        }
+        if (markDelete.getEntryId() < 0 || ledger.getNextValidLedger(markDelete.getLedgerId()) == null) {
+            return false;
+        }
+        LedgerInfo info = ledger.getLedgersInfo().get(markDelete.getLedgerId());
+        return info != null && markDelete.getEntryId() < info.getEntries();
     }
 
     private long getNumberOfEntriesInBacklog() {
@@ -2031,7 +2053,12 @@ public class ManagedCursorImpl implements ManagedCursor {
     }
 
     public long getNumberOfEntriesInStorage() {
-        return ledger.getNumberOfEntries(Range.openClosed(markDeletePosition, ledger.getLastPosition()));
+        Position markDelete = markDeletePosition;
+        Position last = ledger.getLastPosition();
+        if (markDelete.compareTo(last) > 0 && isValidMarkDeleteAheadOfLac(markDelete, last)) {
+            return 0;
+        }
+        return ledger.getNumberOfEntries(Range.openClosed(markDelete, last));
     }
 
     @Override
@@ -2362,7 +2389,7 @@ public class ManagedCursorImpl implements ManagedCursor {
         Runnable reset = () -> {
             Position actualPosition = newPosition;
 
-            if (!ledger.isValidPosition(actualPosition)
+            if (!ledger.isValidReadPosition(actualPosition)
                     && !actualPosition.equals(PositionFactory.EARLIEST)
                     && !actualPosition.equals(PositionFactory.LATEST)
                     && !forceReset) {
