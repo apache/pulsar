@@ -42,13 +42,17 @@ import org.apache.pulsar.common.util.FutureUtil;
 import org.apache.pulsar.metadata.api.GetResult;
 import org.apache.pulsar.metadata.api.MetadataSerde;
 import org.apache.pulsar.metadata.api.MetadataStoreConfig;
+import org.apache.pulsar.metadata.api.MetadataStoreException;
 import org.apache.pulsar.metadata.api.MetadataStoreException.AlreadyClosedException;
 import org.apache.pulsar.metadata.api.MetadataStoreException.BadVersionException;
+import org.apache.pulsar.metadata.api.MetadataStoreException.LockBusyException;
 import org.apache.pulsar.metadata.api.Option;
 import org.apache.pulsar.metadata.api.Stat;
 import org.apache.pulsar.metadata.api.extended.CreateOption;
 import org.apache.pulsar.metadata.api.extended.MetadataStoreExtended;
 import org.apache.pulsar.metadata.impl.FaultInjectionMetadataStore;
+import org.mockito.ArgumentMatchers;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 /** Resource-lock lifecycle after local ownership-cache loss, without an external metadata service. */
@@ -202,6 +206,132 @@ public class ResourceLockImplTest {
         }
     }
 
+    @DataProvider
+    public Object[][] nodeOfEarlierSessionExists() {
+        return new Object[][]{{false}, {true}};
+    }
+
+    @Test(timeOut = 10000, dataProvider = "nodeOfEarlierSessionExists")
+    public void revalidationKeepsNodeItCreatedWhenReplyIsLost(boolean nodeOfEarlierSessionExists) throws Exception {
+        try (MetadataStoreExtended backing = newStore()) {
+            MetadataStoreExtended store = spy(backing);
+            ResourceLockImpl<String> lock = new ResourceLockImpl<>(store, SERDE, PATH,
+                    mock(ScheduledExecutorService.class));
+            lock.acquire(OWNER).get(5, TimeUnit.SECONDS);
+            if (nodeOfEarlierSessionExists) {
+                doReturn(CompletableFuture.completedFuture(Optional.of(readAsOtherSession(backing))))
+                        .doCallRealMethod().when(store).get(PATH);
+            } else {
+                backing.delete(PATH, Optional.empty()).get(5, TimeUnit.SECONDS);
+            }
+            CompletableFuture<Void> resent = loseReplyOfPut(store, backing, CompletableFuture.completedFuture(null));
+
+            lock.validate().get(5, TimeUnit.SECONDS);
+
+            assertThat(resent).isCompleted();
+            assertThat(lock.getLockExpiredFuture()).isNotDone();
+            // The lock knows the version of the node that it kept
+            lock.release().get(5, TimeUnit.SECONDS);
+            assertThat(backing.get(PATH).get(5, TimeUnit.SECONDS)).isEmpty();
+        }
+    }
+
+    @Test(timeOut = 10000)
+    public void revalidationKeepsNodeItCreatedForValueWithoutEquals() throws Exception {
+        // Like some of the classes that are used as lock values, an array doesn't implement equals()
+        MetadataSerde<byte[]> serde = new MetadataSerde<>() {
+            @Override
+            public byte[] serialize(String path, byte[] value) {
+                return value.clone();
+            }
+
+            @Override
+            public byte[] deserialize(String path, byte[] content, Stat stat) {
+                return content.clone();
+            }
+        };
+        try (MetadataStoreExtended backing = newStore()) {
+            MetadataStoreExtended store = spy(backing);
+            ResourceLockImpl<byte[]> lock = new ResourceLockImpl<>(store, serde, PATH,
+                    mock(ScheduledExecutorService.class));
+            lock.acquire(SERDE.serialize(PATH, OWNER)).get(5, TimeUnit.SECONDS);
+            CompletableFuture<Void> resent = loseReplyOfPut(store, backing, CompletableFuture.completedFuture(null));
+
+            // The value never equals the one that is read, so the lock deletes its node and creates it again
+            lock.validate().get(5, TimeUnit.SECONDS);
+
+            assertThat(resent).isCompleted();
+            assertThat(lock.getLockExpiredFuture()).isNotDone();
+        }
+    }
+
+    @Test(timeOut = 10000)
+    public void releaseDeletesNodeThatRevalidationCreatedWhenReplyIsLost() throws Exception {
+        try (MetadataStoreExtended backing = newStore()) {
+            MetadataStoreExtended store = spy(backing);
+            ResourceLockImpl<String> lock = new ResourceLockImpl<>(store, SERDE, PATH,
+                    mock(ScheduledExecutorService.class));
+            lock.acquire(OWNER).get(5, TimeUnit.SECONDS);
+            backing.delete(PATH, Optional.empty()).get(5, TimeUnit.SECONDS);
+            CompletableFuture<Void> reconnected = new CompletableFuture<>();
+            CompletableFuture<Void> resent = loseReplyOfPut(store, backing, reconnected);
+
+            CompletableFuture<Void> validation = lock.validate();
+            CompletableFuture<Void> release = lock.release();
+            assertThat(backing.get(PATH).get(5, TimeUnit.SECONDS)).isPresent();
+            assertThat(release).isNotDone();
+            reconnected.complete(null);
+
+            validation.get(5, TimeUnit.SECONDS);
+            release.get(5, TimeUnit.SECONDS);
+            assertThat(resent).isCompleted();
+            assertThat(lock.getLockExpiredFuture()).isCompleted();
+            assertThat(backing.get(PATH).get(5, TimeUnit.SECONDS)).isEmpty();
+        }
+    }
+
+    @Test(timeOut = 10000)
+    public void revalidationExpiresLockWhenOtherSessionCreatesNodeFirst() throws Exception {
+        try (MetadataStoreExtended backing = newStore()) {
+            MetadataStoreExtended store = spy(backing);
+            ResourceLockImpl<String> lock = new ResourceLockImpl<>(store, SERDE, PATH,
+                    mock(ScheduledExecutorService.class));
+            lock.acquire(OWNER).get(5, TimeUnit.SECONDS);
+            // The revalidation finds no node, but another session creates one before the lock does. Its value is the
+            // same, so only the session tells the two apart.
+            doReturn(CompletableFuture.completedFuture(Optional.empty()),
+                    CompletableFuture.completedFuture(Optional.of(readAsOtherSession(backing))))
+                    .when(store).get(PATH);
+
+            assertThat(failure(lock.validate())).isInstanceOf(LockBusyException.class);
+
+            assertThat(lock.getLockExpiredFuture()).isCompleted();
+            lock.release().get(5, TimeUnit.SECONDS);
+            assertThat(backing.get(PATH).get(5, TimeUnit.SECONDS)).isPresent();
+        }
+    }
+
+    @Test(timeOut = 10000)
+    public void revalidationCanBeRetriedWhenConflictingNodeCannotBeRead() throws Exception {
+        try (MetadataStoreExtended backing = newStore()) {
+            MetadataStoreExtended store = spy(backing);
+            ResourceLockImpl<String> lock = new ResourceLockImpl<>(store, SERDE, PATH,
+                    mock(ScheduledExecutorService.class));
+            lock.acquire(OWNER).get(5, TimeUnit.SECONDS);
+            backing.delete(PATH, Optional.empty()).get(5, TimeUnit.SECONDS);
+            loseReplyOfPut(store, backing, CompletableFuture.completedFuture(null));
+            MetadataStoreException readFailure = new MetadataStoreException("metadata read unavailable");
+            doReturn(CompletableFuture.completedFuture(Optional.empty()), CompletableFuture.failedFuture(readFailure))
+                    .doCallRealMethod().when(store).get(PATH);
+
+            assertThat(failure(lock.validate())).isSameAs(readFailure);
+            assertThat(lock.getLockExpiredFuture()).isNotDone();
+
+            lock.validate().get(5, TimeUnit.SECONDS);
+            assertThat(lock.getLockExpiredFuture()).isNotDone();
+        }
+    }
+
     @Test
     public void updateValueReportsClosedStore() throws Exception {
         var putFailure = new AtomicReference<CompletionException>();
@@ -244,6 +374,33 @@ public class ResourceLockImplTest {
             assertThat(store.get(PATH).get(5, TimeUnit.SECONDS).orElseThrow().getValue()).isEqualTo(newerValue);
             assertThat(lock.getLockExpiredFuture()).isNotDone();
         }
+    }
+
+    /**
+     * Applies the next put, and sends it again after the reconnection, as ZKMetadataStore does when the connection
+     * drops before the reply arrives. The returned future completes when the outcome of the second attempt is known.
+     */
+    private static CompletableFuture<Void> loseReplyOfPut(MetadataStoreExtended store, MetadataStoreExtended backing,
+                                                          CompletableFuture<Void> reconnected) {
+        CompletableFuture<Void> resent = new CompletableFuture<>();
+        doAnswer(invocation -> {
+            byte[] value = invocation.getArgument(1);
+            Optional<Long> version = invocation.getArgument(2);
+            EnumSet<CreateOption> options = invocation.getArgument(3);
+            return backing.put(PATH, value, version, options)
+                    .thenCompose(__ -> reconnected)
+                    .thenCompose(__ -> backing.put(PATH, value, version, options))
+                    .whenComplete((__, error) -> resent.complete(null));
+        }).doCallRealMethod().when(store).put(eq(PATH), any(), any(), ArgumentMatchers.<EnumSet<CreateOption>>any());
+        return resent;
+    }
+
+    /** Reads the node as another session sees it, because LocalMemory has only one session. */
+    private static GetResult readAsOtherSession(MetadataStoreExtended store) throws Exception {
+        GetResult node = store.get(PATH).get(5, TimeUnit.SECONDS).orElseThrow();
+        Stat stat = node.getStat();
+        return new GetResult(node.getValue(), new Stat(PATH, stat.getVersion(), stat.getCreationTimestamp(),
+                stat.getModificationTimestamp(), true, false));
     }
 
     private static MetadataStoreExtended newStore() throws Exception {

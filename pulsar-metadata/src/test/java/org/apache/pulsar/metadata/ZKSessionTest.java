@@ -35,6 +35,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Collectors;
@@ -48,6 +49,8 @@ import org.apache.pulsar.metadata.api.MetadataStoreConfig;
 import org.apache.pulsar.metadata.api.MetadataStoreFactory;
 import org.apache.pulsar.metadata.api.Notification;
 import org.apache.pulsar.metadata.api.NotificationType;
+import org.apache.pulsar.metadata.api.Option;
+import org.apache.pulsar.metadata.api.Stat;
 import org.apache.pulsar.metadata.api.coordination.CoordinationService;
 import org.apache.pulsar.metadata.api.coordination.LeaderElection;
 import org.apache.pulsar.metadata.api.coordination.LeaderElectionState;
@@ -58,6 +61,7 @@ import org.apache.pulsar.metadata.api.extended.MetadataStoreExtended;
 import org.apache.pulsar.metadata.api.extended.SessionEvent;
 import org.apache.pulsar.metadata.coordination.impl.CoordinationServiceImpl;
 import org.apache.pulsar.metadata.impl.DualMetadataStore;
+import org.apache.pulsar.metadata.impl.FaultInjectionMetadataStore;
 import org.apache.pulsar.metadata.impl.ZKMetadataStore;
 import org.apache.pulsar.metadata.impl.batching.ZKMetadataStoreBatchStrategy;
 import org.apache.zookeeper.Watcher;
@@ -248,6 +252,51 @@ public class ZKSessionTest extends BaseMetadataStoreTest {
         Optional<GetResult> node = otherStore.get(path).get(10, TimeUnit.SECONDS);
         assertTrue(node.isPresent(), "the lock of the new owner was deleted");
         assertEquals(node.get().getValue(), newOwner);
+    }
+
+    @Test(timeOut = 60_000)
+    public void testLockKeptWhenReplyIsLostWhileReacquiringAfterSessionLost() throws Exception {
+        @Cleanup
+        ZKMetadataStore store = new ZKMetadataStore(zks.getConnectionString(),
+                MetadataStoreConfig.builder()
+                        .sessionTimeoutMillis(6_000)
+                        .build(), true);
+
+        AtomicBoolean loseReply = new AtomicBoolean();
+        CompletableFuture<Void> resent = new CompletableFuture<>();
+        MetadataStoreExtended lossyStore = new FaultInjectionMetadataStore(store) {
+            @Override
+            public CompletableFuture<Stat> put(String path, byte[] value, Optional<Long> expectedVersion,
+                                               Set<Option> options) {
+                CompletableFuture<Stat> put = super.put(path, value, expectedVersion, options);
+                if (!loseReply.compareAndSet(true, false)) {
+                    return put;
+                }
+                // ZKMetadataStore sends an operation again when the connection drops before the reply arrives
+                CompletableFuture<Stat> retry = put.thenCompose(
+                        __ -> super.put(path, value, expectedVersion, options));
+                retry.whenComplete((__, ___) -> resent.complete(null));
+                return retry;
+            }
+        };
+
+        @Cleanup
+        CoordinationService coordinationService = new CoordinationServiceImpl(lossyStore);
+        @Cleanup
+        LockManager<String> lockManager = coordinationService.getLockManager(String.class);
+
+        String path = newKey();
+        ResourceLock<String> lock = lockManager.acquireLock(path, "value-1").get(10, TimeUnit.SECONDS);
+
+        loseReply.set(true);
+        zks.expireSession(store.getZkSessionId());
+        resent.get(30, TimeUnit.SECONDS);
+        // Queued behind the revalidation that is in flight, so this returns once that one is done
+        lock.validate().handle((__, ___) -> null).get(10, TimeUnit.SECONDS);
+
+        GetResult node = store.get(path).get(10, TimeUnit.SECONDS).orElseThrow();
+        assertTrue(node.getStat().isCreatedBySelf(), "the lock node was created by the current session");
+        assertFalse(lock.getLockExpiredFuture().isDone(), "the lock held by the current session was expired");
     }
 
     @Test
