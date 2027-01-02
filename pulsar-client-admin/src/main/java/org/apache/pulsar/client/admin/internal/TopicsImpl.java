@@ -71,12 +71,15 @@ import org.apache.pulsar.client.impl.BatchMessageIdImpl;
 import org.apache.pulsar.client.impl.MessageIdImpl;
 import org.apache.pulsar.client.impl.MessageImpl;
 import org.apache.pulsar.client.impl.ResetCursorData;
+import org.apache.pulsar.common.api.EncryptionContext;
+import org.apache.pulsar.common.api.EncryptionContext.EncryptionKey;
 import org.apache.pulsar.common.api.proto.BrokerEntryMetadata;
 import org.apache.pulsar.common.api.proto.CompressionType;
 import org.apache.pulsar.common.api.proto.EncryptionKeys;
 import org.apache.pulsar.common.api.proto.KeyValue;
 import org.apache.pulsar.common.api.proto.MessageMetadata;
 import org.apache.pulsar.common.api.proto.SingleMessageMetadata;
+import org.apache.pulsar.common.compression.CompressionCodecProvider;
 import org.apache.pulsar.common.naming.NamespaceName;
 import org.apache.pulsar.common.naming.TopicDomain;
 import org.apache.pulsar.common.naming.TopicName;
@@ -1571,13 +1574,39 @@ public class TopicsImpl extends BaseResource implements Topics {
                 return getIndividualMsgsFromBatch(topic, msgId, data, properties, messageMetadata, brokerEntryMetadata);
             }
 
+            Optional<EncryptionContext> encryptionCtx = createEncryptionContext(messageMetadata,
+                    response.getHeaderString(BATCH_HEADER));
             MessageImpl message = new MessageImpl(topic, msgId, properties,
-                    Unpooled.wrappedBuffer(data), Schema.BYTES, messageMetadata);
+                    Unpooled.wrappedBuffer(data), Schema.BYTES, messageMetadata, encryptionCtx);
             if (brokerEntryMetadata != null) {
                 message.setBrokerEntryMetadata(brokerEntryMetadata);
             }
             return Collections.singletonList(message);
         }
+    }
+
+    private Optional<EncryptionContext> createEncryptionContext(MessageMetadata messageMetadata,
+                                                                String batchSize) {
+        if (messageMetadata.getEncryptionKeysCount() == 0) {
+            return Optional.empty();
+        }
+        EncryptionContext encryptionCtx = new EncryptionContext();
+        Map<String, EncryptionKey> keys = messageMetadata.getEncryptionKeysList().stream()
+                .collect(Collectors.toMap(EncryptionKeys::getKey,
+                        e -> new EncryptionKey(e.getValue(),
+                                e.getMetadatasList().stream().collect(
+                                        Collectors.toMap(KeyValue::getKey, KeyValue::getValue)))));
+        encryptionCtx.setKeys(keys);
+        encryptionCtx.setParam(messageMetadata.getEncryptionParam());
+        if (messageMetadata.hasEncryptionAlgo()) {
+            encryptionCtx.setAlgorithm(messageMetadata.getEncryptionAlgo());
+        }
+        encryptionCtx.setCompressionType(
+                CompressionCodecProvider.convertFromWireProtocol(messageMetadata.getCompression()));
+        encryptionCtx.setUncompressedMessageSize(messageMetadata.getUncompressedSize());
+        encryptionCtx.setBatchSize(Optional.ofNullable(batchSize).map(Integer::parseInt));
+        encryptionCtx.setEncrypted(true);
+        return Optional.of(encryptionCtx);
     }
 
     private List<Message<byte[]>> getIndividualMsgsFromBatch(String topic, String msgId, byte[] data,

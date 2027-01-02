@@ -267,6 +267,12 @@ public class MessageImpl<T> implements TraceableMessage, Message<T> {
 
     public MessageImpl(String topic, String msgId, Map<String, String> properties,
                        ByteBuf payload, Schema<T> schema, MessageMetadata msgMetadata) {
+        this(topic, msgId, properties, payload, schema, msgMetadata, Optional.empty());
+    }
+
+    public MessageImpl(String topic, String msgId, Map<String, String> properties,
+                       ByteBuf payload, Schema<T> schema, MessageMetadata msgMetadata,
+                       Optional<EncryptionContext> encryptionCtx) {
         String[] data = msgId.split(":");
         long ledgerId = Long.parseLong(data[0]);
         long entryId = Long.parseLong(data[1]);
@@ -282,6 +288,7 @@ public class MessageImpl<T> implements TraceableMessage, Message<T> {
         this.schema = schema;
         this.redeliveryCount = 0;
         this.msgMetadata = new MessageMetadata().copyFrom(msgMetadata);
+        this.encryptionCtx = encryptionCtx;
     }
 
     private MessageImpl(MessageImpl<T> other) {
