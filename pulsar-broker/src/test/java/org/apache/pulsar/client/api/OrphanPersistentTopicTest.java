@@ -21,6 +21,7 @@ package org.apache.pulsar.client.api;
 import static org.apache.pulsar.broker.service.persistent.PersistentTopic.DEDUPLICATION_CURSOR_NAME;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doReturn;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNotNull;
@@ -53,6 +54,7 @@ import org.apache.pulsar.compaction.CompactionServiceFactory;
 import org.apache.pulsar.compaction.TopicCompactionService;
 import org.awaitility.Awaitility;
 import org.awaitility.reflect.WhiteboxImpl;
+import org.mockito.Mockito;
 import org.testng.annotations.AfterClass;
 import org.testng.annotations.BeforeClass;
 import org.testng.annotations.DataProvider;
@@ -69,10 +71,31 @@ public class OrphanPersistentTopicTest extends ProducerConsumerBase {
         super.producerBaseSetup();
     }
 
+    private volatile RaceInjectingNamespaceService testNamespaceService;
+
+    @Override
+    protected void beforePulsarStart(PulsarService pulsarService) throws Exception {
+        super.beforePulsarStart(pulsarService);
+        // Install the custom NamespaceService before the broker starts so tests never stub its spy while broker
+        // threads are calling it.
+        Supplier<NamespaceService> provider = () -> {
+            RaceInjectingNamespaceService namespaceService =
+                    BrokerTestUtil.spyWithClassAndConstructorArgs(RaceInjectingNamespaceService.class, pulsarService);
+            testNamespaceService = namespaceService;
+            return namespaceService;
+        };
+        doReturn(provider).when(pulsarService).getNamespaceServiceProvider();
+    }
+
     @AfterClass(alwaysRun = true)
     @Override
     protected void cleanup() throws Exception {
         super.internalCleanup();
+        RaceInjectingNamespaceService namespaceService = testNamespaceService;
+        testNamespaceService = null;
+        if (namespaceService != null) {
+            Mockito.framework().clearInlineMock(namespaceService);
+        }
     }
 
     @Test
@@ -310,40 +333,25 @@ public class OrphanPersistentTopicTest extends ProducerConsumerBase {
         // Inject a race condition: load topic and delete topic execute at the same time. The deletion runs in the
         // first ownership check of the load, after the topic future is cached, and off the calling thread, because
         // the synchronous deletion of the managed ledger needs the metadata store threads.
-        AtomicInteger mockRaceConditionCounter = new AtomicInteger();
-        NamespaceService namespaceService = pulsar.getNamespaceService();
-        doAnswer(invocation -> {
-            Supplier<CompletableFuture<Boolean>> checker =
-                    (Supplier<CompletableFuture<Boolean>>) invocation.callRealMethod();
-            return (Supplier<CompletableFuture<Boolean>>) () -> {
-                if (mockRaceConditionCounter.incrementAndGet() > 1) {
-                    return checker.get();
-                }
-                return CompletableFuture.runAsync(() -> {
-                    try {
-                        if (injectTimeout) {
-                            // Longer than the topic load timeout.
-                            Thread.sleep(2 * 1000);
-                        }
-                        log.info().attr("conditionOccurs", mockRaceConditionCounter.get())
-                                .log("Race condition occurs times");
-                        pulsar.getDefaultManagedLedgerFactory()
-                                .delete(TopicName.get(tpName).getPersistenceNamingEncoding());
-                    } catch (Exception e) {
-                        throw FutureUtil.wrapToCompletionException(e);
-                    }
-                }).thenCompose(__ -> checker.get());
-            };
-        }).when(namespaceService).newTopicOwnershipChecker(TopicName.get(tpName));
+        TopicName topicName = TopicName.get(tpName);
+        RaceInjectingNamespaceService namespaceService = testNamespaceService;
+        assertNotNull(namespaceService);
+        Race race = new Race(pulsar, topicName, topicName.getPersistenceNamingEncoding(), injectTimeout);
+        namespaceService.setRace(race);
 
         // Verify: the consumer create failed due to pulsar does not allow to create topic automatically.
         try {
-            pulsar.getBrokerService().getTopic(tpName, false, Collections.emptyMap()).join();
-        } catch (Exception ex) {
-            log.warn().exception(ex).log("Expected error");
+            try {
+                pulsar.getBrokerService().getTopic(tpName, false, Collections.emptyMap()).join();
+            } catch (Exception ex) {
+                log.warn().exception(ex).log("Expected error");
+            }
+            assertTrue(race.ownershipChecks.get() > 0, "the load did not check the ownership of the topic");
+            Awaitility.await().untilAsserted(
+                    () -> assertFalse(pulsar.getBrokerService().getTopics().containsKey(tpName)));
+        } finally {
+            namespaceService.setRace(null);
         }
-        assertTrue(mockRaceConditionCounter.get() > 0, "the load did not check the ownership of the topic");
-        Awaitility.await().untilAsserted(() -> assertFalse(pulsar.getBrokerService().getTopics().containsKey(tpName)));
 
         // Verify: the consumer create successfully after allowing to create topic automatically.
         Consumer consumer = pulsarClient.newConsumer().topic(tpName).subscriptionName("s1").subscribe();
@@ -354,5 +362,59 @@ public class OrphanPersistentTopicTest extends ProducerConsumerBase {
         }
         consumer.close();
         admin.topics().delete(tpName);
+    }
+
+    private static final class Race {
+        private final PulsarService pulsar;
+        private final TopicName topicName;
+        private final String ledgerName;
+        private final boolean injectTimeout;
+        private final AtomicInteger ownershipChecks = new AtomicInteger();
+
+        private Race(PulsarService pulsar, TopicName topicName, String ledgerName, boolean injectTimeout) {
+            this.pulsar = pulsar;
+            this.topicName = topicName;
+            this.ledgerName = ledgerName;
+            this.injectTimeout = injectTimeout;
+        }
+    }
+
+    static class RaceInjectingNamespaceService extends NamespaceService {
+        private volatile Race race;
+
+        RaceInjectingNamespaceService(PulsarService pulsar) {
+            super(pulsar);
+        }
+
+        void setRace(Race race) {
+            this.race = race;
+        }
+
+        @Override
+        public Supplier<CompletableFuture<Boolean>> newTopicOwnershipChecker(TopicName topicName) {
+            Supplier<CompletableFuture<Boolean>> checker = super.newTopicOwnershipChecker(topicName);
+            Race currentRace = race;
+            if (currentRace == null || !currentRace.topicName.equals(topicName)) {
+                return checker;
+            }
+            return () -> {
+                if (currentRace.ownershipChecks.incrementAndGet() > 1) {
+                    return checker.get();
+                }
+                return CompletableFuture.runAsync(() -> {
+                    try {
+                        if (currentRace.injectTimeout) {
+                            // Longer than the topic load timeout.
+                            Thread.sleep(2 * 1000);
+                        }
+                        log.info().attr("conditionOccurs", currentRace.ownershipChecks.get())
+                                .log("Race condition occurs times");
+                        currentRace.pulsar.getDefaultManagedLedgerFactory().delete(currentRace.ledgerName);
+                    } catch (Exception e) {
+                        throw FutureUtil.wrapToCompletionException(e);
+                    }
+                }).thenCompose(__ -> checker.get());
+            };
+        }
     }
 }
