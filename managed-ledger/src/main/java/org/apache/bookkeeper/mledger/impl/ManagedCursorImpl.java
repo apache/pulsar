@@ -258,7 +258,8 @@ public class ManagedCursorImpl implements ManagedCursor {
     // checkpoint. Guarded by the cursor lock after recovery and replaced only on a successful reset.
     private PositionInfo reusablePositionInfo = new PositionInfo();
 
-    private RateLimiter markDeleteLimiter;
+    // Policy updates can replace or disable the limiter while ACKs are in flight.
+    private volatile RateLimiter markDeleteLimiter;
     // The cursor is considered "dirty" when there are mark-delete updates that are only applied in memory,
     // because of the rate limiting, or property changes that no mark-delete has persisted yet.
     private volatile boolean isDirty = false;
@@ -594,12 +595,8 @@ public class ManagedCursorImpl implements ManagedCursor {
         this.rolloverTimeJitter = 1 + ThreadLocalRandom.current().nextDouble() * 0.05;
         this.rolloverEntriesJitter = 1 - ThreadLocalRandom.current().nextDouble() * 0.05;
 
-        if (getConfig().getThrottleMarkDelete() > 0.0) {
-            markDeleteLimiter = RateLimiter.create(getConfig().getThrottleMarkDelete());
-        } else {
-            // Disable mark-delete rate limiter
-            markDeleteLimiter = null;
-        }
+        double throttleMarkDelete = getConfig().getThrottleMarkDelete();
+        markDeleteLimiter = throttleMarkDelete > 0.0 ? RateLimiter.create(throttleMarkDelete) : null;
         this.mbean = new ManagedCursorMXBeanImpl(this);
         this.ledgerForceRecovery = getConfig().isLedgerForceRecovery();
     }
@@ -3360,7 +3357,7 @@ public class ManagedCursorImpl implements ManagedCursor {
             return;
         }
         // The compactor deletes its previous ledger on success. Its new ledger ID must be durable first.
-        if (markDeleteLimiter != null && !isCompactionCursor() && !markDeleteLimiter.tryAcquire()) {
+        if (!isCompactionCursor() && !tryAcquireMarkDeletePermit()) {
             if (ctx instanceof FlushContext) {
                 isDirty = true;
                 callback.markDeleteComplete(ctx);
@@ -3943,8 +3940,7 @@ public class ManagedCursorImpl implements ManagedCursor {
             }
         }
 
-        // Apply rate limiting to mark-delete operations
-        if (markDeleteLimiter != null && !markDeleteLimiter.tryAcquire()
+        if (!tryAcquireMarkDeletePermit()
                 && updateLastMarkDeleteEntryToLatest(newMarkDeletePosition, null, admission)) {
             callback.deleteComplete(ctx);
             return;
@@ -6101,16 +6097,18 @@ public class ManagedCursorImpl implements ManagedCursor {
 
     @Override
     public double getThrottleMarkDelete() {
-        return this.markDeleteLimiter.getRate();
+        RateLimiter currentMarkDeleteLimiter = markDeleteLimiter;
+        return currentMarkDeleteLimiter == null ? 0.0 : currentMarkDeleteLimiter.getRate();
     }
 
     @Override
-    public void setThrottleMarkDelete(double throttleMarkDelete) {
+    public synchronized void setThrottleMarkDelete(double throttleMarkDelete) {
         if (throttleMarkDelete > 0.0) {
-            if (markDeleteLimiter == null) {
+            RateLimiter currentMarkDeleteLimiter = markDeleteLimiter;
+            if (currentMarkDeleteLimiter == null) {
                 markDeleteLimiter = RateLimiter.create(throttleMarkDelete);
             } else {
-                this.markDeleteLimiter.setRate(throttleMarkDelete);
+                currentMarkDeleteLimiter.setRate(throttleMarkDelete);
             }
         } else {
             // Disable mark-delete rate limiter
@@ -6405,5 +6403,10 @@ public class ManagedCursorImpl implements ManagedCursor {
     /** Ends the read ahead that {@link #tryStartReadAhead()} returned. */
     void readAheadCompleted(ReadAheadToken readAhead) {
         readAheadInProgress.compareAndSet(readAhead, null);
+    }
+
+    private boolean tryAcquireMarkDeletePermit() {
+        RateLimiter currentMarkDeleteLimiter = markDeleteLimiter;
+        return currentMarkDeleteLimiter == null || currentMarkDeleteLimiter.tryAcquire();
     }
 }

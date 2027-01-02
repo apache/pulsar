@@ -380,7 +380,7 @@ public class MockManagedCursor implements ManagedCursor {
 
     @Override
     public double getThrottleMarkDelete() {
-        return -1;
+        return 0;
     }
 
     @Override
