@@ -64,7 +64,6 @@ public class ResourceUsageTopicTransportManager implements ResourceUsageTranspor
     private class ResourceUsageWriterTask implements Runnable, AutoCloseable {
         private final Producer<ByteBuffer> producer;
         private ScheduledFuture<?> resourceUsagePublishTask;
-        private long publishIntervalInSecs;
 
         private Producer<ByteBuffer> createProducer() throws PulsarClientException {
             final int publishDelayMilliSecs = 10;
@@ -81,12 +80,12 @@ public class ResourceUsageTopicTransportManager implements ResourceUsageTranspor
 
         public ResourceUsageWriterTask() throws PulsarClientException {
             producer = createProducer();
-            publishIntervalInSecs = getPublishIntervalInSecs();
-            resourceUsagePublishTask = pulsarService.getExecutor().scheduleAtFixedRate(
-                    catchingAndLoggingThrowables(this),
-                    publishIntervalInSecs,
-                    publishIntervalInSecs,
-                    TimeUnit.SECONDS);
+            synchronized (this) {
+                long initialInterval = getPublishIntervalInSecs();
+                resourceUsagePublishTask = pulsarService.getExecutor().scheduleAtFixedRate(
+                        catchingAndLoggingThrowables(this), initialInterval, initialInterval, TimeUnit.SECONDS);
+                scheduledIntervalInSecs = initialInterval;
+            }
         }
 
         @Override
@@ -119,9 +118,8 @@ public class ResourceUsageTopicTransportManager implements ResourceUsageTranspor
         // resourceUsageTransportPublishIntervalInSecs is a dynamic config: cancel and re-schedule the publish task
         // if the interval has changed, in the same way as ResourceGroupService does for its periodic tasks.
         private void reschedulePublishIfIntervalChanged() {
-            long newIntervalInSecs = pulsarService.getConfig().getResourceUsageTransportPublishIntervalInSecs();
-            // An invalid (non-positive) interval cannot be scheduled: keep publishing at the current one.
-            if (newIntervalInSecs == publishIntervalInSecs || newIntervalInSecs <= 0) {
+            long newIntervalInSecs = getPublishIntervalInSecs();
+            if (newIntervalInSecs == scheduledIntervalInSecs) {
                 return;
             }
             ScheduledFuture<?> newTask = pulsarService.getExecutor().scheduleAtFixedRate(
@@ -129,11 +127,11 @@ public class ResourceUsageTopicTransportManager implements ResourceUsageTranspor
             // This method runs inside the task being replaced, so do not interrupt it.
             resourceUsagePublishTask.cancel(false);
             log.info()
-                    .attr("from", publishIntervalInSecs)
+                    .attr("from", scheduledIntervalInSecs)
                     .attr("to", newIntervalInSecs)
                     .log("Resource usage publish interval changed, re-scheduled the publisher");
             resourceUsagePublishTask = newTask;
-            publishIntervalInSecs = newIntervalInSecs;
+            scheduledIntervalInSecs = newIntervalInSecs;
         }
 
         @Override
@@ -192,10 +190,12 @@ public class ResourceUsageTopicTransportManager implements ResourceUsageTranspor
         }
 
     }
+
     private final PulsarService pulsarService;
     private final PulsarClient pulsarClient;
     private final ResourceUsageWriterTask pTask;
     private final ResourceUsageReader consumer;
+    private volatile long scheduledIntervalInSecs = ServiceConfiguration.DEFAULT_RESOURCE_USAGE_PUBLISH_INTERVAL_SECS;
     private final Map<String, ResourceUsagePublisher>
             publisherMap = new ConcurrentHashMap<String, ResourceUsagePublisher>();
     private final Map<String, ResourceUsageConsumer>
@@ -204,7 +204,7 @@ public class ResourceUsageTopicTransportManager implements ResourceUsageTranspor
     private long getPublishIntervalInSecs() {
         // Dynamic overrides stored before validation was added can still be non-positive.
         long intervalInSecs = pulsarService.getConfig().getResourceUsageTransportPublishIntervalInSecs();
-        return intervalInSecs > 0 ? intervalInSecs : ServiceConfiguration.DEFAULT_RESOURCE_USAGE_PUBLISH_INTERVAL_SECS;
+        return intervalInSecs > 0 ? intervalInSecs : scheduledIntervalInSecs;
     }
 
     private void createTenantAndNamespace() throws PulsarServerException, PulsarAdminException {
