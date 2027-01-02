@@ -744,9 +744,13 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
 
     @Override
     protected Messages<T> internalBatchReceive() throws PulsarClientException {
+        CompletableFuture<Messages<T>> batchReceiveFuture = internalBatchReceiveAsync();
         try {
-            return internalBatchReceiveAsync().get();
+            return batchReceiveFuture.get();
         } catch (InterruptedException | ExecutionException e) {
+            if (e instanceof InterruptedException) {
+                batchReceiveFuture.cancel(false);
+            }
             ExceptionHandler.handleInterruptedException(e);
             State state = getState();
             if (state != State.Closing && state != State.Closed) {
