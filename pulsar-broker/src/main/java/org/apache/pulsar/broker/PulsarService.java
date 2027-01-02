@@ -18,6 +18,7 @@
  */
 package org.apache.pulsar.broker;
 
+import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkNotNull;
 import static org.apache.commons.lang3.StringUtils.isBlank;
 import static org.apache.commons.lang3.StringUtils.isNotBlank;
@@ -385,6 +386,8 @@ public class PulsarService implements AutoCloseable, ShutdownService {
         config.resolveScalableTopicDrainPollIntervalSeconds();
         this.config = config;
         this.validateCustomMetricLabelKeys(config.getAllowedTopicPropertyKeysForMetrics());
+        // Validate the client configuration used by the DNS resolver before allocating broker resources.
+        ClientConfigurationData brokerClientConf = loadBrokerClientProperties(new ClientConfigurationData());
         this.clock = Clock.systemUTC();
 
         this.openTelemetry = new PulsarBrokerOpenTelemetry(config, openTelemetrySdkBuilderCustomizer);
@@ -436,9 +439,7 @@ public class PulsarService implements AutoCloseable, ShutdownService {
                 new HashedWheelTimer(new DefaultThreadFactory("broker-client-shared-timer"), 1, TimeUnit.MILLISECONDS);
         this.brokerClientSharedLookupExecutorProvider =
                 new ScheduledExecutorProvider(1, "broker-client-shared-lookup-executor");
-        this.brokerClientSharedDnsResolverGroup =
-                new DnsResolverGroupImpl(
-                        loadBrokerClientProperties(new ClientConfigurationData()));
+        this.brokerClientSharedDnsResolverGroup = new DnsResolverGroupImpl(brokerClientConf);
 
         // here in the constructor we don't have the offloader scheduler yet
         this.offloaderStats = LedgerOffloaderStats.create(false, false, null, 0);
@@ -2176,6 +2177,7 @@ public class PulsarService implements AutoCloseable, ShutdownService {
                 .filterAndMapProperties(this.getConfiguration().getProperties(), "brokerClient_");
         ClientConfigurationData conf =
                 ConfigurationDataUtils.loadData(overrides, initialConf, ClientConfigurationData.class);
+        checkArgument(conf.getOperationTimeoutMs() > 0, "brokerClient_operationTimeoutMs must be greater than 0");
         return conf;
     }
 

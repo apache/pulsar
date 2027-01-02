@@ -902,7 +902,7 @@ public class ProxyConnection extends PulsarHandler {
      * Build the deterministic broker-client {@link ClientConfigurationData} the proxy uses for its outbound
      * (proxy&rarr;broker) lookup and direct connections. The result depends only on the {@link ProxyService}
      * configuration (identical for every connection), so {@link ProxyService} also calls it once at startup to
-     * derive the representative config for building the shared lookup client TLS factory.
+     * validate an overridden operation timeout or build the shared lookup client TLS factory.
      *
      * <p>PIP-478: when TLS with the broker is enabled the resolved lookup client TLS factory
      * ({@link ProxyService#getLookupClientTlsFactory()}) is stashed on the config so the lookup
@@ -928,6 +928,7 @@ public class ProxyConnection extends PulsarHandler {
                 .filterAndMapProperties(proxyConfig.getProperties(), "brokerClient_");
         ClientConfigurationData clientConf = ConfigurationDataUtils
                 .loadData(overrides, initialConf, ClientConfigurationData.class);
+        checkArgument(clientConf.getOperationTimeoutMs() > 0, "brokerClient_operationTimeoutMs must be greater than 0");
         clientConf.setAuthentication(service.getProxyClientAuthenticationPlugin());
         if (proxyConfig.isTlsEnabledWithBroker()) {
             clientConf.setUseTls(true);
