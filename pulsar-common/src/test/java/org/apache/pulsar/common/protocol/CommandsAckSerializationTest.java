@@ -28,6 +28,7 @@ import java.util.List;
 import java.util.Map;
 import org.apache.commons.lang3.tuple.Triple;
 import org.apache.pulsar.client.api.MessageIdAdv;
+import org.apache.pulsar.client.api.transaction.TxnID;
 import org.apache.pulsar.common.api.proto.BaseCommand;
 import org.apache.pulsar.common.api.proto.CommandAck;
 import org.apache.pulsar.common.api.proto.MessageIdData;
@@ -103,6 +104,56 @@ public class CommandsAckSerializationTest {
             actual.release();
             expected.release();
         }
+    }
+
+    @Test(dataProvider = "unifiedAckGroups")
+    public void unifiedFactoryEncodesTxnAndRequestId(boolean withTxn, long requestId) {
+        ConcurrentBitSet mask = new ConcurrentBitSet(64);
+        mask.set(3);
+        List<Triple<Long, Long, ConcurrentBitSet>> entries = List.of(
+                Triple.of(11L, 22L, mask),
+                Triple.of(33L, 44L, null));
+        TxnID txnID = withTxn ? new TxnID(111L, 222L) : null;
+        ByteBuf buf = Commands.newMultiMessageAck(321, txnID, entries, requestId);
+        try {
+            buf.skipBytes(4);
+            int size = buf.readInt();
+            BaseCommand parsed = new BaseCommand();
+            parsed.parseFrom(buf, size);
+            assertEquals(parsed.getType(), BaseCommand.Type.ACK);
+            CommandAck ack = parsed.getAck();
+            assertEquals(ack.getConsumerId(), 321L);
+            assertEquals(ack.getAckType(), CommandAck.AckType.Individual);
+            assertEquals(ack.hasTxnidMostBits(), withTxn);
+            assertEquals(ack.hasTxnidLeastBits(), withTxn);
+            if (withTxn) {
+                assertEquals(ack.getTxnidMostBits(), 111L);
+                assertEquals(ack.getTxnidLeastBits(), 222L);
+            }
+            assertEquals(ack.hasRequestId(), requestId >= 0);
+            if (requestId >= 0) {
+                assertEquals(ack.getRequestId(), requestId);
+            }
+            assertEquals(ack.getMessageIdsCount(), 2);
+            assertEquals(ack.getMessageIdAt(0).getLedgerId(), 11L);
+            assertEquals(ack.getMessageIdAt(0).getEntryId(), 22L);
+            assertEquals(ack.getMessageIdAt(0).getAckSetsCount(), 1);
+            assertEquals(ack.getMessageIdAt(1).getLedgerId(), 33L);
+            assertEquals(ack.getMessageIdAt(1).getEntryId(), 44L);
+            assertEquals(ack.getMessageIdAt(1).getAckSetsCount(), 0);
+        } finally {
+            buf.release();
+        }
+    }
+
+    @DataProvider
+    public Object[][] unifiedAckGroups() {
+        return new Object[][]{
+                {false, -1L},
+                {false, 0L},
+                {true, -1L},
+                {true, 7L},
+        };
     }
 
     private static MessageIdAdv id(long ledgerId, long entryId) {
