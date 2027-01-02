@@ -2424,8 +2424,8 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                 increaseAvailablePermits(cnx);
             }
             if (expireTimeOfIncompleteChunkedMessageMillis > 0
-                    && System.currentTimeMillis() > (msgMetadata.getPublishTime()
-                            + expireTimeOfIncompleteChunkedMessageMillis)) {
+                    && msgMetadata.getPublishTime() < System.currentTimeMillis()
+                            - expireTimeOfIncompleteChunkedMessageMillis) {
                 deferredAcks.add(msgId);
             } else {
                 trackMessage(msgId);
@@ -4572,8 +4572,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                 pendingChunkedMessageUuidQueue.remove(messageUUID);
                 continue;
             }
-            if (System.currentTimeMillis()
-                    > (chunkedMsgCtx.receivedTime + expireTimeOfIncompleteChunkedMessageMillis)) {
+            if (chunkedMsgCtx.receivedTime < System.currentTimeMillis() - expireTimeOfIncompleteChunkedMessageMillis) {
                 pendingChunkedMessageUuidQueue.remove(messageUUID);
                 removeChunkMessage(messageUUID, chunkedMsgCtx, true, deferredAcks);
             } else {
