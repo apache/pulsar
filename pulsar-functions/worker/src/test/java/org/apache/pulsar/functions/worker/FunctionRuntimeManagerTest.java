@@ -1604,4 +1604,40 @@ public class FunctionRuntimeManagerTest {
         }
     }
 
+    @Test
+    public void testStoppedFunctionStatsAfterWorkerRestart() throws Exception {
+        WorkerConfig config = new WorkerConfig().setWorkerId("worker-1")
+                .setFunctionRuntimeFactoryClassName(KubernetesRuntimeFactory.class.getName());
+        PulsarWorkerService worker = mock(PulsarWorkerService.class);
+        when(worker.isInitialized()).thenReturn(true);
+        when(worker.getWorkerConfig()).thenReturn(config);
+        KubernetesRuntimeFactory factory = mock(KubernetesRuntimeFactory.class);
+        when(factory.externallyManaged()).thenReturn(true);
+
+        FunctionMetaData stopped = createFunctionMetaData("tenant", "ns", "stopped");
+        stopped.getFunctionDetails().setParallelism(2);
+        stopped.putInstanceStates(0, FunctionState.STOPPED);
+        stopped.putInstanceStates(1, FunctionState.STOPPED);
+        Assignment assignment = createAssignment(config.getWorkerId(), stopped, -1);
+
+        try (MockedStatic<RuntimeFactory> factories = Mockito.mockStatic(RuntimeFactory.class)) {
+            factories.when(() -> RuntimeFactory.getFuntionRuntimeFactory(anyString())).thenReturn(factory);
+            @Cleanup
+            FunctionRuntimeManager manager = new FunctionRuntimeManager(config, worker, null, null, null, null,
+                    null, null, null);
+            when(worker.getFunctionRuntimeManager()).thenReturn(manager);
+
+            // A compacted assignment topic leaves only the stopped assignment after the worker restarts.
+            manager.setAssignment(assignment);
+            assertThat(manager.functionRuntimeInfos.size()).isZero();
+
+            var instanceStats = manager.getFunctionInstanceStats("tenant", "ns", "stopped", 0, null);
+            assertThat(instanceStats.getReceivedTotal()).isZero();
+            FunctionStatsImpl functionStats = manager.getFunctionStats("tenant", "ns", "stopped", null);
+            assertThat(functionStats.getInstances())
+                    .extracting(FunctionInstanceStatsImpl::getInstanceId).containsExactly(0, 1);
+            assertThat(functionStats.getReceivedTotal()).isZero();
+        }
+    }
+
 }

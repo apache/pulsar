@@ -606,6 +606,9 @@ public class FunctionRuntimeManager implements AutoCloseable {
         if (assignedWorkerId.equals(workerId)) {
             FunctionRuntimeInfo functionRuntimeInfo = this.getFunctionRuntimeInfo(
                     FunctionCommon.getFullyQualifiedInstanceId(assignment.getInstance()));
+            if (functionRuntimeInfo == null) {
+                return new FunctionInstanceStatsDataImpl();
+            }
             RuntimeSpawner runtimeSpawner = functionRuntimeInfo.getRuntimeSpawner();
             if (runtimeSpawner != null) {
                 return (FunctionInstanceStatsDataImpl)
