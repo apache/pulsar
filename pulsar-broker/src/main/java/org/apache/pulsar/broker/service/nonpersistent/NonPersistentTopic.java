@@ -114,6 +114,7 @@ public class NonPersistentTopic extends AbstractTopic implements Topic, TopicPol
     private final Map<String, NonPersistentSubscription> subscriptions = new ConcurrentHashMap<>();
 
     private final Map<String, NonPersistentReplicator> replicators = new ConcurrentHashMap<>();
+    private volatile boolean topicPoliciesInitialized;
 
     // Ever increasing counter of entries added
     private static final AtomicLongFieldUpdater<NonPersistentTopic> ENTRIES_ADDED_COUNTER_UPDATER =
@@ -190,7 +191,8 @@ public class NonPersistentTopic extends AbstractTopic implements Topic, TopicPol
                 }, getPoliciesNotifyThread())
                 // Load the topic's initial policies (global and local) and register the policy listener, so a
                 // non-persistent topic applies its own policies on load, the same as a persistent topic does.
-                .thenCompose(ignore -> initTopicPolicy());
+                .thenCompose(ignore -> initTopicPolicy())
+                .thenRun(() -> topicPoliciesInitialized = true);
     }
 
     @Override
@@ -659,7 +661,7 @@ public class NonPersistentTopic extends AbstractTopic implements Topic, TopicPol
         replicators.forEach((cluster, replicator) -> {
             if (!cluster.equals(localCluster)) {
                 if (!configuredClusters.contains(cluster)) {
-                    futures.add(removeReplicator(cluster));
+                    futures.add(removeReplicator(cluster, replicator));
                 }
             }
         });
@@ -694,12 +696,20 @@ public class NonPersistentTopic extends AbstractTopic implements Topic, TopicPol
         return addReplicationCluster(remoteCluster, NonPersistentTopic.this, localCluster);
     }
 
+    private boolean isReplicationTarget(String remoteCluster) {
+        return !isFenced && topicPolicies.getReplicationClusters().get().contains(remoteCluster);
+    }
+
     protected CompletableFuture<Void> addReplicationCluster(String remoteCluster, NonPersistentTopic nonPersistentTopic,
             String localCluster) {
         return AbstractReplicator.validatePartitionedTopicAsync(nonPersistentTopic.getName(), brokerService)
                 .thenCompose(__ -> brokerService.pulsar().getPulsarResources().getClusterResources()
                         .getClusterAsync(remoteCluster))
-                .thenAccept((clusterData) -> {
+                .thenCompose(clusterData -> {
+                    // A policy update can remove the cluster while the metadata lookup is in flight.
+                    if (!isReplicationTarget(remoteCluster)) {
+                        return CompletableFuture.completedFuture(null);
+                    }
                     PulsarClient replicationClient = brokerService.getReplicationClient(remoteCluster, clusterData);
                     PulsarAdmin replicationAdmin = brokerService.getClusterPulsarAdmin(remoteCluster, clusterData);
                     NonPersistentReplicator replicator = replicators.compute(remoteCluster, (r, existing) -> {
@@ -719,26 +729,25 @@ public class NonPersistentTopic extends AbstractTopic implements Topic, TopicPol
                         return null;
                     });
 
-                    // Closing or deleting the topic fences it before terminating the replicators, and may have missed
-                    // the new one.
-                    if (replicator != null && isFenced) {
-                        replicator.terminate();
+                    // A concurrent policy update or topic close may have missed the new replicator.
+                    if (replicator != null && !isReplicationTarget(remoteCluster)) {
+                        return removeReplicator(remoteCluster, replicator);
                     }
 
                     // clean up replicator if startup is failed
                     if (replicators.containsKey(remoteCluster) && replicators.get(remoteCluster) == null) {
                         replicators.remove(remoteCluster);
                     }
+                    return CompletableFuture.completedFuture(null);
                 });
     }
 
-    CompletableFuture<Void> removeReplicator(String remoteCluster) {
+    CompletableFuture<Void> removeReplicator(String remoteCluster, NonPersistentReplicator replicator) {
         log.info().attr("remoteCluster", remoteCluster).log("Removing replicator to");
         final CompletableFuture<Void> future = new CompletableFuture<>();
 
         String name = NonPersistentReplicator.getReplicatorName(replicatorPrefix, remoteCluster);
 
-        NonPersistentReplicator replicator = replicators.get(remoteCluster);
         replicator.terminate().thenRun(() -> {
             log.info().attr("name", name).attr("remoteCluster", remoteCluster).log("Successfully removed replicator");
             replicators.remove(remoteCluster, replicator);
@@ -757,6 +766,9 @@ public class NonPersistentTopic extends AbstractTopic implements Topic, TopicPol
     }
 
     private CompletableFuture<Void> checkReplicationAndRetryOnFailure() {
+        if (isFenced) {
+            return CompletableFuture.completedFuture(null);
+        }
         CompletableFuture<Void> result = new CompletableFuture<Void>();
         checkReplication().thenAccept(res -> {
             log.info("Policies updated successfully");
@@ -1271,7 +1283,13 @@ public class NonPersistentTopic extends AbstractTopic implements Topic, TopicPol
         if (data == null) {
             return;
         }
+        var clusters = topicPolicies.getReplicationClusters();
+        List<String> previousClusters = clusters.get();
         updateTopicPolicy(data);
+        // BrokerService checks replication after loading the initial local and global policies.
+        if (topicPoliciesInitialized && !Set.copyOf(previousClusters).equals(Set.copyOf(clusters.get()))) {
+            checkReplicationAndRetryOnFailure();
+        }
     }
 
     /**
