@@ -21,14 +21,24 @@ package org.apache.pulsar.broker.service;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertTrue;
+import static org.testng.Assert.fail;
+import io.netty.buffer.ByteBuf;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.regex.Pattern;
 import lombok.CustomLog;
 import lombok.EqualsAndHashCode;
+import org.apache.bookkeeper.client.BKException;
+import org.apache.bookkeeper.mledger.AsyncCallbacks.AddEntryCallback;
+import org.apache.bookkeeper.mledger.ManagedLedgerException;
+import org.apache.bookkeeper.mledger.Position;
+import org.apache.bookkeeper.mledger.impl.ManagedLedgerImpl;
 import org.apache.pulsar.broker.BrokerTestUtil;
+import org.apache.pulsar.broker.service.persistent.PersistentSubscription;
+import org.apache.pulsar.broker.service.persistent.PersistentTopic;
 import org.apache.pulsar.client.api.Consumer;
 import org.apache.pulsar.client.api.ConsumerBuilder;
 import org.apache.pulsar.client.api.Message;
@@ -39,6 +49,7 @@ import org.apache.pulsar.client.api.Schema;
 import org.apache.pulsar.client.api.SubscriptionType;
 import org.apache.pulsar.client.api.TopicMessageId;
 import org.apache.pulsar.client.impl.ConsumerImpl;
+import org.apache.pulsar.client.impl.MessageIdImpl;
 import org.apache.pulsar.client.impl.PatternMultiTopicsConsumerImpl;
 import org.apache.pulsar.common.policies.data.InactiveTopicDeleteMode;
 import org.apache.pulsar.common.policies.data.PublishRate;
@@ -97,6 +108,65 @@ public class TopicGCTest extends ProducerConsumerBase {
             consumerBuilder.topic(topicName);
         } else {
             consumerBuilder.topicsPattern(Pattern.compile(topicPattern));
+        }
+    }
+
+    @Test(timeOut = 30000)
+    public void testCheckGcKeepsTerminatedTopicWithRecoveredEntry() throws Exception {
+        final String topicName = BrokerTestUtil.newUniqueName("persistent://public/default/tp");
+        final String subscription = "s1";
+        admin.topics().createNonPartitionedTopic(topicName);
+        admin.topics().createSubscription(topicName, subscription, MessageId.earliest);
+        PersistentTopic topic = (PersistentTopic) pulsar.getBrokerService().getTopic(topicName, true).get()
+                .orElseThrow();
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) topic.getManagedLedger();
+        PersistentSubscription sub = topic.getSubscription(subscription);
+        Position first = ledger.addEntry("first".getBytes());
+        sub.getCursor().markDelete(first);
+        assertEquals(sub.getNumberOfEntriesInBacklog(false), 0L);
+        assertEquals(sub.getNumberOfEntriesInBacklog(true), 0L);
+
+        CompletableFuture<Void> responseGate = pulsarTestContext.getMockBookKeeper().addEntryResponseGate();
+        try {
+            ledger.asyncAddEntry("second".getBytes(), new AddEntryCallback() {
+                @Override
+                public void addComplete(Position position, ByteBuf entryData, Object ctx) {
+                }
+
+                @Override
+                public void addFailed(ManagedLedgerException exception, Object ctx) {
+                }
+            }, null);
+            Awaitility.await().untilAsserted(() -> assertEquals(
+                    pulsarTestContext.getMockBookKeeper().getLedgerMap().get(first.getLedgerId())
+                            .getLastAddConfirmed(), 1L));
+            pulsarTestContext.getMockBookKeeper().failNow(BKException.Code.WriteException);
+            try {
+                topic.terminate().get(5, TimeUnit.SECONDS);
+                fail("The first termination should fail on the ledger close");
+            } catch (ExecutionException e) {
+                assertTrue(e.getCause() instanceof ManagedLedgerException, "Unexpected failure: " + e.getCause());
+            }
+            MessageId recovered = topic.terminate().get(5, TimeUnit.SECONDS);
+            assertEquals(((MessageIdImpl) recovered).getLedgerId(), first.getLedgerId());
+            assertEquals(((MessageIdImpl) recovered).getEntryId(), first.getEntryId() + 1);
+
+            assertEquals(sub.getNumberOfEntriesInBacklog(false), 1L);
+            assertEquals(sub.getNumberOfEntriesInBacklog(true), 1L);
+            assertTrue(sub.hasBacklog(false));
+            assertTrue(topic.isActive(InactiveTopicDeleteMode.delete_when_subscriptions_caught_up));
+            Awaitility.await().during(500, TimeUnit.MILLISECONDS).untilAsserted(() -> {
+                pulsar.getBrokerService().checkGC();
+                assertTrue(pulsar.getBrokerService().getTopicReference(topicName).isPresent(),
+                        "Topic deleted with a recovered entry left unread");
+            });
+        } finally {
+            responseGate.completeExceptionally(new BKException.BKWriteException());
+            try {
+                admin.topics().delete(topicName, true);
+            } catch (Exception ignored) {
+                // Best-effort cleanup; the GC may already have deleted the topic.
+            }
         }
     }
 
