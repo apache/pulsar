@@ -490,7 +490,7 @@ public class LongBitmapTest {
     @Test
     public void testRangeVsSingleValueEquivalence() {
         // For any v, add(v, v+1) / remove(v, v+1) is equivalent to add(v) / remove(v).
-        long[] values = {0, 1, 100, 65535, 65536, 1L << 30, 0xFFFFFFFFL};
+        long[] values = {0, 1, 100, 65535, 65536, 1L << 30, 0x7FFFFFFFL, 0x80000000L, 0xFFFFFFFFL};
         for (long v : values) {
             LongBitmap viaRange = LongBitmaps.create();
             LongBitmap viaPoint = LongBitmaps.create();
@@ -498,6 +498,8 @@ public class LongBitmapTest {
             viaRange.add(v, v + 1);
             viaPoint.add(v);
             assertTrue(viaRange.contains(v));
+            assertTrue(viaRange.contains(v, v + 1), "v = " + v);
+            assertTrue(viaPoint.contains(v, v + 1), "v = " + v);
             assertEquals(viaRange.cardinality(), 1);
             assertEquals(viaRange.serialize(), viaPoint.serialize());
 
@@ -511,9 +513,18 @@ public class LongBitmapTest {
             assertFalse(viaRange.contains(v));
             assertEquals(viaRange.cardinality(), 0);
             assertEquals(viaRange.serialize(), viaPoint.serialize());
+
+            // Keep a neighbor present so a second removal cannot rely on the bitmap being empty.
+            long neighbor = v == 0xFFFFFFFFL ? v - 1 : v + 1;
+            viaRange.add(neighbor);
+            viaPoint.add(neighbor);
+            assertFalse(viaRange.contains(v, v + 1), "v = " + v);
+            assertFalse(viaPoint.contains(v, v + 1), "v = " + v);
+            assertFalse(viaRange.remove(v, v + 1), "v = " + v);
+            assertFalse(viaPoint.remove(v), "v = " + v);
+            assertTrue(viaRange.contains(neighbor), "v = " + v);
+            assertTrue(viaPoint.contains(neighbor), "v = " + v);
         }
-        // Note: contains(v, v + 1) is deliberately not asserted here — see
-        // testUint32BoundaryRange for the documented false-negative at the uint32 boundary.
     }
 
     @Test
