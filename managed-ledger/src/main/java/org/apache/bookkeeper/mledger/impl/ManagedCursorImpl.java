@@ -2378,7 +2378,7 @@ public class ManagedCursorImpl implements ManagedCursor {
 
         // Leave the previous checkpoint intact until the reset succeeds. A null map preserves
         // the position properties, including the replicated-subscription flag.
-        internalAsyncMarkDelete(newMarkDeletePosition, null, new MarkDeleteCallback() {
+        MarkDeleteCallback resetCallback = new MarkDeleteCallback() {
             @Override
             public void markDeleteComplete(Object ctx) {
                 if (compaction) {
@@ -2403,7 +2403,14 @@ public class ManagedCursorImpl implements ManagedCursor {
                 callback.resetFailed(new ManagedLedgerException.InvalidCursorPositionException(
                         "unable to persist readPosition for cursor reset " + newReadPosition), newReadPosition);
             }
-        }, null, alignAcknowledgeStatusAfterPersisted);
+        };
+        if (compaction && !isDurable()) {
+            // There is no checkpoint to persist. Only the seek above should displace the waiting read.
+            resetCallback.markDeleteComplete(null);
+        } else {
+            internalAsyncMarkDelete(newMarkDeletePosition, null, resetCallback, null,
+                    alignAcknowledgeStatusAfterPersisted);
+        }
     }
 
     private @Nullable ResetAckStateSnapshot tryBeginReset(Position newReadPosition) {

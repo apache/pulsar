@@ -152,6 +152,20 @@ public class ManagedCursorReadGenerationTest extends MockedBookKeeperTestCase {
         assertThat(read(cursor, 1).get(5, TimeUnit.SECONDS)).containsExactly(second);
     }
 
+    @Test(timeOut = 30000)
+    public void testNonDurableCompactionResetCompletesWaitWithoutChangingAcks() throws Exception {
+        cursor = (ManagedCursorImpl) ledger.newNonDurableCursor(PositionFactory.LATEST, "__compaction");
+        Position acknowledged = cursor.getMarkDeletedPosition();
+        var waiting = waitForEntries();
+        assertThat(cursor.hasPendingReadRequest()).isTrue();
+
+        cursor.resetCursor(second);
+        assertThat(waiting.get(5, TimeUnit.SECONDS)).isEmpty();
+        assertThat(cursor.hasPendingReadRequest()).isFalse();
+        assertThat(cursor.getReadPosition()).isEqualTo(second);
+        assertThat(cursor.getMarkDeletedPosition()).isEqualTo(acknowledged);
+    }
+
     @DataProvider
     public Object[][] seekTargets() {
         return new Object[][] {{0}, {1}, {3}};
