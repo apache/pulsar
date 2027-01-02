@@ -36,6 +36,7 @@ import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.attribute.FileTime;
+import java.security.KeyManagementException;
 import java.security.KeyStore;
 import java.security.Principal;
 import java.security.PrivateKey;
@@ -49,6 +50,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -1169,20 +1171,32 @@ public class FileBasedTlsFactoryTest {
 
     @Test
     public void probeRetainsInitialInstanceAndFailsFastOnBootError() {
-        FileBasedTlsFactory ok = factory(
-                Map.of(TlsPurpose.BROKER, TlsPolicy.pem(RSA_CA, BROKER_CERT, BROKER_KEY)),
-                FileBasedTlsFactorySettings.defaults());
-        TlsHandle<SslContext> handle = TlsFactoryProbe.probe(ok, TlsPurpose.BROKER, SslContext.class);
-        assertThat(handle.get()).isNotNull();
-        ok.close();
+        try (var ok = factory(Map.of(TlsPurpose.BROKER, TlsPolicy.pem(RSA_CA, BROKER_CERT, BROKER_KEY)),
+                FileBasedTlsFactorySettings.defaults())) {
+            TlsHandle<SslContext> handle = TlsFactoryProbe.probe(ok, TlsPurpose.BROKER, SslContext.class);
+            try {
+                assertThat(handle.get()).as("the probe retains the initial TLS context").isNotNull();
+            } finally {
+                handle.dispose();
+            }
+        }
 
-        FileBasedTlsFactory broken = factory(
-                Map.of(TlsPurpose.BROKER, TlsPolicy.pem(RSA_CA,
-                        tempDir.resolve("nope-cert.pem").toString(), tempDir.resolve("nope-key.pem").toString())),
-                FileBasedTlsFactorySettings.defaults());
-        assertThatThrownBy(() -> TlsFactoryProbe.probe(broken, TlsPurpose.BROKER, SslContext.class))
-                .isInstanceOf(IllegalStateException.class);
-        broken.close();
+        TlsPolicy policy = TlsPolicy.pem(RSA_CA, BROKER_CERT, tempDir.resolve("missing-key.pem").toString());
+        try (var broken = new FileBasedTlsFactory(Map.of(TlsPurpose.BROKER, policy),
+                FileBasedTlsFactorySettings.defaults()) {
+            @Override
+            public <T> CompletableFuture<Optional<TlsHandle<T>>> createInstance(TlsPurpose purpose, Class<T> type) {
+                // Model a plugin forwarding Future.get()'s ExecutionException from a key-loading task.
+                return super.createInstance(purpose, type).exceptionallyCompose(error ->
+                        CompletableFuture.failedFuture(new ExecutionException(error)));
+            }
+        }) {
+            broken.initialize(initContext(scheduler, directExecutor)).join();
+            assertThatThrownBy(() -> TlsFactoryProbe.probe(broken, TlsPurpose.BROKER, SslContext.class))
+                    .as("the probe reports the private key loading failure as the direct cause")
+                    .isInstanceOf(IllegalStateException.class)
+                    .hasCauseInstanceOf(KeyManagementException.class);
+        }
     }
 
     // ---- PIP-478: ports the SslContextTest matrix (SslProvider x ciphers x keystore/PEM) onto the new

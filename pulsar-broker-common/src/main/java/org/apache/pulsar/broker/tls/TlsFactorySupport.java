@@ -29,7 +29,6 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
-import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ScheduledExecutorService;
@@ -38,6 +37,7 @@ import lombok.CustomLog;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.pulsar.broker.authentication.AuthenticationProviderTls;
 import org.apache.pulsar.common.tls.TlsClientAuthMode;
+import org.apache.pulsar.common.util.FutureUtil;
 import org.apache.pulsar.common.util.ObjectMapperFactory;
 import org.apache.pulsar.common.util.tls.JcaProviders;
 import org.apache.pulsar.tls.PulsarTlsFactory;
@@ -241,8 +241,8 @@ public final class TlsFactorySupport {
 
     /**
      * Initialize a factory and block until it is ready, per the fail-fast contract (a failed
-     * {@code initialize} is fatal to the owning component's startup). Unwraps
-     * {@link CompletionException}/{@link ExecutionException} to the underlying cause.
+     * {@code initialize} is fatal to the owning component's startup). Unwraps the {@link ExecutionException}
+     * reported by {@code get()} and any nested async wrappers to expose the initialization failure.
      *
      * @param factory the factory to initialize
      * @param context the init context
@@ -253,9 +253,7 @@ public final class TlsFactorySupport {
         try {
             factory.initialize(context).get();
         } catch (ExecutionException e) {
-            throw asException(e.getCause());
-        } catch (CompletionException e) {
-            throw asException(e.getCause());
+            throw asException(e);
         }
     }
 
@@ -427,8 +425,9 @@ public final class TlsFactorySupport {
         }
     }
 
-    private static Exception asException(Throwable cause) {
-        if (cause == null) {
+    private static Exception asException(Throwable error) {
+        Throwable cause = FutureUtil.unwrapCompletionException(error);
+        if (cause == error) {
             return new Exception("TLS factory initialization failed");
         }
         if (cause instanceof Exception e) {
