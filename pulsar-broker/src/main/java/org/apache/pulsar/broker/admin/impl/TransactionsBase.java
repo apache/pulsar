@@ -142,7 +142,7 @@ public abstract class TransactionsBase extends AdminResource {
                 Map<Integer, TransactionCoordinatorStats> stats = new HashMap<>();
                 FutureUtil.waitForAll(transactionMetadataStoreInfoFutures).whenComplete((result, e) -> {
                     if (e != null) {
-                        asyncResponse.resume(new RestException(e));
+                        resumeAsyncResponseExceptionally(asyncResponse, e);
                         return;
                     }
 
@@ -211,7 +211,7 @@ public abstract class TransactionsBase extends AdminResource {
                     asyncResponse.resume(new RestException(NOT_FOUND, e.getCause()));
                     return;
                 }
-                asyncResponse.resume(new RestException(e.getCause()));
+                resumeAsyncResponseExceptionally(asyncResponse, e.getCause());
             } else {
                 asyncResponse.resume(new RestException(e));
             }
@@ -328,7 +328,7 @@ public abstract class TransactionsBase extends AdminResource {
 
                 FutureUtil.waitForAll(completableFutures).whenComplete((v, e) -> {
                     if (e != null) {
-                        asyncResponse.resume(new RestException(e.getCause()));
+                        resumeAsyncResponseExceptionally(asyncResponse, e);
                         return;
                     }
 
@@ -367,7 +367,7 @@ public abstract class TransactionsBase extends AdminResource {
                     Map<String, TransactionMetadata> transactionMetadataMaps = new HashMap<>();
                     FutureUtil.waitForAll(completableFutures).whenComplete((result, e) -> {
                         if (e != null) {
-                            asyncResponse.resume(new RestException(e));
+                            resumeAsyncResponseExceptionally(asyncResponse, e);
                             return;
                         }
 
