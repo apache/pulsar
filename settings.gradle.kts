@@ -234,6 +234,8 @@ include("tiered-storage:tiered-storage-jcloud")
 project(":tiered-storage:tiered-storage-jcloud").projectDir = file("tiered-storage/jcloud")
 include("tiered-storage:tiered-storage-file-system")
 project(":tiered-storage:tiered-storage-file-system").projectDir = file("tiered-storage/file-system")
+include("tiered-storage:tiered-storage-opendal")
+project(":tiered-storage:tiered-storage-opendal").projectDir = file("tiered-storage/opendal")
 
 // Athenz auth
 include("pulsar-broker-auth-athenz")
