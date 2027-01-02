@@ -1851,7 +1851,8 @@ public abstract class AbstractTopic implements Topic, TopicPolicyListener {
     }
 
     private boolean canCoexistWithExclusiveProducer(Producer producer) {
-        // Incoming geo-replication producers use Shared access mode.
+        // isRemote() checks only the name prefix. A matching name must never exempt
+        // an exclusive producer from fencing.
         return allowReplicatorsWithExclusiveProducers
                 && producer.isRemote()
                 && producer.getAccessMode() == ProducerAccessMode.Shared;

@@ -291,19 +291,24 @@ public class AbstractTopicTest {
         }
     }
 
-    @Test
-    public void testSharedProducerRetryWhileExclusiveProducerIsBeingPromoted() {
+    @DataProvider
+    public Object[][] booleans() {
+        return new Object[][] {{false}, {true}};
+    }
+
+    @Test(dataProvider = "booleans")
+    public void testSharedProducerRetryWhileExclusiveProducerIsBeingPromoted(boolean isReplicator) {
         // 1. A replacement Shared producer waits for the old connection's liveness check.
         // 2. The old producer disconnects, and a waiting exclusive producer starts promotion.
         // 3. The Shared producer retries while the epoch write is still pending.
         // The retry must fail because exclusive access is already reserved, even though the producer map is empty.
 
-        Producer oldSharedProducer = mockSharedProducer("producer");
+        Producer oldSharedProducer = isReplicator ? mockReplicationProducer() : mockSharedProducer("producer");
         var oldRegistrationFuture = addProducer(oldSharedProducer);
         assertThat(oldRegistrationFuture).isCompleted();
 
         var connectionLivenessFuture = pauseConnectionLivenessCheck(oldSharedProducer);
-        Producer replacementSharedProducer = mockSharedProducer("producer");
+        Producer replacementSharedProducer = isReplicator ? mockReplicationProducer() : mockSharedProducer("producer");
         var replacementRegistrationFuture = addProducer(replacementSharedProducer);
         assertThat(replacementRegistrationFuture).as("waiting for the old connection's liveness check").isNotDone();
 
@@ -358,6 +363,8 @@ public class AbstractTopicTest {
         topic.removeProducer(oldReplicationProducer);
         connectionLivenessFuture.complete(Optional.of(false));
         assertThat(reconnectFuture).as("replicator reconnect before the epoch write completes").isCompleted();
+        assertSharedProducerRejectedAsBusy(addProducer(mockSharedProducer("local-shared")),
+                "Topic has an existing exclusive producer: exclusive");
 
         topicEpochIncrementFuture.complete(0L);
         assertThat(exclusiveRegistrationFuture).isCompletedWithValue(Optional.of(0L));
@@ -365,12 +372,7 @@ public class AbstractTopicTest {
                 .containsExactlyInAnyOrder(newReplicationProducer, exclusiveProducer);
     }
 
-    @DataProvider
-    public Object[][] allowReplicatorsWithExclusiveProducers() {
-        return new Object[][] {{false}, {true}};
-    }
-
-    @Test(dataProvider = "allowReplicatorsWithExclusiveProducers")
+    @Test(dataProvider = "booleans")
     public void testSharedProducerRejectedWhenExclusiveProducerRegistersFirst(
             boolean allowReplicatorsWithExclusiveProducers) {
         if (allowReplicatorsWithExclusiveProducers) {
