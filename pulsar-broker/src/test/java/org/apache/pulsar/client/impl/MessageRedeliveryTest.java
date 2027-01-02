@@ -18,19 +18,28 @@
  */
 package org.apache.pulsar.client.impl;
 
+import static org.apache.pulsar.common.protocol.Commands.DEFAULT_CONSUMER_EPOCH;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.AdditionalAnswers.returnsSecondArg;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertNotEquals;
 import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertTrue;
 import com.google.common.collect.Sets;
+import io.netty.buffer.ByteBuf;
 import io.netty.util.concurrent.DefaultThreadFactory;
 import java.util.HashSet;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -44,6 +53,7 @@ import org.apache.pulsar.broker.service.persistent.PersistentTopic;
 import org.apache.pulsar.client.admin.PulsarAdminException;
 import org.apache.pulsar.client.api.BatchReceivePolicy;
 import org.apache.pulsar.client.api.Consumer;
+import org.apache.pulsar.client.api.ConsumerInterceptor;
 import org.apache.pulsar.client.api.Message;
 import org.apache.pulsar.client.api.MessageId;
 import org.apache.pulsar.client.api.MessageListener;
@@ -508,6 +518,153 @@ public class MessageRedeliveryTest extends SharedPulsarBaseTest {
         waitForDispatched(topic, subName, 3);
         message = consumer.receive(200, TimeUnit.MILLISECONDS);
         assertNull(message);
+    }
+
+    @DataProvider
+    public Object[][] listenerSubscriptionTypes() {
+        return new Object[][] {
+                {SubscriptionType.Exclusive, 1L},
+                {SubscriptionType.Failover, 1L},
+                {SubscriptionType.Shared, DEFAULT_CONSUMER_EPOCH},
+                {SubscriptionType.Key_Shared, DEFAULT_CONSUMER_EPOCH}
+        };
+    }
+
+    @Test(dataProvider = "listenerSubscriptionTypes", timeOut = 30000)
+    public void testZeroQueueListenerAfterRedelivery(SubscriptionType type, long expectedEpoch) throws Exception {
+        checkZeroQueueListenerAfterRedelivery(type, expectedEpoch, false);
+    }
+
+    @Test(timeOut = 30000)
+    public void testZeroQueueListenerAfterRedeliveryAndReconnect() throws Exception {
+        checkZeroQueueListenerAfterRedelivery(SubscriptionType.Exclusive, 1L, true);
+    }
+
+    @SuppressWarnings("unchecked")
+    private void checkZeroQueueListenerAfterRedelivery(SubscriptionType type, long expectedEpoch, boolean reconnect)
+            throws Exception {
+        String topic = newTopicName();
+        CompletableFuture<MessageImpl<String>> arrival = new CompletableFuture<>();
+        ConsumerInterceptor<String> interceptor = mock(ConsumerInterceptor.class);
+        when(interceptor.onArrival(any(), any())).thenAnswer(invocation -> {
+            MessageImpl<String> message = invocation.getArgument(1);
+            arrival.complete(message);
+            return message;
+        });
+        when(interceptor.beforeConsume(any(), any())).thenAnswer(returnsSecondArg());
+        LinkedBlockingQueue<Long> epochs = new LinkedBlockingQueue<>();
+        try (ConsumerImpl<String> consumer = (ConsumerImpl<String>) pulsarClient.newConsumer(Schema.STRING)
+                     .topic(topic).subscriptionName("sub").subscriptionType(type).receiverQueueSize(0)
+                     .poolMessages(true).intercept(interceptor).ackTimeout(1, TimeUnit.MINUTES)
+                     .messageListener((c, msg) -> {
+                         epochs.add(((MessageImpl<?>) msg).getConsumerEpoch());
+                         msg.release();
+                     }).subscribe();
+             Producer<String> producer = pulsarClient.newProducer(Schema.STRING).topic(topic)
+                     .enableBatching(false).create()) {
+            // Wait for the internal executor to submit the listener, but keep the listener thread busy.
+            CompletableFuture<Void> resumeListener = new CompletableFuture<>();
+            consumer.externalPinnedExecutor.get().execute(resumeListener::join);
+            try {
+                producer.send("first");
+                MessageImpl<String> message = arrival.get(10, TimeUnit.SECONDS);
+                consumer.internalPinnedExecutor.submit(() -> { }).get(10, TimeUnit.SECONDS);
+                @Cleanup("release") ByteBuf payload = message.getDataBuffer().retain();
+                consumer.pause();
+                consumer.redeliverUnacknowledgedMessages();
+                if (reconnect) {
+                    long connectionEpoch = consumer.getConnectionHandler().getEpoch();
+                    admin.topics().unload(topic);
+                    Awaitility.await().until(() -> consumer.getConnectionHandler().getEpoch() > connectionEpoch
+                            && consumer.isConnected());
+                }
+                resumeListener.complete(null);
+                consumer.externalPinnedExecutor.get().submit(() -> { }).get(10, TimeUnit.SECONDS);
+                if (expectedEpoch != DEFAULT_CONSUMER_EPOCH) {
+                    assertThat(epochs).isEmpty();
+                    assertThat(consumer.getStats().getNumMsgsReceived()).isZero();
+                    assertThat(consumer.getUnAckedMessageTracker().isEmpty()).isTrue();
+                } else {
+                    assertThat(epochs.poll()).isEqualTo(DEFAULT_CONSUMER_EPOCH);
+                }
+                assertThat(payload.refCnt()).isOne();
+                assertThat(consumer.getAvailablePermits()).isOne();
+            } finally {
+                resumeListener.complete(null);
+            }
+            consumer.resume();
+            assertThat(epochs.poll(10, TimeUnit.SECONDS)).isEqualTo(expectedEpoch);
+            producer.send("second");
+            assertThat(epochs.poll(10, TimeUnit.SECONDS)).isEqualTo(expectedEpoch);
+        }
+    }
+
+    @Test(dataProvider = "listenerSubscriptionTypes", timeOut = 30000)
+    public void testMultiTopicListenerAfterRedelivery(SubscriptionType type, long expectedEpoch) throws Exception {
+        checkMultiTopicListenerAfterRedelivery(type, expectedEpoch, false);
+    }
+
+    @Test(timeOut = 30000)
+    public void testMultiTopicListenerAfterChildRedelivery() throws Exception {
+        checkMultiTopicListenerAfterRedelivery(SubscriptionType.Failover, 2L, true);
+    }
+
+    private void checkMultiTopicListenerAfterRedelivery(SubscriptionType type, long expectedEpoch, boolean childFirst)
+            throws Exception {
+        String topic = newTopicName();
+        admin.topics().createPartitionedTopic(topic, 1);
+        record PendingListener(Runnable task, ByteBuf payload) { }
+        LinkedBlockingQueue<PendingListener> tasks = new LinkedBlockingQueue<>();
+        LinkedBlockingQueue<Long> epochs = new LinkedBlockingQueue<>();
+        try (MultiTopicsConsumerImpl<String> consumer = (MultiTopicsConsumerImpl<String>) pulsarClient
+                     .newConsumer(Schema.STRING).topic(topic).subscriptionName("sub").subscriptionType(type)
+                     .receiverQueueSize(1).poolMessages(true).ackTimeout(1, TimeUnit.MINUTES)
+                     .messageListenerExecutor((msg, task) -> {
+                         MessageImpl<?> inner = (MessageImpl<?>) ((TopicMessageImpl<?>) msg).getMessage();
+                         tasks.add(new PendingListener(task, inner.getDataBuffer()));
+                     })
+                     .messageListener((c, msg) -> {
+                         epochs.add(((MessageImpl<?>) ((TopicMessageImpl<?>) msg).getMessage()).getConsumerEpoch());
+                         msg.release();
+                     }).subscribe();
+             Producer<String> producer = pulsarClient.newProducer(Schema.STRING).topic(topic)
+                     .enableBatching(false).create()) {
+            ConsumerImpl<String> child = consumer.getConsumers().get(0);
+            producer.send("first");
+            if (childFirst) {
+                // A child can advance independently, e.g. after a negative acknowledgment.
+                PendingListener pending = tasks.poll(10, TimeUnit.SECONDS);
+                assertThat(pending).isNotNull();
+                consumer.pause();
+                child.redeliverUnacknowledgedMessages();
+                pending.task().run();
+                assertThat(epochs).isEmpty();
+                consumer.resume();
+            }
+            PendingListener first = tasks.poll(10, TimeUnit.SECONDS);
+            assertThat(first).isNotNull();
+            @Cleanup("release") ByteBuf buffer = first.payload().retain();
+            consumer.pause();
+            // Run the listener after the parent returns but before its queued task can update the child.
+            consumer.internalPinnedExecutor.submit(() -> {
+                consumer.redeliverUnacknowledgedMessages();
+                first.task().run();
+                if (expectedEpoch != DEFAULT_CONSUMER_EPOCH) {
+                    assertThat(epochs).isEmpty();
+                    assertThat(consumer.getUnAckedMessageTracker().isEmpty()).isTrue();
+                } else {
+                    assertThat(epochs.poll()).isEqualTo(DEFAULT_CONSUMER_EPOCH);
+                }
+            }).get(10, TimeUnit.SECONDS);
+            assertThat(buffer.refCnt()).isOne();
+            consumer.internalPinnedExecutor.submit(() -> { }).get(10, TimeUnit.SECONDS);
+            assertThat(child.getAvailablePermits()).isOne();
+            consumer.resume();
+            PendingListener next = tasks.poll(10, TimeUnit.SECONDS);
+            assertThat(next).isNotNull();
+            next.task().run();
+            assertThat(epochs).containsExactly(expectedEpoch);
+        }
     }
 
     @Test(timeOut = 30000)

@@ -208,16 +208,20 @@ public class ZeroQueueConsumerImpl<T> extends ConsumerImpl<T> {
         Objects.requireNonNull(listener, "listener can't be null");
         Objects.requireNonNull(message, "unqueued message can't be null");
 
+        // A queued listener already owns the permit. A reconnect must not grant another one while it waits.
+        waitingOnListenerForZeroQueueSize = true;
         externalPinnedExecutor.get().execute(() -> {
-            stats.updateNumMsgsReceived(message);
+            MessageId messageId = message.getMessageId();
             try {
-                    log.debug().attr("messageId", message.getMessageId())
-                            .log("Calling message listener for unqueued message");
-                waitingOnListenerForZeroQueueSize = true;
+                if (message instanceof MessageImpl<T> msg && !isValidConsumerEpoch(msg)) {
+                    return;
+                }
+                stats.updateNumMsgsReceived(message);
+                log.debug().attr("messageId", messageId)
+                        .log("Calling message listener for unqueued message");
                 trackMessage(message);
                 if (isAckTimeoutTrackingEnabled()) {
-                    unAckedMessageTracker.add(
-                            MessageIdAdvUtils.discardBatch(message.getMessageId()), message.getRedeliveryCount());
+                    unAckedMessageTracker.add(MessageIdAdvUtils.discardBatch(messageId), message.getRedeliveryCount());
                 }
                 if (decryptFailListener != null
                         && message.getEncryptionCtx().isPresent()
@@ -228,18 +232,19 @@ public class ZeroQueueConsumerImpl<T> extends ConsumerImpl<T> {
                     listener.received(ZeroQueueConsumerImpl.this, beforeConsume(message));
                 }
             } catch (Throwable t) {
-                log.error().attr("messageId", message.getMessageId())
+                log.error().attr("messageId", messageId)
                         .exception(t)
                         .log("Message listener error in processing unqueued message");
-            }
-            synchronized (ZeroQueueConsumerImpl.this) {
-                waitingOnListenerForZeroQueueSize = false;
-                // A reconnect replaces old credits with its initial grant after flushing pending ACKs.
-                // A failed unsubscribe keeps the subscription and must return any deferred credit instead.
-                if (isConnected()) {
-                    increaseAvailablePermits(cnx());
-                } else {
-                    addAvailablePermits(1);
+            } finally {
+                synchronized (ZeroQueueConsumerImpl.this) {
+                    waitingOnListenerForZeroQueueSize = false;
+                    // A reconnect replaces old credits with its initial grant after flushing pending ACKs.
+                    // A failed unsubscribe keeps the subscription and must return any deferred credit instead.
+                    if (isConnected()) {
+                        increaseAvailablePermits(cnx());
+                    } else {
+                        addAvailablePermits(1);
+                    }
                 }
             }
         });

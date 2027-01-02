@@ -108,6 +108,8 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
     AtomicInteger allTopicPartitionsNumber;
 
     private volatile boolean paused = false;
+    // Only the internal pinned executor advances this count, once per parent redelivery.
+    private volatile long completedRedeliveries;
     private final Object pauseMutex = new Object();
     // timeout related to auto check and subscribe partition increasement
     private volatile Timeout partitionsAutoUpdateTimeout = null;
@@ -838,6 +840,10 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
         return internalConsumerConfig;
     }
 
+    boolean isRedeliveryPending() {
+        return completedRedeliveries != consumerEpoch;
+    }
+
     @Override
     public void redeliverUnacknowledgedMessages() {
         // Bump the epoch before returning, so that a receive() right after this call skips the messages that are
@@ -854,6 +860,7 @@ public class MultiTopicsConsumerImpl<T> extends ConsumerBase<T> {
                 unAckedMessageTracker.clear();
                 resumeReceivingFromPausedConsumersIfNeeded();
             } finally {
+                completedRedeliveries++;
                 incomingQueueLock.unlock();
             }
         });
