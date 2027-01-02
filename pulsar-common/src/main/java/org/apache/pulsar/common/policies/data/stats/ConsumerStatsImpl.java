@@ -158,10 +158,30 @@ public class ConsumerStatsImpl implements ConsumerStats, Cloneable {
         this.drainingHashesUnackedMessages = stats.drainingHashesUnackedMessages;
         this.drainingHashes = stats.drainingHashes;
         this.keyHashRangeArrays = stats.keyHashRangeArrays;
+        if (sameConsumer) {
+            this.lastAckedTimestamp = Math.max(this.lastAckedTimestamp, stats.lastAckedTimestamp);
+            this.lastConsumedTimestamp = Math.max(this.lastConsumedTimestamp, stats.lastConsumedTimestamp);
+            this.lastConsumedFlowTimestamp = Math.max(this.lastConsumedFlowTimestamp, stats.lastConsumedFlowTimestamp);
+            this.firstMessagesSentTimestamp = earliestNonZeroTimestamp(
+                    this.firstMessagesSentTimestamp, stats.firstMessagesSentTimestamp);
+            this.firstConsumedFlowTimestamp = earliestNonZeroTimestamp(
+                    this.firstConsumedFlowTimestamp, stats.firstConsumedFlowTimestamp);
+        } else {
+            this.lastAckedTimestamp = stats.lastAckedTimestamp;
+            this.lastConsumedTimestamp = stats.lastConsumedTimestamp;
+            this.lastConsumedFlowTimestamp = stats.lastConsumedFlowTimestamp;
+            this.firstMessagesSentTimestamp = stats.firstMessagesSentTimestamp;
+            this.firstConsumedFlowTimestamp = stats.firstConsumedFlowTimestamp;
+        }
         this.consumerName = stats.consumerName;
-        this.firstMessagesSentTimestamp = stats.firstMessagesSentTimestamp;
-        this.firstConsumedFlowTimestamp = stats.firstConsumedFlowTimestamp;
         return this;
+    }
+
+    private static long earliestNonZeroTimestamp(long current, long next) {
+        if (current == 0) {
+            return next;
+        }
+        return next == 0 ? current : Math.min(current, next);
     }
 
     public String getAddress() {
