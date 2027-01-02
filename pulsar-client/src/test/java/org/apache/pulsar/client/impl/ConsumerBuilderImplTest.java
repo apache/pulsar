@@ -19,6 +19,7 @@
 package org.apache.pulsar.client.impl;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatIllegalArgumentException;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyString;
@@ -465,6 +466,49 @@ public class ConsumerBuilderImplTest {
         assertThat(topicConsumerConfigurationData.getPriorityLevel()).isEqualTo(1);
     }
 
+    @DataProvider
+    public Object[][] invalidConsumerSettings() {
+        return new Object[][] {
+                {"acknowledgementsGroupTimeMicros", -1},
+                {"receiverQueueSize", -1},
+                {"ackTimeoutMillis", -1},
+                {"ackTimeoutMillis", 1},
+                {"ackTimeoutMillis", 999},
+                {"tickDurationMillis", 0},
+                {"tickDurationMillis", 99},
+                {"negativeAckPrecisionBitCnt", -1}
+        };
+    }
+
+    @Test(dataProvider = "invalidConsumerSettings")
+    public void testLoadConfRejectsInvalidConsumerSetting(String property, int value) {
+        ConsumerBuilderImpl<byte[]> builder = new ConsumerBuilderImpl<>(null, Schema.BYTES);
+        builder.consumerName("original");
+        assertThatIllegalArgumentException()
+                .isThrownBy(() -> builder.loadConf(Map.of(property, value, "consumerName", "updated")));
+        assertThat(builder.getConf().getConsumerName()).isEqualTo("original");
+    }
+
+    @Test
+    public void testLoadConfRejectsNegativeReaderQueueSize() {
+        ReaderBuilderImpl<byte[]> reader = new ReaderBuilderImpl<>(null, Schema.BYTES);
+        reader.loadConf(Map.of("receiverQueueSize", 0));
+        assertThatIllegalArgumentException().isThrownBy(() -> reader.loadConf(Map.of("receiverQueueSize", -1)));
+        assertThat(reader.getConf().getReceiverQueueSize()).isZero();
+    }
+
+    @Test
+    public void testLoadConfAcceptsZeroConsumerSettings() {
+        ConsumerBuilderImpl<byte[]> builder = new ConsumerBuilderImpl<>(null, Schema.BYTES);
+        builder.ackTimeout(1, TimeUnit.SECONDS);
+        builder.loadConf(Map.of("acknowledgementsGroupTimeMicros", 0, "receiverQueueSize", 0,
+                "ackTimeoutMillis", 0, "negativeAckPrecisionBitCnt", 0));
+        assertThat(builder.getConf().getAcknowledgementsGroupTimeMicros()).isZero();
+        assertThat(builder.getConf().getReceiverQueueSize()).isZero();
+        assertThat(builder.getConf().getAckTimeoutMillis()).isZero();
+        assertThat(builder.getConf().getNegativeAckPrecisionBitCnt()).isZero();
+    }
+
     @Test
     public void testLoadConf() throws Exception {
         ConsumerBuilderImpl<byte[]> consumerBuilder = createConsumerBuilder();
@@ -484,8 +528,8 @@ public class ConsumerBuilderImplTest {
             + "    'negativeAckRedeliveryDelayMicros' : 2,\n"
             + "    'maxTotalReceiverQueueSizeAcrossPartitions' : 2,\n"
             + "    'consumerName' : 'new-consumer',\n"
-            + "    'ackTimeoutMillis' : 2,\n"
-            + "    'tickDurationMillis' : 2,\n"
+            + "    'ackTimeoutMillis' : 1000,\n"
+            + "    'tickDurationMillis' : 100,\n"
             + "    'priorityLevel' : 2,\n"
             + "    'maxPendingChunkedMessage' : 2,\n"
             + "    'autoAckOldestChunkedMessageOnQueueFull' : true,\n"
@@ -555,8 +599,8 @@ public class ConsumerBuilderImplTest {
         assertEquals(configurationData.getNegativeAckRedeliveryDelayMicros(), 2);
         assertEquals(configurationData.getMaxTotalReceiverQueueSizeAcrossPartitions(), 2);
         assertEquals(configurationData.getConsumerName(), "new-consumer");
-        assertEquals(configurationData.getAckTimeoutMillis(), 2);
-        assertEquals(configurationData.getTickDurationMillis(), 2);
+        assertEquals(configurationData.getAckTimeoutMillis(), 1000);
+        assertEquals(configurationData.getTickDurationMillis(), 100);
         assertEquals(configurationData.getPriorityLevel(), 2);
         assertEquals(configurationData.getMaxPendingChunkedMessage(), 2);
         assertTrue(configurationData.isAutoAckOldestChunkedMessageOnQueueFull());
