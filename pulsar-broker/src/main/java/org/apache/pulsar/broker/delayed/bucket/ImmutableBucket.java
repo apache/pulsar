@@ -72,6 +72,12 @@ class ImmutableBucket {
 
     boolean merging = false;
 
+    // Set when a merge cannot read this bucket's snapshot segments, so later merges skip it
+    // instead of selecting the same unreadable bucket forever.
+    @Getter
+    @Setter
+    private volatile boolean mergeFailed;
+
     // Set when the durable cursor record was confirmed not to reference this bucket's replacement
     // ledger, so a publication that failed after allocating it may be reclaimed. The deferred
     // delete path consumes the decision instead of inferring it again from the cached properties.
