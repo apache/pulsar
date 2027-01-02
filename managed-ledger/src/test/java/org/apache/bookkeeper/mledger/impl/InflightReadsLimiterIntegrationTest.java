@@ -26,6 +26,7 @@ import io.netty.util.concurrent.DefaultThreadFactory;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
@@ -462,6 +463,38 @@ public class InflightReadsLimiterIntegrationTest extends MockedBookKeeperTestCas
 
             Assert.assertEquals(failure.join().getMessage(), "Expected read failure");
             Mockito.verify(readHandle).closeAsync();
+        } finally {
+            factory.shutdown();
+        }
+    }
+
+    @Test
+    public void testFailedReplayReleasesPermitsForItsQueuedReads() throws Exception {
+        int entrySize = 1000;
+        long capacity = entrySize + RangeEntryCacheImpl.BOOKKEEPER_READ_OVERHEAD_PER_ENTRY;
+        ManagedLedgerFactoryConfig factoryConfig = new ManagedLedgerFactoryConfig();
+        factoryConfig.setMaxCacheSize(0);
+        factoryConfig.setManagedLedgerMaxReadsInFlightSize(capacity);
+        factoryConfig.setManagedLedgerMaxReadsInFlightPermitsAcquireTimeoutMillis(30_000);
+        ManagedLedgerFactoryImpl factory = new ManagedLedgerFactoryImpl(metadataStore, bkc, factoryConfig);
+        try {
+            var ledger = factory.open("failed_replay_permits", defaultConfig().setReadEntryTimeoutSeconds(0));
+            var cursor = ledger.openCursor("c1");
+            Position first = ledger.addEntry(new byte[entrySize]);
+            for (int i = 0; i < ManagedCursorImpl.REPLAY_RANGE_MAX_GAP; i++) {
+                ledger.addEntry(new byte[entrySize]);
+            }
+            Position last = ledger.addEntry(new byte[entrySize]);
+            Position missing = PositionFactory.create(last.getLedgerId() + 1, 0);
+            // The two valid positions need separate reads. Once the missing ledger fails the replay,
+            // the first entry must be released so the queued read can finish before the permit timeout.
+            SimpleReadEntriesCallback callback = new SimpleReadEntriesCallback();
+            cursor.asyncReplayEntries(Set.of(first, last, missing), callback, null);
+            Throwable failure = callback.entries.handle((__, error) -> error).get(5, TimeUnit.SECONDS);
+            Assert.assertTrue(failure instanceof ManagedLedgerException.LedgerNotExistException);
+            InflightReadsLimiter limiter = ((RangeEntryCacheManagerImpl) factory.getEntryCacheManager())
+                    .getInflightReadsLimiter();
+            Assert.assertEquals(limiter.getRemainingBytes(), capacity);
         } finally {
             factory.shutdown();
         }

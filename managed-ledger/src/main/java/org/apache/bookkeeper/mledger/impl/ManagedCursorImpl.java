@@ -2603,20 +2603,37 @@ public class ManagedCursorImpl implements ManagedCursor {
             }
 
             private void finish(Entry entry, ManagedLedgerException error) {
+                final boolean firstFailure;
+                final ManagedLedgerException replayFailure;
                 synchronized (this) {
-                    if (error != null && failure == null) {
+                    firstFailure = error != null && failure == null;
+                    if (firstFailure) {
                         failure = error;
                     }
-                    if (entry != null) {
+                    replayFailure = failure;
+                    if (replayFailure == null) {
                         entries.add(entry);
-                    }
-                    if (--pendingCallbacks != 0) {
-                        return;
+                        if (--pendingCallbacks != 0) {
+                            return;
+                        }
                     }
                 }
-                if (failure != null) {
-                    EntryImpl.releaseDiscarded(entries);
-                    callback.readEntriesFailed(failure, ctx);
+                if (replayFailure != null) {
+                    // A queued read may need the permits held by these entries. The first failure owns
+                    // the buffered entries, and later successes discard their own entry immediately.
+                    if (firstFailure) {
+                        EntryImpl.releaseDiscarded(entries);
+                        entries.clear();
+                    } else if (entry != null) {
+                        EntryImpl.releaseDiscarded(entry);
+                    }
+                    // Releasing a permit can run another callback inline. Count this one only after release.
+                    synchronized (this) {
+                        if (--pendingCallbacks != 0) {
+                            return;
+                        }
+                    }
+                    callback.readEntriesFailed(replayFailure, ctx);
                     return;
                 }
                 if (sortEntries) {
