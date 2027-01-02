@@ -21,6 +21,7 @@ package org.apache.pulsar.client.cli;
 import static org.apache.commons.lang3.StringUtils.isNotBlank;
 import static org.apache.pulsar.client.cli.AbstractCmdConsume.LOG;
 import static org.apache.pulsar.client.cli.AbstractCmdConsume.MESSAGE_BOUNDARY;
+import static org.apache.pulsar.client.cli.CmdConsume.printLine;
 import com.google.common.util.concurrent.RateLimiter;
 import java.util.concurrent.TimeUnit;
 import java.util.regex.Pattern;
@@ -115,15 +116,16 @@ final class ConsumeV4 {
                             if (msg.getPublishTime() > cmd.endTimestamp) {
                                 break;
                             }
-                            numMessagesConsumed += 1;
+                            int messageNumber = numMessagesConsumed + 1;
                             if (!cmd.hideContent) {
-                                System.out.println(MESSAGE_BOUNDARY);
-                                System.out.println(
+                                printLine(MESSAGE_BOUNDARY);
+                                printLine(
                                         V4MessageSupport.interpretMessage(msg, cmd.displayHex, cmd.printMetadata));
-                            } else if (numMessagesConsumed % 1000 == 0) {
-                                System.out.println("Received " + numMessagesConsumed + " messages");
+                            } else if (messageNumber % 1000 == 0) {
+                                printLine("Received " + messageNumber + " messages");
                             }
                             consumer.acknowledge(msg);
+                            numMessagesConsumed = messageNumber;
                         } finally {
                             msg.release();
                         }

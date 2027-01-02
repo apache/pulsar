@@ -21,6 +21,7 @@ package org.apache.pulsar.client.cli;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.util.concurrent.RateLimiter;
 import java.io.IOException;
+import java.io.PrintStream;
 import java.net.URI;
 import java.util.Base64;
 import java.util.Map;
@@ -178,6 +179,15 @@ public class CmdConsume extends AbstractCmdConsume {
         super();
     }
 
+    static void printLine(String line) throws IOException {
+        PrintStream out = System.out;
+        out.println(line);
+        // PrintStream suppresses write failures. Check before acknowledging the message.
+        if (out.checkError()) {
+            throw new IOException("Failed to write to stdout");
+        }
+    }
+
     /**
      * Set the V5 client configuration, and the settings shared by both clients.
      */
@@ -297,7 +307,7 @@ public class CmdConsume extends AbstractCmdConsume {
                 return -1;
             }
             CompletableFuture<Void> connected = new CompletableFuture<>();
-            ConsumerSocket consumerSocket = new ConsumerSocket(connected);
+            ConsumerSocket consumerSocket = new ConsumerSocket(connected, false);
             try {
                 consumeClient.start();
             } catch (Exception e) {
@@ -328,12 +338,14 @@ public class CmdConsume extends AbstractCmdConsume {
                     if (msg == null) {
                         LOG.debug("No message to consume after waiting for 5 seconds.");
                     } else {
+                        String output;
                         try {
-                            String output = interpretByteArray(displayHex, Base64.getDecoder().decode(msg));
-                            System.out.println(output); // print decode
+                            output = interpretByteArray(displayHex, Base64.getDecoder().decode(msg));
                         } catch (Exception e) {
-                            System.out.println(msg);
+                            output = msg;
                         }
+                        printLine(output);
+                        consumerSocket.acknowledge(msg);
                         numMessagesConsumed += 1;
                     }
                 }
