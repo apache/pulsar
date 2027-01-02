@@ -153,9 +153,10 @@ public class ConsumerStatsImpl implements ConsumerStats, Cloneable {
         boolean sameConsumer = this.consumerName != null && this.consumerName.equals(stats.consumerName);
         this.blockedConsumerOnUnackedMsgs = stats.blockedConsumerOnUnackedMsgs
                 || (sameConsumer && this.blockedConsumerOnUnackedMsgs);
-        this.drainingHashesCount = stats.drainingHashesCount;
+        this.drainingHashesCount = stats.drainingHashesCount + (sameConsumer ? this.drainingHashesCount : 0);
         this.drainingHashesClearedTotal += stats.drainingHashesClearedTotal;
-        this.drainingHashesUnackedMessages = stats.drainingHashesUnackedMessages;
+        this.drainingHashesUnackedMessages = stats.drainingHashesUnackedMessages
+                + (sameConsumer ? this.drainingHashesUnackedMessages : 0);
         this.drainingHashes = stats.drainingHashes;
         this.keyHashRangeArrays = stats.keyHashRangeArrays;
         this.consumerName = stats.consumerName;
