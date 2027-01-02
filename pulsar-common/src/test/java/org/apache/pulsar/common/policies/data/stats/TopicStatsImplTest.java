@@ -18,6 +18,7 @@
  */
 package org.apache.pulsar.common.policies.data.stats;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.testng.Assert.assertEquals;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
@@ -56,6 +57,36 @@ public class TopicStatsImplTest {
         assertEquals(aggregate.ongoingTxnCount, 5L);
         assertEquals(aggregate.abortedTxnCount, 7L);
         assertEquals(aggregate.committedTxnCount, 9L);
+    }
+
+    @Test
+    public void testAddCompactionStatsAcrossPartitions() {
+        TopicStatsImpl first = new TopicStatsImpl();
+        first.compaction.lastCompactionRemovedEventCount = 7L;
+        first.compaction.lastCompactionSucceedTimestamp = 300L;
+        first.compaction.lastCompactionFailedTimestamp = 100L;
+        first.compaction.lastCompactionDurationTimeInMills = 40L;
+
+        PartitionedTopicStatsImpl aggregate = new PartitionedTopicStatsImpl();
+        aggregate.add(first);
+        assertThat(aggregate.compaction).isEqualTo(first.compaction).isNotSameAs(first.compaction);
+
+        TopicStatsImpl second = new TopicStatsImpl();
+        second.compaction.lastCompactionRemovedEventCount = 2L;
+        second.compaction.lastCompactionSucceedTimestamp = 200L;
+        second.compaction.lastCompactionFailedTimestamp = 400L;
+        second.compaction.lastCompactionDurationTimeInMills = 10L;
+        aggregate.add(second);
+        aggregate.add(new TopicStatsImpl());
+        assertThat(aggregate.compaction.lastCompactionSucceedTimestamp).isEqualTo(300L);
+        assertThat(aggregate.compaction.lastCompactionFailedTimestamp).isEqualTo(400L);
+        assertThat(aggregate.compaction.lastCompactionRemovedEventCount).isEqualTo(2L);
+        assertThat(aggregate.compaction.lastCompactionDurationTimeInMills).isEqualTo(10L);
+
+        PartitionedTopicStatsImpl reversed = new PartitionedTopicStatsImpl();
+        reversed.add(second);
+        reversed.add(first);
+        assertThat(reversed.compaction).isEqualTo(aggregate.compaction);
     }
 
     @DataProvider
