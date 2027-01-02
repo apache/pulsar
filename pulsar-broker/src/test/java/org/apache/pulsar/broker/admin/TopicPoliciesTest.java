@@ -3148,6 +3148,7 @@ public class TopicPoliciesTest extends MockedPulsarServiceBaseTest {
             admin.topics().createPartitionedTopic(topic, 3);
         }
         // init cache
+        @Cleanup
         Producer<byte[]> producer = pulsarClient.newProducer().topic(topic).create();
         assertNull(admin.topicPolicies().getMaxMessageSize(topic));
         // set msg size
@@ -3176,11 +3177,8 @@ public class TopicPoliciesTest extends MockedPulsarServiceBaseTest {
 
         assertEquals(admin.topicPolicies().getMaxMessageSize(topic).intValue(), 10);
 
-        try {
-            producer.send(new byte[1024]);
-        } catch (PulsarClientException e) {
-            assertTrue(e instanceof PulsarClientException.NotAllowedException);
-        }
+        byte[] oversizedMessage = new byte[1024];
+        assertThrows(PulsarClientException.NotAllowedException.class, () -> producer.send(oversizedMessage));
 
         admin.topicPolicies().removeMaxMessageSize(topic);
         assertNull(admin.topicPolicies().getMaxMessageSize(topic));
@@ -3215,15 +3213,7 @@ public class TopicPoliciesTest extends MockedPulsarServiceBaseTest {
             });
         }
 
-        Awaitility.await().untilAsserted(() -> {
-            try {
-                MessageId messageId = producer.send(new byte[1024]);
-                assertNotNull(messageId);
-            } catch (PulsarClientException e) {
-                fail("failed to send message");
-            }
-        });
-        producer.close();
+        assertNotNull(producer.send(oversizedMessage));
     }
 
     @Test(timeOut = 20000)
@@ -3277,13 +3267,9 @@ public class TopicPoliciesTest extends MockedPulsarServiceBaseTest {
         // remove max subscriptions
         admin.topicPolicies().removeMaxSubscriptionsPerTopic(topic);
         assertNull(admin.topicPolicies().getMaxSubscriptionsPerTopic(topic));
-        // set invalidate value
-        try {
-            admin.topicPolicies().setMaxMessageSize(topic, -1);
-            fail("should fail");
-        } catch (PulsarAdminException e) {
-            assertEquals(e.getStatusCode(), 412);
-        }
+        assertThrows(PulsarAdminException.PreconditionFailedException.class,
+                () -> admin.topicPolicies().setMaxSubscriptionsPerTopic(topic, -1));
+        assertNull(admin.topicPolicies().getMaxSubscriptionsPerTopic(topic));
     }
 
     @Test(timeOut = 20000)
