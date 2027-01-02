@@ -1561,6 +1561,40 @@ public class ManagedLedgerErrorsTest extends MockedBookKeeperTestCase {
     }
 
     @Test(timeOut = 20000)
+    public void testDeleteDuringRolloverMetadataUpdate() throws Exception {
+        FaultInjectionMetadataStore store = spy(metadataStore);
+        @Cleanup("shutdown")
+        ManagedLedgerFactoryImpl rolloverFactory = new ManagedLedgerFactoryImpl(store, bkc);
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) rolloverFactory.open("delete-during-rollover",
+                defaultConfig().setMaxEntriesPerLedger(1));
+        String path = "/managed-ledgers/" + ledger.getName();
+
+        // Commit the new ledger list, but delay the response until deletion has fenced the managed ledger.
+        CompletableFuture<Void> committed = new CompletableFuture<>();
+        CompletableFuture<Void> release = new CompletableFuture<>();
+        doAnswer(invocation -> metadataStore.put(path, invocation.getArgument(1), invocation.getArgument(2))
+                .thenCompose(stat -> {
+                    committed.complete(null);
+                    return release.thenApply(__ -> stat);
+                })).doCallRealMethod().when(store).put(eq(path), any(byte[].class), any());
+
+        CompletableFuture<Void> deletion;
+        try {
+            ledger.addEntry(new byte[] {1});
+            committed.get(5, TimeUnit.SECONDS);
+            assertThat(bkc.getLedgers()).hasSize(2);
+            deletion = asyncDelete(ledger);
+            assertThat(ledger.getState()).isEqualTo(ManagedLedgerImpl.State.FencedForDeletion);
+        } finally {
+            release.complete(null);
+        }
+
+        deletion.get(5, TimeUnit.SECONDS);
+        assertThat(metadataStore.exists(path).get(5, TimeUnit.SECONDS)).isFalse();
+        assertThat(bkc.getLedgers()).isEmpty();
+    }
+
+    @Test(timeOut = 20000)
     public void testRealVersionConflictDeleteRetryDoesNotOrphanLedgers() throws Exception {
         String ledgerName = "rollover-real-version-conflict-delete";
         ManagedLedgerConfig config = initManagedLedgerConfig(defaultConfig()).setMaxEntriesPerLedger(1)

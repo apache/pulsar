@@ -2783,7 +2783,12 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                         try {
                             State state = STATE_UPDATER.get(ManagedLedgerImpl.this);
                             if (state == State.Closed || state.isFenced()) {
-                                log.debug().log("skip ledger update after create complete ledger is closed or fenced");
+                                if (state == State.FencedForDeletion) {
+                                    // The stored list now includes this ledger. Let deleteAllLedgers remove it
+                                    // without opening it for writes.
+                                    ledgers.put(lh.getId(), newLedger);
+                                }
+                                log.debug().attr("state", state).log("Closing rollover ledger handle");
                                 lh.closeAsync().exceptionally(e -> {
                                     if (e != null) {
                                         log.error()
@@ -6111,7 +6116,17 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
     @VisibleForTesting
     @SuppressWarnings({"checkstyle:fallthrough", "fallthrough"})
     void deleteAllLedgers(DeleteLedgerCallback callback, Object ctx) {
-        List<LedgerInfo> ledgers = Lists.newArrayList(ManagedLedgerImpl.this.ledgers.values());
+        // An in-flight rollover can still add its ledger after fencing, even when there was nothing to truncate.
+        if (!metadataMutex.tryLock()) {
+            scheduleDeleteRetry(() -> deleteAllLedgers(callback, ctx), callback, ctx);
+            return;
+        }
+        List<LedgerInfo> ledgers;
+        try {
+            ledgers = Lists.newArrayList(this.ledgers.values());
+        } finally {
+            metadataMutex.unlock();
+        }
         AtomicInteger ledgersToDelete = new AtomicInteger(ledgers.size());
         AtomicBoolean failureReported = new AtomicBoolean();
         if (ledgers.isEmpty()) {
@@ -6150,15 +6165,19 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
         }
     }
 
+    private void scheduleDeleteRetry(Runnable retry, DeleteLedgerCallback callback, Object ctx) {
+        try {
+            scheduledExecutor.schedule(retry, 100, TimeUnit.MILLISECONDS);
+        } catch (RejectedExecutionException e) {
+            callback.deleteLedgerFailed(new ManagedLedgerException(e), ctx);
+        }
+    }
+
     private void deleteMetadata(DeleteLedgerCallback callback, Object ctx) {
         // Wait for any metadata update in progress so that ledgersStat is the version currently stored when the
         // conditional delete is issued. A metadata update from another owner still makes the delete fail.
         if (!metadataMutex.tryLock()) {
-            try {
-                scheduledExecutor.schedule(() -> deleteMetadata(callback, ctx), 100, TimeUnit.MILLISECONDS);
-            } catch (RejectedExecutionException e) {
-                callback.deleteLedgerFailed(new ManagedLedgerException(e), ctx);
-            }
+            scheduleDeleteRetry(() -> deleteMetadata(callback, ctx), callback, ctx);
             return;
         }
         Stat stat = ledgersStat;
