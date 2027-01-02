@@ -998,6 +998,106 @@ public class ZeroQueueSizeTest extends SharedPulsarBaseTest {
     }
 
     @Test(timeOut = 30000)
+    public void testAbandonedReceivesReusePermit() throws Exception {
+        String topic = newTopicName();
+        @Cleanup ConsumerImpl<String> consumer = (ConsumerImpl<String>) pulsarClient.newConsumer(Schema.STRING)
+                .topic(topic).subscriptionName("sub").subscriptionType(SubscriptionType.Shared)
+                .receiverQueueSize(0).subscribe();
+        @Cleanup Producer<String> producer = pulsarClient.newProducer(Schema.STRING)
+                .topic(topic).enableBatching(false).create();
+
+        @Cleanup("shutdownNow") ExecutorService executor = Executors.newSingleThreadExecutor();
+        Future<Message<String>> blocking = executor.submit(() -> consumer.receive());
+        Awaitility.await().untilAsserted(() -> assertThat(getBrokerAvailablePermits(topic)).isOne());
+        assertThat(blocking.cancel(true)).isTrue();
+        executor.submit(() -> { }).get(5, TimeUnit.SECONDS);
+
+        // Abandon each receive only after it had a chance to send FLOW.
+        for (int i = 0; i < 3; i++) {
+            CompletableFuture<Message<String>> receive = consumer.receiveAsync();
+            consumer.internalPinnedExecutor.submit(() -> { }).get(5, TimeUnit.SECONDS);
+            assertThat(receive.cancel(false)).isTrue();
+        }
+        CompletableFuture<Message<String>> timedOut = consumer.receiveAsync();
+        consumer.internalPinnedExecutor.submit(() -> { }).get(5, TimeUnit.SECONDS);
+        timedOut.orTimeout(0, TimeUnit.MILLISECONDS);
+        assertThatThrownBy(() -> timedOut.get(5, TimeUnit.SECONDS)).hasCauseInstanceOf(TimeoutException.class);
+
+        // The reply follows any FLOW commands on this connection.
+        consumer.getLastMessageIdsAsync().get(5, TimeUnit.SECONDS);
+        assertThat(getBrokerAvailablePermits(topic)).as("only the first permit is still outstanding").isOne();
+
+        // A retry from a user callback can register before the client's cancellation callback runs.
+        CompletableFuture<Message<String>> cancelled = consumer.receiveAsync();
+        consumer.internalPinnedExecutor.submit(() -> { }).get(5, TimeUnit.SECONDS);
+        var retry = cancelled.handle((message, error) -> {
+            CompletableFuture<Message<String>> next = consumer.receiveAsync();
+            return CompletableFuture.supplyAsync(() -> next, consumer.internalPinnedExecutor)
+                    .orTimeout(5, TimeUnit.SECONDS).join();
+        });
+        assertThat(cancelled.cancel(false)).isTrue();
+        CompletableFuture<Message<String>> first = retry.get(5, TimeUnit.SECONDS);
+        consumer.getLastMessageIdsAsync().get(5, TimeUnit.SECONDS);
+        assertThat(getBrokerAvailablePermits(topic)).as("the retry can reuse the cancelled permit").isOne();
+
+        CompletableFuture<Message<String>> second = consumer.receiveAsync();
+        consumer.internalPinnedExecutor.submit(() -> { }).get(5, TimeUnit.SECONDS);
+        consumer.getLastMessageIdsAsync().get(5, TimeUnit.SECONDS);
+        assertThat(getBrokerAvailablePermits(topic)).as("one permit per live receive").isEqualTo(2);
+        producer.send("first");
+        producer.send("second");
+        assertThat(first.get(5, TimeUnit.SECONDS).getValue()).isEqualTo("first");
+        assertThat(second.get(5, TimeUnit.SECONDS).getValue()).isEqualTo("second");
+    }
+
+    @Test(timeOut = 30000)
+    public void testAsyncReceiveOfQueuedMessageDoesNotPrefetch() throws Exception {
+        String topic = newTopicName();
+        @Cleanup ConsumerImpl<String> consumer = (ConsumerImpl<String>) pulsarClient.newConsumer(Schema.STRING)
+                .topic(topic).subscriptionName("sub").receiverQueueSize(0).subscribe();
+        @Cleanup Producer<String> producer = pulsarClient.newProducer(Schema.STRING)
+                .topic(topic).enableBatching(false).create();
+
+        CompletableFuture<Message<String>> cancelled = consumer.receiveAsync();
+        Awaitility.await().untilAsserted(() -> assertThat(getBrokerAvailablePermits(topic)).isOne());
+        assertThat(cancelled.cancel(false)).isTrue();
+        producer.send("queued");
+        Awaitility.await().until(() -> consumer.numMessagesInQueue() == 1);
+
+        assertThat(consumer.receiveAsync().get(5, TimeUnit.SECONDS).getValue()).isEqualTo("queued");
+        consumer.getLastMessageIdsAsync().get(5, TimeUnit.SECONDS);
+        assertThat(getBrokerAvailablePermits(topic)).as("draining a queued message must not send FLOW").isZero();
+
+        producer.send("next");
+        assertThat(consumer.receiveAsync().get(5, TimeUnit.SECONDS).getValue()).isEqualTo("next");
+    }
+
+    @Test(timeOut = 30000)
+    public void testReconnectDoesNotReplaceAbandonedPermit() throws Exception {
+        String topic = newTopicName();
+        @Cleanup PulsarClient client = newPulsarClient();
+        @Cleanup ConsumerImpl<String> consumer = (ConsumerImpl<String>) client.newConsumer(Schema.STRING)
+                .topic(topic).subscriptionName("sub").receiverQueueSize(0).subscribe();
+        @Cleanup Producer<String> producer = pulsarClient.newProducer(Schema.STRING)
+                .topic(topic).enableBatching(false).create();
+
+        CompletableFuture<Message<String>> cancelled = consumer.receiveAsync();
+        Awaitility.await().untilAsserted(() -> assertThat(getBrokerAvailablePermits(topic)).isOne());
+        assertThat(cancelled.cancel(false)).isTrue();
+        producer.send("queued");
+        Awaitility.await().until(() -> consumer.numMessagesInQueue() == 1);
+
+        try (ConsumerResponseGate gate = new ConsumerResponseGate(consumer, BaseCommand.Type.SUBSCRIBE)) {
+            admin.topics().unload(topic);
+            gate.responseHeld.get(10, TimeUnit.SECONDS);
+            gate.completeResponse();
+            gate.awaitWrites();
+            assertThat(gate.permits.get()).as("the old queue is not demand on the new connection").isZero();
+            assertThat(consumer.receive().getValue()).isEqualTo("queued");
+        }
+    }
+
+    @Test(timeOut = 30000)
     public void testReceiveAfterCancellationAndInterruption() throws Exception {
         String topic = newTopicName();
         @Cleanup ConsumerImpl<String> consumer = (ConsumerImpl<String>) pulsarClient.newConsumer(Schema.STRING)

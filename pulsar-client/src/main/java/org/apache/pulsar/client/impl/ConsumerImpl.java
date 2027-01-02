@@ -2476,21 +2476,13 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
                 return;
             }
         }
-        if (pendingReceives.isEmpty()) {
-            if (getState() != State.Closing && getState() != State.Closed) {
-                log.error().attr("message", message)
-                    .attr("pendingReceives-size", pendingReceives.size())
-                    .log("If you received this log, it means that you encountered a bug: a message was"
-                        + " dropped internally, the client-side will encounter a crucial issue: this message will"
-                        + " never be consumed until the consumer is restarted or the topic is unloaded.");
-            }
-            return;
-        }
-
         // fetch receivedCallback from queue
         final CompletableFuture<Message<T>> receivedFuture = nextPendingReceive();
         if (receivedFuture == null) {
-            if (getState() != State.Closing && getState() != State.Closed) {
+            if (message != null && getCurrentReceiverQueueSize() == 0) {
+                // Cancellation won after hasNextPendingReceive(). The next receive will reuse this permit.
+                enqueueMessageAndCheckBatchReceive(message);
+            } else if (getState() != State.Closing && getState() != State.Closed) {
                 log.error().attr("message", message)
                     .log("The pendingReceives pulled out a null conpletableFuture object. If you received this log,"
                         + " it means that you encountered a bug: a message was"
@@ -2724,7 +2716,7 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         if (msgCnx != currentCnx) {
             // The processed message did belong to the old queue that was cleared after reconnection.
         } else {
-            if (listener == null && !parentConsumerHasListener) {
+            if (listener == null && !parentConsumerHasListener && getCurrentReceiverQueueSize() > 0) {
                 increaseAvailablePermits(currentCnx);
             }
             stats.updateNumMsgsReceived(msg);

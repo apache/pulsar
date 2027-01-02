@@ -47,6 +47,9 @@ public class ZeroQueueConsumerImpl<T> extends ConsumerImpl<T> {
 
     private volatile boolean waitingOnReceiveForZeroQueueSize = false;
     private volatile boolean waitingOnListenerForZeroQueueSize = false;
+    // A cancelled receive leaves its permit at the broker or its message in incomingMessages.
+    // Count both as available to the next receive, under the same lock as reconnect.
+    private int unclaimedPermits;
 
     public ZeroQueueConsumerImpl(PulsarClientImpl client, String topic, ConsumerConfigurationData<T> conf,
              ExecutorProvider executorProvider, int partitionIndex, boolean hasParentConsumer,
@@ -98,24 +101,53 @@ public class ZeroQueueConsumerImpl<T> extends ConsumerImpl<T> {
         CompletableFutureCancellationHandler cancellationHandler = new CompletableFutureCancellationHandler();
         CompletableFuture<Message<T>> result = cancellationHandler.createFuture();
         internalPinnedExecutor.execute(() -> {
-            Message<T> message = incomingMessages.poll();
-            if (message != null) {
-                messageProcessed(message);
-                result.complete(beforeConsume(message));
-                return;
-            }
-            // Hold the same lock as consumerIsReconnectedToBroker() so exactly one permit is sent:
-            // either reconnect counts this future, or this task sends it after reconnection.
+            Message<T> message;
             synchronized (ZeroQueueConsumerImpl.this) {
-                pendingReceives.add(result);
-                cancellationHandler.setCancelAction(() -> pendingReceives.remove(result));
-                // Cancellation or timeout may have completed the future before registration.
-                if (!result.isDone() && isConnected()) {
-                    increaseAvailablePermits(cnx());
+                if (result.isDone()) {
+                    return;
                 }
+                message = incomingMessages.poll();
+                reservePermit(message != null);
+                if (message == null) {
+                    pendingReceives.add(result);
+                    cancellationHandler.setCancelAction(() -> cancelPendingReceive(result));
+                    return;
+                }
+                messageProcessed(message);
             }
+            result.complete(beforeConsume(message));
         });
         return result;
+    }
+
+    private void reservePermit(boolean hasQueuedMessage) {
+        reclaimCompletedReceives();
+        if (unclaimedPermits > 0) {
+            unclaimedPermits--;
+        } else if ((!hasQueuedMessage || waitingOnReceiveForZeroQueueSize) && isConnected()) {
+            // An async receive can take the message that was waking a blocking receive.
+            increaseAvailablePermits(cnx());
+        }
+    }
+
+    private synchronized void cancelPendingReceive(CompletableFuture<Message<T>> receive) {
+        if (pendingReceives.remove(receive)) {
+            unclaimedPermits++;
+        }
+    }
+
+    // A retry or delivery can run before the cancellation callback removes the old receive.
+    private void reclaimCompletedReceives() {
+        CompletableFuture<Message<T>> receive;
+        while ((receive = pendingReceives.peek()) != null && receive.isDone()) {
+            cancelPendingReceive(receive);
+        }
+    }
+
+    @Override
+    protected synchronized CompletableFuture<Message<T>> nextPendingReceive() {
+        reclaimCompletedReceives();
+        return pendingReceives.poll();
     }
 
     private Message<T> fetchSingleMessageFromBroker() throws PulsarClientException {
@@ -126,11 +158,9 @@ public class ZeroQueueConsumerImpl<T> extends ConsumerImpl<T> {
                     // A cancelled or interrupted receive may have left a message in the queue.
                     message = incomingMessages.poll();
                     // Reconnect supplies the permit if we are already waiting.
-                    if (message == null && !waitingOnReceiveForZeroQueueSize) {
-                        waitingOnReceiveForZeroQueueSize = true;
-                        if (isConnected()) {
-                            increaseAvailablePermits(cnx());
-                        }
+                    if (!waitingOnReceiveForZeroQueueSize) {
+                        reservePermit(message != null);
+                        waitingOnReceiveForZeroQueueSize = message == null;
                     }
                 }
                 if (message == null) {
@@ -169,7 +199,12 @@ public class ZeroQueueConsumerImpl<T> extends ConsumerImpl<T> {
             stats.incrementNumReceiveFailed();
             throw PulsarClientException.unwrap(e);
         } finally {
-            waitingOnReceiveForZeroQueueSize = false;
+            if (waitingOnReceiveForZeroQueueSize) {
+                synchronized (this) {
+                    waitingOnReceiveForZeroQueueSize = false;
+                    unclaimedPermits++;
+                }
+            }
         }
     }
 
@@ -177,18 +212,13 @@ public class ZeroQueueConsumerImpl<T> extends ConsumerImpl<T> {
     protected void consumerIsReconnectedToBroker(ClientCnx cnx, int currentQueueSize) {
         super.consumerIsReconnectedToBroker(cnx, currentQueueSize);
 
-        // Send one permit per pending receiveAsync(), plus one for a blocking receive(),
-        // idle listener, or non-empty queue.
-        int pendingAsyncReceives = 0;
-        for (CompletableFuture<Message<T>> pendingReceive : pendingReceives) {
-            if (!pendingReceive.isDone()) {
-                pendingAsyncReceives++;
-            }
-        }
+        // Neither old permits nor the discarded queue carry over to the new subscription.
+        // Remove completed receives so a late cancellation cannot reclaim a permit we did not grant.
+        unclaimedPermits = 0;
+        pendingReceives.removeIf(CompletableFuture::isDone);
         boolean shouldSendPermit = waitingOnReceiveForZeroQueueSize
-                || currentQueueSize > 0
                 || (listener != null && !waitingOnListenerForZeroQueueSize);
-        int permits = pendingAsyncReceives + (shouldSendPermit ? 1 : 0);
+        int permits = pendingReceives.size() + (shouldSendPermit ? 1 : 0);
         if (permits > 0) {
             increaseAvailablePermits(cnx, permits);
         }
