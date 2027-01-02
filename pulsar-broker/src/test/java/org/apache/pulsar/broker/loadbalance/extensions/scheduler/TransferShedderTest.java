@@ -55,6 +55,7 @@ import java.util.Optional;
 import java.util.Random;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
@@ -1010,6 +1011,59 @@ public class TransferShedderTest {
                     .extracting(decision -> decision.getUnload().sourceBroker())
                     .containsExactlyInAnyOrder(high, high, high, high, low);
         }
+    }
+
+    private LoadManagerContext setupBundleSwapContext() {
+        var ctx = getContext();
+        var brokerRegistry = ctx.brokerRegistry();
+        doReturn(CompletableFuture.completedFuture(Map.of(
+                "broker1:8080", getMockBrokerLookupData(), "broker2:8080", getMockBrokerLookupData())))
+                .when(brokerRegistry).getAvailableBrokerLookupDataAsync();
+        ctx.topBundleLoadDataStore().pushAsync("broker1:8080", getTopBundlesLoad("my-tenant/my-namespaceA",
+                14_000_000, 14_000_000, 14_000_000, 14_000_000, 44_000_000));
+        ctx.topBundleLoadDataStore().pushAsync("broker2:8080",
+                getTopBundlesLoad("my-tenant/my-namespaceB", 16_000_000));
+        ctx.brokerLoadDataStore().pushAsync("broker1:8080", getCpuLoad(ctx, 100, "broker1:8080"));
+        ctx.brokerLoadDataStore().pushAsync("broker2:8080", getCpuLoad(ctx, 20, "broker2:8080"));
+        return ctx;
+    }
+
+    @Test
+    public void testBundleSwapSkipsRecentlyUnloadedBundle() {
+        var ctx = setupBundleSwapContext();
+        var lowBundle = "my-tenant/my-namespaceB/0x00000000_0x0FFFFFFF";
+        var recentlyUnloadedBundles = Map.of(lowBundle,
+                System.currentTimeMillis() - TimeUnit.MINUTES.toMillis(5));
+        var res = new TransferShedder(new UnloadCounter())
+                .findBundlesForUnloading(ctx, recentlyUnloadedBundles, Map.of());
+        Assertions.assertThat(res)
+                .extracting(decision -> decision.getUnload().sourceBroker())
+                .containsExactlyInAnyOrder("broker1:8080", "broker1:8080");
+    }
+
+    @Test
+    public void testBundleSwapSkipsExcludedNamespace() {
+        var ctx = setupBundleSwapContext();
+        ctx.brokerConfiguration().setLoadBalancerSheddingExcludedNamespaces(
+                Set.of("my-tenant/my-namespaceB"));
+        var res = new TransferShedder(new UnloadCounter())
+                .findBundlesForUnloading(ctx, Map.of(), Map.of());
+        Assertions.assertThat(res)
+                .extracting(decision -> decision.getUnload().sourceBroker())
+                .containsExactlyInAnyOrder("broker1:8080", "broker1:8080");
+    }
+
+    @Test
+    public void testBundleSwapSkipsBundleNotOwnedByMinBroker() throws IllegalAccessException {
+        var ctx = setupBundleSwapContext();
+        var low = "broker2:8080";
+        doReturn(false).when(channel).isOwner(anyString(), eq(low));
+        var shedder = new TransferShedder(new UnloadCounter());
+        FieldUtils.writeDeclaredField(shedder, "channel", channel, true);
+        var res = shedder.findBundlesForUnloading(ctx, Map.of(), Map.of());
+        Assertions.assertThat(res)
+                .extracting(decision -> decision.getUnload().sourceBroker())
+                .containsExactlyInAnyOrder("broker1:8080", "broker1:8080");
     }
 
     @Test
