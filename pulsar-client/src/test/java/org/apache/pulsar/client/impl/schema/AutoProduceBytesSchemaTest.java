@@ -18,15 +18,19 @@
  */
 package org.apache.pulsar.client.impl.schema;
 
+import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNotSame;
+import static org.testng.Assert.assertThrows;
 import static org.testng.Assert.assertTrue;
 import org.apache.pulsar.client.api.Schema;
+import org.apache.pulsar.client.api.SchemaSerializationException;
 import org.apache.pulsar.common.schema.SchemaType;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 public class AutoProduceBytesSchemaTest {
@@ -66,6 +70,41 @@ public class AutoProduceBytesSchemaTest {
         assertFalse(castedClone3.hasUserProvidedSchema());
         assertTrue(castedClone3.schemaInitialized());
         assertEquals(castedClone3.getSchemaInfo().getType(), SchemaType.STRING);
+    }
+
+    @DataProvider
+    public Object[][] nonRecordSchemas() {
+        return new Object[][] {
+                {Schema.JSON(String.class), "hello"},
+                {Schema.JSON(Integer.class), 42},
+                {Schema.JSON(Long.class), 42L},
+                {Schema.JSON(Double.class), 4.2d},
+                {Schema.JSON(Boolean.class), true},
+                {Schema.AVRO(String.class), "hello"},
+                {Schema.AVRO(Integer.class), 42},
+        };
+    }
+
+    @Test(dataProvider = "nonRecordSchemas")
+    public <T> void testTopicSchemaWithoutRecord(Schema<T> topicSchema, T value) {
+        AutoProduceBytesSchema<Object> schema = new AutoProduceBytesSchema<>();
+        schema.setSchema((Schema<Object>) AutoConsumeSchema.getSchema(topicSchema.getSchemaInfo()));
+
+        // The producer registers this schema, so it has to be the one that the topic already has.
+        assertEquals(schema.getSchemaInfo().getType(), topicSchema.getSchemaInfo().getType());
+        assertEquals(schema.getSchemaInfo().getSchema(), topicSchema.getSchemaInfo().getSchema());
+
+        byte[] encoded = topicSchema.encode(value);
+        assertEquals(schema.encode(encoded), encoded);
+    }
+
+    @Test
+    public void testTopicSchemaWithoutRecordRejectsInvalidMessage() {
+        AutoProduceBytesSchema<Object> schema = new AutoProduceBytesSchema<>();
+        schema.setSchema((Schema<Object>) AutoConsumeSchema.getSchema(
+                Schema.JSON(Integer.class).getSchemaInfo()));
+
+        assertThrows(SchemaSerializationException.class, () -> schema.encode("not-a-number".getBytes(UTF_8)));
     }
 
     @Test
