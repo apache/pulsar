@@ -98,6 +98,11 @@ public interface RawReader {
     CompletableFuture<MessageId> getLastMessageIdAsync();
 
     /**
+     * Check whether the reader is currently connected to the broker.
+     */
+    boolean isConnected();
+
+    /**
      * Close the raw reader.
      */
     CompletableFuture<Void> closeAsync();
