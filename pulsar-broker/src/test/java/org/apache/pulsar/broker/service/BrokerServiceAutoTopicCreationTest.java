@@ -19,6 +19,7 @@
 package org.apache.pulsar.broker.service;
 
 import static org.apache.pulsar.broker.loadbalance.extensions.channel.ServiceUnitStateTableViewImpl.TOPIC;
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertTrue;
@@ -462,6 +463,34 @@ public class BrokerServiceAutoTopicCreationTest extends BrokerTestBase{
                         .build());
 
         admin.topics().createSubscription(topicString, subscriptionName, MessageId.earliest);
+    }
+
+    @Test
+    public void testNamespaceTopicLimitKeepsSharedConnectionOpen() throws Exception {
+        String namespace = newNamespace();
+        String existingTopic = "persistent://" + namespace + "/existing";
+        admin.topics().createNonPartitionedTopic(existingTopic);
+        admin.namespaces().setMaxTopicsPerNamespace(namespace, 1);
+        pulsar.getConfiguration().setAllowAutoTopicCreation(true);
+        pulsar.getConfiguration().setAllowAutoTopicCreationType(TopicType.PARTITIONED);
+        pulsar.getConfiguration().setDefaultNumPartitions(2);
+
+        try (var client = PulsarClient.builder().serviceUrl(pulsar.getBrokerServiceUrl())
+                     .connectionsPerBroker(1).lookupTimeout(3, TimeUnit.SECONDS).build();
+             var producer = client.newProducer().topic(existingTopic).create();
+             var consumer = client.newConsumer().topic(existingTopic).subscriptionName("sub").subscribe()) {
+            assertThat(client.getPartitionsForTopic("persistent://" + namespace + "/new", true))
+                    .failsWithin(10, TimeUnit.SECONDS)
+                    .withThrowableOfType(ExecutionException.class)
+                    .withCauseInstanceOf(PulsarClientException.NotAllowedException.class);
+
+            var messageId = producer.send(new byte[]{1});
+            var message = consumer.receive(10, TimeUnit.SECONDS);
+            assertThat(message).isNotNull();
+            assertThat(message.getMessageId()).isEqualTo(messageId);
+            assertThat(producer.getLastDisconnectedTimestamp()).isZero();
+            assertThat(consumer.getLastDisconnectedTimestamp()).isZero();
+        }
     }
 
     @Test
