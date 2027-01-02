@@ -413,6 +413,103 @@ public class PendingAckHandleImplThreadingTest {
         }
     }
 
+    @DataProvider
+    public Object[][] endTxnCases() {
+        return new Object[][]{{true, false}, {false, false}, {true, true}, {false, true}};
+    }
+
+    @Test(dataProvider = "endTxnCases")
+    public void testEndTxnDuringCumulativeAppend(boolean commit, boolean withIndividualAck) throws Exception {
+        TxnID txn = new TxnID(1, 1);
+        Position position = PositionFactory.create(7, 1);
+        when(subscription.getCursor().getMarkDeletedPosition()).thenReturn(PositionFactory.create(7, 0));
+        when(subscription.acknowledgeMessageAsync(anyList(), any(), any()))
+                .thenReturn(CompletableFuture.completedFuture(null));
+        when(store.appendAbortMark(any(), any())).thenReturn(CompletableFuture.completedFuture(null));
+        if (withIndividualAck) {
+            when(store.appendIndividualAck(any(), anyList())).thenReturn(CompletableFuture.completedFuture(null));
+            handle.individualAcknowledgeMessage(new TxnID(1, 3), positions(7, 3)).get(10, TimeUnit.SECONDS);
+        }
+
+        var appended = new CompletableFuture<Void>();
+        when(store.appendCumulativeAck(any(), any())).thenReturn(appended);
+        var ack = handle.cumulativeAcknowledgeMessage(txn, List.of(position));
+        var end = commit ? handle.commitTxn(txn, Map.of(), 0L) : handle.abortTxn(txn, null, 0L);
+        // Both requests have reached the pinned executor, but the store has not completed the append.
+        pinnedExecutor.submit(() -> { }).get(10, TimeUnit.SECONDS);
+        verify(store, never()).appendCommitMark(any(), any());
+        verify(store, never()).appendAbortMark(any(), any());
+        assertThat(end).isNotDone();
+
+        appended.complete(null);
+        ack.get(10, TimeUnit.SECONDS);
+        end.get(10, TimeUnit.SECONDS);
+        if (commit) {
+            verify(store).appendCommitMark(txn, AckType.Cumulative);
+            verify(subscription).acknowledgeMessageAsync(List.of(position), AckType.Cumulative, Map.of());
+        } else {
+            verify(store).appendAbortMark(txn, AckType.Cumulative);
+            verify(subscription, never()).acknowledgeMessageAsync(anyList(), any(), any());
+        }
+        if (withIndividualAck) {
+            assertThat(handle.getIndividualAckPositions()).containsOnlyKeys(PositionFactory.create(7, 3));
+        }
+        handle.cumulativeAcknowledgeMessage(new TxnID(1, 2), List.of(PositionFactory.create(7, 2)))
+                .get(10, TimeUnit.SECONDS);
+    }
+
+    @Test
+    public void testAbortWaitsForAllCumulativeAcksEvenIfCallerCancels() throws Exception {
+        TxnID txn = new TxnID(1, 1);
+        Position first = PositionFactory.create(7, 1);
+        Position second = PositionFactory.create(7, 2);
+        var appended = new CompletableFuture<Void>();
+        when(subscription.getCursor().getMarkDeletedPosition()).thenReturn(PositionFactory.create(7, 0));
+        when(store.appendCumulativeAck(txn, first)).thenReturn(appended);
+        when(store.appendCumulativeAck(txn, second)).thenReturn(CompletableFuture.completedFuture(null));
+        when(store.appendAbortMark(any(), any())).thenReturn(CompletableFuture.completedFuture(null));
+
+        var ack = handle.cumulativeAcknowledgeMessage(txn, List.of(first));
+        handle.cumulativeAcknowledgeMessage(txn, List.of(second)).get(10, TimeUnit.SECONDS);
+        ack.cancel(false);
+        var abort = handle.abortTxn(txn, null, 0L);
+        pinnedExecutor.submit(() -> { }).get(10, TimeUnit.SECONDS);
+        verify(store, never()).appendAbortMark(any(), any());
+
+        // Even a failed append updates the pending ack because it may have reached the log.
+        appended.completeExceptionally(new ManagedLedgerException("append failed"));
+        abort.get(10, TimeUnit.SECONDS);
+        verify(store).appendAbortMark(txn, AckType.Cumulative);
+        assertThat(handle.getTransactionInPendingAckStats(txn).cumulativeAckPosition).isNull();
+    }
+
+    @Test
+    public void testCommitWaitsForCumulativeAckConflictCheck() throws Exception {
+        TxnID owner = new TxnID(1, 1);
+        TxnID txn = new TxnID(1, 2);
+        Position position = PositionFactory.create(7, 2);
+        var applied = new CompletableFuture<Void>();
+        when(subscription.getCursor().getMarkDeletedPosition()).thenReturn(PositionFactory.create(7, 0));
+        when(subscription.acknowledgeMessageAsync(anyList(), any(), any()))
+                .thenReturn(CompletableFuture.completedFuture(null));
+        when(store.appendCumulativeAck(any(), any())).thenReturn(CompletableFuture.completedFuture(null));
+        when(store.appendAbortMark(any(), any())).thenReturn(CompletableFuture.completedFuture(null));
+        when(store.applyIfTerminal(owner)).thenReturn(applied);
+        handle.cumulativeAcknowledgeMessage(owner, List.of(PositionFactory.create(7, 1))).get(10, TimeUnit.SECONDS);
+
+        var ack = handle.cumulativeAcknowledgeMessage(txn, List.of(position));
+        verify(store, timeout(10000)).applyIfTerminal(owner);
+        var commit = handle.commitTxn(txn, Map.of(), 0L);
+        // Applying the previous owner's outcome must still be able to call back into the handle.
+        handle.abortTxn(owner, null, 0L).get(10, TimeUnit.SECONDS);
+        assertThat(commit).isNotDone();
+        applied.complete(null);
+        ack.get(10, TimeUnit.SECONDS);
+        commit.get(10, TimeUnit.SECONDS);
+        verify(store).appendCommitMark(txn, AckType.Cumulative);
+        verify(subscription).acknowledgeMessageAsync(List.of(position), AckType.Cumulative, Map.of());
+    }
+
     private static List<MutablePair<Position, Integer>> positions(long ledgerId, long entryId) {
         return List.of(MutablePair.of(PositionFactory.create(ledgerId, entryId), 1));
     }
