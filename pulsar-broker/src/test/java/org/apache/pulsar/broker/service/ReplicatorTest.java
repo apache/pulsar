@@ -43,6 +43,7 @@ import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -97,7 +98,7 @@ import org.apache.pulsar.client.api.SubscriptionInitialPosition;
 import org.apache.pulsar.client.api.SubscriptionType;
 import org.apache.pulsar.client.api.TypedMessageBuilder;
 import org.apache.pulsar.client.api.schema.GenericRecord;
-import org.apache.pulsar.client.api.schema.SchemaDefinition;
+import org.apache.pulsar.client.api.schema.SchemaInfoProvider;
 import org.apache.pulsar.client.impl.MessageIdImpl;
 import org.apache.pulsar.client.impl.ProducerImpl;
 import org.apache.pulsar.client.impl.PulsarClientImpl;
@@ -113,9 +114,9 @@ import org.apache.pulsar.common.policies.data.ClusterData;
 import org.apache.pulsar.common.policies.data.PartitionedTopicStats;
 import org.apache.pulsar.common.policies.data.Policies;
 import org.apache.pulsar.common.policies.data.ReplicatorStats;
-import org.apache.pulsar.common.policies.data.SchemaCompatibilityStrategy;
 import org.apache.pulsar.common.policies.data.TopicStats;
 import org.apache.pulsar.common.protocol.Commands;
+import org.apache.pulsar.common.schema.SchemaInfo;
 import org.apache.pulsar.opentelemetry.OpenTelemetryAttributes;
 import org.apache.pulsar.schema.Schemas;
 import org.awaitility.Awaitility;
@@ -553,59 +554,94 @@ public class ReplicatorTest extends ReplicatorTestBase {
         ensureNoBacklogByInflightTask(replicator);
     }
 
-    @Test
-    @SuppressWarnings("unchecked")
-    public void testReplicationWillNotStuckByIncompleteSchemaFuture() throws Exception {
-        int originalReplicationProducerQueueSize = pulsar1.getConfiguration().getReplicationProducerQueueSize();
+    @DataProvider
+    public Object[][] remoteDeduplication() {
+        return new Object[][] {{false}, {true}};
+    }
+
+    @Test(dataProvider = "remoteDeduplication", timeOut = 60000)
+    public void testReplicationWillNotStuckByIncompleteSchemaFuture(boolean deduplicate) throws Exception {
+        String topic = newUniqueName("persistent://pulsar/ns1/incomplete-schema");
+        String subscription = "remote";
+        int messageCount = 50;
+        int originalQueueSize = pulsar1.getConfiguration().getReplicationProducerQueueSize();
+        PulsarClientImpl client = (PulsarClientImpl) pulsar1.getClient();
+        var providers = client.getSchemaProviderLoadingCache();
+        Schema<Schemas.PersonOne> firstSchema = Schema.AVRO(Schemas.PersonOne.class);
+        CompletableFuture<SchemaInfo> pendingSchema = new CompletableFuture<>();
         pulsar1.getConfiguration().setReplicationProducerQueueSize(5);
-        // Init replicator and send many messages.
-        PulsarClient client1 = pulsar1.getClient();
-        final TopicName topic = TopicName
-                .get(BrokerTestUtil.newUniqueName("persistent://pulsar/ns1/testReplicationWithGetSchemaError"));
-        admin1.namespaces().setSchemaCompatibilityStrategy("pulsar/ns1", SchemaCompatibilityStrategy.ALWAYS_COMPATIBLE);
-        final String subName = "sub";
-        @Cleanup
-        Consumer<GenericRecord> consumer = client1.newConsumer(Schema.AUTO_CONSUME())
-                .topic(topic.toString())
-                .subscriptionName(subName)
-                .receiverQueueSize(10)
-                .subscribe();
-        Thread sendTask = new Thread(() -> {
-            for (int i = 0; i < 50; i++) {
-                try {
-                    Schema schema = Schema.JSON(SchemaDefinition.builder().withJsonDef(String.format("""
-                        {
-                            "type": "record",
-                            "name": "Test_Pojo",
-                            "namespace": "org.apache.pulsar.schema.compatibility",
-                            "fields": [{
-                                "name": "prop_%s",
-                                "type": ["null", "string"],
-                                "default": null
-                            }]
-                        }
-                        """, i)).build());
-                    Producer producer = client1
-                            .newProducer(schema)
-                            .topic(topic.toString())
-                            .create();
-                    producer.send(String.valueOf(i).toString().getBytes());
-                    pulsar1.getBrokerService().checkReplicationPolicies();
-                    producer.close();
-                    Thread.sleep(100);
-                } catch (Exception e){
+        try {
+            admin2.topics().createSubscription(topic, subscription, MessageId.earliest);
+            admin2.topicPolicies().setDeduplicationStatus(topic, deduplicate);
+            PersistentTopic destination = (PersistentTopic) pulsar2.getBrokerService()
+                    .getTopic(topic, false).join().orElseThrow();
+            Awaitility.await().until(() -> destination.getMessageDeduplication().isEnabled() == deduplicate);
+            @Cleanup
+            Producer<Schemas.PersonOne> first = client.newProducer(firstSchema)
+                    .topic(topic).enableBatching(false).create();
+            @Cleanup
+            Producer<Schemas.PersonThree> second = client.newProducer(Schema.AVRO(Schemas.PersonThree.class))
+                    .topic(topic).enableBatching(false).create();
+            PersistentReplicator replicator = ensureReplicatorCreated(TopicName.get(topic), pulsar1);
+            Awaitility.await().until(replicator::isConnected);
+
+            // Hold the first lookup until the replicator has installed its rewind callback. Queue more
+            // than one read batch, including another schema version, while the first lookup is pending.
+            SchemaInfoProvider delayedProvider = Mockito.mock(SchemaInfoProvider.class);
+            Mockito.when(delayedProvider.getSchemaByVersion(Mockito.any(byte[].class))).thenReturn(pendingSchema);
+            providers.put(topic, delayedProvider);
+            try {
+                first.send(new Schemas.PersonOne(0));
+                Awaitility.await().until(() -> pendingSchema.getNumberOfDependents() > 0);
+                for (int i = 1; i < messageCount; i++) {
+                    second.send(new Schemas.PersonThree(i, "name-" + i));
                 }
+                assertEquals(replicator.getNumberOfEntriesInBacklog(), (long) messageCount);
+                assertEquals(admin2.topics().getStats(topic, true).getSubscriptions().get(subscription)
+                        .getMsgBacklog(), 0L);
+            } finally {
+                // The rewind must look up both schema versions through the real provider.
+                providers.asMap().remove(topic, delayedProvider);
+                pendingSchema.complete(firstSchema.getSchemaInfo());
             }
-        });
-        sendTask.start();
 
-        // Verify the replicate task can finish.
-        ensureReplicatorCreated(topic, pulsar1);
-        sendTask.join();
-        waitReplicateFinish(topic, admin1);
+            Awaitility.await().untilAsserted(() -> assertEquals(replicator.getNumberOfEntriesInBacklog(), 0L));
+            long backlog = admin2.topics().getStats(topic, true).getSubscriptions().get(subscription).getMsgBacklog();
+            assertTrue(backlog >= messageCount);
+            if (deduplicate) {
+                assertEquals(backlog, (long) messageCount);
+            }
 
-        // cleanup
-        pulsar1.getConfiguration().setReplicationProducerQueueSize(originalReplicationProducerQueueSize);
+            @Cleanup
+            Consumer<GenericRecord> remote = pulsar2.getClient().newConsumer(Schema.AUTO_CONSUME())
+                    .topic(topic).subscriptionName(subscription).subscribe();
+            // A rewind can resend an unacknowledged entry when deduplication is disabled.
+            Map<Integer, String> sourcePositions = new HashMap<>();
+            for (long i = 0; i < backlog; i++) {
+                Message<GenericRecord> message = remote.receive(5, TimeUnit.SECONDS);
+                assertNotNull(message, "Missing replicated message " + i);
+                GenericRecord record = message.getValue();
+                int id = (int) record.getField("id");
+                String position = message.getProperty(MSG_PROP_REPL_SOURCE_POSITION);
+                assertNotNull(position);
+                String previous = sourcePositions.putIfAbsent(id, position);
+                if (previous == null) {
+                    assertEquals(id, sourcePositions.size() - 1, "First delivery must follow source order");
+                } else {
+                    assertFalse(deduplicate, "Duplicate message " + id);
+                    assertEquals(position, previous);
+                }
+                if (id > 0) {
+                    assertEquals(record.getField("name").toString(), "name-" + id);
+                }
+                remote.acknowledge(message);
+            }
+            assertEquals(sourcePositions.size(), messageCount);
+            Awaitility.await().untilAsserted(() -> assertEquals(admin2.topics().getStats(topic, true)
+                    .getSubscriptions().get(subscription).getMsgBacklog(), 0L));
+        } finally {
+            pulsar1.getConfiguration().setReplicationProducerQueueSize(originalQueueSize);
+        }
     }
 
     private static void waitReplicateFinish(TopicName topicName, PulsarAdmin admin){
