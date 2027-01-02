@@ -30,6 +30,8 @@ import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.net.URI;
+import org.apache.pulsar.broker.ServiceConfiguration;
+import org.apache.pulsar.broker.resources.PulsarResources;
 import org.apache.pulsar.client.admin.PulsarAdmin;
 import org.apache.pulsar.common.conf.InternalConfigurationData;
 import org.apache.pulsar.functions.worker.PulsarWorkerService.PulsarClientCreator;
@@ -55,11 +57,10 @@ public class PulsarWorkerServiceTest {
                 "metadata-store:oxia://localhost:6648/bookkeeper")).isNull();
         assertThat(initAsStandalone(workerConfig, "zk:localhost:2181",
                 "metadata-store:oxia://localhost:6648/bookkeeper")).isNull();
-        // Then, only the metadata store of the brokers counts
         workerConfig.setInitializedDlogMetadata(true);
         assertThat(initAsStandalone(workerConfig, "oxia://localhost:6648/broker", null)).isNull();
-        assertThat(initAsStandalone(workerConfig, "oxia://localhost:6648/broker",
-                "zk+hierarchical://localhost:2181/ledgers")).isNull();
+        assertThat(initAsStandalone(workerConfig, "zk:localhost:2181",
+                "metadata-store:oxia://localhost:6648/bookkeeper")).isNull();
     }
 
     /** DistributedLog uses the ZooKeeper of BookKeeper then, whatever the brokers use. */
@@ -122,14 +123,52 @@ public class PulsarWorkerServiceTest {
         assertThat(initAsStandalone(new WorkerConfig(), "zk:localhost:2181", bookkeeperMetadataServiceUri)).isNull();
     }
 
-    @Test
-    public void testStandaloneWorkerWithZooKeeper() throws Exception {
+    @DataProvider
+    public Object[][] initializedDlogMetadata() {
+        return new Object[][]{
+                {"zk:localhost:2181", null, URI.create("distributedlog://localhost:2181/pulsar/functions")},
+                {"zk:zk1:2181", "zk+null://zk1:2181/ledgers/ledgers",
+                        URI.create("distributedlog://zk1:2181/ledgers/pulsar/functions")},
+                {"zk:broker:2181/pulsar", "zk+hierarchical://bk1:2181;bk2:2181/region/bk/ledgers",
+                        URI.create("distributedlog://bk1:2181,bk2:2181/region/bk/pulsar/functions")},
+                {"zk:broker:2181", "metadata-store:zk:bk1:2181;bk2:2181/ledgers?sessionTimeoutMillis=30000",
+                        URI.create("distributedlog://bk1:2181,bk2:2181/ledgers/pulsar/functions")},
+                {"oxia://localhost:6648/broker", "zk+hierarchical://localhost:2181/ledgers",
+                        URI.create("distributedlog://localhost:2181/pulsar/functions")},
+                {"zk:localhost:2181", "metadata-store:oxia://localhost:6648/bookkeeper", null},
+        };
+    }
+
+    @Test(dataProvider = "initializedDlogMetadata")
+    public void testStandaloneWorkerWithInitializedDlogMetadata(String metadataStoreUrl,
+                                                                String bookkeeperMetadataServiceUri,
+                                                                URI expected) throws Exception {
         WorkerConfig workerConfig = new WorkerConfig();
-        // Don't connect to ZooKeeper
         workerConfig.setInitializedDlogMetadata(true);
 
-        assertThat(initAsStandalone(workerConfig, "zk:localhost:2181", null))
-                .isEqualTo(URI.create("distributedlog://localhost:2181/pulsar/functions"));
+        assertThat(initAsStandalone(workerConfig, metadataStoreUrl, bookkeeperMetadataServiceUri)).isEqualTo(expected);
+    }
+
+    @Test(dataProvider = "initializedDlogMetadata")
+    public void testBrokerWorkerWithInitializedDlogMetadata(String metadataStoreUrl,
+                                                            String bookkeeperMetadataServiceUri,
+                                                            URI expected) throws Exception {
+        ServiceConfiguration brokerConfig = new ServiceConfiguration();
+        brokerConfig.setMetadataStoreUrl(metadataStoreUrl);
+        WorkerConfig workerConfig = new WorkerConfig();
+        workerConfig.setPulsarFunctionsNamespace("public/functions");
+        workerConfig.setPulsarFunctionsCluster("test");
+        workerConfig.setInitializedDlogMetadata(true);
+        InternalConfigurationData internalConf = new InternalConfigurationData(metadataStoreUrl, metadataStoreUrl,
+                "/ledgers", bookkeeperMetadataServiceUri, null);
+        PulsarWorkerService workerService = new PulsarWorkerService();
+        try {
+            workerService.initInBroker(brokerConfig, workerConfig, mock(PulsarResources.class, RETURNS_DEEP_STUBS),
+                    internalConf);
+            assertThat(workerService.getDlogUri()).isEqualTo(expected);
+        } finally {
+            workerService.stop();
+        }
     }
 
     @Test
