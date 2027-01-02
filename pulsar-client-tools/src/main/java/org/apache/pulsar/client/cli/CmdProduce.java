@@ -400,7 +400,12 @@ public class CmdProduce extends AbstractCmd {
             try {
                 log.info().attr("uri", produceUri).attr("request", produceRequest)
                         .log("Trying to create websocket session");
-                produceClient.connect(produceSocket, produceRequest);
+                // A failed WebSocket upgrade completes the connect future, not @OnWebSocketOpen.
+                produceClient.connect(produceSocket, produceRequest).whenComplete((session, error) -> {
+                    if (error != null) {
+                        connected.completeExceptionally(error);
+                    }
+                });
                 connected.get();
             } catch (Exception e) {
                 if (!isInterruption(e)) {

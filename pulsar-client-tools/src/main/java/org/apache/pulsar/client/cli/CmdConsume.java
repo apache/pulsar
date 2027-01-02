@@ -309,7 +309,12 @@ public class CmdConsume extends AbstractCmdConsume {
 
             try {
                 LOG.info("Trying to create websocket session..{}", consumerUri);
-                consumeClient.connect(consumerSocket, consumeRequest);
+                // A failed WebSocket upgrade completes the connect future, not @OnWebSocketOpen.
+                consumeClient.connect(consumerSocket, consumeRequest).whenComplete((session, error) -> {
+                    if (error != null) {
+                        connected.completeExceptionally(error);
+                    }
+                });
                 connected.get();
             } catch (Exception e) {
                 if (!isInterruption(e)) {

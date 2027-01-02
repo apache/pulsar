@@ -273,7 +273,12 @@ public class CmdRead extends AbstractCmdConsume {
 
             try {
                 LOG.info("Trying to create websocket session..{}", readerUri);
-                readClient.connect(readerSocket, readRequest);
+                // A failed WebSocket upgrade completes the connect future, not @OnWebSocketOpen.
+                readClient.connect(readerSocket, readRequest).whenComplete((session, error) -> {
+                    if (error != null) {
+                        connected.completeExceptionally(error);
+                    }
+                });
                 connected.get();
             } catch (Exception e) {
                 if (!isInterruption(e)) {
