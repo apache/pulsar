@@ -29,7 +29,9 @@ import io.netty.util.HashedWheelTimer;
 import io.netty.util.concurrent.DefaultThreadFactory;
 import java.lang.reflect.Field;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
@@ -351,8 +353,16 @@ public class MLTransactionMetadataStoreTest extends MockedBookKeeperTestCase {
                 break;
             }
             if (transactionMetadataStore.checkIfReady()) {
-                TxnID txnID1 = transactionMetadataStore.newTransaction(1000, "user1").get();
+                Map<String, String> expected = Map.of("job", "stream", "attempt", "2");
+                Map<String, String> properties = new HashMap<>(expected);
+                CompletableFuture<TxnID> created = transactionMetadataStore.newTransaction(1000, "user1", properties);
+                properties.clear();
+                TxnID txnID1 = created.get();
+                // An entry without field 13 has the same wire format as a pre-properties NEW entry.
                 TxnID txnID2 = transactionMetadataStore.newTransaction(1000, "user2").get();
+                TxnMeta meta = transactionMetadataStore.getTxnMeta(txnID1).get();
+                assertEquals(meta.getProperties(), expected);
+                Assert.assertThrows(UnsupportedOperationException.class, () -> meta.getProperties().clear());
                 assertEquals(transactionMetadataStore.getTxnStatus(txnID1).get(), TxnStatus.OPEN);
                 assertEquals(transactionMetadataStore.getTxnStatus(txnID2).get(), TxnStatus.OPEN);
 
@@ -415,6 +425,8 @@ public class MLTransactionMetadataStoreTest extends MockedBookKeeperTestCase {
 
                         assertEquals(txnMeta1.getOwner(), "user1");
                         assertEquals(txnMeta2.getOwner(), "user2");
+                        assertEquals(txnMeta1.getProperties(), expected);
+                        assertTrue(txnMeta2.getProperties().isEmpty());
                         assertEquals(txnMeta1.status(), TxnStatus.COMMITTING);
                         assertEquals(txnMeta2.status(), TxnStatus.COMMITTING);
                         transactionMetadataStoreTest

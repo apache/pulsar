@@ -22,6 +22,7 @@ import com.google.common.annotations.VisibleForTesting;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReferenceFieldUpdater;
@@ -167,6 +168,10 @@ public class TransactionCoordinatorClientImpl implements TransactionCoordinatorC
 
     @Override
     public CompletableFuture<TxnID> newTransactionAsync(long timeout, TimeUnit unit) {
+        return newTransactionAsync(timeout, unit, Map.of());
+    }
+
+    public CompletableFuture<TxnID> newTransactionAsync(long timeout, TimeUnit unit, Map<String, String> properties) {
         if (state != State.READY) {
             return notReadyFailure();
         }
@@ -175,7 +180,7 @@ public class TransactionCoordinatorClientImpl implements TransactionCoordinatorC
             return FutureUtil.failedFuture(new TransactionCoordinatorClientException(
                     "No transaction coordinator is currently available"));
         }
-        return handler.newTransactionAsync(timeout, unit);
+        return handler.newTransactionAsync(timeout, unit, properties);
     }
 
     @Override

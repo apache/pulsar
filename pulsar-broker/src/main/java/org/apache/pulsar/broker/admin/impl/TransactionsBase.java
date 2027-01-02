@@ -229,6 +229,7 @@ public abstract class TransactionsBase extends AdminResource {
         transactionMetadata.openTimestamp = txnMeta.getOpenTimestamp();
         transactionMetadata.timeoutAt = txnMeta.getTimeoutAt();
         transactionMetadata.owner = txnMeta.getOwner();
+        transactionMetadata.properties = txnMeta.getProperties();
 
         List<CompletableFuture<TransactionInPendingAckStats>> ackedPartitionsFutures = new ArrayList<>();
         Map<String, Map<String, CompletableFuture<TransactionInPendingAckStats>>> ackFutures = new HashMap<>();

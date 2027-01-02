@@ -209,6 +209,7 @@ import org.apache.pulsar.common.protocol.ByteBufPair;
 import org.apache.pulsar.common.protocol.CommandUtils;
 import org.apache.pulsar.common.protocol.Commands;
 import org.apache.pulsar.common.protocol.PulsarHandler;
+import org.apache.pulsar.common.protocol.TxnPropertyLimits;
 import org.apache.pulsar.common.protocol.schema.SchemaData;
 import org.apache.pulsar.common.protocol.schema.SchemaVersion;
 import org.apache.pulsar.common.schema.SchemaType;
@@ -289,6 +290,7 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
     private final boolean schemaValidationEnforced;
     private String authMethod = "none";
     private final int maxMessageSize;
+    private final TxnPropertyLimits txnPropertyLimits;
     private boolean readyForReads;
     private RequestFrameMemoryController requestMemory;
     private PulsarFlowControlHandler requestFlowControl;
@@ -417,6 +419,8 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
         this.maxNonPersistentPendingMessages = conf.getMaxConcurrentNonPersistentMessagePerConnection();
         this.schemaValidationEnforced = conf.isSchemaValidationEnforced();
         this.maxMessageSize = conf.getMaxMessageSize();
+        this.txnPropertyLimits = new TxnPropertyLimits(conf.getMaxTransactionProperties(),
+                conf.getMaxTransactionPropertyLength());
         this.maxPendingSendRequests = conf.getMaxPendingPublishRequestsPerConnection();
         this.resumeReadsThreshold = maxPendingSendRequests / 2;
         this.encryptionRequireOnProducer = conf.isEncryptionRequireOnProducer();
@@ -1988,7 +1992,8 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
                 conf.isEnableBrokerTopicListWatcher(),
                 scalableTopicsEnabled,
                 scalableTopicsEnabled
-                        && service.getPulsar().getConfig().isTransactionCoordinatorScalableTopicsEnabled()));
+                        && service.getPulsar().getConfig().isTransactionCoordinatorScalableTopicsEnabled(),
+                true, conf.isTransactionCoordinatorEnabled() ? txnPropertyLimits : null));
         state = State.Connected;
         service.getPulsarStats().recordConnectionCreateSuccess();
         log.debug()
@@ -4393,10 +4398,23 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
             return;
         }
 
+        if (command.getPropertiesCount() > 0) {
+            String error = txnPropertyLimits.validationError(command);
+            if (error != null) {
+                commandSender.sendNewTxnErrorResponse(requestId, tcId.getId(), ServerError.NotAllowedError, error);
+                return;
+            }
+        }
+
         if (command.isScalable()) {
             if (!isScalableTcAvailable()) {
                 commandSender.sendNewTxnErrorResponse(requestId, tcId.getId(), ServerError.NotAllowedError,
                         "Scalable-topics transaction coordinator is not enabled on this broker");
+                return;
+            }
+            if (command.getPropertiesCount() > 0) {
+                commandSender.sendNewTxnErrorResponse(requestId, tcId.getId(), ServerError.NotAllowedError,
+                        "The scalable transaction coordinator does not support transaction properties");
                 return;
             }
             final String v5Owner = getPrincipal();
@@ -4419,7 +4437,8 @@ public class ServerCnx extends PulsarHandler implements TransportCnx {
         TransactionMetadataStoreService transactionMetadataStoreService =
                 service.pulsar().getTransactionMetadataStoreService();
         final String owner = getPrincipal();
-        transactionMetadataStoreService.newTransaction(tcId, command.getTxnTtlMillis(), owner)
+        Map<String, String> properties = CommandUtils.txnProperties(command.getPropertiesList());
+        transactionMetadataStoreService.newTransaction(tcId, command.getTxnTtlMillis(), owner, properties)
             .whenComplete(((txnID, ex) -> {
                 if (ex == null) {
                     log.debug()

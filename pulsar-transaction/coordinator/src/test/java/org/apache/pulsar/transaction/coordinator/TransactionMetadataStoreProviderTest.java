@@ -18,13 +18,21 @@
  */
 package org.apache.pulsar.transaction.coordinator;
 
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.Mockito.CALLS_REAL_METHODS;
+import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.fail;
 import io.netty.util.HashedWheelTimer;
 import io.netty.util.concurrent.DefaultThreadFactory;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import org.apache.pulsar.client.api.transaction.TxnID;
@@ -94,6 +102,32 @@ public class TransactionMetadataStoreProviderTest {
         } catch (ExecutionException ee) {
             assertTrue(ee.getCause() instanceof TransactionNotFoundException);
         }
+    }
+
+    @Test
+    public void testLegacyStoreRejectsOnlyNonEmptyProperties() throws Exception {
+        TransactionMetadataStore legacy = mock(TransactionMetadataStore.class, CALLS_REAL_METHODS);
+        TxnID id = new TxnID(1, 1);
+        doReturn(CompletableFuture.completedFuture(id)).when(legacy).newTransaction(1000L, "user");
+        assertEquals(legacy.newTransaction(1000L, "user", Map.of()).get(), id);
+        assertThatThrownBy(() -> legacy.newTransaction(1000L, "user", Map.of("job", "one")).get())
+                .hasCauseInstanceOf(UnsupportedOperationException.class);
+        verify(legacy).newTransaction(1000L, "user");
+    }
+
+    @Test
+    public void testTransactionProperties() throws Exception {
+        Map<String, String> properties = new HashMap<>(Map.of("job", "one"));
+        TxnID id = store.newTransaction(1000L, "user", properties).get();
+        properties.clear();
+        TxnMeta txn = store.getTxnMeta(id).get();
+        assertEquals(txn.getOwner(), "user");
+        assertEquals(txn.getProperties(), Map.of("job", "one"));
+        assertEquals(store.getSlowTransactions(500L), List.of(txn));
+        assertTrue(store.getSlowTransactions(1000L).isEmpty());
+        store.updateTxnStatus(id, TxnStatus.COMMITTING, TxnStatus.OPEN, false).get();
+        store.updateTxnStatus(id, TxnStatus.COMMITTED, TxnStatus.COMMITTING, false).get();
+        assertTrue(store.getSlowTransactions(500L).isEmpty());
     }
 
     @Test

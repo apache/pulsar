@@ -18,6 +18,7 @@
  */
 package org.apache.pulsar.client.api.transaction;
 
+import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import org.apache.pulsar.common.classification.InterfaceAudience;
@@ -43,6 +44,23 @@ public interface TransactionBuilder {
      * @return the transaction builder itself
      */
     TransactionBuilder withTransactionTimeout(long timeout, TimeUnit timeoutUnit);
+
+    /**
+     * Replace the transaction properties with a snapshot of the supplied map. An empty map clears them.
+     * Properties are visible in transaction metadata and slow transaction queries. They do not grant
+     * access or change the transaction owner. Avoid storing secrets in them.
+     * If properties are unsupported or exceed the coordinator's limits, {@link #build()} fails.
+     * The default limits are one property per transaction and 256 Unicode code points each for the key and value.
+     *
+     * @param properties identifiers for this transaction, with non-null keys and values
+     * @return this builder
+     */
+    default TransactionBuilder withProperties(Map<String, String> properties) {
+        if (!properties.isEmpty()) {
+            throw new UnsupportedOperationException("Transaction properties are not supported by this builder");
+        }
+        return this;
+    }
 
     /**
      * Build the transaction with the configured settings.

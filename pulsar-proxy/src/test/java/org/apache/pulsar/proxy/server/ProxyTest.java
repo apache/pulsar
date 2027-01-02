@@ -30,6 +30,8 @@ import static org.testng.Assert.fail;
 import io.netty.buffer.ByteBuf;
 import io.netty.channel.EventLoopGroup;
 import io.netty.util.concurrent.DefaultThreadFactory;
+import java.net.InetSocketAddress;
+import java.net.URI;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -84,6 +86,7 @@ import org.apache.pulsar.common.policies.data.RetentionPolicies;
 import org.apache.pulsar.common.policies.data.TopicType;
 import org.apache.pulsar.common.protocol.CommandUtils;
 import org.apache.pulsar.common.protocol.Commands;
+import org.apache.pulsar.common.protocol.TxnPropertyLimits;
 import org.apache.pulsar.common.schema.SchemaInfo;
 import org.apache.pulsar.common.util.FutureUtil;
 import org.apache.pulsar.common.util.netty.EventLoopUtil;
@@ -478,6 +481,37 @@ public class ProxyTest extends MockedPulsarServiceBaseTest {
             }
         } finally {
             proxyConfig.setBrokerServiceURL(originalBrokerUrl);
+            broker.stop();
+        }
+    }
+
+    @Test
+    public void testProxyForwardsTransactionPropertiesSupportFromTargetBroker() throws Exception {
+        MockBrokerService broker = new MockBrokerService();
+        broker.start();
+        try {
+            for (int mode = 0; mode < 3; mode++) {
+                int flag = mode;
+                broker.setHandleConnect((ctx, connect) -> {
+                    BaseCommand response = new BaseCommand().setType(BaseCommand.Type.CONNECTED);
+                    response.setConnected().setServerVersion("test").setProtocolVersion(connect.getProtocolVersion());
+                    if (flag > 0) {
+                        response.getConnected().setFeatureFlags().setSupportsTxnProperties(flag == 2)
+                                .setMaxTxnProperties(7).setMaxTxnPropertyLength(29);
+                    }
+                    ctx.writeAndFlush(Commands.serializeWithSize(response));
+                });
+                try (PulsarClientImpl client = (PulsarClientImpl) PulsarClient.builder()
+                        .serviceUrl(proxyService.getServiceUrl()).build()) {
+                    URI target = URI.create(broker.getBrokerAddress());
+                    ClientCnx cnx = client.getProxyConnection(
+                            InetSocketAddress.createUnresolved(target.getHost(), target.getPort()), 0)
+                            .get(10, TimeUnit.SECONDS);
+                    assertThat(cnx.isSupportsTxnProperties()).isEqualTo(mode == 2);
+                    assertThat(cnx.getTxnPropertyLimits()).isEqualTo(mode == 2 ? new TxnPropertyLimits(7, 29) : null);
+                }
+            }
+        } finally {
             broker.stop();
         }
     }

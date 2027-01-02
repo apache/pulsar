@@ -29,6 +29,7 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.util.Base64;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
@@ -76,6 +77,7 @@ public class AdminApiTransactionWithAuthTest extends MockedPulsarServiceBaseTest
         conf.setAuthenticationEnabled(true);
         conf.setAuthorizationEnabled(true);
         conf.setTransactionCoordinatorEnabled(true);
+        conf.setMaxTransactionProperties(2);
         conf.getProperties().setProperty("tokenSecretKey", "data:;base64,"
                 + Base64.getEncoder().encodeToString(SECRET_KEY.getEncoded()));
         conf.setAuthenticationProviders(Set.of(AuthenticationProviderToken.class.getName()));
@@ -166,6 +168,26 @@ public class AdminApiTransactionWithAuthTest extends MockedPulsarServiceBaseTest
     public void testSuperUserCanAbort() throws Exception {
         TxnID txnID = newOwnedTransaction();
         abort(ADMIN, txnID);
+        assertAborted(txnID);
+    }
+
+    @Test
+    public void testPropertiesDoNotConferOwnershipOrQueryAccess() throws Exception {
+        Map<String, String> properties = Map.of("owner", OTHER, "role", ADMIN);
+        TxnID txnID = pulsarClient.newTransaction().withProperties(properties).build().get().getTxnID();
+        var metadata = admin.transactions().getTransactionMetadata(txnID);
+        assertEquals(metadata.owner, TXN_OWNER);
+        assertEquals(metadata.properties, properties);
+        @Cleanup
+        PulsarAdmin other = newAdmin(OTHER);
+        assertThrows(PulsarAdminException.NotAuthorizedException.class,
+                () -> other.transactions().getTransactionMetadata(txnID));
+        assertThrows(PulsarAdminException.NotAuthorizedException.class,
+                () -> other.transactions().getSlowTransactions(1, TimeUnit.SECONDS));
+        assertThrows(PulsarAdminException.NotAuthorizedException.class,
+                () -> other.transactions().abortTransaction(txnID));
+        assertOpen(txnID);
+        abort(TXN_OWNER, txnID);
         assertAborted(txnID);
     }
 

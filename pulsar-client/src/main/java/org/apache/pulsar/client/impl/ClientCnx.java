@@ -115,6 +115,7 @@ import org.apache.pulsar.common.lookup.GetTopicsResult;
 import org.apache.pulsar.common.protocol.Commands;
 import org.apache.pulsar.common.protocol.FrameDecoderUtil;
 import org.apache.pulsar.common.protocol.PulsarHandler;
+import org.apache.pulsar.common.protocol.TxnPropertyLimits;
 import org.apache.pulsar.common.protocol.schema.SchemaVersion;
 import org.apache.pulsar.common.schema.SchemaInfo;
 import org.apache.pulsar.common.util.FutureUtil;
@@ -297,6 +298,12 @@ public class ClientCnx extends PulsarHandler {
     private boolean supportsTcMetadataDiscovery;
     @Getter
     private boolean supportsAutoProduceBytesWithoutSchema;
+    @Getter
+    private TxnPropertyLimits txnPropertyLimits;
+
+    public boolean isSupportsTxnProperties() {
+        return txnPropertyLimits != null;
+    }
 
     /** Idle stat. **/
     @Getter
@@ -666,6 +673,7 @@ public class ClientCnx extends PulsarHandler {
             connected.hasFeatureFlags() && connected.getFeatureFlags().isSupportsTcMetadataDiscovery();
         supportsAutoProduceBytesWithoutSchema = connected.hasFeatureFlags()
                 && connected.getFeatureFlags().isSupportsAutoProduceBytesWithoutSchema();
+        txnPropertyLimits = TxnPropertyLimits.from(connected);
 
         // set remote protocol version to the correct version before we complete the connection future
         setRemoteEndpointProtocolVersion(connected.getProtocolVersion());

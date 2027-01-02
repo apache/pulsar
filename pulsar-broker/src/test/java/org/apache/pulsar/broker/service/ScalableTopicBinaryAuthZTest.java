@@ -22,6 +22,7 @@ import static org.apache.pulsar.broker.BrokerTestUtil.spyWithClassAndConstructor
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
@@ -44,6 +45,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
 import org.apache.pulsar.broker.PulsarService;
 import org.apache.pulsar.broker.ServiceConfiguration;
+import org.apache.pulsar.broker.TransactionMetadataStoreService;
 import org.apache.pulsar.broker.auth.MockAuthenticationProvider;
 import org.apache.pulsar.broker.auth.MockAuthorizationProvider;
 import org.apache.pulsar.broker.authentication.AuthenticationDataSubscription;
@@ -54,6 +56,7 @@ import org.apache.pulsar.broker.namespace.NamespaceService;
 import org.apache.pulsar.broker.service.scalable.ScalableTopicService;
 import org.apache.pulsar.broker.service.utils.ClientChannelHelper;
 import org.apache.pulsar.broker.testcontext.PulsarTestContext;
+import org.apache.pulsar.broker.transaction.coordinator.v5.TransactionCoordinatorV5;
 import org.apache.pulsar.common.api.proto.BaseCommand;
 import org.apache.pulsar.common.api.proto.CommandConnected;
 import org.apache.pulsar.common.api.proto.CommandScalableTopicSubscribeResponse;
@@ -281,6 +284,51 @@ public class ScalableTopicBinaryAuthZTest {
     }
 
     @Test
+    public void testBrokerChecksTransactionPropertyLimitsBeforeDispatch() throws Exception {
+        svcConfig.setTransactionCoordinatorEnabled(true);
+        svcConfig.setMaxTransactionProperties(1);
+        svcConfig.setMaxTransactionPropertyLength(2);
+        TransactionMetadataStoreService store = mock(TransactionMetadataStoreService.class);
+        when(pulsar.getTransactionMetadataStoreService()).thenReturn(store);
+        configureAuthAndConnect(AUTHORIZED_ROLE);
+
+        // Bypass client validation, including two entries that would collapse to one key in a map.
+        BaseCommand duplicate = new BaseCommand().setType(BaseCommand.Type.NEW_TXN);
+        var txn = duplicate.setNewTxn().setRequestId(1).setTcId(0).setTxnTtlMillis(10000);
+        txn.addProperty().setKey("a").setValue("1");
+        txn.addProperty().setKey("a").setValue("2");
+        channel.writeInbound(Commands.serializeWithSize(duplicate));
+        assertPropertyRejected(1, "maxTransactionProperties (1)");
+        channel.writeInbound(Commands.newTxn(0, 2, 10000, false, Map.of("键键键", "ok")));
+        assertPropertyRejected(2, "key exceeds maxTransactionPropertyLength (2");
+        channel.writeInbound(Commands.newTxn(0, 3, 10000, false, Map.of("ok", "🚀🚀🚀")));
+        assertPropertyRejected(3, "value exceeds maxTransactionPropertyLength (2");
+        verifyNoInteractions(store);
+    }
+
+    private void assertPropertyRejected(long requestId, String reason) {
+        var response = readProtocolResponse().getNewTxnResponse();
+        assertThat(response.getRequestId()).isEqualTo(requestId);
+        assertThat(response.getError()).isEqualTo(ServerError.NotAllowedError);
+        assertThat(response.getMessage()).contains(reason);
+    }
+
+    @Test
+    public void testScalableCoordinatorRejectsUnsupportedTransactionProperties() throws Exception {
+        svcConfig.setScalableTopicsEnabled(true);
+        svcConfig.setTransactionCoordinatorEnabled(true);
+        svcConfig.setTransactionCoordinatorScalableTopicsEnabled(true);
+        TransactionCoordinatorV5 coordinator = mock(TransactionCoordinatorV5.class);
+        when(pulsar.getTransactionCoordinatorV5()).thenReturn(coordinator);
+        configureAuthAndConnect(AUTHORIZED_ROLE);
+        channel.writeInbound(Commands.newTxn(0, 1, 10000, true, Map.of("job", "one")));
+        var response = readProtocolResponse().getNewTxnResponse();
+        assertThat(response.getError()).isEqualTo(ServerError.NotAllowedError);
+        assertThat(response.getMessage()).contains("transaction properties");
+        verify(coordinator, never()).newTransaction(any(), anyLong(), any());
+    }
+
+    @Test
     public void testDisabledCommandsReturnErrors() throws Exception {
         svcConfig.setScalableTopicsEnabled(false);
         svcConfig.setTransactionCoordinatorEnabled(true);
@@ -382,6 +430,11 @@ public class ScalableTopicBinaryAuthZTest {
         assertTrue(response instanceof CommandConnected, "Expected CommandConnected, got " + response);
         var flags = ((CommandConnected) response).getFeatureFlags();
         assertThat(flags.isSupportsScalableTopics()).isEqualTo(svcConfig.isScalableTopicsEnabled());
+        assertThat(flags.isSupportsTxnProperties()).isEqualTo(svcConfig.isTransactionCoordinatorEnabled());
+        if (flags.isSupportsTxnProperties()) {
+            assertThat(flags.getMaxTxnProperties()).isEqualTo(svcConfig.getMaxTransactionProperties());
+            assertThat(flags.getMaxTxnPropertyLength()).isEqualTo(svcConfig.getMaxTransactionPropertyLength());
+        }
         if (!svcConfig.isScalableTopicsEnabled()) {
             assertThat(flags.isSupportsTcMetadataDiscovery()).isFalse();
         }
