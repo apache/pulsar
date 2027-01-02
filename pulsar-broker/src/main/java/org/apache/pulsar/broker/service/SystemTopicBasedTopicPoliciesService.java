@@ -37,6 +37,7 @@ import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledFuture;
@@ -136,7 +137,7 @@ public class SystemTopicBasedTopicPoliciesService implements TopicPoliciesServic
     private final AsyncLoadingCache<NamespaceName, SystemTopicClient.Writer<PulsarEvent>> writerCaches;
 
     // Sequencer for policy updates per topic and per policy type (global/local)
-    // Key: Pair<TopicName, Boolean (isGlobal)>, Value: CompletableFuture<Void> representing the last update in sequence
+    // Each future completes normally when the last operation finishes, even if that operation failed.
     private final ConcurrentHashMap<Pair<TopicName, Boolean>, CompletableFuture<Void>> topicPolicyUpdateSequencer =
             new ConcurrentHashMap<>();
 
@@ -256,14 +257,16 @@ public class SystemTopicBasedTopicPoliciesService implements TopicPoliciesServic
 
         CompletableFuture<Void> operationFuture = new CompletableFuture<>();
 
-        // Chain the operation on the sequencer for the specific topic and policy type
-        topicPolicyUpdateSequencer.compute(sequencerKey, (key, existingFuture) -> {
-            CompletableFuture<Void> chain = (existingFuture == null || existingFuture.isDone())
-                    ? CompletableFuture.completedFuture(null)
-                    : existingFuture;
-
-            return chain.thenCompose(v ->
-                    pulsarService.getPulsarResources().getNamespaceResources()
+        // Publish the new tail before attaching callbacks, which can run inline. Keep it separate from
+        // operationFuture so a caller cancelling its result cannot release the next update early.
+        CompletableFuture<Void> current = new CompletableFuture<>();
+        CompletableFuture<Void> previous = topicPolicyUpdateSequencer.put(sequencerKey, current);
+        CompletableFuture<Void> chain = previous == null ? CompletableFuture.completedFuture(null) : previous;
+        // A skipped update or a failed lookup can complete synchronously. Start queued operations on the
+        // broker executor so that releasing a long queue doesn't recurse through every completion.
+        Executor executor = previous == null ? Runnable::run : pulsarService.getExecutor();
+        CompletableFuture<Void> update = chain
+                .thenComposeAsync(v -> pulsarService.getPulsarResources().getNamespaceResources()
                             .getPoliciesAsync(topicName.getNamespaceObject())
                             .thenCompose(namespacePolicies -> {
                                 if (namespacePolicies.isPresent() && namespacePolicies.get().deleted) {
@@ -303,18 +306,10 @@ public class SystemTopicBasedTopicPoliciesService implements TopicPoliciesServic
                                                         messageId);
                                             }
                                         });
-                            }));
-        }).whenComplete((res, ex) -> {
-            // remove the current future from the sequencer map, if it is done
-            // this would remove the future from the sequencer map when the last operation completes in the chained
-            // future
-            topicPolicyUpdateSequencer.compute(sequencerKey, (key, chainedFuture) -> {
-                if (chainedFuture != null && chainedFuture.isDone()) {
-                    // Remove the completed future from the sequencer map
-                    return null;
-                }
-                return chainedFuture;
-            });
+                            }), executor);
+        update.whenComplete((res, ex) -> {
+            topicPolicyUpdateSequencer.remove(sequencerKey, current);
+            current.complete(null);
             if (ex != null) {
                 operationFuture.completeExceptionally(FutureUtil.unwrapCompletionException(ex));
             } else {
