@@ -24,6 +24,7 @@ import (
 	"flag"
 	"io/ioutil"
 	"os"
+	"sync"
 	"time"
 
 	log "github.com/apache/pulsar/pulsar-function-go/logutil"
@@ -51,6 +52,8 @@ type Conf struct {
 	ProcessingGuarantees int32  `json:"processingGuarantees" yaml:"processingGuarantees"`
 	SecretsMap           string `json:"secretsMap" yaml:"secretsMap"`
 	Runtime              int32  `json:"runtime" yaml:"runtime"`
+	// Secrets provider the function worker selected for the function
+	SecretsProviderClassName string `json:"secretsProviderClassName" yaml:"secretsProviderClassName"`
 	// Authentication
 	ClientAuthenticationPlugin     string `json:"clientAuthenticationPlugin" yaml:"clientAuthenticationPlugin"`
 	ClientAuthenticationParameters string `json:"clientAuthenticationParameters" yaml:"clientAuthenticationParameters"`
@@ -99,14 +102,23 @@ var (
 	help         bool
 	confFilePath string
 	confContent  string
+
+	parseFlagsOnce sync.Once
 )
 
+// GetConf decodes the configuration of the instance into c and returns c, or returns nil when the
+// configuration cannot be loaded. The command line is parsed once per process, on the first call,
+// so that concurrent calls do not race on the flag state. Each call decodes the configuration file
+// and the configuration content into c, so values already set on c are preserved for fields the
+// configuration omits, and values the configuration sets override them.
 func (c *Conf) GetConf() *Conf {
-	flag.Parse()
+	parseFlagsOnce.Do(func() {
+		flag.Parse()
 
-	if help {
-		flag.Usage()
-	}
+		if help {
+			flag.Usage()
+		}
+	})
 
 	if confContent == "" && confFilePath == "" {
 		log.Errorf("no yaml file or conf content provided")

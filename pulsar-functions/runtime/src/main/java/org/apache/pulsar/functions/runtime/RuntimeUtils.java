@@ -140,9 +140,10 @@ public class RuntimeUtils {
                                                 String pulsarServiceUrl,
                                                 String stateStorageServiceUrl,
                                                 String pulsarWebServiceUrl,
+                                                String secretsProviderClassName,
                                                 boolean k8sRuntime) throws IOException {
         return getGoInstanceCmd(instanceConfig, authConfig, originalCodeFileName, pulsarServiceUrl,
-                stateStorageServiceUrl, pulsarWebServiceUrl, k8sRuntime, null);
+                stateStorageServiceUrl, pulsarWebServiceUrl, secretsProviderClassName, k8sRuntime, null);
     }
 
     private static List<String> getGoInstanceCmd(InstanceConfig instanceConfig,
@@ -151,6 +152,7 @@ public class RuntimeUtils {
                                                  String pulsarServiceUrl,
                                                  String stateStorageServiceUrl,
                                                  String pulsarWebServiceUrl,
+                                                 String secretsProviderClassName,
                                                  boolean k8sRuntime,
                                                  String shardId) throws IOException {
         final List<String> args = new LinkedList<>();
@@ -213,6 +215,9 @@ public class RuntimeUtils {
         }
         if (instanceConfig.getFunctionDetails().getSecretsMap() != null) {
             goInstanceConfig.setSecretsMap(instanceConfig.getFunctionDetails().getSecretsMap());
+        }
+        if (!StringUtils.isEmpty(secretsProviderClassName)) {
+            goInstanceConfig.setSecretsProviderClassName(secretsProviderClassName);
         }
         if (instanceConfig.getFunctionDetails().getUserConfig() != null) {
             goInstanceConfig.setUserConfig(instanceConfig.getFunctionDetails().getUserConfig());
@@ -354,7 +359,7 @@ public class RuntimeUtils {
         if (instanceConfig.getFunctionDetails().getRuntime() == FunctionDetails.Runtime.GO) {
             return getGoInstanceCmd(instanceConfig, authConfig, originalCodeFileName,
                     pulsarServiceUrl, stateStorageServiceUrl, pulsarWebServiceUrl,
-                    k8sRuntime, shardId);
+                    secretsProviderClassName, k8sRuntime, shardId);
         }
 
         if (instanceConfig.getFunctionDetails().getRuntime() == FunctionDetails.Runtime.JAVA) {
