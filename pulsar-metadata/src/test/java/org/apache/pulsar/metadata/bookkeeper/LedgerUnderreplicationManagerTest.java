@@ -48,6 +48,7 @@ import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 import java.util.function.Supplier;
 import lombok.Cleanup;
 import lombok.CustomLog;
@@ -72,6 +73,7 @@ import org.apache.pulsar.metadata.TestZKServer;
 import org.apache.pulsar.metadata.api.GetResult;
 import org.apache.pulsar.metadata.api.MetadataStoreConfig;
 import org.apache.pulsar.metadata.api.MetadataStoreException;
+import org.apache.pulsar.metadata.api.Notification;
 import org.apache.pulsar.metadata.api.NotificationType;
 import org.apache.pulsar.metadata.api.Option;
 import org.apache.pulsar.metadata.api.Stat;
@@ -79,6 +81,7 @@ import org.apache.pulsar.metadata.api.extended.CreateOption;
 import org.apache.pulsar.metadata.api.extended.MetadataStoreExtended;
 import org.apache.pulsar.metadata.api.extended.SessionEvent;
 import org.apache.pulsar.metadata.impl.DualMetadataStore;
+import org.apache.pulsar.metadata.impl.FaultInjectionMetadataStore;
 import org.apache.pulsar.metadata.impl.MetadataStoreFactoryImpl;
 import org.apache.pulsar.metadata.impl.ZKMetadataStore;
 import org.apache.pulsar.metadata.impl.batching.MetadataOp;
@@ -2154,6 +2157,130 @@ public class LedgerUnderreplicationManagerTest extends BaseMetadataStoreTest {
         }
     }
 
+    @DataProvider(name = "connectedEvents")
+    public Object[][] connectedEvents() {
+        // The event, and how many times the check after it fails
+        return new Object[][]{
+                {SessionEvent.Reconnected, 0}, {SessionEvent.SessionReestablished, 0}, {SessionEvent.Reconnected, 2}};
+    }
+
+    @Test(timeOut = 60000, dataProvider = "connectedEvents")
+    public void testLedgerReplicationEnabledWhileDisconnected(SessionEvent connectedEvent, int failedChecks)
+            throws Exception {
+        DisconnectableStore disconnectableStore = setUpDisconnectableStore();
+        long ledgerId = 1L;
+        lum.disableLedgerReplication();
+        lum.markLedgerUnderreplicated(ledgerId, "bookie:3181");
+        // The replication worker waits in getLedgerToRereplicate(), the auditor for its own callback
+        Future<Long> ledgerToReplicate = getLedgerToReplicate(lum);
+        Awaitility.await().until(() -> isWaitingForReplicationEnabled(getLedgerToReplicateThread));
+        CompletableFuture<Void> callback = new CompletableFuture<>();
+        lum.notifyLedgerReplicationEnabled((rc, result) -> callback.complete(result));
+
+        // Both continue to wait if the replication is still disabled
+        disconnectableStore.dropNotifications(true);
+        disconnectableStore.triggerSessionEvent(connectedEvent);
+        assertThat(callback).failsWithin(1, TimeUnit.SECONDS).withThrowableOfType(TimeoutException.class);
+        assertThat(ledgerToReplicate.isDone()).isFalse();
+
+        lum.enableLedgerReplication();
+        for (int i = 0; i < failedChecks; i++) {
+            disconnectableStore.failConditional(new MetadataStoreException("injected"),
+                    (op, path) -> op == FaultInjectionMetadataStore.OperationType.EXISTS
+                            && path.equals(basePath + '/' + BookKeeperConstants.DISABLE_NODE));
+        }
+        disconnectableStore.triggerSessionEvent(connectedEvent);
+        assertThat(callback).succeedsWithin(10, TimeUnit.SECONDS);
+        assertThat(ledgerToReplicate).succeedsWithin(10, TimeUnit.SECONDS).isEqualTo(ledgerId);
+    }
+
+    @Test(timeOut = 60000)
+    public void testReconnectionDoesNotCallAlreadyCalledCallbackAgain() throws Exception {
+        FaultInjectionMetadataStore faultInjectionStore = new FaultInjectionMetadataStore(MetadataStoreExtended.create(
+                zks.getConnectionString(), MetadataStoreConfig.builder().fsyncEnable(false).build()));
+        methodSetup(faultInjectionStore);
+        AtomicInteger callbackCount = new AtomicInteger();
+        // The replication is enabled, so the callback is called right away, and again for the next notification
+        lum.notifyLedgerReplicationEnabled((rc, result) -> callbackCount.incrementAndGet());
+        assertThat(callbackCount).hasValue(1);
+
+        faultInjectionStore.triggerSessionEvent(SessionEvent.Reconnected);
+        Awaitility.await().during(1, TimeUnit.SECONDS)
+                .untilAsserted(() -> assertThat(callbackCount).hasValue(1));
+
+        lum.disableLedgerReplication();
+        lum.enableLedgerReplication();
+        Awaitility.await().untilAsserted(() -> assertThat(callbackCount).hasValue(2));
+    }
+
+    @Test(timeOut = 60000)
+    public void testReconnectionDuringRegistrationDoesNotCallCallbackTwice() throws Exception {
+        DisconnectableStore disconnectableStore = setUpDisconnectableStore();
+        AtomicInteger callbackCount = new AtomicInteger();
+        // The store is connected again before the registration gets the answer that the replication is enabled
+        DelayedRead read = disconnectableStore.delayNextReadOfDisableNode();
+        Future<?> registration = executor.submit(() -> {
+            lum.notifyLedgerReplicationEnabled((rc, result) -> callbackCount.incrementAndGet());
+            return null;
+        });
+        assertThat(read.answer()).succeedsWithin(10, TimeUnit.SECONDS).isEqualTo(false);
+        disconnectableStore.triggerSessionEvent(SessionEvent.Reconnected);
+        read.delivery().complete(null);
+        registration.get(10, TimeUnit.SECONDS);
+        Awaitility.await().during(1, TimeUnit.SECONDS)
+                .untilAsserted(() -> assertThat(callbackCount).hasValue(1));
+
+        lum.disableLedgerReplication();
+        lum.enableLedgerReplication();
+        Awaitility.await().untilAsserted(() -> assertThat(callbackCount).hasValue(2));
+    }
+
+    @Test(timeOut = 60000)
+    public void testLedgerReplicationEnabledWhileDisconnectedDuringRegistration() throws Exception {
+        DisconnectableStore disconnectableStore = setUpDisconnectableStore();
+        lum.disableLedgerReplication();
+        CompletableFuture<Void> callback = new CompletableFuture<>();
+        DelayedRead read = disconnectableStore.delayNextReadOfDisableNode();
+        Future<?> registration = executor.submit(() -> {
+            lum.notifyLedgerReplicationEnabled((rc, result) -> callback.complete(result));
+            return null;
+        });
+        assertThat(read.answer()).succeedsWithin(10, TimeUnit.SECONDS).isEqualTo(true);
+
+        // The replication is enabled and the store connected again before the registration gets the answer
+        disconnectableStore.dropNotifications(true);
+        lum.enableLedgerReplication();
+        disconnectableStore.triggerSessionEvent(SessionEvent.Reconnected);
+        read.delivery().complete(null);
+        registration.get(10, TimeUnit.SECONDS);
+        assertThat(callback).succeedsWithin(10, TimeUnit.SECONDS);
+    }
+
+    @Test(timeOut = 60000)
+    public void testCheckAfterReconnectionDoesNotCallLaterRegisteredCallback() throws Exception {
+        DisconnectableStore disconnectableStore = setUpDisconnectableStore();
+        lum.disableLedgerReplication();
+        CompletableFuture<Void> callback = new CompletableFuture<>();
+        lum.notifyLedgerReplicationEnabled((rc, result) -> callback.complete(result));
+        disconnectableStore.dropNotifications(true);
+        lum.enableLedgerReplication();
+        DelayedRead read = disconnectableStore.delayNextReadOfDisableNode();
+        disconnectableStore.triggerSessionEvent(SessionEvent.Reconnected);
+        assertThat(read.answer()).succeedsWithin(10, TimeUnit.SECONDS).isEqualTo(false);
+
+        // The replication is disabled again before the check after the reconnection gets the answer
+        lum.disableLedgerReplication();
+        CompletableFuture<Void> laterCallback = new CompletableFuture<>();
+        lum.notifyLedgerReplicationEnabled((rc, result) -> laterCallback.complete(result));
+        read.delivery().complete(null);
+        assertThat(callback).succeedsWithin(10, TimeUnit.SECONDS);
+        assertThat(laterCallback).failsWithin(1, TimeUnit.SECONDS).withThrowableOfType(TimeoutException.class);
+
+        disconnectableStore.dropNotifications(false);
+        lum.enableLedgerReplication();
+        assertThat(laterCallback).succeedsWithin(10, TimeUnit.SECONDS);
+    }
+
     @Test(timeOut = 60000, dataProvider = "impl")
     public void testCheckAllLedgersCTime(String provider, Supplier<String> urlSupplier)
             throws Exception {
@@ -2255,6 +2382,63 @@ public class LedgerUnderreplicationManagerTest extends BaseMetadataStoreTest {
                 log.error().exception(e).log("UnavailableException when taking or releasing lock");
             }
             latch.countDown();
+        }
+    }
+
+    private DisconnectableStore setUpDisconnectableStore() throws Exception {
+        DisconnectableStore disconnectableStore = new DisconnectableStore(MetadataStoreExtended.create(
+                zks.getConnectionString(), MetadataStoreConfig.builder().fsyncEnable(false).build()));
+        methodSetup(disconnectableStore);
+        return disconnectableStore;
+    }
+
+    private record DelayedRead(CompletableFuture<Boolean> answer, CompletableFuture<Void> delivery) {
+    }
+
+    /**
+     * A store that can lose notifications, as ZooKeeper doesn't send those that a client missed while it was
+     * disconnected, and that can delay the answer of a read.
+     */
+    private static class DisconnectableStore extends FaultInjectionMetadataStore {
+        private final AtomicBoolean dropNotifications = new AtomicBoolean();
+        private final AtomicReference<DelayedRead> delayedRead = new AtomicReference<>();
+
+        DisconnectableStore(MetadataStoreExtended store) {
+            super(store);
+        }
+
+        void dropNotifications(boolean drop) {
+            dropNotifications.set(drop);
+        }
+
+        /** The answer of the next read of the disable node is delivered when the delivery is completed. */
+        DelayedRead delayNextReadOfDisableNode() {
+            DelayedRead read = new DelayedRead(new CompletableFuture<>(), new CompletableFuture<>());
+            delayedRead.set(read);
+            return read;
+        }
+
+        @Override
+        public Runnable registerCancellableListener(Consumer<Notification> listener) {
+            return super.registerCancellableListener(n -> {
+                if (!dropNotifications.get()) {
+                    listener.accept(n);
+                }
+            });
+        }
+
+        @Override
+        public CompletableFuture<Boolean> exists(String path, Set<Option> opts) {
+            CompletableFuture<Boolean> answer = super.exists(path, opts);
+            DelayedRead read = path.endsWith('/' + BookKeeperConstants.DISABLE_NODE)
+                    ? delayedRead.getAndSet(null) : null;
+            if (read == null) {
+                return answer;
+            }
+            return answer.thenCompose(exists -> {
+                read.answer().complete(exists);
+                return read.delivery().thenApply(__ -> exists);
+            });
         }
     }
 }
