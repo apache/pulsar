@@ -58,6 +58,24 @@ public class ConsumerConfigurationDataTest {
     }
 
     @Test
+    public void testMatchingPartitionedTopicConfiguration() {
+        ConsumerConfigurationData<String> consumerConfigurationData = new ConsumerConfigurationData<>();
+        consumerConfigurationData.setPriorityLevel(1);
+        consumerConfigurationData.getTopicConfigurations()
+                .add(TopicConsumerConfigurationData.ofTopicName("my-topic", 2));
+        consumerConfigurationData.getTopicConfigurations()
+                .add(TopicConsumerConfigurationData.ofTopicsPattern(
+                        Pattern.compile("persistent://public/default/pattern-topic"), 3));
+
+        assertThat(consumerConfigurationData.getMatchingTopicConfiguration(
+                "persistent://public/default/my-topic-partition-0").getPriorityLevel()).isEqualTo(2);
+        assertThat(consumerConfigurationData.getMatchingTopicConfiguration(
+                "persistent://public/default/pattern-topic-partition-0").getPriorityLevel()).isEqualTo(3);
+        assertThat(consumerConfigurationData.getMatchingTopicConfiguration(
+                "persistent://public/default/other-topic-partition-0").getPriorityLevel()).isEqualTo(1);
+    }
+
+    @Test
     public void testCloneForTopicKeepsOnlyThatTopic() {
         ConsumerConfigurationData<String> conf = new ConsumerConfigurationData<>();
         conf.setSubscriptionName("my-sub");

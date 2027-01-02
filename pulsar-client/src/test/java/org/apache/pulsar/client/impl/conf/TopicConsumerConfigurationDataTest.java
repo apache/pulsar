@@ -61,6 +61,18 @@ public class TopicConsumerConfigurationDataTest {
     }
 
     @Test
+    public void testTopicNameMatchesFullTopicName() {
+        TopicConsumerConfigurationData shortNameConf = TopicConsumerConfigurationData.ofTopicName("foo", 1);
+        assertThat(shortNameConf.getTopicNameMatcher().matches("persistent://public/default/foo")).isTrue();
+        assertThat(shortNameConf.getTopicNameMatcher().matches("non-persistent://public/default/foo")).isFalse();
+
+        TopicConsumerConfigurationData fullNameConf = TopicConsumerConfigurationData.ofTopicName(
+                "persistent://public/default/foo", 1);
+        assertThat(fullNameConf.getTopicNameMatcher().matches("foo")).isTrue();
+        assertThat(fullNameConf.getTopicNameMatcher().matches("bar")).isFalse();
+    }
+
+    @Test
     public void testNullTopicsPattern() {
         assertThatNullPointerException()
                 .isThrownBy(() -> TopicConsumerConfigurationData.ofTopicsPattern(null, 1));
