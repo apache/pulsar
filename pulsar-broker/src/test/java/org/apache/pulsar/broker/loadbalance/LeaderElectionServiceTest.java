@@ -19,10 +19,13 @@
 package org.apache.pulsar.broker.loadbalance;
 
 import static org.apache.pulsar.broker.BrokerTestUtil.spyWithClassAndConstructorArgs;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import com.google.common.collect.Sets;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import lombok.Cleanup;
@@ -40,7 +43,6 @@ import org.apache.pulsar.common.policies.data.TenantInfoImpl;
 import org.apache.pulsar.functions.worker.WorkerService;
 import org.apache.pulsar.zookeeper.LocalBookkeeperEnsemble;
 import org.mockito.Mockito;
-import org.testng.Assert;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.Test;
@@ -94,6 +96,9 @@ public class LeaderElectionServiceTest {
         // broker and webService is started, but leaderElectionService not ready
         final String tenant = "elect";
         final String namespace = "ns";
+        final String fallbackNamespace = "ns-fallback";
+        final String topic = "persistent://" + tenant + "/" + namespace + "/1p";
+        final String fallbackTopic = "persistent://" + tenant + "/" + fallbackNamespace + "/1p";
         @Cleanup
         PulsarAdmin adminClient = PulsarAdmin.builder().serviceHttpUrl(pulsar.getWebServiceAddress()).build();
         adminClient.clusters().createCluster(clusterName, ClusterData.builder()
@@ -101,51 +106,58 @@ public class LeaderElectionServiceTest {
         adminClient.tenants().createTenant(tenant, new TenantInfoImpl(Sets.newHashSet("appid1", "appid2"),
                 Sets.newHashSet(clusterName)));
         adminClient.namespaces().createNamespace(tenant + "/" + namespace, 16);
+        adminClient.namespaces().createNamespace(tenant + "/" + fallbackNamespace, 16);
         @Cleanup
         PulsarClient client = PulsarClient.builder()
                 .serviceUrl(pulsar.getBrokerServiceUrl())
                 .startingBackoffInterval(1, TimeUnit.MILLISECONDS)
                 .maxBackoffInterval(100, TimeUnit.MILLISECONDS)
-                .operationTimeout(1000, TimeUnit.MILLISECONDS)
+                .lookupTimeout(1000, TimeUnit.MILLISECONDS)
                 .build();
-        checkLookupException(tenant, namespace, client);
+        checkLookupException(topic, client);
 
         // setup LeaderElectionService mock in a thread safe way
         LeaderElectionService leaderElectionService = Mockito.mock(LeaderElectionService.class);
         AtomicReference<LeaderBroker> leaderBrokerReference = new AtomicReference<>();
+        AtomicInteger readCurrentLeaderCalls = new AtomicInteger();
         Mockito.when(leaderElectionService.isLeader()).thenAnswer(invocation ->
                 leaderBrokerReference.get() != null);
         Mockito.when(leaderElectionService.getCurrentLeader())
                 .thenAnswer(invocation -> Optional.ofNullable(leaderBrokerReference.get()));
         Mockito.when(leaderElectionService.readCurrentLeader())
-                .thenAnswer(invocation ->
-                        CompletableFuture.completedFuture(Optional.ofNullable(leaderBrokerReference.get())));
+                .thenAnswer(invocation -> {
+                    readCurrentLeaderCalls.incrementAndGet();
+                    return CompletableFuture.completedFuture(Optional.ofNullable(leaderBrokerReference.get()));
+                });
         leaderElectionServiceReference.set(leaderElectionService);
 
-        // broker, webService and leaderElectionService is started, but elect not ready;
-        checkLookupException(tenant, namespace, client);
+        // broker, webService and leaderElectionService are started, but no leader is known yet;
+        // NamespaceService falls back to decentralized load manager decisions.
+        @Cleanup
+        Producer<byte[]> fallbackProducer = client.newProducer()
+                .topic(fallbackTopic)
+                .create();
+        assertThat(fallbackProducer.getTopic()).isEqualTo(fallbackTopic);
+        assertThat(readCurrentLeaderCalls.get()).isPositive();
 
         // broker, webService and leaderElectionService is started, and elect is done;
         leaderBrokerReference.set(
                 new LeaderBroker(pulsar.getBrokerId(), pulsar.getSafeWebServiceAddress()));
 
+        @Cleanup
         Producer<byte[]> producer = client.newProducer()
-                .topic("persistent://" + tenant + "/" + namespace + "/1p")
+                .topic(topic)
                 .create();
-        producer.getTopic();
+        assertThat(producer.getTopic()).isEqualTo(topic);
     }
 
-    private void checkLookupException(String tenant, String namespace, PulsarClient client) {
-        try {
-            client.newProducer()
-                    .topic("persistent://" + tenant + "/" + namespace + "/1p")
-                    .create();
-        } catch (PulsarClientException t) {
-            Assert.assertTrue(t instanceof PulsarClientException.BrokerMetadataException
-                    || t instanceof PulsarClientException.LookupException);
-            Assert.assertTrue(
-                    t.getMessage().contains("The leader election has not yet been completed"));
-        }
+    private void checkLookupException(String topic, PulsarClient client) {
+        assertThatThrownBy(() -> client.newProducer()
+                .topic(topic)
+                .create())
+                .isInstanceOfAny(PulsarClientException.BrokerMetadataException.class,
+                        PulsarClientException.LookupException.class)
+                .hasMessageContaining("The leader election has not yet been completed");
     }
 
     public static class MockPulsarService extends PulsarService {
