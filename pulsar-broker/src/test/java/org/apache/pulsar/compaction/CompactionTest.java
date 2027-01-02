@@ -4338,6 +4338,58 @@ public class CompactionTest extends MockedPulsarServiceBaseTest {
         assertEquals(receiveUntilMarker(consumer, Schema.STRING, "marker"), List.of());
     }
 
+    @DataProvider
+    public Object[][] firstSnapshotBacklogChanges() {
+        return new Object[][] {{"skip"}, {"expire"}, {"clear"}};
+    }
+
+    @Test(dataProvider = "firstSnapshotBacklogChanges", timeOut = 60000)
+    public void testReaderKeepsFirstSnapshotAfterBacklogChange(String change) throws Exception {
+        String topic = newUniqueName("persistent://my-tenant/my-ns/first-snapshot");
+        ManagedLedgerImpl ledger = publishAndTrimFirstLedger(topic);
+        PersistentTopic persistentTopic = (PersistentTopic) pulsar.getBrokerService()
+                .getTopicReference(topic).orElseThrow();
+        var service = (PulsarTopicCompactionService) persistentTopic.getTopicCompactionService();
+        var cache = service.getCompactedTopic().getCompactedTopicContext().orElseThrow().getCache();
+        MessageIdData first = cache.get(0L).get(10, TimeUnit.SECONDS);
+        assertThat(ledger.getLedgersInfo()).doesNotContainKey(first.getLedgerId());
+        Position retained = ledger.getLastConfirmedEntry();
+
+        // Pause the real snapshot lookup at its first message id. Caffeine also registers a completion
+        // on the cached future, so wait for the additional dependent from the Reader's lookup.
+        var release = new CompletableFuture<MessageIdData>();
+        cache.put(0L, release);
+        int cacheDependents = release.getNumberOfDependents();
+        try (Reader<String> reader = pulsarClient.newReader(Schema.STRING).topic(topic).subscriptionName("reader")
+                .startMessageId(MessageId.earliest).readCompacted(true).receiverQueueSize(1).create();
+             Producer<String> producer = pulsarClient.newProducer(Schema.STRING).topic(topic)
+                     .enableBatching(false).create()) {
+            try {
+                Awaitility.await().until(() -> release.getNumberOfDependents() > cacheDependents);
+                PersistentSubscription subscription = persistentTopic.getSubscription("reader");
+                switch (change) {
+                    case "skip" -> subscription.skipMessages(1).get(10, TimeUnit.SECONDS);
+                    case "expire" -> assertThat(subscription.expireMessages(retained)).isTrue();
+                    case "clear" -> subscription.clearBacklog().get(10, TimeUnit.SECONDS);
+                    default -> throw new IllegalArgumentException(change);
+                }
+                assertThat(subscription.getCursor().getMarkDeletedPosition()).isEqualTo(retained);
+            } finally {
+                release.complete(first);
+            }
+
+            // Only the snapshot still contains key-0 and key-1. The last key requires returning to the
+            // original ledger, without skipping the snapshot or delivering its last entry twice.
+            producer.newMessage().key("key-3").value("value-3").send();
+            for (int i = 0; i < 4; i++) {
+                Message<String> message = reader.readNext(10, TimeUnit.SECONDS);
+                assertThat(message).as("key-%s after %s", i, change).isNotNull();
+                assertThat(message.getKey()).isEqualTo("key-" + i);
+                assertThat(message.getValue()).isEqualTo("value-" + i);
+            }
+        }
+    }
+
     @Test(timeOut = 60000)
     public void testFailoverWithMessagesOfTrimmedLedger() throws Exception {
         final String topic = newUniqueName("persistent://my-tenant/my-ns/failover-trimmed-ledger");

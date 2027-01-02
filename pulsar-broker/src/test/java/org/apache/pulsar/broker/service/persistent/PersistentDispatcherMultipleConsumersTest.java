@@ -55,6 +55,7 @@ import org.apache.pulsar.client.api.MessageId;
 import org.apache.pulsar.client.api.Producer;
 import org.apache.pulsar.client.api.Schema;
 import org.apache.pulsar.client.api.SubscriptionType;
+import org.apache.pulsar.client.impl.ConsumerImpl;
 import org.apache.pulsar.common.api.proto.MessageMetadata;
 import org.apache.pulsar.common.util.FutureUtil;
 import org.awaitility.Awaitility;
@@ -208,6 +209,66 @@ public class PersistentDispatcherMultipleConsumersTest extends SharedPulsarBaseT
             } finally {
                 getConfig().setDispatcherDispatchMessagesInSubscriptionThread(originalDispatchMode);
             }
+        }
+    }
+
+    @DataProvider
+    public Object[][] sharedSubscriptionTypes() {
+        return new Object[][] {{SubscriptionType.Shared}, {SubscriptionType.Key_Shared}};
+    }
+
+    @Test(dataProvider = "sharedSubscriptionTypes", timeOut = 60000)
+    public void testSeekDiscardsQueuedDispatchWithoutReconnect(SubscriptionType type) throws Exception {
+        boolean dispatchMode = getConfig().isDispatcherDispatchMessagesInSubscriptionThread();
+        getConfig().setDispatcherDispatchMessagesInSubscriptionThread(true);
+        try (Producer<Integer> producer = pulsarClient.newProducer(Schema.INT32).topic(newTopicName())
+                .enableBatching(false).create();
+             ConsumerImpl<Integer> consumer = (ConsumerImpl<Integer>) pulsarClient.newConsumer(Schema.INT32)
+                     .topic(producer.getTopic()).subscriptionName("sub").subscriptionType(type)
+                     .receiverQueueSize(1).subscribe()) {
+            PersistentTopic topic = (PersistentTopic) getTopic(producer.getTopic(), false).join().orElseThrow();
+            var dispatcher = (PersistentDispatcherMultipleConsumers) topic.getSubscription("sub").getDispatcher();
+            var originalConsumer = dispatcher.getConsumers().get(0);
+            // Exhaust the only permit so A is already readable when the next FLOW arrives. Blocking an
+            // initial waiting read could instead queue an empty batch at the previous max read position.
+            MessageId warmup = producer.newMessage().key("same-key").value(0).send();
+            Awaitility.await().until(() -> consumer.numMessagesInQueue() == 1 && !dispatcher.isSendInProgress());
+            MessageId first = producer.newMessage().key("same-key").value(1).send();
+            double pendingBytesBefore = pendingBytesToDispatch();
+            CountDownLatch releaseDispatch = new CountDownLatch(1);
+            Future<?> blocked = dispatcher.dispatchMessagesThread.submit(() -> {
+                assertThat(releaseDispatch.await(30, TimeUnit.SECONDS)).isTrue();
+                return null;
+            });
+            MessageId target;
+            try {
+                assertThat(consumer.receive(5, TimeUnit.SECONDS).getMessageId()).isEqualTo(warmup);
+                Awaitility.await().until(() -> dispatcher.isSendInProgress() && !dispatcher.havePendingRead);
+                assertThat(pendingBytesToDispatch()).as("nonempty dispatch queued").isGreaterThan(pendingBytesBefore);
+                target = producer.newMessage().key("same-key").value(2).send();
+                assertThat(target).isNotEqualTo(first);
+                // The position already points to B. Even a seek to the same position invalidates the queued A.
+                var position = topic.getManagedLedger().getLastConfirmedEntry();
+                assertThat(dispatcher.getCursor().getReadPosition()).isEqualTo(position);
+                dispatcher.getCursor().seek(position);
+            } finally {
+                releaseDispatch.countDown();
+                blocked.get(5, TimeUnit.SECONDS);
+            }
+            Message<Integer> next = consumer.receive(5, TimeUnit.SECONDS);
+            assertThat(next).isNotNull();
+            assertThat(next.getMessageId()).isEqualTo(target);
+            MessageId tail = producer.newMessage().key("same-key").value(3).send();
+            Message<Integer> last = consumer.receive(5, TimeUnit.SECONDS);
+            assertThat(last).isNotNull();
+            assertThat(last.getMessageId()).isEqualTo(tail);
+            assertThat(dispatcher.getConsumers()).singleElement().isSameAs(originalConsumer);
+            Awaitility.await().untilAsserted(() -> {
+                assertThat(dispatcher.isSendInProgress()).isFalse();
+                assertThat(pendingBytesToDispatch()).isEqualTo(pendingBytesBefore);
+            });
+        } finally {
+            getConfig().setDispatcherDispatchMessagesInSubscriptionThread(dispatchMode);
         }
     }
 

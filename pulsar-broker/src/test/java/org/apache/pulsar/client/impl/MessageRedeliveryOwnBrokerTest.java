@@ -18,15 +18,25 @@
  */
 package org.apache.pulsar.client.impl;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertNotNull;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import lombok.Cleanup;
+import org.apache.bookkeeper.mledger.impl.ManagedCursorImpl;
+import org.apache.bookkeeper.mledger.impl.ManagedLedgerImpl;
+import org.apache.pulsar.broker.BrokerTestUtil;
 import org.apache.pulsar.broker.service.Topic;
+import org.apache.pulsar.broker.service.persistent.PersistentTopic;
+import org.apache.pulsar.client.api.Consumer;
+import org.apache.pulsar.client.api.ConsumerBuilder;
 import org.apache.pulsar.client.api.Message;
+import org.apache.pulsar.client.api.MessageId;
+import org.apache.pulsar.client.api.MessageIdAdv;
 import org.apache.pulsar.client.api.Producer;
 import org.apache.pulsar.client.api.ProducerConsumerBase;
 import org.apache.pulsar.client.api.PulsarClient;
@@ -38,7 +48,7 @@ import org.testng.annotations.BeforeClass;
 import org.testng.annotations.Test;
 
 /**
- * Redelivery tests that replace an entry of the broker's topic map, so they run on a broker of their own.
+ * Redelivery tests that intercept storage reads or replace an entry of the broker's topic map.
  * {@link MessageRedeliveryTest} has the tests that share one.
  */
 @Test(groups = "broker-impl")
@@ -55,6 +65,68 @@ public class MessageRedeliveryOwnBrokerTest extends ProducerConsumerBase {
     @Override
     protected void cleanup() throws Exception {
         super.internalCleanup();
+    }
+
+    @Test(timeOut = 60_000)
+    public void testLateReadCannotSkipRedeliveryAfterUnload() throws Exception {
+        String topic = BrokerTestUtil.newUniqueName("persistent://my-property/my-ns/late-redelivery");
+        ConsumerBuilder<String> builder = pulsarClient.newConsumer(Schema.STRING).topic(topic)
+                .subscriptionName("sub").subscriptionType(SubscriptionType.Exclusive).receiverQueueSize(1)
+                .isAckReceiptEnabled(true).acknowledgmentGroupTime(0, TimeUnit.MILLISECONDS);
+        List<MessageId> remaining;
+        try (ConsumerImpl<String> consumer = (ConsumerImpl<String>) builder.subscribe();
+             Producer<String> producer = pulsarClient.newProducer(Schema.STRING).topic(topic)
+                     .enableBatching(false).create()) {
+            MessageId first = producer.send("A");
+            // Leave A in the one-slot queue so the broker cannot start reading B yet.
+            Awaitility.await().until(() -> consumer.numMessagesInQueue() == 1);
+            MessageIdAdv second = (MessageIdAdv) producer.send("B");
+            remaining = List.of(second, producer.send("C"), producer.send("D"));
+            PersistentTopic brokerTopic = (PersistentTopic) pulsar.getBrokerService().getTopicReference(topic)
+                    .orElseThrow();
+            ManagedLedgerImpl ledger = (ManagedLedgerImpl) brokerTopic.getManagedLedger();
+            ManagedCursorImpl cursor = (ManagedCursorImpl) brokerTopic.getSubscription("sub").getCursor();
+            ledger.getFactory().getEntryCacheManager().getEntryCache(ledger).clear();
+            CompletableFuture<Void> started = new CompletableFuture<>();
+            CompletableFuture<Void> release = new CompletableFuture<>();
+            var bookKeeper = pulsarTestContext.getMockBookKeeper();
+            var previous = bookKeeper.getReadHandleInterceptor();
+            bookKeeper.setReadHandleInterceptor((id, from, to, entries) -> {
+                if (id == second.getLedgerId() && from == second.getEntryId() && started.complete(null)) {
+                    return release.thenApply(__ -> entries);
+                }
+                return CompletableFuture.completedFuture(entries);
+            });
+            try {
+                assertThat(receiveId(consumer)).isEqualTo(first);
+                started.get(10, TimeUnit.SECONDS);
+                consumer.redeliverUnacknowledgedMessages();
+                // The rewound cursor has delivered A again, but the original read of B is still in flight.
+                Awaitility.await().until(() -> consumer.numMessagesInQueue() == 1);
+            } finally {
+                bookKeeper.setReadHandleInterceptor(previous);
+                release.complete(null);
+            }
+            Awaitility.await().until(() -> cursor.getPendingReadOpsCount() == 0);
+            MessageId redelivered = receiveId(consumer);
+            assertThat(redelivered).isEqualTo(first);
+            consumer.acknowledgeCumulative(redelivered);
+            // A late position advance would skip B here. Leave it unacknowledged for the recovery check.
+            assertThat(receiveId(consumer)).isEqualTo(second);
+        }
+
+        admin.topics().unload(topic);
+        try (Consumer<String> reopened = builder.subscribe()) {
+            for (MessageId expected : remaining) {
+                assertThat(receiveId(reopened)).isEqualTo(expected);
+            }
+        }
+    }
+
+    private static MessageId receiveId(Consumer<String> consumer) throws Exception {
+        Message<String> message = consumer.receive(10, TimeUnit.SECONDS);
+        assertThat(message).isNotNull();
+        return message.getMessageId();
     }
 
     /**
