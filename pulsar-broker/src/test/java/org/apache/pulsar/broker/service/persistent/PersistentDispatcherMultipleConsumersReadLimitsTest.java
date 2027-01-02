@@ -20,6 +20,7 @@ package org.apache.pulsar.broker.service.persistent;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.doAnswer;
@@ -46,6 +47,7 @@ import org.apache.pulsar.client.api.PulsarClient;
 import org.apache.pulsar.client.api.SubscriptionType;
 import org.apache.pulsar.client.impl.ConsumerImpl;
 import org.awaitility.Awaitility;
+import org.mockito.stubbing.Answer;
 import org.testng.Assert;
 import org.testng.annotations.AfterClass;
 import org.testng.annotations.AfterMethod;
@@ -108,10 +110,14 @@ public class PersistentDispatcherMultipleConsumersReadLimitsTest extends Produce
         BlockingQueue<Integer> requestedReadSizes = new LinkedBlockingQueue<>();
         BrokerTestInterceptor.INSTANCE.applyCursorSpyDecorator(cursor -> {
             if (subscription.equals(cursor.getName())) {
-                doAnswer(invocation -> {
-                    requestedReadSizes.add(invocation.getArgument(0));
+                Answer<Object> recordReadSize = invocation -> {
+                    requestedReadSizes.add(invocation.getArgument(1));
                     return invocation.callRealMethod();
-                }).when(cursor).asyncReadEntriesWithSkipOrWait(anyInt(), anyLong(), any(), any(), any(), any());
+                };
+                doAnswer(recordReadSize).when(cursor).asyncReadEntriesIfCurrent(
+                        any(), anyInt(), anyLong(), any(), any(), any(), any());
+                doAnswer(recordReadSize).when(cursor).readEntriesIfCurrent(
+                        any(), anyInt(), anyLong(), any(), anyBoolean());
             }
         });
         conf.setPreciseDispatcherFlowControl(preciseFlowControl);
@@ -185,9 +191,9 @@ public class PersistentDispatcherMultipleConsumersReadLimitsTest extends Produce
                 spy -> {
                     doAnswer(invocation -> {
                         List<Entry> entries = invocation.getArgument(0);
-                        PersistentDispatcherMultipleConsumers.ReadType readType = invocation.getArgument(1);
+                        Object readContext = invocation.getArgument(1);
                         int numberOfEntries = entries.size();
-                        log.info().attr("readentriescompleteWith", numberOfEntries).attr("readType", readType)
+                        log.info().attr("readentriescompleteWith", numberOfEntries).attr("readContext", readContext)
                                 .log("intercepted readEntriesComplete with entries, read type");
                         entriesReadMax.updateAndGet(current -> Math.max(current, numberOfEntries));
                         return invocation.callRealMethod();

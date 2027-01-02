@@ -39,7 +39,8 @@ public interface ReadOnlyCursor {
      *
      * @param numberOfEntriesToRead maximum number of entries to return
      * @return the list of entries
-     * @throws ManagedLedgerException
+     * @throws ManagedLedgerException.ConcurrentWaitCallbackException if another read is pending
+     * @throws ManagedLedgerException if the read otherwise fails
      */
     List<Entry> readEntries(int numberOfEntriesToRead) throws InterruptedException, ManagedLedgerException;
 
@@ -47,7 +48,8 @@ public interface ReadOnlyCursor {
      * Asynchronously read entries from the ManagedLedger.
      *
      * @param numberOfEntriesToRead maximum number of entries to return
-     * @param callback              callback object
+     * @param callback
+     *            receives {@link ManagedLedgerException.ConcurrentWaitCallbackException} if another read is pending
      * @param ctx                   opaque context
      * @param maxPosition           max position can read
      * @see #readEntries(int)
@@ -60,7 +62,8 @@ public interface ReadOnlyCursor {
      *
      * @param numberOfEntriesToRead maximum number of entries to return
      * @param maxSizeBytes          max size in bytes of the entries to return
-     * @param callback              callback object
+     * @param callback
+     *            receives {@link ManagedLedgerException.ConcurrentWaitCallbackException} if another read is pending
      * @param ctx                   opaque context
      * @param maxPosition           max position can read
      */

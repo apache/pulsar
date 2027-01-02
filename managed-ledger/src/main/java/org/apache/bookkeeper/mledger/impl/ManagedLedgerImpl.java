@@ -3236,10 +3236,41 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
     }
 
     @Override
-    public void skipNonRecoverableLedger(long ledgerId){
+    public void skipNonRecoverableLedger(long ledgerId) {
         for (ManagedCursor managedCursor : cursors) {
             managedCursor.skipNonRecoverableLedger(ledgerId);
         }
+        recordSkippedLedger(ledgerId);
+    }
+
+    boolean skipNonRecoverableLedger(long ledgerId, OpReadEntry op, Position next) {
+        // Snapshot every destination BEFORE authorizing the source read. An intervening reset
+        // or replacement must not be picked up as a fresh destination partway through the loop.
+        record Target(ManagedCursorImpl cursor, ManagedCursorImpl.ReadGeneration generation) {
+        }
+        List<Target> targets = new ArrayList<>();
+        for (ManagedCursor managedCursor : cursors) {
+            if (managedCursor instanceof ManagedCursorImpl target) {
+                targets.add(new Target(target, target.readGeneration));
+            }
+        }
+        if (!op.updateReadPosition(next)) {
+            return false;
+        }
+        for (Target target : targets) {
+            if (op.isStale()) {
+                return false;
+            }
+            ManagedCursorImpl cursor = target.cursor();
+            if (cursors.get(cursor.getName()) == cursor) {
+                cursor.skipNonRecoverableLedger(ledgerId, target.generation());
+            }
+        }
+        recordSkippedLedger(ledgerId);
+        return true;
+    }
+
+    private void recordSkippedLedger(long ledgerId) {
         if (config.getNonRecoverableDataMetricsCallback() != null) {
             config.getNonRecoverableDataMetricsCallback().onSkipNonRecoverableLedger(ledgerId);
         }
@@ -3385,6 +3416,10 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
      */
     void asyncReadEntries(OpReadEntry opReadEntry) {
         try {
+            if (opReadEntry.isStale()) {
+                opReadEntry.checkReadCompletion();
+                return;
+            }
             opReadEntry.notifyReadStarted();
             asyncReadEntriesInternal(opReadEntry);
         } catch (Throwable t) {
@@ -3856,6 +3891,10 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
 
     private void internalReadFromLedger(ReadHandle ledger, OpReadEntry opReadEntry) {
 
+        if (opReadEntry.isStale()) {
+            opReadEntry.checkReadCompletion();
+            return;
+        }
         // Perform the read
         long firstEntry = opReadEntry.readPosition.getEntryId();
         long lastEntryInLedger;
@@ -4527,7 +4566,12 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
         long nextLastEntry = min(nextEntry + (lastEntry - firstEntry), lastVisibleEntry);
         long maxSizeBytes = opReadEntry.maxSizeBytes;
         Position readAheadPosition = PositionFactory.create(ledger.getId(), nextEntry);
+        var generation = opReadEntry.generation;
         return () -> {
+            // The pooled operation may have been recycled by the inline completion.
+            if (!cursor.isCurrentRead(generation)) {
+                return;
+            }
             // The entries read ahead are expected to be read by the cursors at their position or before it, which
             // includes the cursors between this cursor and them
             IntSupplier expectedReadCount = cacheEvictionByExpectedReadCount
@@ -4874,20 +4918,28 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
         // The cursor publishes its position before notifying us. An active cursor has already been registered,
         // and any later activation will snapshot that published position, so ordinary reads need no monitor.
         if (cursor.isActive()) {
-            updateActiveCursorPosition(cursor, newPosition);
+            if (config.isCacheEvictionByMarkDeletedPosition()) {
+                updateActiveCursorPosition(cursor, newPosition);
+            } else {
+                refreshActiveCursorPosition(cursor);
+            }
             return;
         }
         // Activation snapshots the position and adds the cursor before publishing its active flag. Serialize
         // an inactive cursor's notification with those steps so it cannot be lost before the insertion.
         synchronized (activeCursors) {
-            // Waiting can make the notification's argument stale. Reconcile with the published position,
-            // and retry if an active update overtakes this snapshot before it reaches the container.
-            Position currentPosition;
-            do {
-                currentPosition = getCursorPositionForCacheEviction(cursor);
-                updateActiveCursorPosition(cursor, currentPosition);
-            } while (!currentPosition.equals(getCursorPositionForCacheEviction(cursor)));
+            refreshActiveCursorPosition(cursor);
         }
+    }
+
+    private void refreshActiveCursorPosition(ManagedCursorImpl cursor) {
+        // Reads and seeks publish under the cursor lock but notify after unlocking. Notifications can
+        // arrive out of order, and a newer update can overtake the snapshot on its way to the index.
+        Position currentPosition;
+        do {
+            currentPosition = getCursorPositionForCacheEviction(cursor);
+            updateActiveCursorPosition(cursor, currentPosition);
+        } while (!currentPosition.equals(getCursorPositionForCacheEviction(cursor)));
     }
 
     private Position getCursorPositionForCacheEviction(ManagedCursor cursor) {
@@ -4938,12 +4990,19 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
             if (waitingCursor == null) {
                 break;
             }
-            waitingCursor.notifyWaitingCursorDequeued();
-            try {
-                executor.execute(waitingCursor::notifyEntriesAvailable);
-            } catch (RejectedExecutionException e) {
-                // Termination can finish inline during shutdown. The cursor is already off the wait queue.
-                waitingCursor.notifyEntriesAvailable();
+            var registration = waitingCursor.notifyWaitingCursorDequeued();
+            if (registration != null && registration != ManagedCursorImpl.WAITING_READ_FOR_CLOSED_CURSOR) {
+                try {
+                    executor.execute(() -> waitingCursor.notifyEntriesAvailable(registration));
+                } catch (RejectedExecutionException rejected) {
+                    if (isTerminationComplete()) {
+                        // Termination can finish inline during shutdown. Only notify the dequeued registration.
+                        waitingCursor.notifyEntriesAvailable(registration);
+                    } else {
+                        waitingCursor.failWaitingRead(registration,
+                                ManagedLedgerException.getManagedLedgerException(rejected));
+                    }
+                }
             }
         }
     }

@@ -18,7 +18,6 @@
  */
 package org.apache.pulsar.broker.service.persistent;
 
-import static org.apache.bookkeeper.mledger.util.ManagedLedgerUtils.readEntriesWithSkipOrWait;
 import static org.apache.pulsar.broker.service.persistent.PersistentTopic.MESSAGE_RATE_BACKOFF_MS;
 import static org.apache.pulsar.common.protocol.Commands.DEFAULT_CONSUMER_EPOCH;
 import com.google.common.annotations.VisibleForTesting;
@@ -43,6 +42,7 @@ import org.apache.bookkeeper.mledger.ManagedLedgerException.NoMoreEntriesToReadE
 import org.apache.bookkeeper.mledger.ManagedLedgerException.TooManyRequestsException;
 import org.apache.bookkeeper.mledger.Position;
 import org.apache.bookkeeper.mledger.PositionFactory;
+import org.apache.bookkeeper.mledger.impl.EntryImpl;
 import org.apache.bookkeeper.mledger.impl.NonDurableCursorImpl;
 import org.apache.commons.lang3.tuple.Pair;
 import org.apache.pulsar.broker.service.AbstractDispatcherSingleActiveConsumer;
@@ -78,10 +78,8 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
     private Optional<DispatchRateLimiter> dispatchRateLimiter = Optional.empty();
 
     protected volatile boolean havePendingRead = false;
-    // Monotonic identity of the read that havePendingRead currently refers to. Bumped under this monitor
-    // whenever readMoreEntries issues a read; a completion mutates dispatcher state only when its captured
-    // epoch still matches, so a completion whose read was disowned by a redeliver-driven rewind + re-arm
-    // is ignored instead of clearing havePendingRead for the newer outstanding read. Guarded by "this".
+    // Bumped when issuing a read or disowning one, even when flow control prevents a replacement read.
+    // Guarded by this dispatcher's monitor.
     private long readOpEpoch = 0L;
     private Position cursorResetPosition;
 
@@ -178,6 +176,7 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
     @Override
     protected void cancelPendingRead() {
         if (havePendingRead && cursor.cancelPendingReadRequest()) {
+            readOpEpoch++;
             havePendingRead = false;
         }
     }
@@ -191,24 +190,27 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
     synchronized void readEntriesComplete(List<Entry> entries, Consumer readConsumer, long epoch,
                                           long readOpEpoch, Position originalLedgerReadPosition) {
         readEntriesComplete(entries, readConsumer, epoch, readOpEpoch, getActiveConsumerGeneration(),
-                originalLedgerReadPosition);
+                originalLedgerReadPosition, null, null);
     }
 
     private synchronized void readEntriesComplete(List<Entry> entries, Consumer readConsumer, long epoch,
                                                   long readOpEpoch, long readConsumerGeneration,
-                                                  Position originalLedgerReadPosition) {
+                                                  Position originalLedgerReadPosition, Object generation,
+                                                  Position initialSnapshotMark) {
         if (readOpEpoch != this.readOpEpoch) {
-            // Stale completion: this read was disowned by a redeliver-driven cursor rewind + re-arm
-            // (internalRedeliverUnacknowledgedMessages) that already issued a newer read. Clearing
-            // havePendingRead or dispatching here would strand the newer armed read and double-deliver;
-            // release the entries (the newer read re-delivers from the rewound position) and do nothing else.
+            // The redelivery owns the cursor now, including any new read it may already have armed.
             log.debug()
                     .attr("readConsumer", readConsumer)
                     .attr("size", entries.size())
                     .attr("staleReadOpEpoch", readOpEpoch)
                     .attr("currentReadOpEpoch", this.readOpEpoch)
                     .log("Discarding stale read completion");
-            entries.forEach(Entry::release);
+            EntryImpl.releaseDiscarded(entries);
+            return;
+        }
+        if (!CursorReadGuard.isCurrent(cursor, generation)) {
+            EntryImpl.releaseDiscarded(entries);
+            resumeAfterCursorChange(readConsumer, readConsumerGeneration);
             return;
         }
         log.debug()
@@ -217,6 +219,28 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
                 .log("Got messages");
 
         havePendingRead = false;
+        Consumer currentConsumer = getActiveConsumer();
+        if (currentConsumer == null || !consumers.contains(currentConsumer) || readConsumer != currentConsumer
+                || readConsumerGeneration != getActiveConsumerGeneration() || topic.isTransferring()) {
+            // The old owner cannot consume the new owner's first read or change its compaction boundary.
+            EntryImpl.releaseDiscarded(entries);
+            rewindCursor(currentConsumer != null ? currentConsumer.readCompacted() : readConsumer.readCompacted());
+            if (currentConsumer != null && consumers.contains(currentConsumer)) {
+                notifyActiveConsumerChanged(currentConsumer);
+                readMoreEntries(currentConsumer);
+            }
+            return;
+        }
+        if (initialSnapshotMark != null) {
+            if (entries.isEmpty() && originalLedgerReadPosition == null
+                    && cursor.getMarkDeletedPosition().compareTo(initialSnapshotMark) > 0) {
+                // A skip or backlog clear displaced the first snapshot batch. Retry from earliest
+                // so the Reader still sees keys that only exist in the compacted ledger.
+                readMoreEntries(currentConsumer);
+                return;
+            }
+            firstReadMarkDeletePosition = initialSnapshotMark;
+        }
         isFirstRead = false;
         if (originalLedgerReadPosition != null) {
             this.originalLedgerReadPosition = originalLedgerReadPosition;
@@ -233,60 +257,35 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
             readBatchSize = newReadBatchSize;
         }
 
-        Consumer currentConsumer = getActiveConsumer();
-
-        if (currentConsumer != null && currentConsumer.getAvgMessagesPerEntry() <= 0) {
+        if (currentConsumer.getAvgMessagesPerEntry() <= 0) {
             initConsumerAvgMessagesPerEntry(entries, currentConsumer);
         }
 
-        boolean activeConsumerChanged = readConsumer != currentConsumer
-                || readConsumerGeneration != getActiveConsumerGeneration();
-        if (currentConsumer == null || !consumers.contains(currentConsumer)
-                || activeConsumerChanged || topic.isTransferring()) {
-            readFailureBackoff.reduceToHalf();
-            // Active consumer has changed since the read request has been issued, or the topic is being transferred to
-            // another broker. We need to rewind the cursor and re-issue the read request for the new consumer.
-            if (currentConsumer == null) {
-                log.debug("rewind because no available consumer found");
-            } else if (!consumers.contains(currentConsumer)) {
-                log.debug("rewind because consumer is no longer connected");
-            } else if (activeConsumerChanged) {
-                log.debug("rewind because active consumer changed");
-            } else {
-                log.debug("rewind because topic is transferring");
-            }
-            entries.forEach(Entry::release);
-            rewindCursor(currentConsumer != null ? currentConsumer.readCompacted() : readConsumer.readCompacted());
-            if (currentConsumer != null && consumers.contains(currentConsumer)) {
-                notifyActiveConsumerChanged(currentConsumer);
-                readMoreEntries(currentConsumer);
-            }
-        } else {
-            if (isKeyHashRangeFiltered) {
-                dropEntriesOutsideOfKeyHashRange(entries, currentConsumer);
-            }
-            EntryBatchSizes batchSizes = EntryBatchSizes.get(entries.size());
-            SendMessageInfo sendMessageInfo = SendMessageInfo.getThreadLocal();
-            EntryBatchIndexesAcks batchIndexesAcks = EntryBatchIndexesAcks.get(entries.size());
-            try {
-                filterEntriesForConsumer(entries, batchSizes, sendMessageInfo, batchIndexesAcks, cursor, false,
-                        currentConsumer);
-            } catch (Throwable t) {
-                log.error()
-                        .attr("consumer", currentConsumer)
-                        .exception(t)
-                        .log("Filtering entries for consumer failed, reading the undispatched entries again");
-                // This callback runs in whenCompleteAsync, which swallows the exception: without handling it here,
-                // no new read would be scheduled and the undispatched entries would never reach the consumer.
-                batchSizes.recyle();
-                batchIndexesAcks.recycle();
-                recoverFromFilterFailure(entries, currentConsumer);
-                return;
-            }
-            // Filter failures retry with the same backoff as read failures.
-            readFailureBackoff.reduceToHalf();
-            dispatchEntriesToConsumer(currentConsumer, entries, batchSizes, batchIndexesAcks, sendMessageInfo, epoch);
+        if (isKeyHashRangeFiltered) {
+            dropEntriesOutsideOfKeyHashRange(entries, currentConsumer);
         }
+
+        EntryBatchSizes batchSizes = EntryBatchSizes.get(entries.size());
+        SendMessageInfo sendMessageInfo = SendMessageInfo.getThreadLocal();
+        EntryBatchIndexesAcks batchIndexesAcks = EntryBatchIndexesAcks.get(entries.size());
+        try {
+            filterEntriesForConsumer(entries, batchSizes, sendMessageInfo, batchIndexesAcks, cursor, false,
+                    currentConsumer);
+        } catch (Throwable t) {
+            log.error()
+                    .attr("consumer", currentConsumer)
+                    .exception(t)
+                    .log("Filtering entries for consumer failed, reading the undispatched entries again");
+            // This callback runs in whenCompleteAsync, which swallows the exception: without handling it here,
+            // no new read would be scheduled and the undispatched entries would never reach the consumer.
+            batchSizes.recyle();
+            batchIndexesAcks.recycle();
+            recoverFromFilterFailure(entries, currentConsumer);
+            return;
+        }
+        // Filter failures retry with the same backoff as read failures.
+        readFailureBackoff.reduceToHalf();
+        dispatchEntriesToConsumer(currentConsumer, entries, batchSizes, batchIndexesAcks, sendMessageInfo, epoch);
     }
 
     /**
@@ -418,6 +417,9 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
                     .log("Ignoring reDeliverUnAcknowledgedMessages: consumer is waiting for cursor to be rewound");
             return;
         }
+        // Cancellation only claims a parked wait. An in-flight completion can still arrive before the
+        // next FLOW, so revoke it here, independent of whether readMoreEntries can start a new read.
+        readOpEpoch++;
         cursor.cancelPendingReadRequest();
         havePendingRead = false;
         rewindCursor(consumer.readCompacted());
@@ -512,52 +514,78 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
                 // can be detected as stale (see readEntriesComplete / readEntriesFailed).
                 final long readOpEpoch = ++this.readOpEpoch;
                 final long readConsumerGeneration = getActiveConsumerGeneration();
+                final Object generation = CursorReadGuard.capture(cursor);
                 // TODO: should we pass the consumer epoch for compacted read path? See
                 //   https://github.com/apache/pulsar/issues/13690
-                final var epoch = consumer.readCompacted() ? DEFAULT_CONSUMER_EPOCH : consumer.getConsumerEpoch();
+                final boolean compacted = consumer.readCompacted();
+                final var epoch = compacted ? DEFAULT_CONSUMER_EPOCH : consumer.getConsumerEpoch();
                 final CompletableFuture<List<Entry>> entriesFuture;
-                final AtomicReference<Position> originalLedgerRead = new AtomicReference<>();
-                if (isFirstRead) {
-                    Position markDeletePosition = cursor.getMarkDeletedPosition();
-                    if (firstReadMarkDeletePosition == null) {
-                        firstReadMarkDeletePosition = markDeletePosition;
-                    } else if (!firstReadMarkDeletePosition.equals(markDeletePosition)) {
-                        // The position can move after the rewind, while the consumer has no permits. A repeated first
-                        // read would then deliver acknowledged messages again.
-                        isFirstRead = false;
-                    }
+                final AtomicReference<Position> originalLedgerRead = compacted ? new AtomicReference<>() : null;
+                Position markDeletePosition = isFirstRead ? cursor.getMarkDeletedPosition() : null;
+                if (isFirstRead && firstReadMarkDeletePosition != null
+                        && !firstReadMarkDeletePosition.equals(markDeletePosition)) {
+                    // The position can move after the rewind, while the consumer has no permits. A repeated first
+                    // read would then deliver acknowledged messages again.
+                    isFirstRead = false;
                 }
-                if (consumer.readCompacted()) {
-                    // A rejected or concurrent rollback can leave a time position on a reused subscription.
-                    boolean resetByTimestamp = isFirstRead && cursor instanceof NonDurableCursorImpl reader
-                            && reader.isResetByTimestamp()
-                            && (consumer.isRollbackRequested()
-                                || reader.wasResetFor(consumer.cnx(), consumer.consumerId()));
-                    boolean readFromEarliest = isFirstRead && !resetByTimestamp
-                            && MessageId.earliest.equals(consumer.getStartMessageId())
-                            && (!cursor.isDurable() || cursor.getName().equals(Compactor.COMPACTION_SUBSCRIPTION)
-                            || isInitialMarkDeletePosition(cursor));
+                boolean readFromEarliest = compacted && isFirstRead && shouldReadFromEarliest(consumer);
+                // Only commit a Reader's initial mark when its first snapshot batch is accepted. A failed
+                // attempt must leave the retry eligible to read the full snapshot.
+                final Position initialSnapshotMark = readFromEarliest && !cursor.isDurable()
+                        && firstReadMarkDeletePosition == null ? markDeletePosition : null;
+                if (isFirstRead && firstReadMarkDeletePosition == null && initialSnapshotMark == null) {
+                    firstReadMarkDeletePosition = markDeletePosition;
+                }
+                if (compacted) {
                     entriesFuture = CompactedTopicUtils.asyncReadCompactedEntries(topic.getTopicCompactionService(),
                             cursor, messagesToRead, bytesToRead, topic.getMaxReadPosition(), readFromEarliest, true,
-                            originalLedgerReadPosition, originalLedgerRead::set);
+                            originalLedgerReadPosition, originalLedgerRead::set, generation);
                 } else {
                     // The continuation below dispatches to our executor. With inline read completion enabled,
                     // cache hits skip the managed-ledger executor handoff and its unrelated publishing work.
-                    entriesFuture = readEntriesWithSkipOrWait(cursor, messagesToRead, bytesToRead,
-                            topic.getMaxReadPosition(), null);
+                    entriesFuture = CursorReadGuard.readEntries(cursor, generation, messagesToRead, bytesToRead,
+                            topic.getMaxReadPosition(), true);
                 }
                 entriesFuture.whenCompleteAsync((entries, e) -> {
                     if (e == null) {
                         readEntriesComplete(entries, consumer, epoch, readOpEpoch, readConsumerGeneration,
-                                originalLedgerRead.get());
+                                originalLedgerRead == null ? null : originalLedgerRead.get(), generation,
+                                initialSnapshotMark);
                     } else {
-                        readEntriesFailed(e, consumer, readOpEpoch, readConsumerGeneration);
+                        readEntriesFailed(e, consumer, readOpEpoch, readConsumerGeneration, generation);
                     }
                 }, executor);
             }
         } else {
             log.debug().attr("consumer", consumer).log("Consumer buffer is full, pause reading");
         }
+    }
+
+    // The read still owns the dispatcher's pending slot but the cursor was repositioned independently.
+    // Do not rewind it again or apply this read's compaction state, batch size or retry delay.
+    private void resumeAfterCursorChange(Consumer readConsumer, long readConsumerGeneration) {
+        havePendingRead = false;
+        Consumer current = getActiveConsumer();
+        if (current != null && consumers.contains(current) && !cursor.isClosed()) {
+            if (readConsumer != current || readConsumerGeneration != getActiveConsumerGeneration()) {
+                notifyActiveConsumerChanged(current);
+            } else if (isFirstRead && current.readCompacted()
+                    && cursor.getReadPosition().compareTo(cursor.getMarkDeletedPosition().getNext()) > 0) {
+                // A compacted rewind starts immediately after the mark-delete position. A seek past
+                // that point must take precedence over the consumer's original earliest request.
+                isFirstRead = false;
+            }
+            readMoreEntries(current);
+        }
+    }
+
+    private boolean shouldReadFromEarliest(Consumer consumer) {
+        // A rejected or concurrent rollback can leave a time position on a reused subscription.
+        boolean resetByTimestamp = cursor instanceof NonDurableCursorImpl reader && reader.isResetByTimestamp()
+                && (consumer.isRollbackRequested() || reader.wasResetFor(consumer.cnx(), consumer.consumerId()));
+        return !resetByTimestamp && MessageId.earliest.equals(consumer.getStartMessageId())
+                && (!cursor.isDurable() || cursor.getName().equals(Compactor.COMPACTION_SUBSCRIPTION)
+                || isInitialMarkDeletePosition(cursor));
     }
 
     private boolean isInitialMarkDeletePosition(ManagedCursor cursor) {
@@ -624,11 +652,11 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
     public synchronized void readEntriesFailed(Throwable throwable, Consumer consumer, long readOpEpoch) {
         // The test-only entry point captures the current generation; production callbacks use the generation
         // captured when the read was issued, while ABA coverage exercises that path through readMoreEntries().
-        readEntriesFailed(throwable, consumer, readOpEpoch, getActiveConsumerGeneration());
+        readEntriesFailed(throwable, consumer, readOpEpoch, getActiveConsumerGeneration(), null);
     }
 
     private synchronized void readEntriesFailed(Throwable throwable, Consumer consumer, long readOpEpoch,
-                                                long readConsumerGeneration) {
+                                                long readConsumerGeneration, Object generation) {
         if (readOpEpoch != this.readOpEpoch) {
             // A newer read already replaced this one. Do not let the stale callback clear its pending-read state
             // or schedule another read against the newer cursor operation.
@@ -637,6 +665,10 @@ public class PersistentDispatcherSingleActiveConsumer extends AbstractDispatcher
                     .attr("staleReadOpEpoch", readOpEpoch)
                     .attr("currentReadOpEpoch", this.readOpEpoch)
                     .log("Ignoring stale read failure");
+            return;
+        }
+        if (!CursorReadGuard.isCurrent(cursor, generation)) {
+            resumeAfterCursorChange(consumer, readConsumerGeneration);
             return;
         }
         havePendingRead = false;

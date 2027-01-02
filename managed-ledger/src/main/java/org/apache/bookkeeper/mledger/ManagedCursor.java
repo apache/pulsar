@@ -47,6 +47,14 @@ import org.apache.pulsar.common.util.FutureUtil;
  * <p/>The ManagedCursor is used to read from the ManagedLedger and to signal when the consumer is done with the
  * messages that it has read before.
  *
+ * <p>Only one read may advance this cursor at a time. A registered wait for new entries counts as a pending read.
+ * An overlapping asynchronous read fails through {@link ReadEntriesCallback#readEntriesFailed} with a
+ * {@link ManagedLedgerException.ConcurrentWaitCallbackException}, leaving the original read or wait intact.
+ *
+ * <p>A seek, rewind or successful reset completes a registered wait with an empty list. A read already in flight
+ * returns an empty list if it succeeds after being displaced. A storage failure can still reach the caller.
+ * A new read can start at the new position without waiting for the old storage request to complete.
+ *
  * <p>Depending on the completion policy in {@link ManagedLedgerConfig}, successful read callbacks may run before the
  * asynchronous read method returns, including on the calling thread for a cache hit, or on another completing thread.
  * Failure callbacks can run inline regardless of that policy. Callers must coordinate reads advancing the cursor and
@@ -213,7 +221,8 @@ public interface ManagedCursor {
      * @param numberOfEntriesToRead
      *            maximum number of entries to return
      * @return the list of entries
-     * @throws ManagedLedgerException
+     * @throws ManagedLedgerException.ConcurrentWaitCallbackException if another read or wait is pending
+     * @throws ManagedLedgerException if the read otherwise fails
      */
     List<Entry> readEntries(int numberOfEntriesToRead) throws InterruptedException, ManagedLedgerException;
 
@@ -224,7 +233,7 @@ public interface ManagedCursor {
      * @param numberOfEntriesToRead
      *            maximum number of entries to return
      * @param callback
-     *            callback object
+     *            receives {@link ManagedLedgerException.ConcurrentWaitCallbackException} if a read or wait is pending
      * @param ctx
      *            opaque context
      * @param maxPosition
@@ -242,7 +251,8 @@ public interface ManagedCursor {
      *
      * @param numberOfEntriesToRead maximum number of entries to return
      * @param maxSizeBytes          estimated maximum size in bytes of the entries to return
-     * @param callback              callback object
+     * @param callback
+     *            receives {@link ManagedLedgerException.ConcurrentWaitCallbackException} if a read or wait is pending
      * @param ctx                   opaque context
      * @param maxPosition           max position can read
      */
@@ -254,7 +264,8 @@ public interface ManagedCursor {
      *
      * @param numberOfEntriesToRead maximum number of entries to return
      * @param maxSizeBytes          max size in bytes of the entries to return
-     * @param callback              callback object
+     * @param callback
+     *            receives {@link ManagedLedgerException.ConcurrentWaitCallbackException} if a read or wait is pending
      * @param ctx                   opaque context
      * @param maxPosition           max position can read
      * @param skipCondition         predicate of read filter out
@@ -296,27 +307,30 @@ public interface ManagedCursor {
     /**
      * Read entries from the ManagedLedger, up to the specified number. The returned list can be smaller.
      *
-     * <p/>If no entries are available, the method will block until at least a new message will be persisted.
+     * <p>If no entries are available, this method waits for a new entry. A seek, rewind or successful reset
+     * can end the wait early and return an empty list.
      *
      * @param numberOfEntriesToRead
      *            maximum number of entries to return
      * @return the list of entries
-     * @throws ManagedLedgerException
+     * @throws ManagedLedgerException.ConcurrentWaitCallbackException if another read or wait is pending
+     * @throws ManagedLedgerException if the read otherwise fails
      */
     List<Entry> readEntriesOrWait(int numberOfEntriesToRead) throws InterruptedException, ManagedLedgerException;
 
     /**
      * Read entries from the ManagedLedger, up to the specified number and size.
      *
-     * <p/>
-     * If no entries are available, the method will block until at least a new message will be persisted.
+     * <p>If no entries are available, this method waits for a new entry. A seek, rewind or successful reset
+     * can end the wait early and return an empty list.
      *
      * @param maxEntries
      *            maximum number of entries to return
      * @param maxSizeBytes
      *            max size in bytes of the entries to return
      * @return the list of entries
-     * @throws ManagedLedgerException
+     * @throws ManagedLedgerException.ConcurrentWaitCallbackException if another read or wait is pending
+     * @throws ManagedLedgerException if the read otherwise fails
      */
     List<Entry> readEntriesOrWait(int maxEntries, long maxSizeBytes)
             throws InterruptedException, ManagedLedgerException;
@@ -324,14 +338,14 @@ public interface ManagedCursor {
     /**
      * Asynchronously read entries from the ManagedLedger.
      *
-     * <p/>If no entries are available, the callback will not be triggered. Instead it will be registered to wait until
-     * a new message will be persisted into the managed ledger
+     * <p>If no entries are available, the accepted read waits for a new entry. A seek, rewind or successful
+     * reset can complete the wait with an empty list.
      *
      * @see #readEntriesOrWait(int)
      * @param numberOfEntriesToRead
      *            maximum number of entries to return
      * @param callback
-     *            callback object
+     *            receives {@link ManagedLedgerException.ConcurrentWaitCallbackException} if a read or wait is pending
      * @param ctx
      *            opaque context
      * @param maxPosition
@@ -343,8 +357,8 @@ public interface ManagedCursor {
     /**
      * Asynchronously read entries from the ManagedLedger, up to the specified number and size.
      *
-     * <p/>If no entries are available, the callback will not be triggered. Instead it will be registered to wait until
-     * a new message will be persisted into the managed ledger
+     * <p>If no entries are available, the accepted read waits for a new entry. A seek, rewind or successful
+     * reset can complete the wait with an empty list.
      *
      * @see #readEntriesOrWait(int, long)
      * @param maxEntries
@@ -352,7 +366,7 @@ public interface ManagedCursor {
      * @param maxSizeBytes
      *            max size in bytes of the entries to return
      * @param callback
-     *            callback object
+     *            receives {@link ManagedLedgerException.ConcurrentWaitCallbackException} if a read or wait is pending
      * @param ctx
      *            opaque context
      * @param maxPosition
@@ -364,14 +378,14 @@ public interface ManagedCursor {
     /**
      * Asynchronously read entries from the ManagedLedger, up to the specified number and size.
      *
-     * <p/>If no entries are available, the callback will not be triggered. Instead it will be registered to wait until
-     * a new message will be persisted into the managed ledger
+     * <p>If no entries are available, the accepted read waits for a new entry. A seek, rewind or successful
+     * reset can complete the wait with an empty list.
      *
      * @see #readEntriesOrWait(int, long)
      * @param maxEntries
      *            maximum number of entries to return
      * @param callback
-     *            callback object
+     *            receives {@link ManagedLedgerException.ConcurrentWaitCallbackException} if a read or wait is pending
      * @param ctx
      *            opaque context
      * @param maxPosition
@@ -387,8 +401,8 @@ public interface ManagedCursor {
     /**
      * Asynchronously read entries from the ManagedLedger, up to the specified number and size.
      *
-     * <p/>If no entries are available, the callback will not be triggered. Instead it will be registered to wait until
-     * a new message will be persisted into the managed ledger
+     * <p>If no entries are available, the accepted read waits for a new entry. A seek, rewind or successful
+     * reset can complete the wait with an empty list.
      *
      * @see #readEntriesOrWait(int, long)
      * @param maxEntries
@@ -396,7 +410,7 @@ public interface ManagedCursor {
      * @param maxSizeBytes
      *            max size in bytes of the entries to return
      * @param callback
-     *            callback object
+     *            receives {@link ManagedLedgerException.ConcurrentWaitCallbackException} if a read or wait is pending
      * @param ctx
      *            opaque context
      * @param maxPosition
@@ -411,10 +425,10 @@ public interface ManagedCursor {
     }
 
     /**
-     * Cancel a previously scheduled asyncReadEntriesOrWait operation.
+     * Cancel a registered wait for new entries. A read already dispatched to storage cannot be cancelled here.
      *
      * @see #asyncReadEntriesOrWait(int, ReadEntriesCallback, Object, Position)
-     * @return true if the read operation was canceled or false if there was no pending operation
+     * @return true if this call cancelled a registered wait, false otherwise
      */
     boolean cancelPendingReadRequest();
 

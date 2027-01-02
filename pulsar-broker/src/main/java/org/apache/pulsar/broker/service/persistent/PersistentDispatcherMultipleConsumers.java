@@ -52,6 +52,7 @@ import org.apache.bookkeeper.mledger.ManagedLedgerException.NoMoreEntriesToReadE
 import org.apache.bookkeeper.mledger.ManagedLedgerException.TooManyRequestsException;
 import org.apache.bookkeeper.mledger.Position;
 import org.apache.bookkeeper.mledger.PositionFactory;
+import org.apache.bookkeeper.mledger.impl.EntryImpl;
 import org.apache.commons.lang3.mutable.MutableBoolean;
 import org.apache.commons.lang3.mutable.MutableInt;
 import org.apache.commons.lang3.tuple.Pair;
@@ -123,6 +124,12 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
 
     protected volatile boolean havePendingRead = false;
     protected volatile boolean havePendingReplayRead = false;
+    // A normal read and a replay can overlap. Cache one immutable context per type and generation,
+    // under this monitor, so the cursor callback and its queued dispatch retain the same identity.
+    private static final ReadContext NORMAL_READ = new ReadContext(ReadType.Normal, null);
+    private static final ReadContext REPLAY_READ = new ReadContext(ReadType.Replay, null);
+    private ReadContext normalRead = NORMAL_READ;
+    private ReadContext replayRead = REPLAY_READ;
     // Positions removed from the replay queue while a yielded normal read is in flight, recorded so
     // that the read's skip predicate still excludes a position that a concurrent replay dispatch
     // drained after the read started. Null unless a yielded read is pending. Volatile so a replay
@@ -183,6 +190,18 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
     protected enum ReadType {
         Normal, Replay
     }
+
+    private record ReadContext(ReadType type, Object generation) {
+        ReadContext capture(ManagedCursor cursor) {
+            Object current = CursorReadGuard.capture(cursor);
+            return generation == current ? this : new ReadContext(type, current);
+        }
+
+        Object callbackContext() {
+            return generation == null ? type : this;
+        }
+    }
+
     private volatile long readMoreEntriesCallCount;
 
     public PersistentDispatcherMultipleConsumers(PersistentTopic topic, ManagedCursor cursor,
@@ -535,13 +554,14 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
                                 || replayRemoved.contains(position.getLedgerId(), position.getEntryId());
                         skipCondition = skipCondition == null ? replayOwned : skipCondition.or(replayOwned);
                     }
+                    normalRead = normalRead.capture(cursor);
                     updateMinReplayedPosition();
                     onReadStarted(ReadType.Normal);
                     readStarted = true;
 
                     messagesToRead = Math.min(messagesToRead, getMaxEntriesReadLimit());
-                    cursor.asyncReadEntriesWithSkipOrWait(messagesToRead, bytesToRead, this, ReadType.Normal,
-                            topic.getMaxReadPosition(), skipCondition);
+                    CursorReadGuard.readWithSkipOrWait(cursor, normalRead.generation, messagesToRead, bytesToRead,
+                            this, normalRead.callbackContext(), topic.getMaxReadPosition(), skipCondition);
                 } catch (Throwable failure) {
                     // Nothing else would ever clear the flag after this failure (issue #26454).
                     handleReadSchedulingFailure(failure, ReadType.Normal, readStarted);
@@ -560,6 +580,8 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
                 .attr("consumerCount", consumerList.size())
                 .log("Schedule replay of messages for consumers");
         markNormalReadStarved();
+        ReadContext read = replayRead.capture(cursor);
+        replayRead = read;
         havePendingReplayRead = true;
         Set<? extends Position> deletedMessages;
         boolean readStarted = false;
@@ -573,6 +595,10 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
         } catch (Throwable failure) {
             // Nothing else would ever clear the flag after this failure (issue #26454).
             handleReadSchedulingFailure(failure, ReadType.Replay, readStarted);
+            return;
+        }
+        // An inline callback or a concurrent reset may have moved the cursor to a different generation.
+        if (!CursorReadGuard.isCurrent(cursor, read.generation)) {
             return;
         }
         // clear already acked positions from replay bucket
@@ -614,9 +640,11 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
             // The failure may have happened after the read was already registered inside the
             // managed cursor to wait for new entries: cancel it so the cleared flag cannot leave
             // the cursor waiting.
+            normalRead = NORMAL_READ;
             cursor.cancelPendingReadRequest();
         } else {
             havePendingReplayRead = false;
+            replayRead = REPLAY_READ;
         }
         if (readStarted) {
             onReadEnded(readType);
@@ -853,11 +881,13 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
     }
 
     protected Set<? extends Position> asyncReplayEntries(Set<? extends Position> positions) {
-        return cursor.asyncReplayEntries(positions, this, ReadType.Replay);
+        return CursorReadGuard.replay(cursor, replayRead.generation, positions, this,
+                replayRead.callbackContext(), false);
     }
 
     protected Set<? extends Position> asyncReplayEntriesInOrder(Set<? extends Position> positions) {
-        return cursor.asyncReplayEntries(positions, this, ReadType.Replay, true);
+        return CursorReadGuard.replay(cursor, replayRead.generation, positions, this,
+                replayRead.callbackContext(), true);
     }
 
     @Override
@@ -957,6 +987,7 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
     @Override
     protected synchronized void cancelPendingRead() {
         if (havePendingRead && cursor.cancelPendingReadRequest()) {
+            normalRead = NORMAL_READ;
             havePendingRead = false;
             replayRemovedDuringYieldedRead = null;
             onReadEnded(ReadType.Normal);
@@ -995,14 +1026,36 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
         }
     }
 
-    @Override
-    public final synchronized void readEntriesComplete(List<Entry> entries, Object ctx) {
-        ReadType readType = (ReadType) ctx;
-        if (readType == ReadType.Normal) {
+    private ReadContext finishPendingRead(Object ctx) {
+        if (ctx == ReadType.Normal || (ctx == normalRead && havePendingRead)) {
             havePendingRead = false;
             replayRemovedDuringYieldedRead = null;
-        } else {
+            return normalRead;
+        }
+        if (ctx == ReadType.Replay || (ctx == replayRead && havePendingReplayRead)) {
             havePendingReplayRead = false;
+            return replayRead;
+        }
+        // The read was disowned (e.g. a scheduling failure). Never clear a newer pending slot.
+        return null;
+    }
+
+    @Override
+    public final synchronized void readEntriesComplete(List<Entry> entries, Object ctx) {
+        ReadContext read = finishPendingRead(ctx);
+        if (read == null) {
+            EntryImpl.releaseDiscarded(entries);
+            return;
+        }
+        ReadType readType = read.type;
+        if (shouldRewindBeforeReadingOrReplaying || !CursorReadGuard.isCurrent(cursor, read.generation)) {
+            // The next pass owns the new position. Pair onReadStarted even for a discarded Key_Shared replay.
+            EntryImpl.releaseDiscarded(entries);
+            onReadEnded(readType);
+            if (!cursor.isClosed()) {
+                readMoreEntriesAsync();
+            }
+            return;
         }
 
         if (readBatchSize < serviceConfig.getDispatcherMaxReadBatchSize()) {
@@ -1016,16 +1069,6 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
         }
 
         readFailureBackoff.reduceToHalf();
-
-        if (shouldRewindBeforeReadingOrReplaying) {
-            // All consumers got disconnected before the completion of the read operation. A replay read's entries
-            // are discarded too: the redelivery queue was cleared, and the rewind reads them again. The next read
-            // rewinds the cursor once no read is pending.
-            entries.forEach(Entry::release);
-            onReadEnded(readType);
-            readMoreEntriesAsync();
-            return;
-        }
 
         log.debug()
                 .attr("entryCount", entries.size())
@@ -1044,26 +1087,28 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
             acquireSendInProgress();
             onDispatchQueued(readType);
             pendingDispatches++;
-            dispatchMessagesThread.execute(() -> {
-                handleSendingMessagesAndReadingMore(readType, entries, false, totalBytesSize);
-            });
+            dispatchMessagesThread.execute(() ->
+                    handleSendingMessagesAndReadingMore(read, entries, false, totalBytesSize));
         } else {
-            handleSendingMessagesAndReadingMore(readType, entries, true, totalBytesSize);
+            handleSendingMessagesAndReadingMore(read, entries, true, totalBytesSize);
         }
     }
 
-    private synchronized void handleSendingMessagesAndReadingMore(ReadType readType, List<Entry> entries,
+    private synchronized void handleSendingMessagesAndReadingMore(ReadContext read, List<Entry> entries,
                                                                   boolean needAcquireSendInProgress,
                                                                   long totalBytesSize) {
+        ReadType readType = read.type;
         boolean triggerReadingMore;
         try {
-            if (shouldRewindBeforeReadingOrReplaying) {
-                // All consumers disconnected after this read queued its dispatch. The rewind will read its entries
-                // again, so don't send them to the replacement consumer as well.
-                entries.forEach(Entry::release);
+            if (!needAcquireSendInProgress
+                    && (shouldRewindBeforeReadingOrReplaying || !CursorReadGuard.isCurrent(cursor, read.generation))) {
+                // A rewind can occur while this dispatch is queued on the subscription thread.
+                EntryImpl.releaseDiscarded(entries);
                 onDispatchDiscarded(readType);
                 releaseSendInProgress();
-                readMoreEntriesAsync();
+                if (!cursor.isClosed()) {
+                    readMoreEntriesAsync();
+                }
                 return;
             }
             triggerReadingMore = sendMessagesToConsumers(readType, entries, needAcquireSendInProgress);
@@ -1416,17 +1461,21 @@ public class PersistentDispatcherMultipleConsumers extends AbstractPersistentDis
 
     @Override
     public synchronized void readEntriesFailed(ManagedLedgerException exception, Object ctx) {
-        ReadType readType = (ReadType) ctx;
         // Clear the pending read flag before anything that might throw, as readEntriesComplete does:
         // if this callback dies midway, nothing would ever clear the flag again and the dispatcher
         // would stall until the topic is unloaded (issue #26454).
-        if (readType == ReadType.Normal) {
-            havePendingRead = false;
-            replayRemovedDuringYieldedRead = null;
-        } else {
-            havePendingReplayRead = false;
+        ReadContext read = finishPendingRead(ctx);
+        if (read == null) {
+            return;
         }
+        ReadType readType = read.type;
         onReadEnded(readType);
+        if (shouldRewindBeforeReadingOrReplaying || !CursorReadGuard.isCurrent(cursor, read.generation)) {
+            if (!cursor.isClosed()) {
+                readMoreEntriesAsync();
+            }
+            return;
+        }
 
         long waitTimeMillis = readFailureBackoff.next().toMillis();
 

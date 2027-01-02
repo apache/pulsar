@@ -19,8 +19,6 @@
 package org.apache.pulsar.compaction;
 
 import static com.google.common.base.Preconditions.checkArgument;
-import static org.apache.bookkeeper.mledger.util.ManagedLedgerUtils.readEntries;
-import static org.apache.bookkeeper.mledger.util.ManagedLedgerUtils.readEntriesWithSkipOrWait;
 import com.google.common.annotations.Beta;
 import java.util.ArrayList;
 import java.util.List;
@@ -31,7 +29,10 @@ import org.apache.bookkeeper.mledger.Entry;
 import org.apache.bookkeeper.mledger.ManagedCursor;
 import org.apache.bookkeeper.mledger.Position;
 import org.apache.bookkeeper.mledger.PositionFactory;
+import org.apache.bookkeeper.mledger.impl.EntryImpl;
 import org.apache.commons.collections4.CollectionUtils;
+import org.apache.pulsar.broker.service.persistent.CursorReadGuard;
+import org.apache.pulsar.common.util.FutureUtil;
 import org.jspecify.annotations.Nullable;
 
 public class CompactedTopicUtils {
@@ -65,16 +66,24 @@ public class CompactedTopicUtils {
             TopicCompactionService topicCompactionService, ManagedCursor cursor, int maxEntries,
             long bytesToRead, Position maxReadPosition, boolean readFromEarliest, boolean wait,
             @Nullable Position originalLedgerReadPosition, @Nullable Consumer<Position> onOriginalLedgerRead) {
+        return asyncReadCompactedEntries(topicCompactionService, cursor, maxEntries, bytesToRead, maxReadPosition,
+                readFromEarliest, wait, originalLedgerReadPosition, onOriginalLedgerRead,
+                CursorReadGuard.capture(cursor));
+    }
+
+    /** Use the same generation at admission, when advancing the compacted read and at dispatcher completion. */
+    @Beta
+    public static CompletableFuture<List<Entry>> asyncReadCompactedEntries(
+            TopicCompactionService topicCompactionService, ManagedCursor cursor, int maxEntries,
+            long bytesToRead, Position maxReadPosition, boolean readFromEarliest, boolean wait,
+            @Nullable Position originalLedgerReadPosition, @Nullable Consumer<Position> onOriginalLedgerRead,
+            Object generation) {
         Objects.requireNonNull(topicCompactionService);
         Objects.requireNonNull(cursor);
         checkArgument(maxEntries > 0);
 
-        final Position readPosition;
-        if (readFromEarliest) {
-            readPosition = PositionFactory.EARLIEST;
-        } else {
-            readPosition = cursor.getReadPosition();
-        }
+        final Position expected = cursor.getReadPosition();
+        final Position readPosition = readFromEarliest ? PositionFactory.EARLIEST : expected;
 
         // Fall back to the compacted ledger only if retention removed unread entries.
         Position reached = originalLedgerReadPosition;
@@ -83,25 +92,39 @@ public class CompactedTopicUtils {
         }
         final Position originalLedgerLimit = reached == null ? null : originalLedgerLimit(cursor, reached);
         if (originalLedgerLimit != null && readPosition.compareTo(originalLedgerLimit) >= 0) {
-            return readOriginalLedger(cursor, maxEntries, bytesToRead, maxReadPosition, wait);
+            return CursorReadGuard.readEntries(cursor, generation, maxEntries, bytesToRead, maxReadPosition, wait);
         }
 
         CompletableFuture<Position> lastCompactedPositionFuture = topicCompactionService.getLastCompactedPosition();
 
         return lastCompactedPositionFuture.thenCompose(lastCompactedPosition -> {
+            if (!CursorReadGuard.isCurrent(cursor, generation)) {
+                return CompletableFuture.completedFuture(List.of());
+            }
             if (lastCompactedPosition == null
                     || readPosition.compareTo(
                     lastCompactedPosition.getLedgerId(), lastCompactedPosition.getEntryId()) > 0) {
-                if (onOriginalLedgerRead != null) {
-                    onOriginalLedgerRead.accept(cursor.getReadPosition());
-                }
-                return readOriginalLedger(cursor, maxEntries, bytesToRead, maxReadPosition, wait);
+                // The horizon lookup may outlive a rewind. Admission to the original ledger must be conditional too.
+                var read = CursorReadGuard.readEntries(cursor, generation, maxEntries, bytesToRead,
+                        maxReadPosition, wait);
+                return onOriginalLedgerRead == null ? read : read.thenApply(entries -> {
+                    if (!CursorReadGuard.isCurrent(cursor, generation)) {
+                        EntryImpl.releaseDiscarded(entries);
+                        return List.of();
+                    }
+                    notifyIfPastHorizon(expected, lastCompactedPosition, onOriginalLedgerRead, entries);
+                    return entries;
+                });
             }
 
             int numberOfEntriesToRead = cursor.applyMaxSizeCap(maxEntries, bytesToRead);
 
             return topicCompactionService.readCompactedEntries(readPosition, numberOfEntriesToRead)
                     .thenApply(entries -> {
+                        if (!CursorReadGuard.isCurrent(cursor, generation)) {
+                            EntryImpl.releaseDiscarded(entries);
+                            return List.of();
+                        }
                         if (CollectionUtils.isEmpty(entries)) {
                             Position seekToPosition = lastCompactedPosition.getNext();
                             if (originalLedgerLimit != null && seekToPosition.compareTo(originalLedgerLimit) > 0) {
@@ -110,8 +133,11 @@ public class CompactedTopicUtils {
                             if (readPosition.compareTo(seekToPosition.getLedgerId(), seekToPosition.getEntryId()) > 0) {
                                 seekToPosition = readPosition;
                             }
-                            cursor.seek(seekToPosition);
-                            notifyIfPastHorizon(seekToPosition, lastCompactedPosition, onOriginalLedgerRead);
+                            if (CursorReadGuard.advanceCompactedRead(cursor, generation, expected, seekToPosition,
+                                    false, 0, 0)) {
+                                notifyIfPastHorizon(seekToPosition, lastCompactedPosition, onOriginalLedgerRead,
+                                        entries);
+                            }
                             return entries;
                         }
 
@@ -128,7 +154,8 @@ public class CompactedTopicUtils {
                                 }
                             }
                             if (result.isEmpty()) {
-                                cursor.seek(originalLedgerLimit, true);
+                                CursorReadGuard.advanceCompactedRead(cursor, generation, expected, originalLedgerLimit,
+                                        true, 0, 0);
                                 return result;
                             }
                         }
@@ -140,23 +167,15 @@ public class CompactedTopicUtils {
                         for (Entry entry : result) {
                             entriesSize += entry.getLength();
                         }
-                        cursor.updateReadStats(result.size(), entriesSize);
-
-                        cursor.seek(nextPosition, true);
-                        notifyIfPastHorizon(nextPosition, lastCompactedPosition, onOriginalLedgerRead);
+                        if (!CursorReadGuard.advanceCompactedRead(cursor, generation, expected, nextPosition,
+                                true, result.size(), entriesSize)) {
+                            EntryImpl.releaseDiscarded(result);
+                            return List.of();
+                        }
+                        notifyIfPastHorizon(nextPosition, lastCompactedPosition, onOriginalLedgerRead, result);
                         return result;
                     });
         });
-    }
-
-    private static CompletableFuture<List<Entry>> readOriginalLedger(ManagedCursor cursor, int maxEntries,
-                                                                     long bytesToRead, Position maxReadPosition,
-                                                                     boolean wait) {
-        if (wait) {
-            return readEntriesWithSkipOrWait(cursor, maxEntries, bytesToRead, maxReadPosition, null);
-        } else {
-            return readEntries(cursor, maxEntries, bytesToRead, maxReadPosition);
-        }
     }
 
     // Unlike the reads of the original ledger, the reads of the compacted ledger don't skip the entries that the
@@ -177,10 +196,16 @@ public class CompactedTopicUtils {
     }
 
     // The snapshot ends when the cursor moves past the horizon: the next read goes to the original ledger.
-    private static void notifyIfPastHorizon(Position nextReadPosition, Position lastCompactedPosition,
-                                            @Nullable Consumer<Position> onOriginalLedgerRead) {
-        if (onOriginalLedgerRead != null && nextReadPosition.compareTo(lastCompactedPosition) > 0) {
-            onOriginalLedgerRead.accept(nextReadPosition);
+    private static void notifyIfPastHorizon(Position position, @Nullable Position horizon,
+                                            @Nullable Consumer<Position> onOriginalLedgerRead, List<Entry> entries) {
+        if (onOriginalLedgerRead != null && (horizon == null || position.compareTo(horizon) > 0)) {
+            try {
+                onOriginalLedgerRead.accept(position);
+            } catch (Throwable error) {
+                // A failed notification completes the read exceptionally, so the caller never owns the batch.
+                EntryImpl.releaseDiscarded(entries);
+                throw FutureUtil.wrapToCompletionException(error);
+            }
         }
     }
 

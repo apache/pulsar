@@ -24,6 +24,7 @@ import static org.apache.pulsar.compaction.Compactor.COMPACTION_SUBSCRIPTION;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.Mockito.anyLong;
 import static org.mockito.Mockito.doAnswer;
@@ -80,6 +81,7 @@ import org.apache.bookkeeper.mledger.ManagedLedgerException;
 import org.apache.bookkeeper.mledger.ManagedLedgerInfo;
 import org.apache.bookkeeper.mledger.Position;
 import org.apache.bookkeeper.mledger.PositionFactory;
+import org.apache.bookkeeper.mledger.impl.ManagedCursorImpl;
 import org.apache.bookkeeper.mledger.impl.ManagedLedgerFactoryImpl;
 import org.apache.bookkeeper.mledger.impl.ManagedLedgerImpl;
 import org.apache.bookkeeper.mledger.impl.MetaStore;
@@ -3056,7 +3058,7 @@ public class CompactionTest extends MockedPulsarServiceBaseTest {
                 (PersistentTopic) pulsar.getBrokerService().getTopic(topicName, false).join().get();
         ManagedLedgerImpl ml = (ManagedLedgerImpl) persistentTopic.getManagedLedger();
         ManagedCursor compactionCursor = ml.openCursor(COMPACTION_SUBSCRIPTION);
-        ManagedCursor spyCompactionCursor = spy(compactionCursor);
+        ManagedCursorImpl spyCompactionCursor = spy((ManagedCursorImpl) compactionCursor);
         CountDownLatch delayReadSignal = new CountDownLatch(1);
         Answer answer = new Answer() {
             @Override
@@ -3069,8 +3071,8 @@ public class CompactionTest extends MockedPulsarServiceBaseTest {
                 any(AsyncCallbacks.ReadEntriesCallback.class), any(), any(Position.class));
         doAnswer(answer).when(spyCompactionCursor).asyncReadEntries(anyInt(), anyLong(),
                 any(AsyncCallbacks.ReadEntriesCallback.class), any(), any(Position.class));
-        doAnswer(answer).when(spyCompactionCursor).asyncReadEntriesOrWait(anyInt(), anyLong(),
-                any(AsyncCallbacks.ReadEntriesCallback.class), any(), any(Position.class));
+        doAnswer(answer).when(spyCompactionCursor).readEntriesIfCurrent(
+                any(), anyInt(), anyLong(), any(Position.class), anyBoolean());
         ml.getCursors().removeCursor(COMPACTION_SUBSCRIPTION);
         ml.getCursors().add(spyCompactionCursor, ml.getLastConfirmedEntry());
 
@@ -4334,6 +4336,58 @@ public class CompactionTest extends MockedPulsarServiceBaseTest {
             assertEquals(receiveKeys(consumer, 3), List.of("key-0", "key-1", "key-2"));
         }
         assertEquals(receiveUntilMarker(consumer, Schema.STRING, "marker"), List.of());
+    }
+
+    @DataProvider
+    public Object[][] firstSnapshotBacklogChanges() {
+        return new Object[][] {{"skip"}, {"expire"}, {"clear"}};
+    }
+
+    @Test(dataProvider = "firstSnapshotBacklogChanges", timeOut = 60000)
+    public void testReaderKeepsFirstSnapshotAfterBacklogChange(String change) throws Exception {
+        String topic = newUniqueName("persistent://my-tenant/my-ns/first-snapshot");
+        ManagedLedgerImpl ledger = publishAndTrimFirstLedger(topic);
+        PersistentTopic persistentTopic = (PersistentTopic) pulsar.getBrokerService()
+                .getTopicReference(topic).orElseThrow();
+        var service = (PulsarTopicCompactionService) persistentTopic.getTopicCompactionService();
+        var cache = service.getCompactedTopic().getCompactedTopicContext().orElseThrow().getCache();
+        MessageIdData first = cache.get(0L).get(10, TimeUnit.SECONDS);
+        assertThat(ledger.getLedgersInfo()).doesNotContainKey(first.getLedgerId());
+        Position retained = ledger.getLastConfirmedEntry();
+
+        // Pause the real snapshot lookup at its first message id. Caffeine also registers a completion
+        // on the cached future, so wait for the additional dependent from the Reader's lookup.
+        var release = new CompletableFuture<MessageIdData>();
+        cache.put(0L, release);
+        int cacheDependents = release.getNumberOfDependents();
+        try (Reader<String> reader = pulsarClient.newReader(Schema.STRING).topic(topic).subscriptionName("reader")
+                .startMessageId(MessageId.earliest).readCompacted(true).receiverQueueSize(1).create();
+             Producer<String> producer = pulsarClient.newProducer(Schema.STRING).topic(topic)
+                     .enableBatching(false).create()) {
+            try {
+                Awaitility.await().until(() -> release.getNumberOfDependents() > cacheDependents);
+                PersistentSubscription subscription = persistentTopic.getSubscription("reader");
+                switch (change) {
+                    case "skip" -> subscription.skipMessages(1).get(10, TimeUnit.SECONDS);
+                    case "expire" -> assertThat(subscription.expireMessages(retained)).isTrue();
+                    case "clear" -> subscription.clearBacklog().get(10, TimeUnit.SECONDS);
+                    default -> throw new IllegalArgumentException(change);
+                }
+                assertThat(subscription.getCursor().getMarkDeletedPosition()).isEqualTo(retained);
+            } finally {
+                release.complete(first);
+            }
+
+            // Only the snapshot still contains key-0 and key-1. The last key requires returning to the
+            // original ledger, without skipping the snapshot or delivering its last entry twice.
+            producer.newMessage().key("key-3").value("value-3").send();
+            for (int i = 0; i < 4; i++) {
+                Message<String> message = reader.readNext(10, TimeUnit.SECONDS);
+                assertThat(message).as("key-%s after %s", i, change).isNotNull();
+                assertThat(message.getKey()).isEqualTo("key-" + i);
+                assertThat(message.getValue()).isEqualTo("value-" + i);
+            }
+        }
     }
 
     @Test(timeOut = 60000)

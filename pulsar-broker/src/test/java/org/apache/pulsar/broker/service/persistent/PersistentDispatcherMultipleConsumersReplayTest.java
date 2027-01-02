@@ -102,8 +102,7 @@ public class PersistentDispatcherMultipleConsumersReplayTest extends MockedBookK
         topic = new PersistentTopic(TOPIC, ledger, pulsarTestContext.getBrokerService());
         // Open the cursor after topic construction so the topic does not auto-create a second
         // subscription sharing this cursor.
-        // Spied so a test can fail a scheduling attempt after the cursor has registered a wait-read.
-        cursor = spy((ManagedCursorImpl) ledger.openCursor("sub"));
+        cursor = (ManagedCursorImpl) ledger.openCursor("sub");
         // The dispatcher field is assigned after the subscription: the override below is only
         // evaluated when the first consumer is added, so it hands the spied dispatcher to the
         // real subscription lifecycle (see the seam's javadoc on PersistentSubscription).

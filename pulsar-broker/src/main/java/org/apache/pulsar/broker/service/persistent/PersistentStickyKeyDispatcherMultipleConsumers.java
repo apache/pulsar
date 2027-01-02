@@ -1020,7 +1020,7 @@ public class PersistentStickyKeyDispatcherMultipleConsumers extends PersistentDi
 
     @Override
     protected Set<? extends Position> asyncReplayEntries(Set<? extends Position> positions) {
-        return cursor.asyncReplayEntries(positions, this, ReadType.Replay, true);
+        return asyncReplayEntriesInOrder(positions);
     }
 
     public KeySharedMode getKeySharedMode() {

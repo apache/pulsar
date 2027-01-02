@@ -1064,6 +1064,83 @@ public class PersistentTopicTest extends BrokerTestBase {
         assertThat(admin.topics().getSubscriptions(topicName)).isEmpty();
     }
 
+    @Test(timeOut = 90000)
+    public void testReplayInFlightDuringFailedSubscriptionDeletion() throws Exception {
+        String topicName = "persistent://prop/ns-abc/replay-during-deletion-" + UUID.randomUUID();
+        String subscriptionName = "sub";
+        try (Producer<String> producer = pulsarClient.newProducer(Schema.STRING).topic(topicName)
+                .enableBatching(false).create();
+             Consumer<String> consumer = pulsarClient.newConsumer(Schema.STRING).topic(topicName)
+                     .subscriptionName(subscriptionName).subscriptionType(SubscriptionType.Shared)
+                     .isAckReceiptEnabled(true).subscribe()) {
+            PersistentTopic topic = (PersistentTopic) pulsar.getBrokerService().getTopicReference(topicName)
+                    .orElseThrow();
+            ManagedLedgerImpl ledger = (ManagedLedgerImpl) topic.getManagedLedger();
+            PersistentDispatcherMultipleConsumers dispatcher = (PersistentDispatcherMultipleConsumers)
+                    topic.getSubscription(subscriptionName).getDispatcher();
+            var originalConsumer = dispatcher.getConsumers().get(0);
+            MessageId firstId = producer.send("first");
+            Message<String> first = consumer.receive(10, TimeUnit.SECONDS);
+            assertThat(first).isNotNull();
+            assertThat(first.getMessageId()).isEqualTo(firstId);
+
+            // Only the replay needs to read this position again. Keep its storage result until reconnect.
+            Position position = ledger.getLastConfirmedEntry();
+            ledger.getFactory().getEntryCacheManager().getEntryCache(ledger).clear();
+            var bookKeeper = pulsarTestContext.getMockBookKeeper();
+            var previous = bookKeeper.getReadHandleInterceptor();
+            CompletableFuture<Void> started = new CompletableFuture<>();
+            CompletableFuture<Void> release = new CompletableFuture<>();
+            bookKeeper.setReadHandleInterceptor((id, from, to, entries) -> {
+                if (id == position.getLedgerId() && from == position.getEntryId() && started.complete(null)) {
+                    return release.thenApply(__ -> entries);
+                }
+                return CompletableFuture.completedFuture(entries);
+            });
+            try {
+                consumer.redeliverUnacknowledgedMessages();
+                started.get(10, TimeUnit.SECONDS);
+                assertThat(dispatcher.havePendingReplayRead).isTrue();
+
+                String cursorPath = "/managed-ledgers/" + ledger.getName() + "/" + Codec.encode(subscriptionName);
+                CompletableFuture<Void> deleteAttempted = new CompletableFuture<>();
+                mockZooKeeper.failConditional(KeeperException.Code.BADVERSION, (operation, path) ->
+                        operation == MockZooKeeper.Op.DELETE && path.equals(cursorPath)
+                                && deleteAttempted.complete(null));
+                assertThatThrownBy(() -> admin.topics().deleteSubscription(topicName, subscriptionName, true))
+                        .isInstanceOf(PulsarAdminException.class);
+                assertThat(deleteAttempted).isDone();
+                Awaitility.await().untilAsserted(() -> {
+                    var consumers = List.copyOf(dispatcher.getConsumers());
+                    assertThat(consumers).singleElement().isNotSameAs(originalConsumer);
+                    assertThat(consumers.get(0).getAvailablePermits()).isPositive();
+                });
+                assertThat(dispatcher.havePendingReplayRead).isTrue();
+            } finally {
+                bookKeeper.setReadHandleInterceptor(previous);
+                release.complete(null);
+            }
+
+            // No second redelivery request or publication should be needed to recover the unacknowledged entry.
+            Message<String> replayed = consumer.receive(10, TimeUnit.SECONDS);
+            assertThat(replayed).isNotNull();
+            assertThat(replayed.getMessageId()).isEqualTo(firstId);
+            MessageId secondId = producer.send("second");
+            Message<String> second = consumer.receive(10, TimeUnit.SECONDS);
+            assertThat(second).isNotNull();
+            assertThat(second.getMessageId()).isEqualTo(secondId);
+            consumer.acknowledge(replayed);
+            consumer.acknowledge(second);
+
+            admin.topics().unload(topicName);
+            MessageId thirdId = producer.send("third");
+            Message<String> third = consumer.receive(10, TimeUnit.SECONDS);
+            assertThat(third).isNotNull();
+            assertThat(third.getMessageId()).isEqualTo(thirdId);
+            consumer.acknowledge(third);
+        }
+    }
+
     @Test
     public void testAddWaitingCursorsForNonDurable() throws Exception {
         final String ns = "prop/ns-test-" + UUID.randomUUID();
