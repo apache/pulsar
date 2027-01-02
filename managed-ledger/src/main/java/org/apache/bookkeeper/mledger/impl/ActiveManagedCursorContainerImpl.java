@@ -378,24 +378,36 @@ public class ActiveManagedCursorContainerImpl implements ActiveManagedCursorCont
 
     @Override
     public void updateCursor(ManagedCursor cursor, Position newPosition) {
-        requireNonNull(cursor);
+        updatePosition(cursor, newPosition, null);
+    }
 
+    @Override
+    public Pair<Position, Position> refreshReadPosition(ManagedCursorImpl cursor) {
+        updatePosition(cursor, null, cursor);
+        return null;
+    }
+
+    private void updatePosition(ManagedCursor cursor, Position newPosition, ManagedCursorImpl readCursor) {
+        String name = requireNonNull(cursor).getName();
         long stamp = rwLock.writeLock();
         try {
-            Node node = cursors.get(cursor.getName());
+            Node node = cursors.get(name);
             if (node == null || node.cursor != cursor) {
                 return;
             }
+            if (readCursor != null) {
+                newPosition = readCursor.readPosition;
+            }
             if (newPosition == null) {
                 if (node.position != null) {
-                    pendingRemovedCursors.put(cursor.getName(), node);
+                    pendingRemovedCursors.put(name, node);
                     node.pendingRemove = true;
                 }
                 node.pendingPosition = null;
             } else {
                 if (node.pendingRemove) {
                     node.pendingRemove = false;
-                    pendingRemovedCursors.remove(cursor.getName());
+                    pendingRemovedCursors.remove(name);
                 }
                 // position changed, mark the node as pending
                 queuePositionUpdate(node, newPosition);
@@ -861,7 +873,7 @@ public class ActiveManagedCursorContainerImpl implements ActiveManagedCursorCont
         try {
             processPendingPositions();
             Node node = cursors.get(cursor.getName());
-            if (node == null || node.position == null) {
+            if (node == null || node.cursor != cursor || node.position == null) {
                 return 0;
             }
             return node.numberOfCursorsAtSamePositionOrBefore.intValue();

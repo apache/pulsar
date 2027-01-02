@@ -2158,7 +2158,7 @@ public class ManagedCursorImpl implements ManagedCursor {
             return;
         }
         synchronized (activityLock) {
-            if (!isActive && !alwaysInactive) {
+            if (!isActive && !alwaysInactive && !isClosed()) {
                 ledger.activateCursor(this);
                 isActive = true;
             }
