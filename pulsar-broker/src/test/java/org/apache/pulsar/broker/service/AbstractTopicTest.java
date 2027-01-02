@@ -119,6 +119,22 @@ public class AbstractTopicTest {
     }
 
     @Test
+    public void testWaitForExclusiveDoesNotQueueBehindReplicator() {
+        topic = createTopicAllowingReplicatorsWithExclusiveProducers();
+        Producer replicationProducer = mockReplicationProducer();
+        Producer waitingExclusiveProducer = mockWaitingExclusiveProducer("waiting-exclusive");
+        var producerQueuedFuture = new CompletableFuture<Void>();
+
+        assertThat(addProducer(replicationProducer)).isCompleted();
+        var registrationFuture = topic.addProducer(waitingExclusiveProducer, producerQueuedFuture);
+
+        assertThat(registrationFuture).as("exclusive registration").succeedsWithin(5, TimeUnit.SECONDS);
+        assertThat(producerQueuedFuture).as("queue notification when only the replicator is connected").isNotDone();
+        assertThat(topic.getProducers().values())
+                .containsExactlyInAnyOrder(replicationProducer, waitingExclusiveProducer);
+    }
+
+    @Test
     public void testWaitingProducerIsPromotedWhenOnlyReplicatorRemains() throws Exception {
         topic = createTopicAllowingReplicatorsWithExclusiveProducers();
         Producer sharedProducer = mockSharedProducer("local-shared");
