@@ -120,14 +120,19 @@ public class ComponentResource extends BaseResource {
      * close a file opened before. It is opened on {@link #blockingExecutor()}: the auth headers can arrive on
      * the connector's IO thread, after a SASL warmup over that connector, and creating directories and opening
      * a file there would stall every request that loop serves. The file is closed once the response completes,
-     * or right away if the request cannot be sent.
+     * or right away if the request cannot be sent. A download whose turn on that executor comes only after the
+     * request timeout fails there, before the file is opened, so a caller told it timed out does not see its
+     * file truncated and the request sent afterwards.
      */
     protected CompletableFuture<Void> downloadToFile(AsyncHttpRequestExecutor executor, WebTarget authTarget,
                                                      String url, DownloadDestination destination) {
         final CompletableFuture<Void> future = new CompletableFuture<>();
+        final long authStartNanos = System.nanoTime();
         try {
             addAuthHeaders(authTarget, get(url))
-                    .thenComposeAsync(builder -> openAndSend(executor, builder.build(), destination, future),
+                    .thenComposeAsync(builder -> authenticationOutlivedRequestTimeout(authStartNanos)
+                                    ? CompletableFuture.failedFuture(authenticationTimedOut())
+                                    : openAndSend(executor, builder.build(), destination, future),
                             blockingExecutor())
                     .thenAccept(response -> {
                         if (response.getStatusCode() < 200 || response.getStatusCode() >= 300) {

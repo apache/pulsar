@@ -712,4 +712,61 @@ public class AdminAuthOffloadTest {
             blockingPool.shutdownNow();
         }
     }
+
+    /**
+     * The hop onto the blocking executor is a second wait after the auth headers are known. A download that
+     * gets a thread only once the request timeout has passed must fail without touching the destination: its
+     * synchronous caller has already been told it timed out, so truncating the file and sending the request
+     * then would leave a file the caller believes was never written.
+     */
+    @Test
+    public void aDownloadThatWaitedPastTheTimeoutForTheBlockingExecutorLeavesTheFileAlone() throws Exception {
+        ExecutorService blockingPool = Executors.newSingleThreadExecutor(r -> new Thread(r, "admin-blocking-1"));
+        CountDownLatch poolFree = new CountDownLatch(1);
+        Client client = ClientBuilder.newClient();
+        try {
+            AtomicInteger requestsSent = new AtomicInteger();
+            AsyncHttpRequestExecutor executor = new AsyncHttpRequestExecutor() {
+                @Override
+                public CompletableFuture<org.asynchttpclient.Response> executeRequest(Request request) {
+                    return executeRequest(request, null);
+                }
+
+                @Override
+                public CompletableFuture<org.asynchttpclient.Response> executeRequest(Request request,
+                        Supplier<AsyncHandler<org.asynchttpclient.Response>> handlerSupplier) {
+                    requestsSent.incrementAndGet();
+                    return new CompletableFuture<>();
+                }
+            };
+            FunctionsImpl functions = new FunctionsImpl(client.target("http://broker.example:8080"),
+                    null, executor, 500L);
+            functions.setBlockingAuthExecutor(blockingPool);
+            // Every thread of the blocking executor stays busy until the caller has given up.
+            blockingPool.execute(() -> {
+                try {
+                    poolFree.await();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            });
+            Path destination = Files.createTempFile("function-download", ".jar");
+            Files.writeString(destination, "previous content");
+
+            assertThatThrownBy(() -> functions.downloadFunction(destination.toString(), "public/default/fn"))
+                    .isInstanceOf(PulsarAdminException.TimeoutException.class);
+
+            poolFree.countDown();
+            blockingPool.submit(() -> { }).get(30, TimeUnit.SECONDS);
+
+            assertThat(destination).hasContent("previous content");
+            assertThat(requestsSent.get())
+                    .as("a download reported as timed out must not be sent once a thread frees up")
+                    .isZero();
+        } finally {
+            poolFree.countDown();
+            client.close();
+            blockingPool.shutdownNow();
+        }
+    }
 }
