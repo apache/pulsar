@@ -730,9 +730,30 @@ public class PulsarClientImpl implements PulsarClient {
         return createProducerAsync(conf, schema, null);
     }
 
-    @SuppressWarnings({"rawtypes", "unchecked"})
     public <T> CompletableFuture<Producer<T>> createProducerAsync(ProducerConfigurationData conf, Schema<T> schema,
                                                                   ProducerInterceptors interceptors) {
+        if (interceptors == null) {
+            return doCreateProducerAsync(conf, schema, null);
+        }
+
+        // Close the interceptors before reporting a failure, even if no producer was constructed. Cancelling
+        // the caller's future does not stop creation, so cleanup must follow the actual creation result.
+        CompletableFuture<Producer<T>> result = new CompletableFuture<>();
+        FutureUtil.supplySafely(() -> doCreateProducerAsync(conf, schema, interceptors))
+                .whenComplete((producer, error) -> {
+                    if (error != null) {
+                        interceptors.close();
+                        result.completeExceptionally(error);
+                    } else {
+                        result.complete(producer);
+                    }
+                });
+        return result;
+    }
+
+    @SuppressWarnings({"rawtypes", "unchecked"})
+    private <T> CompletableFuture<Producer<T>> doCreateProducerAsync(ProducerConfigurationData conf, Schema<T> schema,
+                                                                     ProducerInterceptors interceptors) {
         if (conf == null) {
             return FutureUtil.failedFuture(
                 new PulsarClientException.InvalidConfigurationException("Producer configuration undefined"));
@@ -836,8 +857,7 @@ public class PulsarClientImpl implements PulsarClient {
             maxPendingMessages = Math.min(maxPendingMessages, maxPendingMessagesAcrossPartitions);
         }
 
-        // Resolve on a copy: the builder hands over its own configuration instance, so filling in a
-        // limit here would otherwise leak into the next producer built from the same builder.
+        // Resolve on a copy, so that filling in a limit here doesn't change the caller's configuration.
         ProducerConfigurationData resolved = conf.clone();
         resolved.setMaxPendingMessages(maxPendingMessages);
         resolved.setMaxPendingMessagesAcrossPartitions(maxPendingMessagesAcrossPartitions);

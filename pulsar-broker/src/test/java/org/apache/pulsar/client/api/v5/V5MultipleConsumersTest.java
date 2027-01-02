@@ -193,18 +193,14 @@ public class V5MultipleConsumersTest extends V5ClientBaseTest {
         // Two stream consumers on the same subscription. The broker's
         // SubscriptionCoordinator rebalances on the second attach, splitting the four
         // segments across the two consumers — each ends up with a disjoint subset.
-        @Cleanup
-        StreamConsumer<String> a = v5Client.newStreamConsumer(Schema.string())
+        StreamConsumerBuilder<String> builder = v5Client.newStreamConsumer(Schema.string())
                 .topic(topic)
                 .subscriptionName(subscription)
-                .subscriptionInitialPosition(SubscriptionInitialPosition.EARLIEST)
-                .subscribe();
+                .subscriptionInitialPosition(SubscriptionInitialPosition.EARLIEST);
         @Cleanup
-        StreamConsumer<String> b = v5Client.newStreamConsumer(Schema.string())
-                .topic(topic)
-                .subscriptionName(subscription)
-                .subscriptionInitialPosition(SubscriptionInitialPosition.EARLIEST)
-                .subscribe();
+        StreamConsumer<String> a = builder.subscribe();
+        @Cleanup
+        StreamConsumer<String> b = builder.subscribe();
 
         int n = 100;
         Set<String> sent = new HashSet<>();

@@ -60,6 +60,9 @@ public final class ConnectionPolicy {
         Objects.requireNonNull(keepAliveInterval, "keepAliveInterval must not be null");
         Objects.requireNonNull(connectionMaxIdleTime, "connectionMaxIdleTime must not be null");
         Objects.requireNonNull(connectionBackoff, "connectionBackoff must not be null");
+        if (connectionBackoff.maxInterval().compareTo(Duration.ZERO) <= 0) {
+            throw new IllegalArgumentException("connectionBackoff.maxInterval must be > 0");
+        }
         if (connectionsPerBroker < 1) {
             throw new IllegalArgumentException("connectionsPerBroker must be >= 1");
         }
@@ -268,7 +271,8 @@ public final class ConnectionPolicy {
         }
 
         /**
-         * Backoff strategy for broker reconnection attempts.
+         * Backoff strategy for broker reconnection attempts. The maximum interval must be positive.
+         * The client rounds a positive maximum below 1 ms up to 1 ms.
          *
          * @param connectionBackoff the backoff policy to use when reconnecting to the broker
          * @return this builder
