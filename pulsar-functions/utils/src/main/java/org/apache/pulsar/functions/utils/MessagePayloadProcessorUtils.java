@@ -20,6 +20,8 @@ package org.apache.pulsar.functions.utils;
 
 import static org.apache.commons.lang3.StringUtils.isEmpty;
 import com.google.gson.Gson;
+import com.google.gson.GsonBuilder;
+import com.google.gson.ToNumberPolicy;
 import com.google.gson.reflect.TypeToken;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.InvocationTargetException;
@@ -31,6 +33,10 @@ import org.apache.pulsar.common.util.ClassLoaderUtils;
 import org.apache.pulsar.functions.proto.MessagePayloadProcessorSpec;
 
 public class MessagePayloadProcessorUtils {
+    private static final Gson GSON = new GsonBuilder()
+            .setObjectToNumberStrategy(ToNumberPolicy.LONG_OR_DOUBLE)
+            .create();
+
     public static MessagePayloadProcessor getMessagePayloadProcessorInstance(String className,
                                                                              Map<String, Object> configs,
                                                                              ClassLoader classLoader) {
@@ -71,7 +77,7 @@ public class MessagePayloadProcessorUtils {
 
         Type type = new TypeToken<Map<String, Object>>() {
         }.getType();
-        Map<String, Object> configs = new Gson().fromJson(spec.getConfigs(), type);
+        Map<String, Object> configs = GSON.fromJson(spec.getConfigs(), type);
 
         bldr.className(spec.getClassName()).config(configs);
 
@@ -85,7 +91,7 @@ public class MessagePayloadProcessorUtils {
         if (config.getConfig() != null) {
             Type type = new TypeToken<Map<String, Object>>() {
             }.getType();
-            String readerConfigString = new Gson().toJson(config.getConfig(), type);
+            String readerConfigString = GSON.toJson(config.getConfig(), type);
             spec.setConfigs(readerConfigString);
         }
 

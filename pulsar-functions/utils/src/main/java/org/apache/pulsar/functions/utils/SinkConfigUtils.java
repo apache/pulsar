@@ -27,6 +27,8 @@ import static org.apache.pulsar.functions.utils.FunctionCommon.getRawFunctionTyp
 import static org.apache.pulsar.functions.utils.FunctionCommon.getSinkType;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.google.gson.Gson;
+import com.google.gson.GsonBuilder;
+import com.google.gson.ToNumberPolicy;
 import com.google.gson.reflect.TypeToken;
 import java.io.IOException;
 import java.lang.reflect.Type;
@@ -67,6 +69,10 @@ import org.apache.pulsar.functions.proto.SubscriptionType;
 
 @CustomLog
 public class SinkConfigUtils {
+
+    private static final Gson GSON = new GsonBuilder()
+            .setObjectToNumberStrategy(ToNumberPolicy.LONG_OR_DOUBLE)
+            .create();
 
     @Getter
     @Setter
@@ -249,10 +255,10 @@ public class SinkConfigUtils {
         }
 
         if (sinkConfig.getConfigs() != null) {
-            sinkSpec.setConfigs(new Gson().toJson(sinkConfig.getConfigs()));
+            sinkSpec.setConfigs(GSON.toJson(sinkConfig.getConfigs()));
         }
         if (sinkConfig.getSecrets() != null && !sinkConfig.getSecrets().isEmpty()) {
-            functionDetails.setSecretsMap(new Gson().toJson(sinkConfig.getSecrets()));
+            functionDetails.setSecretsMap(GSON.toJson(sinkConfig.getSecrets()));
         }
         if (sinkDetails.getTypeArg() != null) {
             sinkSpec.setTypeClassName(sinkDetails.getTypeArg());
@@ -382,7 +388,7 @@ public class SinkConfigUtils {
         if (!isEmpty(functionDetails.getSecretsMap())) {
             Type type = new TypeToken<Map<String, Object>>() {
             }.getType();
-            Map<String, Object> secretsMap = new Gson().fromJson(functionDetails.getSecretsMap(), type);
+            Map<String, Object> secretsMap = GSON.fromJson(functionDetails.getSecretsMap(), type);
             sinkConfig.setSecrets(secretsMap);
         }
         if (functionDetails.hasResources()) {
