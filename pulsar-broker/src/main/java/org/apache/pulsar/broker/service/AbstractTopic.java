@@ -957,35 +957,13 @@ public abstract class AbstractTopic implements Topic, TopicPolicyListener {
                         }));
     }
 
-    private boolean canCoexistWithExclusiveProducer(Producer producer) {
-        // Incoming geo-replication producers use Shared access mode.
-        return allowReplicatorsWithExclusiveProducers
-                && producer.isRemote()
-                && producer.getAccessMode() == ProducerAccessMode.Shared;
-    }
-
-    private boolean hasProducersPreventingExclusiveAccess() {
-        return allowReplicatorsWithExclusiveProducers
-                ? findFirstProducerPreventingExclusiveAccess() != null
-                : !producers.isEmpty();
-    }
-
-    private Producer findFirstProducerPreventingExclusiveAccess() {
-        for (Producer producer : producers.values()) {
-            if (!canCoexistWithExclusiveProducer(producer)) {
-                return producer;
-            }
-        }
-        return null;
-    }
-
     protected CompletableFuture<Optional<Long>> incrementTopicEpochIfNeeded(Producer producer,
             CompletableFuture<Void> producerQueuedFuture) {
         lock.writeLock().lock();
         try {
             switch (producer.getAccessMode()) {
             case Shared:
-                if (hasExclusiveProducerOrWaiters() && !canCoexistWithExclusiveProducer(producer)) {
+                if (shouldRejectSharedProducer(producer)) {
                     return FutureUtil.failedFuture(exclusiveAccessConflictException());
                 } else {
                     // Normal producer getting added, we don't need a new epoch
@@ -1204,7 +1182,7 @@ public abstract class AbstractTopic implements Topic, TopicPolicyListener {
             }
 
             if (producer.getAccessMode() == ProducerAccessMode.Shared) {
-                if (hasExclusiveProducerOrWaiters() && !canCoexistWithExclusiveProducer(producer)) {
+                if (shouldRejectSharedProducer(producer)) {
                     return FutureUtil.failedFuture(exclusiveAccessConflictException());
                 }
             } else if (exclusiveProducer != producer) {
@@ -1865,5 +1843,32 @@ public abstract class AbstractTopic implements Topic, TopicPolicyListener {
 
     protected ExecutorService getPoliciesNotifyThread() {
         return topicPoliciesNotifyThread;
+    }
+
+    // Must be called with the write lock held.
+    private boolean shouldRejectSharedProducer(Producer producer) {
+        return hasExclusiveProducerOrWaiters() && !canCoexistWithExclusiveProducer(producer);
+    }
+
+    private boolean canCoexistWithExclusiveProducer(Producer producer) {
+        // Incoming geo-replication producers use Shared access mode.
+        return allowReplicatorsWithExclusiveProducers
+                && producer.isRemote()
+                && producer.getAccessMode() == ProducerAccessMode.Shared;
+    }
+
+    private boolean hasProducersPreventingExclusiveAccess() {
+        return allowReplicatorsWithExclusiveProducers
+                ? findFirstProducerPreventingExclusiveAccess() != null
+                : !producers.isEmpty();
+    }
+
+    private Producer findFirstProducerPreventingExclusiveAccess() {
+        for (Producer producer : producers.values()) {
+            if (!canCoexistWithExclusiveProducer(producer)) {
+                return producer;
+            }
+        }
+        return null;
     }
 }
