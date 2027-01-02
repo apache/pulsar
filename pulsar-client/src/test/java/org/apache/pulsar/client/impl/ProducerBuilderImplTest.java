@@ -19,6 +19,7 @@
 package org.apache.pulsar.client.impl;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.any;
 import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.doReturn;
@@ -558,6 +559,16 @@ public class ProducerBuilderImplTest {
             assertTrue(e.getCause() instanceof IllegalArgumentException);
         }
         verify(interceptor).close();
+    }
+
+    @Test
+    public void testAutoUpdatePartitionsIntervalBelowOneSecondIsRejected() {
+        ProducerBuilderImpl<byte[]> builder = new ProducerBuilderImpl<>(null, Schema.BYTES);
+        assertThatThrownBy(() -> builder.autoUpdatePartitionsInterval(500, TimeUnit.MILLISECONDS))
+                .isInstanceOf(IllegalArgumentException.class);
+
+        builder.autoUpdatePartitionsInterval(1000, TimeUnit.MILLISECONDS);
+        assertThat(builder.getConf().getAutoUpdatePartitionsIntervalSeconds()).isEqualTo(1);
     }
 
     private class CustomMessageRouter implements MessageRouter {
