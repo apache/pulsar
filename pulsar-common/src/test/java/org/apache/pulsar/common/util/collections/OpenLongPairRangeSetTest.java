@@ -52,6 +52,32 @@ public class OpenLongPairRangeSetTest {
         assertFalse(set.isEmpty());
     }
 
+    @DataProvider
+    public static Object[][] rangesWithOpenUpperBound() {
+        return new Object[][] {
+                {Range.open(new LongPair(1, 5), new LongPair(1, 10)), "[(1:5..1:9]]"},
+                {Range.closedOpen(new LongPair(1, 5), new LongPair(1, 10)), "[(1:4..1:9]]"},
+                {Range.closedOpen(new LongPair(1, 5), new LongPair(2, 3)), "[(1:4..1:5],(2:-1..2:2]]"},
+                // no value of the upper key is in the range
+                {Range.closedOpen(new LongPair(1, 5), new LongPair(2, 0)), "[(1:4..1:5]]"},
+                {Range.closedOpen(new LongPair(1, 5), new LongPair(2, -1)), "[(1:4..1:5]]"},
+        };
+    }
+
+    @Test(dataProvider = "rangesWithOpenUpperBound")
+    public void testAddOpenUpperBoundExcludesUpperEndpoint(Range<LongPair> range, String expected) {
+        OpenLongPairRangeSet<LongPair> set = new OpenLongPairRangeSet<>(CONSUMER);
+        set.add(range);
+        assertEquals(set.toString(), expected);
+    }
+
+    @Test(dataProvider = "rangesWithOpenUpperBound")
+    public void testConcurrentAddOpenUpperBoundExcludesUpperEndpoint(Range<LongPair> range, String expected) {
+        ConcurrentOpenLongPairRangeSet<LongPair> set = new ConcurrentOpenLongPairRangeSet<>(CONSUMER);
+        set.add(range);
+        assertEquals(set.toString(), expected);
+    }
+
     @Test
     public void testAddForSameKey() {
         OpenLongPairRangeSet<LongPair> set = new OpenLongPairRangeSet<>(CONSUMER);
