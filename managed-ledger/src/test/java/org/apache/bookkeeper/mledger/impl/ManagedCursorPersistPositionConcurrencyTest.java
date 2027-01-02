@@ -18,10 +18,16 @@
  */
 package org.apache.bookkeeper.mledger.impl;
 
+import static org.apache.bookkeeper.mledger.util.ManagedLedgerTestUtil.defaultConfig;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
@@ -33,16 +39,71 @@ import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import lombok.Cleanup;
 import org.apache.bookkeeper.client.AsyncCallback.AddCallback;
 import org.apache.bookkeeper.client.LedgerHandle;
+import org.apache.bookkeeper.mledger.AsyncCallbacks.DeleteCallback;
 import org.apache.bookkeeper.mledger.ManagedLedger;
 import org.apache.bookkeeper.mledger.ManagedLedgerConfig;
+import org.apache.bookkeeper.mledger.Position;
 import org.apache.bookkeeper.mledger.PositionFactory;
 import org.apache.bookkeeper.mledger.proto.PositionInfo;
 import org.apache.bookkeeper.test.MockedBookKeeperTestCase;
+import org.mockito.ArgumentCaptor;
 import org.testng.annotations.Test;
 
 public class ManagedCursorPersistPositionConcurrencyTest extends MockedBookKeeperTestCase {
+
+    @Test(timeOut = 30000)
+    public void testFailedBatchTruncationMetricPreservesCheckpointForLowerRetry() throws Exception {
+        ManagedLedgerConfig config = defaultConfig().setThrottleMarkDelete(0)
+                .setPersistIndividualAckAsLongArray(false);
+        config.setMaxBatchDeletedIndexToPersist(1);
+        @Cleanup
+        ManagedLedger ledger = factory.open("tenant/ns/persistent/batch-truncation-retry", config);
+        ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("sub");
+        Position start = ledger.addEntry(new byte[] {0});
+        Position gap = ledger.addEntry(new byte[] {1});
+        Position acked = ledger.addEntry(new byte[] {2});
+        Position one = ledger.addEntry(new byte[] {3});
+        Position two = ledger.addEntry(new byte[] {4});
+        cursor.markDelete(start);
+        cursor.delete(acked);
+
+        // Hold the write that consumes the individual ACK. Only the previous checkpoint still has the range.
+        cursor.readOperationStarted();
+        try {
+            DeleteCallback pending = mock(DeleteCallback.class);
+            cursor.asyncDelete(List.of(gap,
+                    AckSetStateUtil.createPositionWithAckSet(one.getLedgerId(), one.getEntryId(), new long[] {2L}),
+                    AckSetStateUtil.createPositionWithAckSet(two.getLedgerId(), two.getEntryId(), new long[] {4L})),
+                    pending, null);
+            verifyNoInteractions(pending);
+            assertThat(cursor.getMarkDeletedPosition()).isEqualTo(acked);
+
+            ManagedCursorImpl writer = spy(cursor);
+            IllegalStateException failure = new IllegalStateException("Failed to collect metric attributes");
+            doThrow(failure).doCallRealMethod().when(writer).getManagedCursorAttributes();
+            LedgerHandle target = mock(LedgerHandle.class);
+            assertThatThrownBy(() -> writer.persistPositionToLedger(target,
+                    writer.new MarkDeleteEntry(acked, Map.of(), null, null), null, false)).isSameAs(failure);
+            verifyNoInteractions(target);
+
+            writer.persistPositionToLedger(target,
+                    writer.new MarkDeleteEntry(start, Map.of(), null, null), null, false);
+            ArgumentCaptor<byte[]> bytes = ArgumentCaptor.forClass(byte[].class);
+            verify(target).asyncAddEntry(bytes.capture(), any(AddCallback.class), any());
+            PositionInfo retry = new PositionInfo();
+            retry.parseFrom(bytes.getValue());
+            assertThat(retry.getBatchedEntryDeletionIndexInfosCount()).isEqualTo(1);
+            assertThat(retry.getIndividualDeletedMessagesCount()).isEqualTo(1);
+            var range = retry.getIndividualDeletedMessageAt(0);
+            assertThat(range.getLowerEndpoint().getEntryId()).isEqualTo(gap.getEntryId());
+            assertThat(range.getUpperEndpoint().getEntryId()).isEqualTo(acked.getEntryId());
+        } finally {
+            cursor.readOperationCompleted();
+        }
+    }
 
     // A cursor's close persists its position concurrently with a mark-delete on another thread, and both serialize it
     // with the cursor's reused position info

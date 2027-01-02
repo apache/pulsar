@@ -259,6 +259,38 @@ public class ManagedCursorBatchAckRecoveryTest extends MockedBookKeeperTestCase 
         assertThat(deleteSet(ackInfo)).containsExactly(2L);
     }
 
+    @Test
+    public void testReusedBatchIndexDropsPreviousPositionAndBitmapWords() throws Exception {
+        ManagedLedgerConfig config = defaultConfig().setThrottleMarkDelete(0);
+        config.setMaxBatchDeletedIndexToPersist(1);
+        @Cleanup
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open("tenant/ns/persistent/reuse-batch-index", config);
+        ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("sub");
+        Position initial = ledger.addEntry(new byte[] {0});
+        Position first = ledger.addEntry(new byte[] {1});
+        Position second = ledger.addEntry(new byte[] {2});
+        long[] words = {Long.MIN_VALUE, 0L, 3L};
+        cursor.delete(List.of(
+                AckSetStateUtil.createPositionWithAckSet(first.getLedgerId(), first.getEntryId(), words),
+                AckSetStateUtil.createPositionWithAckSet(second.getLedgerId(), second.getEntryId(), new long[] {5L})));
+
+        // Only the first batch fits. Its slot will be reused for a shorter bitmap in the next checkpoint.
+        cursor.delete(initial);
+        PositionInfo before = lastPersistedCursorPosition(cursor);
+        assertThat(before.getBatchedEntryDeletionIndexInfosCount()).isEqualTo(1);
+        assertThat(deleteSet(before.getBatchedEntryDeletionIndexInfoAt(0))).containsExactly(words);
+
+        cursor.delete(first);
+        PositionInfo after = lastPersistedCursorPosition(cursor);
+        assertThat(after.getBatchedEntryDeletionIndexInfosCount()).isEqualTo(1);
+        BatchedEntryDeletionIndexInfo remaining = after.getBatchedEntryDeletionIndexInfoAt(0);
+        assertThat(remaining.getPosition().getEntryId()).isEqualTo(second.getEntryId());
+        assertThat(deleteSet(remaining)).containsExactly(5L);
+
+        cursor.delete(second);
+        assertThat(lastPersistedCursorPosition(cursor).getBatchedEntryDeletionIndexInfosCount()).isZero();
+    }
+
     @Test(dataProvider = "batchRecovery")
     public void testPartialBatchAckPersistenceRetainsConfiguredCount(int batchCount, boolean metadataStore)
             throws Exception {

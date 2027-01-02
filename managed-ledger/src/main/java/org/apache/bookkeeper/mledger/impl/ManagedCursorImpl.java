@@ -53,6 +53,7 @@ import java.util.TreeMap;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentNavigableMap;
 import java.util.concurrent.ConcurrentSkipListMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.RejectedExecutionException;
@@ -71,6 +72,7 @@ import java.util.function.Function;
 import java.util.function.IntFunction;
 import java.util.function.LongUnaryOperator;
 import java.util.function.Predicate;
+import java.util.function.Supplier;
 import java.util.stream.LongStream;
 import lombok.Getter;
 import org.apache.bookkeeper.client.AsyncCallback.CloseCallback;
@@ -3678,10 +3680,15 @@ public class ManagedCursorImpl implements ManagedCursor {
             persistPositionToLedger(cursorLedger, mdEntry, cb, false, resetAckStateSnapshot);
         } else if (canFallback) {
             log.error("Metadata ledger creation failed, try to persist the position in the metadata store.");
-            PositionInfo resetAcks = resetAckStateSnapshot == null ? null : resetAckStateSnapshot.positionInfo
-                    .addAllProperties(buildPropertiesMap(mdEntry.properties))
-                    .addAllBatchedEntryDeletionIndexInfos(
-                            buildBatchEntryDeletionIndexInfoList(resetAckStateSnapshot.batchDeletedIndexes));
+            PositionInfo resetAcks = resetAckStateSnapshot == null ? null : resetAckStateSnapshot.positionInfo;
+            if (resetAcks != null) {
+                resetAcks.addAllProperties(buildPropertiesMap(mdEntry.properties));
+                var batches = resetAckStateSnapshot.batchDeletedIndexes;
+                int limit = batchIndexLimit(batches);
+                if (limit > 0) {
+                    addBatchDeletedIndexes(batches, limit, resetAcks::addBatchedEntryDeletionIndexInfo);
+                }
+            }
             return () -> persistPositionToMetaStore(mdEntry, cb, resetAcks);
         } else {
             // A regular ACK still needs the failure path to make the checkpoint available for retry.
@@ -4513,15 +4520,19 @@ public class ManagedCursorImpl implements ManagedCursor {
         } else {
             info.addAllProperties(buildPropertiesMap(properties));
             if (persistIndividualDeletedMessageRanges) {
-                AckSnapshot acks;
+                List<MessageRange> messages;
                 lock.writeLock().lock();
                 try {
-                    acks = snapshotAcknowledgments(position, null, false);
+                    AckSnapshot acks = snapshotAcknowledgments(position, null, false);
+                    int limit = batchIndexLimit(acks.batches());
+                    if (limit > 0) {
+                        addBatchDeletedIndexes(acks.batches(), limit, info::addBatchedEntryDeletionIndexInfo);
+                    }
+                    messages = acks.messages();
                 } finally {
                     lock.writeLock().unlock();
                 }
-                info.addAllIndividualDeletedMessages(acks.messages());
-                info.addAllBatchedEntryDeletionIndexInfos(acks.batches());
+                info.addAllIndividualDeletedMessages(messages);
             }
         }
         return info;
@@ -5188,7 +5199,8 @@ public class ManagedCursorImpl implements ManagedCursor {
         if (batchDeletedIndexes == null) {
             return Collections.emptyMap();
         }
-        var live = batchDeletedIndexes.tailMap(position, false);
+        var live = batchDeletedIndexes.isEmpty() || batchDeletedIndexes.firstKey().compareTo(position) > 0
+                ? batchDeletedIndexes : batchDeletedIndexes.tailMap(position, false);
         int count = reusablePositionInfo.getBatchedEntryDeletionIndexInfosCount();
         if (count == 0 || (position.compareTo(markDeletePosition) >= 0
                 && (packed || messages.size() < getConfig().getMaxUnackedRangesToPersist()))) {
@@ -5230,27 +5242,45 @@ public class ManagedCursorImpl implements ManagedCursor {
         return indexes;
     }
 
-    private List<BatchedEntryDeletionIndexInfo> buildBatchEntryDeletionIndexInfoList(Map<Position, BitSet> indexes) {
-        if (indexes.isEmpty()) {
-            return Collections.emptyList();
-        }
-        List<BatchedEntryDeletionIndexInfo> result = new ArrayList<>();
+    // Populate the destination's own messages, reusing their arrays on subsequent checkpoints.
+    static void addBatchDeletedIndexes(Map<Position, BitSet> indexes, int maxIndexes,
+                                       Supplier<BatchedEntryDeletionIndexInfo> addIndex) {
         final var iterator = indexes.entrySet().iterator();
-        int maxIndexes = getConfig().getMaxBatchDeletedIndexToPersist();
-        while (iterator.hasNext() && result.size() < maxIndexes) {
+        for (int i = 0; i < maxIndexes && iterator.hasNext(); i++) {
             final var entry = iterator.next();
-            BatchedEntryDeletionIndexInfo batchDeletedIndexInfo = new BatchedEntryDeletionIndexInfo();
+            BatchedEntryDeletionIndexInfo batchDeletedIndexInfo = addIndex.get();
             batchDeletedIndexInfo.setPosition()
                     .setLedgerId(entry.getKey().getLedgerId())
                     .setEntryId(entry.getKey().getEntryId());
-            long[] array = entry.getValue().toLongArray();
-            for (long l : array) {
-                batchDeletedIndexInfo.addDeleteSet(l);
+            for (long word : entry.getValue().toLongArray()) {
+                batchDeletedIndexInfo.addDeleteSet(word);
             }
-            result.add(batchDeletedIndexInfo);
         }
+    }
 
-        if (iterator.hasNext()) {
+    private boolean exceedsBatchIndexLimit(Map<Position, BitSet> indexes, int limit) {
+        if (indexes == batchDeletedIndexes || !(indexes instanceof ConcurrentNavigableMap<?, ?>)) {
+            return indexes.size() > limit;
+        }
+        // A skip-list tail view has no constant-time size. Check the parent before walking at most limit keys.
+        if (batchDeletedIndexes.size() <= limit) {
+            return false;
+        }
+        var keys = indexes.keySet().iterator();
+        for (int i = 0; i < limit && keys.hasNext(); i++) {
+            keys.next();
+        }
+        return keys.hasNext();
+    }
+
+    // Report truncation before clearing the previous checkpoint. A failing metric must leave the
+    // individual ranges and batch indexes intact for a retry at a lower position.
+    private int batchIndexLimit(Map<Position, BitSet> indexes) {
+        if (indexes.isEmpty()) {
+            return 0;
+        }
+        int maxIndexes = getConfig().getMaxBatchDeletedIndexToPersist();
+        if (exceedsBatchIndexLimit(indexes, maxIndexes)) {
             ledger.getFactory().getOpenTelemetryManagedCursorStats()
                     .incrementPersistBatchDeletedIndexesTruncated(this);
             if (lastBatchDeletedIndexFullyPersistable.compareAndSet(true, false)) {
@@ -5258,7 +5288,7 @@ public class ManagedCursorImpl implements ManagedCursor {
                 log.warn()
                     .attr("totalIndexes", totalIndexes)
                     .attr("maxIndexes", maxIndexes)
-                    .attr("truncated", totalIndexes - result.size())
+                    .attr("truncated", totalIndexes - Math.max(0, maxIndexes))
                     .log("Batch deleted indexes exceed"
                         + " managedLedgerMaxBatchDeletedIndexToPersist."
                         + " Partially acknowledged batch messages beyond this limit are not persisted"
@@ -5269,11 +5299,11 @@ public class ManagedCursorImpl implements ManagedCursor {
         } else {
             lastBatchDeletedIndexFullyPersistable.compareAndSet(false, true);
         }
-
-        return result;
+        return maxIndexes;
     }
 
-    private record AckSnapshot(List<BatchedEntryDeletionIndexInfo> batches, List<MessageRange> messages,
+    // Batches may be a live view. Consume it under the cursor write lock, before submitting any I/O.
+    private record AckSnapshot(Map<Position, BitSet> batches, List<MessageRange> messages,
                                Map<Long, long[]> bitmaps) {
     }
 
@@ -5282,8 +5312,7 @@ public class ManagedCursorImpl implements ManagedCursor {
     private AckSnapshot snapshotAcknowledgments(Position position, @Nullable ResetAckStateSnapshot reset,
                                                  boolean allowBitmaps) {
         if (reset != null) {
-            return new AckSnapshot(buildBatchEntryDeletionIndexInfoList(reset.batchDeletedIndexes),
-                    Collections.emptyList(), Collections.emptyMap());
+            return new AckSnapshot(reset.batchDeletedIndexes, Collections.emptyList(), Collections.emptyMap());
         }
         PositionRangeSet ranges = individualAcksForPersistence(position);
         Map<Long, long[]> bitmaps = Collections.emptyMap();
@@ -5296,8 +5325,7 @@ public class ManagedCursorImpl implements ManagedCursor {
         }
         List<MessageRange> messages = bitmaps.isEmpty()
                 ? buildIndividualDeletedMessageRanges(ranges) : Collections.emptyList();
-        var batches = buildBatchEntryDeletionIndexInfoList(
-                batchAcksForPersistence(position, ranges, messages, !bitmaps.isEmpty()));
+        var batches = batchAcksForPersistence(position, ranges, messages, !bitmaps.isEmpty());
         return new AckSnapshot(batches, messages, bitmaps);
     }
 
@@ -5311,12 +5339,15 @@ public class ManagedCursorImpl implements ManagedCursor {
         try {
             AckSnapshot acks = snapshotAcknowledgments(position, resetAckStateSnapshot,
                     getConfig().isPersistIndividualAckAsLongArray());
+            int limit = batchIndexLimit(acks.batches());
             PositionInfo pi = resetAckStateSnapshot == null
                     ? reusablePositionInfo.clear() : resetAckStateSnapshot.positionInfo;
             pi.setLedgerId(position.getLedgerId())
                     .setEntryId(position.getEntryId())
-                    .addAllBatchedEntryDeletionIndexInfos(acks.batches())
                     .addAllProperties(propertiesList);
+            if (limit > 0) {
+                addBatchDeletedIndexes(acks.batches(), limit, pi::addBatchedEntryDeletionIndexInfo);
+            }
             if (position.isAcknowledgedLedgerBoundary()) {
                 pi.setAcknowledgedLedgerBoundary(true);
             }
