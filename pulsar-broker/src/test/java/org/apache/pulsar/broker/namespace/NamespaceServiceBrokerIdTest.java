@@ -128,6 +128,8 @@ public class NamespaceServiceBrokerIdTest {
     public Object[][] ordinaryNamespaces() {
         return new Object[][]{
                 {"public/default", false}, {"pulsar/system", true}, {"pulsar/default", false},
+                {"pulsar-extra/host:8080", false}, {"sla-monitor-extra/broker-id=6162", false},
+                {"Pulsar/host:8080", false}, {"SLA-monitor/broker-id=6162", false},
                 {"sla-monitor/default", false}, {"pulsar/broker-id=a", false},
                 {"pulsar/broker-id=", false}, {"sla-monitor/broker-id=", false},
                 {"pulsar/broker-id=zz", false}, {"sla-monitor/broker-id=zz", false},
