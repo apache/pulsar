@@ -1076,6 +1076,7 @@ public class KubernetesRuntimeTest {
                 assertThat(shell.exitValue()).isZero();
                 var json = ObjectMapperFactory.getMapper().getObjectMapper().readTree(shell.getInputStream());
                 assertThat(json.get("instanceID").numberValue()).isEqualTo(shardId);
+                assertThat(json.get("expectedHealthCheckInterval").numberValue()).isEqualTo(-1);
                 assertThat(json.get("userConfig").textValue()).isEqualTo(userConfig);
             } finally {
                 shell.destroyForcibly();
@@ -1132,7 +1133,7 @@ public class KubernetesRuntimeTest {
         assertEquals(goInstanceConfig.get("timeoutMs"), 0);
         assertEquals(goInstanceConfig.get("subscriptionName"), "");
         assertEquals(goInstanceConfig.get("name"), TEST_NAME);
-        assertEquals(goInstanceConfig.get("expectedHealthCheckInterval"), 0);
+        assertEquals(goInstanceConfig.get("expectedHealthCheckInterval"), -1);
         assertEquals(goInstanceConfig.get("deadLetterTopic"), "");
         assertEquals(goInstanceConfig.get("metricsPort"), 4331);
         // LightProto serializes JSON fields in declaration order (not field number order),

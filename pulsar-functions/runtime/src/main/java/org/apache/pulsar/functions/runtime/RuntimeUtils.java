@@ -142,7 +142,7 @@ public class RuntimeUtils {
                                                 String pulsarWebServiceUrl,
                                                 boolean k8sRuntime) throws IOException {
         return getGoInstanceCmd(instanceConfig, authConfig, originalCodeFileName, pulsarServiceUrl,
-                stateStorageServiceUrl, pulsarWebServiceUrl, k8sRuntime, null);
+                stateStorageServiceUrl, pulsarWebServiceUrl, null, k8sRuntime, null);
     }
 
     private static List<String> getGoInstanceCmd(InstanceConfig instanceConfig,
@@ -151,6 +151,7 @@ public class RuntimeUtils {
                                                  String pulsarServiceUrl,
                                                  String stateStorageServiceUrl,
                                                  String pulsarWebServiceUrl,
+                                                 Long expectedHealthCheckInterval,
                                                  boolean k8sRuntime,
                                                  String shardId) throws IOException {
         final List<String> args = new LinkedList<>();
@@ -301,6 +302,9 @@ public class RuntimeUtils {
         }
 
         goInstanceConfig.setKillAfterIdleMs(0);
+        if (expectedHealthCheckInterval != null) {
+            goInstanceConfig.setExpectedHealthCheckInterval(expectedHealthCheckInterval.intValue());
+        }
         goInstanceConfig.setPort(instanceConfig.getPort());
 
         // Parse the contents of goInstanceConfig into json form string
@@ -354,7 +358,7 @@ public class RuntimeUtils {
         if (instanceConfig.getFunctionDetails().getRuntime() == FunctionDetails.Runtime.GO) {
             return getGoInstanceCmd(instanceConfig, authConfig, originalCodeFileName,
                     pulsarServiceUrl, stateStorageServiceUrl, pulsarWebServiceUrl,
-                    k8sRuntime, shardId);
+                    expectedHealthCheckInterval, k8sRuntime, shardId);
         }
 
         if (instanceConfig.getFunctionDetails().getRuntime() == FunctionDetails.Runtime.JAVA) {
