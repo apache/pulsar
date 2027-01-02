@@ -551,9 +551,8 @@ public class CmdNamespaces extends CmdBase {
     @Command(description = "Get Anti-affinity namespaces grouped with the given anti-affinity group name")
     private class GetAntiAffinityNamespaces extends CliCommand {
 
-        @Option(names = { "--tenant",
-                "-p" }, description = "tenant is only used for authorization. "
-                + "Client has to be admin of any of the tenant to access this api", required = false)
+        @Option(names = { "--tenant", "-p" }, description = "Tenant to search. "
+                + "Requires permission to list namespaces for this tenant.", required = false)
         private String tenant;
 
         @Option(names = { "--cluster", "-c" }, description = "Cluster name", required = true)

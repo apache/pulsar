@@ -2802,14 +2802,13 @@ public class Namespaces extends NamespacesBase {
 
     @GET
     @Path("{cluster}/antiAffinity/{group}")
-    @Operation(summary = "Get all namespaces that are grouped by the given anti-affinity group in a given cluster."
-            + " This API can only be accessed by an admin of any of the existing tenants.")
+    @Operation(summary = "List the tenant's namespaces in the given anti-affinity group and cluster.",
+            description = "Requires permission to list namespaces for the specified tenant.")
     @ApiResponses(value = {
             @ApiResponse(responseCode = "200",
-                    description = "Get all namespaces that are grouped by the given anti-affinity group in a given"
-                            + " cluster. This API can only be accessed by an admin of any of the existing tenants.",
+                    description = "Namespaces in the tenant that belong to the anti-affinity group.",
                     content = @Content(array = @ArraySchema(schema = @Schema(implementation = String.class)))),
-            @ApiResponse(responseCode = "403", description = "Don't have admin permission"),
+            @ApiResponse(responseCode = "401", description = "Not authorized to list namespaces for this tenant"),
             @ApiResponse(responseCode = "412", description = "Cluster not exist/Anti-affinity group can't be empty.")})
     public void getAntiAffinityNamespaces(@Suspended AsyncResponse asyncResponse,
                                                   @PathParam("cluster") String cluster,

@@ -2336,7 +2336,7 @@ public abstract class NamespacesBase extends AdminResource {
                     new RestException(Status.PRECONDITION_FAILED, "Anti-affinity group can't be empty"));
         }
 
-        return validateNamespacePolicyOperationAsync(namespaceName, PolicyName.ANTI_AFFINITY, PolicyOperation.READ)
+        return validateTenantOperationAsync(tenant, TenantOperation.LIST_NAMESPACES)
                 .thenCompose(__ -> validateClusterExistsAsync(cluster))
                 .thenCompose(__ -> {
                     log.info()

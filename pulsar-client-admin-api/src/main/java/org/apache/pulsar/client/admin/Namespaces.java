@@ -1104,11 +1104,10 @@ public interface Namespaces {
     CompletableFuture<Void> setNamespaceAntiAffinityGroupAsync(String namespace, String namespaceAntiAffinityGroup);
 
     /**
-     * Get all namespaces that grouped with given anti-affinity group.
+     * List the tenant's namespaces in the given anti-affinity group.
      *
      * @param tenant
-     *            tenant is only used for authorization. Client has to be admin of any of the tenant to access this
-     *            api api.
+     *            tenant to search. The caller must have permission to list namespaces for this tenant.
      * @param cluster
      *            cluster name
      * @param namespaceAntiAffinityGroup
@@ -1120,11 +1119,10 @@ public interface Namespaces {
             throws PulsarAdminException;
 
     /**
-     * Get all namespaces that grouped with given anti-affinity group asynchronously.
+     * List the tenant's namespaces in the given anti-affinity group asynchronously.
      *
      * @param tenant
-     *            tenant is only used for authorization. Client has to be admin of any of the tenant to access this
-     *            api api.
+     *            tenant to search. The caller must have permission to list namespaces for this tenant.
      * @param cluster
      *            cluster name
      * @param namespaceAntiAffinityGroup
