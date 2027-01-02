@@ -32,6 +32,8 @@ public class ManagedLedgerImplUtils {
 
     /**
      * Reverse find last valid position one-entry by one-entry.
+     *
+     * <p>With "autoSkipNonRecoverableData" enabled, a lost entry of an existing ledger is skipped, as cursors do.
      */
     public static CompletableFuture<Position> asyncGetLastValidPosition(final ManagedLedgerImpl ledger,
                                                                         final Predicate<Entry> predicate,
@@ -69,7 +71,16 @@ public class ManagedLedgerImplUtils {
 
             @Override
             public void readEntryFailed(ManagedLedgerException exception, Object ctx) {
-                future.completeExceptionally(exception);
+                if (!ManagedLedgerImpl.isEntryLost(exception) || !ledger.getConfig().isAutoSkipNonRecoverableData()) {
+                    future.completeExceptionally(exception);
+                    return;
+                }
+                try {
+                    Position previousPosition = ledger.getPreviousPosition(position);
+                    internalAsyncReverseFindPositionOneByOne(ledger, predicate, previousPosition, future);
+                } catch (Exception e) {
+                    future.completeExceptionally(e);
+                }
             }
         }, null);
     }

@@ -19,6 +19,7 @@
 package org.apache.bookkeeper.mledger.impl.cache;
 
 import static org.apache.bookkeeper.mledger.impl.ManagedLedgerImpl.createManagedLedgerException;
+import static org.apache.bookkeeper.mledger.impl.ManagedLedgerImpl.isEntryLost;
 import io.prometheus.metrics.core.metrics.Counter;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -166,7 +167,14 @@ public class PendingReadsManager {
     }
 
     private record ReadEntriesCallbackWithContext(AsyncCallbacks.ReadEntriesCallback callback, Object ctx,
-                                                  long startEntry, long endEntry) {
+                                                  long startEntry, long endEntry, StorageReader storageReader) {
+    }
+
+    /**
+     * Reads a range from storage with the parameters of the read that a listener was added for.
+     */
+    private interface StorageReader {
+        CompletableFuture<List<Entry>> read(long firstEntry, long lastEntry);
     }
 
     private record FindPendingReadOutcome(PendingRead pendingRead,
@@ -299,11 +307,11 @@ public class PendingReadsManager {
         }
 
         synchronized boolean addListener(AsyncCallbacks.ReadEntriesCallback callback,
-                                         Object ctx, long startEntry, long endEntry) {
+                                         Object ctx, long startEntry, long endEntry, StorageReader storageReader) {
             if (state == PendingReadState.COMPLETED) {
                 return false;
             }
-            listeners.add(new ReadEntriesCallbackWithContext(callback, ctx, startEntry, endEntry));
+            listeners.add(new ReadEntriesCallbackWithContext(callback, ctx, startEntry, endEntry, storageReader));
             return true;
         }
 
@@ -348,8 +356,32 @@ public class PendingReadsManager {
         private void readEntriesFailed(List<ReadEntriesCallbackWithContext> callbacks, Throwable error) {
             for (ReadEntriesCallbackWithContext callback : callbacks) {
                 ManagedLedgerException mlException = createManagedLedgerException(error);
-                callback.callback.readEntriesFailed(mlException, callback.ctx);
+                long firstEntry = Math.max(callback.startEntry, key.startEntry);
+                long lastEntry = Math.min(callback.endEntry, key.endEntry);
+                if (isEntryLost(mlException) && lastEntry - firstEntry + 1 < key.size()) {
+                    // The lost entry may be one that this listener didn't ask for
+                    readWithoutJoining(callback, firstEntry, lastEntry);
+                } else {
+                    callback.callback.readEntriesFailed(mlException, callback.ctx);
+                }
             }
+        }
+
+        /**
+         * Reads the listener's part of a failed pending read with a storage read of its own, which other reads don't
+         * join, so that it fails only if one of these entries can't be read.
+         */
+        private void readWithoutJoining(ReadEntriesCallbackWithContext listener, long firstEntry, long lastEntry) {
+            FutureUtil.supplySafely(() -> listener.storageReader.read(firstEntry, lastEntry))
+                    .whenComplete((entries, error) ->
+                            rangeEntryCache.getManagedLedger().getExecutor().executeOrRun(() -> {
+                                if (error != null) {
+                                    listener.callback.readEntriesFailed(createManagedLedgerException(error),
+                                            listener.ctx);
+                                } else {
+                                    listener.callback.readEntriesComplete(entries, listener.ctx);
+                                }
+                            }));
         }
 
         private static List<Entry> keepEntries(List<Entry> list, long startEntry, long endEntry) {
@@ -415,17 +447,20 @@ public class PendingReadsManager {
             return false;
         }
         PendingRead pendingRead = outcome.pendingRead;
+        StorageReader storageReader = (first, last) ->
+                rangeEntryCache.readFromStorage(lh, first, last, maxSizeBytes, expectedReadCount);
         // A new pending read accepts listeners until its result is attached
-        boolean listenerAdded = pendingRead.addListener(callback, ctx, firstEntry, lastEntry);
+        boolean listenerAdded = pendingRead.addListener(callback, ctx, firstEntry, lastEntry, storageReader);
         // A storage read that fails to start fails the pending read, which removes it and completes its listeners
-        pendingRead.attach(FutureUtil.supplySafely(() -> rangeEntryCache.readFromStorage(lh, firstEntry, lastEntry,
-                maxSizeBytes, expectedReadCount)));
+        pendingRead.attach(FutureUtil.supplySafely(() -> storageReader.read(firstEntry, lastEntry)));
         return listenerAdded;
     }
 
     void readEntries(ReadHandle lh, long firstEntry, long lastEntry, long maxSizeBytes,
                      IntSupplier expectedReadCount, final AsyncCallbacks.ReadEntriesCallback callback, Object ctx) {
         final PendingReadKey key = new PendingReadKey(firstEntry, lastEntry);
+        final StorageReader storageReader = (first, last) ->
+                rangeEntryCache.readFromStorage(lh, first, last, maxSizeBytes, expectedReadCount);
 
         LedgerPendingReads pendingReadsForLedger =
                 cachedPendingReads.computeIfAbsent(lh.getId(), (l) -> new LedgerPendingReads());
@@ -440,7 +475,8 @@ public class PendingReadsManager {
             if (findBestCandidateOutcome.needsAdditionalReads()) {
                 CompletableFuture<List<Entry>> readFromMidFuture = new CompletableFuture<>();
                 ReadEntriesCallback presentReadCallback = new ReadEntriesCallback(readFromMidFuture);
-                listenerAdded = pendingRead.addListener(presentReadCallback, ctx, key.startEntry, key.endEntry);
+                listenerAdded = pendingRead.addListener(presentReadCallback, ctx, key.startEntry, key.endEntry,
+                        storageReader);
                 if (!listenerAdded) {
                     continue;
                 }
@@ -471,13 +507,11 @@ public class PendingReadsManager {
                             }
                         });
             } else {
-                listenerAdded = pendingRead.addListener(callback, ctx, key.startEntry, key.endEntry);
+                listenerAdded = pendingRead.addListener(callback, ctx, key.startEntry, key.endEntry, storageReader);
             }
 
             if (createdByThisThread.get()) {
-                CompletableFuture<List<Entry>> readResult = rangeEntryCache.readFromStorage(lh, firstEntry,
-                        lastEntry, maxSizeBytes, expectedReadCount);
-                pendingRead.attach(readResult);
+                pendingRead.attach(storageReader.read(firstEntry, lastEntry));
             }
         }
     }
