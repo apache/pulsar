@@ -29,6 +29,7 @@ import org.apache.pulsar.client.admin.PulsarAdminException;
 import org.apache.pulsar.client.api.Producer;
 import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.policies.data.ScalableTopicMetadata;
+import org.assertj.core.api.SoftAssertions;
 import org.testng.annotations.Test;
 
 /**
@@ -99,6 +100,29 @@ public class ScalableTopicMigrationTest extends SharedPulsarBaseTest {
         PulsarAdminException ex = expectThrows(PulsarAdminException.class,
                 () -> admin.scalableTopics().migrateToScalable(topic, false));
         assertEquals(ex.getStatusCode(), 404);
+    }
+
+    @Test
+    public void testForcedMigrationRejectsNamespaceMarkedDeleted() throws Exception {
+        String topic = baseName("deleted");
+        admin.topics().createNonPartitionedTopic("persistent://" + topic);
+        TopicName scalableName = TopicName.get("topic://" + topic);
+        var resources = getPulsar().getPulsarResources();
+        resources.getNamespaceResources().setPolicies(scalableName.getNamespaceObject(), policies -> {
+            policies.deleted = true;
+            return policies;
+        });
+
+        PulsarAdminException ex = expectThrows(PulsarAdminException.class,
+                () -> admin.scalableTopics().migrateToScalable(topic, true));
+        assertEquals(ex.getStatusCode(), 404);
+
+        SoftAssertions softly = new SoftAssertions();
+        softly.assertThat(resources.getScalableTopicResources().getScalableTopicMetadataAsync(scalableName, true).get())
+                .as("scalable topic record").isEmpty();
+        softly.assertThat(resources.getTopicResources().listSegmentTopicsAsync(scalableName.getNamespaceObject()).get())
+                .as("segment ledgers").isEmpty();
+        softly.assertAll();
     }
 
     @Test
