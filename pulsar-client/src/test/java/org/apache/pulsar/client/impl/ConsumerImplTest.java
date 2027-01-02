@@ -70,6 +70,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
@@ -2016,6 +2017,83 @@ public class ConsumerImplTest {
             received.release();
         }
         assertThat(consumer.getAvailablePermits()).isEqualTo(initialPermits + 2);
+    }
+
+    @DataProvider
+    public static Object[][] listenerSeekCases() {
+        return new Object[][] {{10, false}, {10, true}, {0, false}, {0, true}};
+    }
+
+    @Test(dataProvider = "listenerSeekCases", timeOut = 30000)
+    public void testSeekDropsMessageQueuedForListener(int queueSize, boolean resubscribe) throws Exception {
+        List<MessageId> received = new ArrayList<>();
+        consumerConf.setReceiverQueueSize(queueSize);
+        consumerConf.setPoolMessages(true);
+        consumerConf.setMessageListener((c, message) -> {
+            received.add(message.getMessageId());
+            message.release();
+        });
+        createConsumer(consumerConf, PERSISTENT_TOPIC, null, Schema.BYTES);
+        ClientCnx cnx = ClientTestFixtures.mockClientCnx();
+        consumer.connectionOpened(cnx).get(5, TimeUnit.SECONDS);
+
+        ExecutorService listenerExecutor = consumer.externalPinnedExecutor.get();
+        CompletableFuture<Void> releaseListener = new CompletableFuture<>();
+        listenerExecutor.execute(releaseListener::join);
+        try {
+            deliverSingleMessage(cnx, 1L);
+            // Let the internal executor hand the message to the blocked listener executor before seeking.
+            consumer.internalPinnedExecutor.submit(() -> { }).get(5, TimeUnit.SECONDS);
+            consumer.seekAsync(new MessageIdImpl(1, 2, -1)).get(5, TimeUnit.SECONDS);
+            if (resubscribe) {
+                // The broker can close just the consumer, so the new subscription can reuse the same connection.
+                consumer.connectionOpened(cnx).get(5, TimeUnit.SECONDS);
+            }
+            consumer.pause(); // Keep returned permits local even with a zero-size receiver queue.
+        } finally {
+            releaseListener.complete(null);
+        }
+        listenerExecutor.submit(() -> { }).get(5, TimeUnit.SECONDS);
+        assertThat(received).isEmpty();
+        assertThat(consumer.getAvailablePermits()).isEqualTo(resubscribe ? 0 : 1);
+
+        consumer.resume();
+        deliverSingleMessage(cnx, 3L);
+        consumer.internalPinnedExecutor.submit(() -> { }).get(5, TimeUnit.SECONDS);
+        listenerExecutor.submit(() -> { }).get(5, TimeUnit.SECONDS);
+        assertThat(received).containsExactly(new MessageIdImpl(1, 3, -1));
+    }
+
+    @Test(timeOut = 30000)
+    public void testSeekKeepsChunkMappingOfReplayQueuedForListener() throws Exception {
+        LinkedBlockingQueue<Runnable> callbacks = new LinkedBlockingQueue<>();
+        List<MessageId> received = new ArrayList<>();
+        consumerConf.setExpireTimeOfIncompleteChunkedMessageMillis(0);
+        consumerConf.setMessageListenerExecutor((message, task) -> callbacks.add(task));
+        consumerConf.setMessageListener((c, message) -> {
+            received.add(message.getMessageId());
+            message.release();
+        });
+        createConsumer(consumerConf, PERSISTENT_TOPIC, null, Schema.BYTES);
+        ClientCnx cnx = ClientTestFixtures.mockClientCnx();
+        consumer.connectionOpened(cnx).get(5, TimeUnit.SECONDS);
+
+        Runnable deliver = () -> {
+            deliverChunk(cnx, "chunked", 0, 2, 2, CompressionType.NONE, 0, new byte[] {1});
+            deliverChunk(cnx, "chunked", 1, 2, 2, CompressionType.NONE, 0, new byte[] {2});
+        };
+        deliver.run();
+        Runnable original = callbacks.poll(5, TimeUnit.SECONDS);
+        assertThat(original).isNotNull();
+        consumer.seekAsync(MessageId.earliest).get(5, TimeUnit.SECONDS);
+        // The replay registers the same message id before the old listener task runs.
+        deliver.run();
+        Runnable replay = callbacks.poll(5, TimeUnit.SECONDS);
+        assertThat(replay).isNotNull();
+        original.run();
+        replay.run();
+        assertThat(received).hasSize(1);
+        assertThat(consumer.unAckedChunkedMessageIdSequenceMap).containsKey((MessageIdAdv) received.get(0));
     }
 
     @Test(timeOut = 30000)

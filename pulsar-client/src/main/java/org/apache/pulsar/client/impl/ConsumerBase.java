@@ -1352,13 +1352,13 @@ public abstract class ConsumerBase<T> extends HandlerState implements Consumer<T
                 }
             }
 
-            // Increase the permits here since we will not increase permits while receive messages from consumer
-            // after enabled message listener.
-            receivedConsumer.increaseAvailablePermits((MessageImpl<?>) (msg instanceof TopicMessageImpl
-                                ? ((TopicMessageImpl<T>) msg).getMessage() : msg));
-
             MessageImpl<T> innerMessage = (MessageImpl<T>) (msg instanceof TopicMessageImpl
                     ? ((TopicMessageImpl<T>) msg).getMessage() : msg);
+            if (receivedConsumer.discardListenerMessageAfterSeek(innerMessage)) {
+                return;
+            }
+            // With a listener the message holds its permit until the callback runs.
+            receivedConsumer.increaseAvailablePermits(innerMessage);
             if (!receivedConsumer.isValidConsumerEpoch(innerMessage)) {
                     log.debug().attr("messageId", msg.getMessageId())
                             .log("Skipping processing message since the consumer epoch is not valid.");

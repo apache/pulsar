@@ -209,6 +209,9 @@ public class ZeroQueueConsumerImpl<T> extends ConsumerImpl<T> {
         Objects.requireNonNull(message, "unqueued message can't be null");
 
         externalPinnedExecutor.get().execute(() -> {
+            if (message instanceof MessageImpl<?> msg && discardListenerMessageAfterSeek(msg)) {
+                return;
+            }
             stats.updateNumMsgsReceived(message);
             try {
                     log.debug().attr("messageId", message.getMessageId())
