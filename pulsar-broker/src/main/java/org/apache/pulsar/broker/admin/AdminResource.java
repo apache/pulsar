@@ -41,6 +41,7 @@ import java.util.concurrent.CompletionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.function.Function;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import org.apache.bookkeeper.client.BookKeeper;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
@@ -52,6 +53,7 @@ import org.apache.pulsar.broker.authentication.AuthenticationDataSource;
 import org.apache.pulsar.broker.authorization.AuthorizationService;
 import org.apache.pulsar.broker.namespace.TopicExistsInfo;
 import org.apache.pulsar.broker.resources.ClusterResources;
+import org.apache.pulsar.broker.resources.ScalableTopicResources;
 import org.apache.pulsar.broker.service.BrokerServiceException.SubscriptionBusyException;
 import org.apache.pulsar.broker.service.TopicEventsListener.EventStage;
 import org.apache.pulsar.broker.service.TopicEventsListener.TopicEvent;
@@ -157,6 +159,39 @@ public abstract class AdminResource extends PulsarWebResource {
                         // Do nothing, just log the message.
                             log.debug("Broker is allowed to make read-write operations");
                                             }
+                });
+    }
+
+    /**
+     * Runs {@code action} while holding the creation lock of the scalable topic that shadows the persistent topic
+     * {@code topicName}, rejecting the request with a conflict if that scalable topic already exists.
+     *
+     * <p>Explicit creation of a persistent topic or partition must not reopen a legacy topic that was migrated to a
+     * scalable topic, which sealed its legacy segments.
+     */
+    protected <T> CompletableFuture<T> runWithScalableTopicCreationLock(TopicName topicName,
+                                                                        Supplier<CompletableFuture<T>> action) {
+        if (!topicName.isPersistent()) {
+            return action.get();
+        }
+        ScalableTopicResources resources = pulsar().getPulsarResources().getScalableTopicResources();
+        if (resources == null) {
+            return action.get();
+        }
+        TopicName scalableName = topicName.toScalableTopic();
+        return resources.runWithCreationLock(scalableName, lock ->
+                resources.getScalableTopicMetadataAsync(scalableName, true).thenCompose(existing -> {
+                    if (existing.isPresent()) {
+                        throw new RestException(Status.CONFLICT, "Topic is already scalable: " + scalableName);
+                    }
+                    return lock.checkHeld().thenCompose(__ -> action.get());
+                })).exceptionallyCompose(ex -> {
+                    if (FutureUtil.unwrapCompletionException(ex)
+                            instanceof MetadataStoreException.LockBusyException) {
+                        return CompletableFuture.failedFuture(new RestException(Status.CONFLICT,
+                                "A creation or migration of the scalable topic is in progress: " + scalableName));
+                    }
+                    return CompletableFuture.failedFuture(ex);
                 });
     }
 
@@ -680,8 +715,9 @@ public abstract class AdminResource extends PulsarWebResource {
                                         EventStage.BEFORE);
                     }
                 })
-                .thenCompose(__ -> provisionPartitionedTopicPath(numPartitions, createLocalTopicOnly, properties))
-                .thenCompose(__ -> tryCreatePartitionsAsync(numPartitions))
+                .thenCompose(__ -> runWithScalableTopicCreationLock(topicName, () ->
+                        provisionPartitionedTopicPath(numPartitions, createLocalTopicOnly, properties)
+                                .thenCompose(___ -> tryCreatePartitionsAsync(numPartitions))))
                 .thenCompose(__ -> {
                     if (!createLocalTopicOnly
                             && pulsar().getConfig().isCreateTopicToRemoteClusterForReplication()) {

@@ -23,9 +23,13 @@ import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.expectThrows;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import lombok.Cleanup;
+import org.apache.pulsar.broker.resources.ScalableTopicResources;
 import org.apache.pulsar.broker.service.SharedPulsarBaseTest;
 import org.apache.pulsar.client.admin.PulsarAdminException;
+import org.apache.pulsar.client.admin.internal.TopicsImpl;
 import org.apache.pulsar.client.api.Producer;
 import org.apache.pulsar.common.naming.TopicName;
 import org.apache.pulsar.common.policies.data.ScalableTopicMetadata;
@@ -157,5 +161,105 @@ public class ScalableTopicMigrationTest extends SharedPulsarBaseTest {
         assertFalse(getPulsar().getBrokerService()
                         .isAllowAutoTopicCreationAsync(TopicName.get("persistent://" + name)).get(),
                 "auto-create must be blocked when a scalable topic shadows the persistent:// name");
+    }
+
+    @Test
+    public void testExplicitPartitionCreationRejectedAfterMigration() throws Exception {
+        String topic = baseName("reopen-np");
+        admin.topics().createPartitionedTopic(topic, 2);
+        admin.scalableTopics().migrateToScalable(topic, true);
+        String partition = "persistent://" + topic + "-partition-0";
+        admin.topics().delete(partition, true);
+        assertTrue(getTopicIfExists(partition).get().isEmpty());
+
+        PulsarAdminException ex = expectThrows(PulsarAdminException.class,
+                () -> admin.topics().createNonPartitionedTopic(partition));
+        assertEquals(ex.getStatusCode(), 409);
+        assertTrue(getTopicIfExists(partition).get().isEmpty());
+    }
+
+    @Test
+    public void testLocalPartitionedCreationRejectedAfterMigration() throws Exception {
+        String topic = baseName("reopen-local");
+        admin.topics().createPartitionedTopic(topic, 2);
+        admin.scalableTopics().migrateToScalable(topic, true);
+        String partition = "persistent://" + topic + "-partition-0";
+        admin.topics().delete(partition, true);
+        assertTrue(getTopicIfExists(partition).get().isEmpty());
+
+        assertEquals(localCreatePartitionedTopicStatus(topic, 2), 409);
+        assertTrue(getTopicIfExists(partition).get().isEmpty());
+    }
+
+    @Test
+    public void testExplicitCreationRejectedForMigratedNonPartitionedTopic() throws Exception {
+        String topic = baseName("reopen-base");
+        String persistent = "persistent://" + topic;
+        admin.topics().createNonPartitionedTopic(persistent);
+        admin.scalableTopics().migrateToScalable(topic, true);
+        admin.topics().delete(persistent, true);
+        assertTrue(getTopicIfExists(persistent).get().isEmpty());
+
+        PulsarAdminException ex = expectThrows(PulsarAdminException.class,
+                () -> admin.topics().createNonPartitionedTopic(persistent));
+        assertEquals(ex.getStatusCode(), 409);
+        assertTrue(getTopicIfExists(persistent).get().isEmpty());
+    }
+
+    @Test
+    public void testExplicitCreationAndRepairDuringMigrationLockReturnConflict() throws Exception {
+        String topic = baseName("locked");
+        String persistent = "persistent://" + topic;
+        admin.topics().createPartitionedTopic(topic, 2);
+        admin.topics().delete(persistent + "-partition-0", true);
+        ScalableTopicResources resources = getPulsar().getPulsarResources().getScalableTopicResources();
+        CompletableFuture<Void> acquired = new CompletableFuture<>();
+        CompletableFuture<Void> release = new CompletableFuture<>();
+        CompletableFuture<Void> held = resources.runWithCreationLock(
+                TopicName.get("topic://" + topic), lock -> {
+                    acquired.complete(null);
+                    return release;
+                });
+        try {
+            CompletableFuture.anyOf(acquired, held).get();
+            PulsarAdminException nonPartitionedEx = expectThrows(PulsarAdminException.class,
+                    () -> admin.topics().createNonPartitionedTopic(persistent + "-partition-0"));
+            assertEquals(nonPartitionedEx.getStatusCode(), 409);
+            assertEquals(localCreatePartitionedTopicStatus(topic, 2), 409);
+            assertTrue(getTopicIfExists(persistent + "-partition-0").get().isEmpty());
+        } finally {
+            release.complete(null);
+            held.get();
+        }
+    }
+
+    @Test
+    public void testExplicitRepairAllowedWithoutMigration() throws Exception {
+        String nonPartitionedRepairTopic = baseName("repair-np");
+        admin.topics().createPartitionedTopic(nonPartitionedRepairTopic, 2);
+        String partition = "persistent://" + nonPartitionedRepairTopic + "-partition-0";
+        admin.topics().delete(partition, true);
+        admin.topics().createNonPartitionedTopic(partition);
+        assertTrue(getTopicIfExists(partition).get().isPresent());
+
+        String localRepairTopic = baseName("repair-local");
+        admin.topics().createPartitionedTopic(localRepairTopic, 2);
+        String localPartition = "persistent://" + localRepairTopic + "-partition-0";
+        admin.topics().delete(localPartition, true);
+        assertEquals(localCreatePartitionedTopicStatus(localRepairTopic, 2), 204);
+        assertTrue(getTopicIfExists(localPartition).get().isPresent());
+    }
+
+    private int localCreatePartitionedTopicStatus(String topic, int numPartitions) {
+        try {
+            ((TopicsImpl) admin.topics())
+                    .createPartitionedTopicAsync("persistent://" + topic, numPartitions, true, null).join();
+            return 204;
+        } catch (CompletionException ex) {
+            if (ex.getCause() instanceof PulsarAdminException adminException) {
+                return adminException.getStatusCode();
+            }
+            throw ex;
+        }
     }
 }
