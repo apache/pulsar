@@ -929,7 +929,8 @@ public class BrokerService implements Closeable {
             var stats = topic.getStats(SCALAR_STATS_OPTIONS);
             SegmentLoadStats load = new SegmentLoadStats(
                     stats.msgRateIn, stats.msgThroughputIn, stats.msgRateOut, stats.msgThroughputOut);
-            reporter.reportIfChanged(parent, segmentId, load).exceptionally(ex -> {
+            reporter.reportIfChanged(parent, segmentId, load,
+                    () -> getTopicReference(topicName.toString()).orElse(null) == topic).exceptionally(ex -> {
                 log.debug().attr("segment", topicName).exceptionMessage(ex)
                         .log("Failed to report segment load");
                 return null;
@@ -4112,7 +4113,6 @@ public class BrokerService implements Closeable {
             if (compactor != null) {
                 compactor.getStats().removeTopic(topic);
             }
-            forgetSegmentLoad(topic);
 
             if (!topics.remove(topic, createTopicFuture)) {
                 log.debug()
@@ -4120,6 +4120,7 @@ public class BrokerService implements Closeable {
                         .log("Skip unload success because the cache entry was already removed or superseded.");
                 return;
             }
+            forgetSegmentLoad(topic);
             topicEventsDispatcher.notify(topic, TopicEvent.UNLOAD, EventStage.SUCCESS);
         } finally {
             topicCacheRemovalsInProgress.remove(createTopicFuture);

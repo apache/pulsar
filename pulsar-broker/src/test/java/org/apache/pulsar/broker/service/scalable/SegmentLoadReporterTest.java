@@ -24,7 +24,9 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.timeout;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoMoreInteractions;
@@ -197,6 +199,59 @@ public class SegmentLoadReporterTest {
         assertFalse(reporter.reportIfChanged(TOPIC, 0, stats(1050)).get());
         // ...while a material one writes.
         assertTrue(reporter.reportIfChanged(TOPIC, 0, stats(2000)).get());
+    }
+
+    @Test
+    public void testForgetDuringLoadWrite() throws Exception {
+        ScalableTopicResources delayed = spy(resources);
+        CompletableFuture<Void> write = new CompletableFuture<>();
+        doReturn(write).doCallRealMethod().when(delayed).reportSegmentLoadAsync(TOPIC, 0, stats(1000));
+        var owner = new SegmentLoadReporter(delayed, THRESHOLD);
+
+        var report = owner.reportIfChanged(TOPIC, 0, stats(1000));
+        verify(delayed, timeout(5000)).reportSegmentLoadAsync(TOPIC, 0, stats(1000));
+        owner.forget(TOPIC, 0);
+        write.complete(null);
+        assertThat(report.get()).isTrue();
+
+        // Another owner reports an idle segment before it comes back to this broker.
+        resources.reportSegmentLoadAsync(TOPIC, 0, stats(0)).get();
+        assertThat(owner.reportIfChanged(TOPIC, 0, stats(1000)).get()).isTrue();
+        assertThat(resources.getSegmentLoadAsync(TOPIC, 0).get().orElseThrow().getValue()).isEqualTo(stats(1000));
+    }
+
+    @Test
+    public void testForgetDuringBaselineRead() throws Exception {
+        resources.reportSegmentLoadAsync(TOPIC, 0, stats(1000)).get();
+        var previous = resources.getSegmentLoadAsync(TOPIC, 0).get();
+        ScalableTopicResources delayed = spy(resources);
+        var read = new CompletableFuture<Optional<CacheGetResult<SegmentLoadStats>>>();
+        doReturn(read).doCallRealMethod().when(delayed).getSegmentLoadAsync(TOPIC, 0);
+        var owner = new SegmentLoadReporter(delayed, THRESHOLD);
+
+        var report = owner.reportIfChanged(TOPIC, 0, stats(1000));
+        owner.forget(TOPIC, 0);
+        read.complete(previous);
+        assertThat(report.get()).isFalse();
+
+        resources.reportSegmentLoadAsync(TOPIC, 0, stats(0)).get();
+        assertThat(owner.reportIfChanged(TOPIC, 0, stats(1000)).get()).isTrue();
+        assertThat(resources.getSegmentLoadAsync(TOPIC, 0).get().orElseThrow().getValue()).isEqualTo(stats(1000));
+    }
+
+    @Test
+    public void testSweepOfUnloadedTopicCannotReportForNewOwner() throws Exception {
+        ScalableTopicResources observed = spy(resources);
+        var owner = new SegmentLoadReporter(observed, THRESHOLD);
+
+        // The sweep collected stats from an old topic instance before the unload.
+        assertThat(owner.reportIfChanged(TOPIC, 0, stats(1000), () -> false).get()).isFalse();
+        verify(observed, never()).getSegmentLoadAsync(TOPIC, 0);
+
+        // The same stale sample must also be ignored if the replacement has already reported.
+        assertThat(owner.reportIfChanged(TOPIC, 0, stats(0)).get()).isTrue();
+        assertThat(owner.reportIfChanged(TOPIC, 0, stats(1000), () -> false).get()).isFalse();
+        assertThat(resources.getSegmentLoadAsync(TOPIC, 0).get().orElseThrow().getValue()).isEqualTo(stats(0));
     }
 
     @Test
